@@ -544,10 +544,52 @@ describe("Embedded update with Arrow values", () => {
         ),
       ).toEqual([{ a: { x: 1, y: null } }, { a: { x: 1, y: 2 } }]);
       expect(
-        Array.from(nestedUpdated.nestedLists, (inner: Iterable<{ toJSON(): unknown }>) =>
-          Array.from(inner, (item) => item.toJSON()),
+        Array.from(
+          nestedUpdated.nestedLists,
+          (inner: Iterable<{ toJSON(): unknown }>) =>
+            Array.from(inner, (item) => item.toJSON()),
         ),
       ).toEqual([[{ k: "a", v: null }], [{ k: "b", v: 1 }]]);
+
+      const extendedTs = new Date("+010000-01-01T00:00:00.000Z");
+      const isoTs = "2024-01-01T00:00:00.000Z";
+      const temporalStructSchema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "events",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field("ts", new TimestampMillisecond("UTC"), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const temporalTable = await db.createTable(
+        "update_struct_temporal_list",
+        [{ id: 1, events: [{ ts: new Date("2020-01-01T00:00:00.000Z") }] }],
+        { schema: temporalStructSchema },
+      );
+      await temporalTable.update({
+        where: "id = 1",
+        values: {
+          events: [{ ts: extendedTs }, { ts: isoTs }],
+        },
+      });
+      const [temporalUpdated] = await temporalTable
+        .query()
+        .where("id = 1")
+        .toArray();
+      expect(
+        Array.from(
+          temporalUpdated.events,
+          (item: { toJSON(): { ts: number } }) => item.toJSON().ts,
+        ),
+      ).toEqual([extendedTs.getTime(), new Date(isoTs).getTime()]);
     });
   });
 });

@@ -371,10 +371,11 @@ function plainObjectToSql(
   const ownKeys = Object.keys(value);
   if (ownKeys.length === 0) {
     throw new Error(
-      `Unsupported value type: ${typeof value} value: (${value})`,
+      `Unsupported value type: ${typeof value} value: (${Object.prototype.toString.call(value)})`,
     );
   }
-  const objectKeys = shape !== undefined ? Array.from(shape.fields.keys()) : ownKeys;
+  const objectKeys =
+    shape !== undefined ? Array.from(shape.fields.keys()) : ownKeys;
   const children =
     type !== undefined && DataType.isStruct(type) ? type.children : undefined;
   const args = objectKeys.flatMap((key) => {
@@ -383,13 +384,18 @@ function plainObjectToSql(
     const entryValue = Object.prototype.hasOwnProperty.call(value, key)
       ? value[key]
       : undefined;
+    const literal = toSqlLiteral(
+      entryValue === undefined ? null : (entryValue as IntoSql),
+      childType,
+      childShape,
+    );
+    const temporalType =
+      shape !== undefined ? temporalCastType(childType) : undefined;
     return [
       toSqlLiteral(key),
-      toSqlLiteral(
-        entryValue === undefined ? null : (entryValue as IntoSql),
-        childType,
-        childShape,
-      ),
+      temporalType === undefined
+        ? literal
+        : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`,
     ];
   });
   return `named_struct(${args.join(", ")})`;

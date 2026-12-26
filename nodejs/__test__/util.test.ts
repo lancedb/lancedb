@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import {
   Field,
   Int32,
+  List,
   Struct,
   TimestampMillisecond,
   type Vector,
@@ -87,6 +88,9 @@ test("toSQL({}) throws on unsupported value type", () => {
   expect(() => toSQL({} as unknown as IntoSql)).toThrow(
     "Unsupported value type: object value: ([object Object])",
   );
+  expect(() => toSQL(Object.create(null) as unknown as IntoSql)).toThrow(
+    "Unsupported value type: object value: ([object Object])",
+  );
 });
 
 test("toSQL serializes plain objects as named_struct", () => {
@@ -140,6 +144,18 @@ test("toSQL passes child types into named_struct for extended dates", () => {
   ).toBe(false);
   expect(toSQL({ id: 1, ts: extended }, structType)).toBe(
     `named_struct('id', 1, 'ts', arrow_cast(${extended.getTime()}, 'Timestamp(Millisecond, Some("UTC"))'))`,
+  );
+  const listOfStructType = new List(new Field("item", structType, true));
+  expect(
+    toSQL(
+      [
+        { id: 1, ts: extended },
+        { id: 2, ts: "2024-01-01T00:00:00.000Z" },
+      ],
+      listOfStructType,
+    ),
+  ).toBe(
+    `make_array(named_struct('id', 1, 'ts', arrow_cast(arrow_cast(${extended.getTime()}, 'Timestamp(Millisecond, Some("UTC"))'), 'Timestamp(Millisecond, Some("UTC"))')), named_struct('id', 2, 'ts', arrow_cast('2024-01-01T00:00:00.000Z', 'Timestamp(Millisecond, Some("UTC"))')))`,
   );
 });
 
