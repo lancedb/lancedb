@@ -1132,6 +1132,51 @@ def _write_rows(db: DBConnection, operation: str, schema: pa.Schema, rows):
     return table
 
 
+@pytest.mark.parametrize("operation", ["create", "add", "bad_vectors", "merge"])
+@pytest.mark.parametrize(
+    ("data_type", "first", "second"),
+    [
+        (pa.float64(), 1, 1.5),
+        (pa.uint64(), 1, 2**64 - 1),
+        (pa.int64(), True, 5),
+        (pa.decimal128(20, 6), Decimal("1.5"), Decimal("1.123456")),
+        (pa.decimal128(20, 6), 1, Decimal("1.5")),
+        (pa.timestamp("us"), date(2020, 1, 1), datetime(2020, 1, 2, 3, 4)),
+        (pa.list_(pa.float32(), 2), [1, 0], [0.5, 0.25]),
+        (pa.struct([("a", pa.float64())]), {"a": 1}, {"a": 1.5}),
+        (pa.map_(pa.string(), pa.float64()), [("k", 1)], [("k", 1.5)]),
+    ],
+    ids=str,
+)
+def test_iterator_with_narrower_type_in_first_batch(
+    mem_db: DBConnection, operation, data_type, first, second
+):
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+
+    table = _write_rows(
+        mem_db,
+        operation,
+        schema,
+        iter([[{"id": 0, "value": first}], [{"id": 1, "value": second}]]),
+    )
+
+    if type(first) is date:
+        first = datetime(first.year, first.month, first.day)
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == [first, second]
+
+
+@pytest.mark.parametrize("operation", ["create", "add"])
+def test_iterator_with_wider_type_rejects_added_struct_child(
+    mem_db: DBConnection, operation
+):
+    data_type = pa.struct([("a", pa.float64()), ("b", pa.string())])
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    batches = [[{"id": 0, "value": {"a": 1}}], [{"id": 1, "value": {"a": 2, "b": "x"}}]]
+
+    with pytest.raises((RuntimeError, ValueError), match="not in the first batch"):
+        _write_rows(mem_db, operation, schema, iter(batches))
+
+
 @pytest.mark.parametrize(
     "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
 )

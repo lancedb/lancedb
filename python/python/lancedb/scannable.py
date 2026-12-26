@@ -113,6 +113,89 @@ def _resolve_null_types(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schem
     )
 
 
+def _wider_type(inferred: pa.DataType, target: pa.DataType) -> pa.DataType:
+    """The type of the target column, or of its items, if it also has room for all
+    values of the inferred type. Otherwise the inferred type."""
+    types = pa.types
+    if types.is_struct(inferred) and types.is_struct(target):
+        children = {field.name: field.type for field in target}
+        return pa.struct(
+            [
+                field.with_type(
+                    _wider_type(field.type, children.get(field.name, field.type))
+                )
+                for field in inferred
+            ]
+        )
+    if types.is_map(inferred) and types.is_map(target):
+        item = inferred.item_field
+        item = item.with_type(_wider_type(item.type, target.item_type))
+        return pa.map_(inferred.key_field, item)
+    for is_list, make in (
+        (types.is_list, pa.list_),
+        (types.is_large_list, pa.large_list),
+    ):
+        if is_list(inferred) and _is_list_like(target):
+            item = inferred.value_field
+            return make(item.with_type(_wider_type(item.type, target.value_type)))
+    if types.is_date(inferred) and types.is_timestamp(target):
+        return pa.timestamp("ns" if target.unit == "ns" else "us", target.tz)
+    if types.is_boolean(inferred) and types.is_integer(target):
+        return pa.int64()
+    if types.is_boolean(inferred) or types.is_integer(inferred):
+        if types.is_floating(target):
+            return pa.float64()
+        if types.is_uint64(target):
+            return target
+    if types.is_integer(inferred):
+        if types.is_decimal128(target) and target.scale <= 19:
+            return pa.decimal128(38, target.scale)  # 19 digits of an int64 fit too
+        if types.is_integer(target) and target.bit_width > inferred.bit_width:
+            return target
+    if types.is_floating(inferred) and types.is_floating(target):
+        return max(inferred, target, key=lambda data_type: data_type.bit_width)
+    if (
+        types.is_decimal(inferred)
+        and types.is_decimal(target)
+        and target.scale >= inferred.scale
+        and target.precision - target.scale >= inferred.precision - inferred.scale
+    ):
+        return target
+    return inferred
+
+
+def _wider_schema(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schema:
+    """Give the columns in the first batch of an iterator a type with room for all
+    values of the target column.
+
+    The first batch decides the type of the stream, so without this a column of
+    floats rejects 1.5 after a batch that only has 1.
+    """
+    targets = {field.name: field.type for field in target_schema}
+    return pa.schema(
+        [
+            field.with_type(
+                _wider_type(field.type, targets.get(field.name, field.type))
+            )
+            for field in schema
+        ],
+        metadata=schema.metadata,
+    )
+
+
+def _widen(first: pa.Table, target_schema: pa.Schema) -> tuple[pa.Table, set[str]]:
+    """Cast the first batch to its wider schema. Also returns the changed columns."""
+    wider = _wider_schema(first.schema, target_schema)
+    changed = {
+        new.name for new, old in zip(wider, first.schema) if new.type != old.type
+    }
+    try:
+        return (first.cast(wider) if changed else first), changed
+    except pa.ArrowInvalid:
+        # A value doesn't fit exactly, such as 2**53 + 1 as a float.
+        return first, set()
+
+
 def _is_list_like(data_type: pa.DataType) -> bool:
     return (
         pa.types.is_list(data_type)
@@ -166,7 +249,9 @@ def _duplicate_child(data_type: pa.DataType, path: str) -> Optional[str]:
     return None
 
 
-def _check_no_added_children(schema: pa.Schema, stream_schema: pa.Schema) -> None:
+def _check_no_added_children(
+    schema: Iterable[pa.Field], stream_schema: pa.Schema
+) -> None:
     """Reject struct children that a later batch has but the stream schema lacks.
 
     Casting the batch to the stream schema would drop their values. A struct
@@ -696,11 +781,13 @@ def _from_iterable(
     if normalized_lists:
         first = _without_list_views(first)
     resolved_nulls = False
+    widened: set[str] = set()
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
         if not resolved.equals(first.schema):
             first = _cast_table_with_blobs(first, resolved)
             resolved_nulls = True
+        first, widened = _widen(first, target_schema)
     schema = first.schema
 
     def iter():
@@ -718,6 +805,9 @@ def _from_iterable(
                 )
             ):
                 _check_no_added_children(batch.schema, schema)
+            elif widened:
+                fields = [field for field in batch.schema if field.name in widened]
+                _check_no_added_children(fields, schema)
             if resolved_nulls or batch.schema != schema:
                 batch = _without_list_views(batch)
             if batch.schema != schema:
