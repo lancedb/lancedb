@@ -7356,6 +7356,72 @@ def test_update_decimal(mem_db: DBConnection, decimal_type, value, use_arrow_sca
     assert actual["price"].to_pylist() == [expected, expected]
 
 
+@pytest.mark.parametrize("use_arrow_scalar", [False, True])
+@pytest.mark.parametrize(
+    "decimal_type, value",
+    [
+        (pa.decimal128(10, 2), "9.99"),
+        (pa.decimal128(10, 2), "-0.50"),
+        (pa.decimal128(38, 18), "-12345678901234567890.123456789012345678"),
+        (
+            pa.decimal256(76, 38),
+            "12345678901234567890123456789012345678."
+            "12345678901234567890123456789012345678",
+        ),
+    ],
+)
+def test_filter_decimal(mem_db: DBConnection, decimal_type, value, use_arrow_scalar):
+    expected = Decimal(value)
+    table = mem_db.create_table(
+        "my_table",
+        pa.table(
+            {
+                "id": [1, 2],
+                "price": pa.array([Decimal("1"), expected], type=decimal_type),
+            }
+        ),
+    )
+    literal = table_module.value_to_sql(
+        table.to_arrow()["price"][1] if use_arrow_scalar else expected
+    )
+    assert table.count_rows(f"price = {literal}") == 1
+    assert table.count_rows(f"price < {literal}") == (0 if expected < 1 else 1)
+    assert table.search().where(f"price = {literal}").to_arrow()["id"].to_pylist() == [
+        2
+    ]
+    table.update(where=f"price = {literal}", values={"id": 3})
+    table.delete(f"price != {literal}")
+    assert table.to_arrow().to_pylist() == [{"id": 3, "price": expected}]
+
+
+def test_filter_decimal_in_lists_and_structs(mem_db: DBConnection):
+    class Price(Decimal):
+        pass
+
+    decimal = pa.decimal128(10, 2)
+    table = mem_db.create_table(
+        "my_table",
+        pa.table(
+            {
+                "price": pa.array([Decimal("1.50"), Decimal("2.25")], decimal),
+                "pair": pa.array(
+                    [{"low": Decimal("1"), "high": None}] * 2,
+                    pa.struct([("low", decimal), ("high", decimal)]),
+                ),
+            }
+        ),
+    )
+    to_sql = table_module.value_to_sql
+    values = ", ".join(to_sql(v) for v in [Decimal("1.5"), Price("2.250"), None])
+    assert table.count_rows(f"price IN ({values})") == 2
+    pair = {"low": Decimal("0.5"), "high": Price("2.25")}
+    table.update(where=f"price = {to_sql(Price('2.25'))}", values={"pair": pair})
+    assert table.to_arrow()["pair"].to_pylist() == [
+        {"low": Decimal("1.00"), "high": None},
+        {"low": Decimal("0.50"), "high": Decimal("2.25")},
+    ]
+
+
 def _write_with_create_table(db: DBConnection, schema: pa.Schema, data):
     return db.create_table("decimals", data, schema=schema)
 

@@ -636,12 +636,25 @@ def _(value: float):
     return str(float(value))
 
 
+# The largest precision of an Arrow decimal type, Decimal256.
+_MAX_DECIMAL_PRECISION = 76
+
+
 @value_to_sql.register(Decimal)
 def _(value: Decimal):
     if not value.is_finite():
         raise ValueError("Non-finite Decimal values cannot be converted to SQL")
-    # Quote exact decimal text so the target-column cast avoids float rounding.
-    return value_to_sql(format(value, "f"))
+    # Exact decimal text avoids float rounding. A quoted literal alone is a
+    # string, which a filter cannot compare with a decimal column, so it is cast
+    # to a decimal type that holds it exactly. An update still casts it to the
+    # type of the target column.
+    text = format(value, "f")
+    scale = max(-value.as_tuple().exponent, 0)
+    whole = text.lstrip("-").split(".")[0].lstrip("0")
+    precision = max(len(whole) + scale, 1)
+    if precision > _MAX_DECIMAL_PRECISION:
+        return value_to_sql(text)
+    return f"CAST({value_to_sql(text)} AS DECIMAL({precision}, {scale}))"
 
 
 @value_to_sql.register(bool)
