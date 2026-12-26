@@ -92,15 +92,31 @@ def _vector_item_schema(value_type: pa.DataType) -> CoreSchema:
         # value and the next power of two. Values just below still fit.
         limit = 65520.0 if value_type.bit_width == 16 else float(2**128 - 2**103)
 
-        def check_overflow(value: float) -> float:
-            if abs(value) >= limit and math.isfinite(value):
-                raise ValueError(
-                    f"Vector element would overflow float{value_type.bit_width}"
-                )
+        message = f"Vector element would overflow float{value_type.bit_width}"
+
+        def accept_nonfinite(value: float) -> float:
+            if math.isfinite(value):
+                raise ValueError(message)
             return value
 
-        return core_schema.no_info_after_validator_function(
-            check_overflow, core_schema.float_schema()
+        # Parse once, then let pydantic-core handle ordinary coordinates
+        # without a Python callback. Explicit NaN and infinities still follow
+        # the model's allow_inf_nan setting in the first step.
+        return core_schema.chain_schema(
+            [
+                core_schema.float_schema(),
+                core_schema.union_schema(
+                    [
+                        core_schema.float_schema(gt=-limit, lt=limit),
+                        core_schema.no_info_plain_validator_function(accept_nonfinite),
+                    ],
+                    mode="left_to_right",
+                    custom_error_type="value_error",
+                    custom_error_context={"error": message},
+                ),
+                # Preserve the numeric serialization schema as well.
+                core_schema.float_schema(),
+            ],
         )
     raise TypeError(
         "value_type must be an integer or floating point Arrow type, "

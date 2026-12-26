@@ -1042,6 +1042,29 @@ def test_float_vector_overflow(vector_type, value_type, limit):
     Row(payload=shape([math.inf, math.nan]))
 
 
+def test_float_vector_overflow_preserves_float_validation():
+    class Row(LanceModel):
+        model_config = pydantic.ConfigDict(allow_inf_nan=False)
+        vector: Vector(2)
+
+    assert Row.model_validate_json('{"vector": [1, "2.5"]}').vector == [1.0, 2.5]
+    for value, error in [
+        ("bad", "float_parsing"),
+        (math.inf, "finite_number"),
+        (math.nan, "finite_number"),
+        ("1e40", "value_error"),
+    ]:
+        with pytest.raises(pydantic.ValidationError) as exc:
+            Row(vector=[0, value])
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [
+            (("vector", 1), error)
+        ]
+
+    for mode in ("validation", "serialization"):
+        schema = Row.model_json_schema(mode=mode)
+        assert schema["properties"]["vector"]["items"] == {"type": "number"}
+
+
 def test_float_vector_overflow_wider_type(mem_db):
     class Row(LanceModel):
         vector: Vector(2, pa.float64())
