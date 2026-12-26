@@ -449,7 +449,9 @@ def test_oci_genai_auth_errors_are_not_retried(mock_sleep, fake_oci):
 
 
 @pytest.mark.parametrize("operation", ["add", "search"])
-@pytest.mark.parametrize("problem", ["compartment", "profile", "auth_type"])
+@pytest.mark.parametrize(
+    "problem", ["compartment", "profile", "auth_type", "resource_principal"]
+)
 @patch("lancedb.embeddings.utils._wait_for_retry")
 def test_oci_genai_config_errors_are_not_retried(
     mock_sleep, fake_oci, monkeypatch, tmp_path, problem, operation
@@ -462,6 +464,11 @@ def test_oci_genai_config_errors_are_not_retried(
     elif problem == "profile":
         fake_oci.config.from_file.side_effect = KeyError("Profile 'PROD' not found")
         message = "Profile 'PROD' not found"
+    elif problem == "resource_principal":
+        settings["auth_type"] = "RESOURCE_PRINCIPAL"
+        message = "OCI_RESOURCE_PRINCIPAL_VERSION is not defined"
+        signer = fake_oci.auth.signers.get_resource_principals_signer
+        signer.side_effect = EnvironmentError(message)
     else:
         fake_oci.config.from_file.return_value["security_token_file"] = "token"
         message = "session-token profile"
@@ -499,6 +506,20 @@ def test_oci_genai_principal_errors_are_retried(
         result = func.compute_source_embeddings_with_retry(texts)
     assert [vector[0] for vector in result] == [5.0, 2.0]
     assert mock_sleep.call_count == 1
+
+
+@pytest.mark.parametrize("status, retries", [(403, 0), (503, 2)])
+@pytest.mark.parametrize("method", ["query", "source"])
+@patch("lancedb.embeddings.utils._wait_for_retry")
+def test_oci_genai_principal_service_errors(
+    mock_sleep, fake_oci, method, status, retries
+):
+    signer = fake_oci.auth.signers.InstancePrincipalsSecurityTokenSigner
+    signer.side_effect = FakeServiceError(status, "Code", "no token")
+    func = _create(auth_type="INSTANCE_PRINCIPAL", max_retries=2)
+    with pytest.raises(OCIGenAIServiceError, match=f"HTTP {status}"):
+        getattr(func, f"compute_{method}_embeddings_with_retry")("hello")
+    assert mock_sleep.call_count == retries
 
 
 def test_oci_genai_source_retry_override_leaves_queries_alone(fake_oci):

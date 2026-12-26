@@ -50,6 +50,14 @@ class OCIGenAIServiceError(ValueError):
         self.status_code = status_code
 
 
+def _service_error(error) -> OCIGenAIServiceError:
+    return OCIGenAIServiceError(
+        f"OCI Generative AI embed_text failed with HTTP {error.status} "
+        f"({error.code}): {error.message}\n{_SERVICE_ERROR_HELP}",
+        status_code=error.status,
+    )
+
+
 @register("oci-genai")
 class OCIGenAIEmbeddings(TextEmbeddingFunction):
     """
@@ -407,11 +415,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             try:
                 return self._client.embed_text(models.EmbedTextDetails(**details))
             except oci.exceptions.ServiceError as e:
-                raise OCIGenAIServiceError(
-                    f"OCI Generative AI embed_text failed with HTTP {e.status} "
-                    f"({e.code}): {e.message}\n{_SERVICE_ERROR_HELP}",
-                    status_code=e.status,
-                ) from e
+                raise _service_error(e) from e
 
         request = call_embed_text
         if max_retries > 0:
@@ -430,13 +434,25 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         return embeddings
 
     def _init_client(self, max_retries: int) -> None:
+        oci = attempt_import_or_raise("oci")
+
         def init():
-            return self._client
+            try:
+                _ = self._client
+            except oci.exceptions.ServiceError as e:
+                # Keep the status, so that a refused principal is not retried.
+                raise _service_error(e) from e
 
         # These types only read local files, so a wrong profile or path fails the
         # same way each time. The others fetch credentials over the network.
         if max_retries > 0 and self.auth_type not in ("API_KEY", "SECURITY_TOKEN"):
-            init = retry_with_exponential_backoff(init, max_retries=max_retries)
+            init = retry_with_exponential_backoff(
+                init,
+                max_retries=max_retries,
+                # The SDK raises these for a missing environment variable. Network
+                # errors are subclasses.
+                do_not_retry=lambda e: type(e) in (OSError, ValueError),
+            )
         init()
 
     def _resolve_compartment_id(self) -> str:
