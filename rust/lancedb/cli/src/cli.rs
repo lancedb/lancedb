@@ -56,8 +56,14 @@ pub struct SqlArgs {
     #[arg(short = 'f', long)]
     pub file: Option<String>,
     /// Output format: table, csv, json, ndjson
-    #[arg(long, default_value = "table")]
+    #[arg(long, default_value = "table", value_parser = parse_output_format)]
     pub format: String,
+}
+
+fn parse_output_format(raw: &str) -> std::result::Result<String, String> {
+    raw.parse::<crate::formatter::OutputFormat>()
+        .map(|_| raw.to_owned())
+        .map_err(|err| err.to_string())
 }
 
 const SQL_ENDPOINT_HELP: &str = "No Flight SQL endpoint is configured. Use --sql-server-url, \
@@ -234,6 +240,26 @@ mod tests {
             assert!(Args::try_parse_from(&args).is_err(), "{args:?}");
         }
         assert!(Args::try_parse_from(["lancedb", "profile", "list"]).is_ok());
+    }
+
+    #[test]
+    fn invalid_output_format_is_rejected_by_cli_parser() {
+        for args in [
+            vec!["lancedb", "--format", "yaml"],
+            vec!["lancedb", "sql", "--format", "bogus"],
+        ] {
+            assert!(Args::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        for valid in ["table", "csv", "json", "ndjson"] {
+            assert!(
+                Args::try_parse_from(["lancedb", "--format", valid]).is_ok(),
+                "{valid}"
+            );
+            assert!(
+                Args::try_parse_from(["lancedb", "sql", "--format", valid]).is_ok(),
+                "{valid}"
+            );
+        }
     }
 
     #[test]
