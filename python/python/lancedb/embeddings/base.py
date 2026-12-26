@@ -820,10 +820,22 @@ class EmbeddingFunction(BaseModel, ABC):
         json_schema_extra["vector_column_for"] = self
         return Field(json_schema_extra=json_schema_extra, **kwargs)
 
+    def _comparable_vars(self) -> dict[str, Any]:
+        cached_names = self._cached_property_names()
+        if not cached_names:
+            return vars(self)
+        cached = set(cached_names)
+        return {k: v for k, v in vars(self).items() if k not in cached}
+
     def __eq__(self, __value: object) -> bool:
         if not hasattr(__value, "__dict__"):
             return False
-        return vars(self) == vars(__value)
+        other_vars = (
+            __value._comparable_vars()
+            if isinstance(__value, EmbeddingFunction)
+            else vars(__value)
+        )
+        return self._comparable_vars() == other_vars
 
     def __hash__(self) -> int:
         # __eq__ compares vars() without requiring matching concrete types. Hash only
