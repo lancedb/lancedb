@@ -9396,8 +9396,8 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             # width (mirrors the Rust FTS count projection).
             query.columns = ["_score"]
             query.with_row_id = False
-            if self._table._uses_python_query_pushdown(query):
-                reader = await self._table._execute_query(query)
+            if await self._table._uses_python_query_pushdown(query):
+                reader = await self._table._execute_python_query_pushdown(query)
                 return sum(batch.num_rows for batch in reader)
         try:
             return await self._inner.count_rows()
