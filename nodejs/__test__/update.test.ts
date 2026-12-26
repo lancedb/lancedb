@@ -19,6 +19,7 @@ import {
   Schema,
   Struct,
   TimestampMicrosecond,
+  TimestampMillisecond,
   Uint64,
   Utf8,
 } from "../lancedb/arrow";
@@ -359,6 +360,103 @@ describe("Embedded update with Arrow values", () => {
         lists.update({ values: { id: 2, items: row.items } }),
       ).rejects.toThrow("Cannot update a column from an Arrow vector of");
       expect(await lists.version()).toBe(version);
+    });
+  });
+
+  describe("plain object struct values", () => {
+    it("updates struct columns with plain objects, nested structs, and lists of structs", async () => {
+      const db = await connect(tmpDir.name);
+      const itemStruct = new Struct([
+        new Field("k", new Utf8(), true),
+        new Field("v", new Int32(), true),
+      ]);
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "meta",
+          new Struct([
+            new Field("x", new Int32(), true),
+            new Field("y", new Utf8(), true),
+            new Field("d", new TimestampMillisecond("UTC"), true),
+            new Field(
+              "nested",
+              new Struct([new Field("q", new Float64(), true)]),
+              true,
+            ),
+            new Field(
+              "tags",
+              new List(new Field("item", new Utf8(), true)),
+              true,
+            ),
+          ]),
+          true,
+        ),
+        new Field("items", new List(new Field("item", itemStruct, true)), true),
+      ]);
+      const structTable = await db.createTable(
+        "structs",
+        [
+          {
+            id: 1,
+            meta: {
+              x: 1,
+              y: "a",
+              d: new Date(0),
+              nested: { q: 0 },
+              tags: ["init"],
+            },
+            items: [{ k: "a", v: 1 }],
+          },
+        ],
+        { schema },
+      );
+
+      await structTable.update({
+        where: "id = 1",
+        values: {
+          meta: {
+            y: "it's",
+            x: 9,
+            d: new Date("+010000-01-01T00:00:00.000Z"),
+            nested: { q: Number.NaN },
+            tags: ["z"],
+          },
+          items: [
+            { k: "b", v: 2 },
+            { k: "c", v: undefined },
+          ],
+        },
+      });
+
+      const [updated] = await structTable.query().where("id = 1").toArray();
+      const meta = updated.meta.toJSON();
+      expect(meta.x).toBe(9);
+      expect(meta.y).toBe("it's");
+      expect(meta.d).toBe(new Date("+010000-01-01T00:00:00.000Z").getTime());
+      expect(Number.isNaN(meta.nested.toJSON().q)).toBe(true);
+      expect(Array.from(meta.tags)).toEqual(["z"]);
+      expect(
+        Array.from(updated.items, (item: { toJSON(): unknown }) =>
+          item.toJSON(),
+        ),
+      ).toEqual([
+        { k: "b", v: 2 },
+        { k: "c", v: null },
+      ]);
+
+      // Omitted subfields become null, matching Python behavior.
+      await structTable.update({
+        where: "id = 1",
+        values: { meta: { x: 42 } },
+      });
+      const [partial] = await structTable.query().where("id = 1").toArray();
+      expect(partial.meta.toJSON()).toEqual({
+        x: 42,
+        y: null,
+        d: null,
+        nested: null,
+        tags: null,
+      });
     });
   });
 });
