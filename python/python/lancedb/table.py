@@ -7817,7 +7817,12 @@ class Table(ABC):
 
     @abstractmethod
     def list_versions(self) -> List[Dict[str, Any]]:
-        """List all versions of the table"""
+        """List all versions of the table.
+
+        Returns:
+            List[Dict[str, Any]]: Version records. The ``timestamp`` field is a
+                timezone-aware datetime in UTC.
+        """
 
     @cached_property
     def _dataset_uri(self) -> str:
@@ -8548,7 +8553,12 @@ class LanceTable(Table):
         return schema_sync()
 
     def list_versions(self) -> List[Dict[str, Any]]:
-        """List all versions of the table"""
+        """List all versions of the table.
+
+        Returns:
+            List[Dict[str, Any]]: Version records. The ``timestamp`` field is a
+                timezone-aware datetime in UTC.
+        """
         return LOOP.run(self._table.list_versions())
 
     def delta(
@@ -15021,7 +15031,11 @@ class AsyncTable:
 
     async def list_versions(self):
         """
-        List all versions of the table
+        List all versions of the table.
+
+        Returns:
+            List[Dict[str, Any]]: Version records. The ``timestamp`` field is a
+                timezone-aware datetime in UTC.
         """
         versions = await self._inner.list_versions()
         for v in versions:
@@ -16160,13 +16174,15 @@ class AsyncStagedWrite:
 
 
 def _version_timestamp(nanos: int) -> datetime:
-    """Convert a version commit time in nanoseconds to the `list_versions` form."""
+    """Convert a version commit time in nanoseconds to a UTC datetime."""
     # Use integer math: float division on ~1e18 nanosecond values loses
     # sub-millisecond precision.
     seconds, nanos = divmod(nanos, 1_000_000_000)
-    # replace() keeps `fold`, which datetime addition resets. Without it, a time in
-    # the hour repeated when daylight saving time ends reads as an hour earlier.
-    return datetime.fromtimestamp(seconds).replace(microsecond=nanos // 1000)
+    # UTC has no repeated local hour, so keeping the result aware avoids the
+    # fold ambiguity while preserving the exact integer-derived microseconds.
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(
+        microsecond=nanos // 1000
+    )
 
 
 class TableDelta:
