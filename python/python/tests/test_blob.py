@@ -6087,6 +6087,21 @@ def test_new_table_keeps_blob_type_for_struct_values(tmp_path, mode, nested):
     assert got == [b"inline", b"234", None]
 
 
+def test_create_table_keeps_required_blob_with_omitted_sibling(tmp_path):
+    if pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot cast a struct to a nested extension type")
+    db = lancedb.connect(tmp_path)
+    doc = pa.struct([lancedb.blob("b", nullable=False), pa.field("label", pa.string())])
+    schema = pa.schema([("doc", doc)])
+    db.create_table("t", [{"doc": {"b": {"data": b"inline"}}}], schema=schema)
+
+    table = db.open_table("t")
+    assert table.schema.remove_metadata().equals(schema, check_metadata=True)
+    assert table.search().to_arrow(blob_mode="bytes").to_pylist() == [
+        {"doc": {"b": b"inline", "label": None}}
+    ]
+
+
 @pytest.mark.parametrize("mode", ["create", "overwrite"])
 def test_new_table_fills_missing_blob_struct_fields(mode):
     db = lancedb.connect("memory:///")
