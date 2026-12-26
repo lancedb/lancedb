@@ -36,7 +36,7 @@ import types
 import typing
 import warnings
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -75,6 +75,7 @@ from pydantic import (
 )
 from pydantic import networks as pydantic_networks
 from pydantic import types as pydantic_types
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
@@ -3127,6 +3128,11 @@ def _field_type_references(
     found &= namespace.keys()
     if pydantic:
         return found
+    return {name for name in found if _is_field_marker(namespace[name])}
+
+
+def _is_field_marker(value: Any) -> bool:
+    """Whether dataclasses look for `value`, or for what is in it, in annotations."""
     markers = (
         typing,
         typing.ClassVar,
@@ -3134,9 +3140,7 @@ def _field_type_references(
         dataclasses.InitVar,
         dataclasses.KW_ONLY,
     )
-    return {
-        name for name in found if any(namespace[name] is marker for marker in markers)
-    }
+    return any(value is marker for marker in markers)
 
 
 def _is_type(value: Any) -> bool:
@@ -3152,14 +3156,35 @@ def _is_type(value: Any) -> bool:
     )
 
 
+def _local_imports(definition: ast.AST) -> dict[str, Any]:
+    """What the import statements inside `definition` bind, if that is loaded."""
+    found: dict[str, Any] = {}
+    for node in ast.walk(definition):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module = alias.name if alias.asname else alias.name.partition(".")[0]
+                found[alias.asname or module] = sys.modules.get(module)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            owner = sys.modules.get(node.module)
+            for alias in node.names:
+                found[alias.asname or alias.name] = getattr(owner, alias.name, None)
+    return found
+
+
+def _names_in(nodes: Iterable[ast.AST]) -> set[str]:
+    return {
+        name.id for node in nodes for name in ast.walk(node) if type(name) is ast.Name
+    }
+
+
 def _nested_class_types(
     definition: Union[ast.FunctionDef, ast.ClassDef], namespace: Mapping[str, Any]
 ) -> set[str]:
-    """Global types in the field annotations of the classes inside `definition`.
+    """Global names that the fields of the classes inside `definition` need.
 
-    The artifact postpones annotations, but dataclasses and Pydantic read them when
-    the function creates the class. Skip globals that are not types: an annotation
-    can name one that holds a credential."""
+    The artifact postpones annotations. Plain dataclasses only look for markers in
+    them, but Pydantic reads all types when the function creates a model. Skip globals
+    that are not types: an annotation can name one that holds a credential."""
     local: set[str] = set()
     tables = [symtable.symtable(ast.unparse(definition), "<function>", "exec")]
     while tables:
@@ -3167,7 +3192,26 @@ def _nested_class_types(
         tables.extend(table.get_children())
         if table.get_type() == "function":
             local.update(table.get_locals())
-    found: set[str] = set()
+    values = {**namespace, **_local_imports(definition)}
+
+    def is_pydantic(node: ast.AST) -> bool:
+        """Whether a base or decorator makes Pydantic read the fields of a class."""
+        while isinstance(node, (ast.Call, ast.Subscript)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        attributes = []
+        while isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        value = values.get(node.id) if isinstance(node, ast.Name) else None
+        while attributes and isinstance(value, (type, types.ModuleType)):
+            value = getattr(value, attributes.pop(), None)
+        return value is pydantic_dataclass or (
+            inspect.isclass(value) and hasattr(value, "__pydantic_validator__")
+        )
+
+    fields: dict[str, set[str]] = {}
+    bases: dict[str, set[str]] = {}
+    in_model: set[str] = set()
     for node in ast.walk(definition):
         if (
             node is definition
@@ -3175,6 +3219,7 @@ def _nested_class_types(
             or not (node.bases or node.decorator_list)
         ):
             continue
+        annotations: list[ast.AST] = []
         for statement in node.body:
             if not isinstance(statement, ast.AnnAssign):
                 continue
@@ -3186,13 +3231,28 @@ def _nested_class_types(
                     annotation = ast.parse(annotation.value.strip(), mode="eval")
                 except (SyntaxError, ValueError):
                     continue
-            found.update(
-                name.id for name in ast.walk(annotation) if isinstance(name, ast.Name)
-            )
+            annotations.append(annotation)
+        fields.setdefault(node.name, set()).update(_names_in(annotations))
+        bases.setdefault(node.name, set()).update(_names_in(node.bases))
+        if any(map(is_pydantic, (*node.bases, *node.decorator_list))):
+            in_model.add(node.name)
+    if _uses_type_adapter(definition, namespace):
+        in_model.update(fields)
+    # Pydantic also reads subclasses of a model, and the classes in its fields.
+    pending = list(in_model)
+    while pending:
+        model = pending.pop()
+        related = {name for name in fields if model in bases[name]} | (
+            fields[model] & fields.keys()
+        )
+        pending.extend(related - in_model)
+        in_model |= related
     return {
         name
-        for name in found - local
-        if name in namespace and _is_type(namespace[name])
+        for owner, names in fields.items()
+        for name in names - local
+        if name in namespace
+        and (_is_type if owner in in_model else _is_field_marker)(namespace[name])
     }
 
 

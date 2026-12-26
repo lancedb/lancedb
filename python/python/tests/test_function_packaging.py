@@ -4580,6 +4580,105 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
     assert result.stdout.strip() == str(expected)
 
 
+def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
+    script = tmp_path / "unread.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import dataclasses
+            import json
+            from dataclasses import asdict, dataclass
+            from typing import Annotated, List, Optional
+
+            import pydantic
+            from lancedb import function
+
+            token = "client-only-secret"
+            Note = Annotated[int, token]
+
+
+            @dataclass
+            class Part:
+                value: Annotated[int, token]
+
+
+            @function
+            def wrapped(value: int) -> int:
+                @dataclass
+                class Box:
+                    part: Part
+
+                return asdict(Box(Part(value)))["part"]["value"]
+
+
+            @function
+            def aliased(value: int) -> int:
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True)
+                class Box:
+                    item: Note
+
+                class Larger(Box):
+                    more: Note = 0
+
+                return asdict(Larger(value))["item"]
+
+
+            @function
+            class Scaled:
+                def __call__(self, value: int) -> int:
+                    @dataclasses.dataclass
+                    class Box:
+                        item: Note
+
+                    return asdict(Box(value))["item"]
+
+
+            @function
+            def nested(value: int) -> int:
+                @dataclass
+                class Box:
+                    size: Optional[int]
+
+                class Base(pydantic.BaseModel):
+                    boxes: List[Box]
+
+                class Item(Base):
+                    note: Optional[int] = None
+
+                return Item(boxes=[{"size": value}]).boxes[0].size
+
+
+            sources = []
+            for fn in (wrapped, aliased, Scaled, nested):
+                content = fn.registration_request.artifact.content.data
+                sources.append(base64.b64decode(content).decode())
+            print(json.dumps(sources))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    sources = json.loads(result.stdout)
+    assert not any("client-only-secret" in source for source in sources)
+
+    calls = ["wrapped(7)", "aliased(7)", "Scaled()(7)", "nested(7)"]
+    for source, call in zip(sources, calls):
+        (tmp_path / "user_function.py").write_text(source)
+        result = subprocess.run(
+            [sys.executable, "-c", f"from user_function import *; print({call})"],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "7"
+
+
 def test_udf_alias_warns_and_packages_like_function(helper_package):
     def source(decorator: str) -> str:
         return f"""
