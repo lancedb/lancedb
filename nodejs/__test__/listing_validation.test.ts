@@ -191,6 +191,14 @@ describe("validateListingOptions", () => {
     new Map(),
     new Set(),
     /abc/,
+    new Uint8Array([1, 2]),
+    Buffer.from("abc"),
+    new ArrayBuffer(4),
+    Object("abc"),
+    Object(1),
+    Object(true),
+    new Error("boom"),
+    Promise.resolve(),
   ])(
     "rejects invalid options value %p without raw TypeError",
     async (badOptions) => {
@@ -264,5 +272,36 @@ describe("validateListingOptions", () => {
       pageToken: "tok-class",
     });
     expect(page.limitReads).toBe(1);
+  });
+
+  it("rejects non-string pageToken values and captures pageToken in a single read", async () => {
+    for (const badToken of [null, 123, true, {}, []]) {
+      expect(() =>
+        validateListingOptions({
+          pageToken: badToken as unknown as string,
+        }),
+      ).toThrow("Listing page token must be a string");
+    }
+
+    let tokenReads = 0;
+    const normalized = validateListingOptions({
+      get pageToken() {
+        tokenReads += 1;
+        return tokenReads === 1 ? "tok-once" : (123 as unknown as string);
+      },
+    });
+    expect(tokenReads).toBe(1);
+    expect(normalized).toEqual({ pageToken: "tok-once" });
+
+    const db = await connect(tmpDir.name);
+    for (const invoke of [
+      () => db.listTables([], { pageToken: 123 as unknown as string }),
+      () => db.listViews([], { pageToken: 123 as unknown as string }),
+      () => db.listNamespaces([], { pageToken: 123 as unknown as string }),
+      () => db.listMaterializedViews({ pageToken: 123 as unknown as string }),
+      () => db.listJobs({ pageToken: 123 as unknown as string }),
+    ]) {
+      expect(invoke).toThrow("Listing page token must be a string");
+    }
   });
 });
