@@ -195,6 +195,10 @@ class LanceMergeInsertBuilder(object):
             can be anything you use for [`add`][lancedb.table.Table.add]
         on_bad_vectors: {"error", "drop", "fill", "null"}, default "error"
             What to do if any of the vectors are not the same size or contains NaNs.
+            For a multivector column (a list of vectors per row), a row is bad if
+            any of its non-null vectors is bad, and "fill" repairs each non-null
+            vector while keeping null inner vectors null. Null and empty
+            multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         timeout: Optional[timedelta], default None
