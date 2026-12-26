@@ -236,7 +236,8 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     """
     data_type = array.type
     if not _has_list_view(data_type):
-        return array
+        # Lance can't import an empty slice of strings that starts after row 0.
+        return array if len(array) else pa.concat_arrays([array])
     target = _type_without_list_views(data_type)
     mask = array.is_null() if array.null_count else None
     if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):

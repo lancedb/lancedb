@@ -12418,6 +12418,23 @@ def test_add_columns_stores_list_views_as_lists(mem_db):
     assert table.schema.field("empty").type == pa.list_(pa.int64())
 
 
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_map_of_list_views_in_small_batches(mem_db, view):
+    maps = pa.array(
+        [[("a", [1]), ("b", None)], [], None, [("c", [])]],
+        type=pa.map_(pa.string(), view(pa.int64())),
+    )
+    data = pa.table({"labels": maps})
+
+    # The second batch has no keys, but starts after those of the first.
+    table = mem_db.create_table("maps", data.to_reader(max_chunksize=1))
+    assert table.to_arrow()["labels"].to_pylist() == maps.to_pylist()
+
+    table = mem_db.create_table("columns", pa.table({"id": [0, 1, 2, 3]}))
+    table.add_columns(data.to_reader(max_chunksize=1))
+    assert table.to_arrow()["labels"].to_pylist() == maps.to_pylist()
+
+
 def test_add_columns_dataframe_computed_conflict(mem_db):
     table = mem_db.create_table("column_conflict", pa.table({"id": [0, 1, 2]}))
     before, version = table.to_arrow(), table.version
