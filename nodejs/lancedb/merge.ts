@@ -10,6 +10,7 @@ import {
 import { type TableEmbeddingFunctionCache } from "./embedding/cache";
 import { parseEmbeddingMetadata } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
+import { Expr, filterToSql } from "./expr";
 import { MergeResult, NativeMergeInsertBuilder } from "./native";
 
 const mergeInsertEmbeddingCaches = new WeakMap<
@@ -101,13 +102,14 @@ export class MergeInsertBuilder {
    * deleted.  An optional condition can be provided to limit what
    * data is deleted.
    *
-   * @param options.where - An optional condition to limit what data is deleted
+   * @param options.where - An optional condition to limit what data is deleted,
+   * as an SQL string or an expression built with {@link col}
    */
   whenNotMatchedBySourceDelete(options?: {
-    where: string;
+    where: string | Expr;
   }): MergeInsertBuilder {
     return createMergeInsertBuilder(
-      this.#native.whenNotMatchedBySourceDelete(options?.where),
+      this.#native.whenNotMatchedBySourceDelete(filterToSql(options?.where)),
       this.#schema,
       this.#schemaBytes,
       mergeInsertEmbeddingCaches.get(this),

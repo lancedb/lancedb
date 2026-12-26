@@ -41,6 +41,7 @@ import {
   tableToIPC,
 } from "../lancedb/arrow";
 import { installLanceErrorTranslation } from "../lancedb/errors";
+import { col } from "../lancedb/expr";
 import {
   HeaderProvider,
   OAuthHeaderProvider,
@@ -1233,6 +1234,71 @@ describe("remote connection", () => {
         ["timeout-5000", "5000"],
       ]),
     );
+  });
+
+  it("sends an expression as SQL when counting and writing", async () => {
+    const requests = new Map<string, string>();
+    await withMockDatabase(
+      (req, res) => {
+        const url = new URL(req.url ?? "", "http://localhost");
+        const operation = url.pathname.split("/").filter(Boolean).pop() ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          if (operation === "describe") {
+            res.writeHead(200).end(
+              JSON.stringify({
+                version: 1,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "int64" }, nullable: true },
+                    {
+                      name: "tenant",
+                      type: { type: "string" },
+                      nullable: true,
+                    },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          if (operation === "merge_insert") {
+            requests.set(
+              operation,
+              url.searchParams.get("when_not_matched_by_source_delete_filt") ??
+                "",
+            );
+          } else {
+            const body = JSON.parse(Buffer.concat(chunks).toString());
+            requests.set(operation, body.predicate);
+          }
+          res
+            .writeHead(200)
+            .end(operation === "count_rows" ? "1" : '{"version":2}');
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const filter = col("tenant").eq("O'Hara");
+        await table.countRows(filter);
+        await table.delete(filter);
+        await table.update({ where: filter, values: { tenant: "x" } });
+        await table
+          .mergeInsert("id")
+          .whenNotMatchedBySourceDelete({ where: filter })
+          .execute([{ id: 1n, tenant: "x" }]);
+      },
+    );
+    const sql = "(tenant = 'O''Hara')";
+    expect(Object.fromEntries(requests)).toEqual({
+      // biome-ignore lint/style/useNamingConvention: path of the request
+      count_rows: sql,
+      delete: sql,
+      update: sql,
+      // biome-ignore lint/style/useNamingConvention: path of the request
+      merge_insert: sql,
+    });
   });
 
   it("isolates merge retry overrides across reused builders and reads", async () => {

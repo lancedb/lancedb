@@ -11,12 +11,13 @@
 ### where
 
 ```ts
-where: string;
+where: string | Expr;
 ```
 
 A filter that limits the scope of the update.
 
-This should be an SQL filter expression.
+This should be an SQL filter expression, or an [Expr](../classes/Expr.md) built with
+[col](../functions/col.md).
 
 Only rows that satisfy the expression will be updated.
 
