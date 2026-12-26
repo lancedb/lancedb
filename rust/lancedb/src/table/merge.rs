@@ -28,18 +28,18 @@ use crate::error::{Error, Result};
 
 use super::{BaseTable, NativeTable};
 
-pub(crate) mod lsm;
+pub mod lsm;
 
 pub const DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
-enum PreparedMergeSource {
+pub enum PreparedMergeSource {
     Provider(Arc<dyn TableProvider>),
     Batches(Vec<RecordBatch>),
     Stream(datafusion_execution::SendableRecordBatchStream),
 }
 
 #[derive(Debug)]
-struct MergeCastProvider {
+pub struct MergeCastProvider {
     inner: Arc<dyn TableProvider>,
     table_schema: arrow_schema::SchemaRef,
     output_schema: arrow_schema::SchemaRef,
@@ -89,7 +89,7 @@ impl TableProvider for MergeCastProvider {
     }
 }
 
-fn wrap_prepared_source_with_cast(
+pub fn wrap_prepared_source_with_cast(
     prepared: PreparedMergeSource,
     table_schema: arrow_schema::SchemaRef,
 ) -> Result<PreparedMergeSource> {
@@ -512,7 +512,7 @@ impl MergeInsertBuilder {
             .await
     }
 
-    pub(crate) fn canonicalize_filters(&mut self) -> Result<()> {
+    pub fn canonicalize_filters(&mut self) -> Result<()> {
         self.when_matched_update_all_filt =
             canonicalize_merge_filter(self.when_matched_update_all_filt.take())?;
         self.when_not_matched_by_source_delete_filt =
@@ -526,7 +526,7 @@ impl MergeInsertBuilder {
     /// the affected rows. Computed outputs and assignment columns remain
     /// protected by the direct-write guard. An insert-only merge writes none;
     /// its new rows get Function outputs from the next refresh.
-    pub(crate) fn matched_source_columns(&self, source: &Fields) -> Vec<String> {
+    pub fn matched_source_columns(&self, source: &Fields) -> Vec<String> {
         if !self.when_matched_update_all {
             return Vec::new();
         }
@@ -538,7 +538,7 @@ impl MergeInsertBuilder {
     }
 }
 
-fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<MergeFilter>> {
+pub fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<MergeFilter>> {
     filter
         .map(|filter| match filter {
             MergeFilter::Sql(predicate) => {
@@ -552,7 +552,7 @@ fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<Merge
 // The JSON projection iterates target fields, so reject unknown source fields
 // before it can erase them. Missing and reordered fields remain valid merge
 // inputs; type compatibility is still checked by the cast and Lance writer.
-pub(crate) fn validate_merge_source_fields(
+pub fn validate_merge_source_fields(
     input: &Fields,
     target: &Fields,
     parent: &str,
@@ -560,7 +560,7 @@ pub(crate) fn validate_merge_source_fields(
     validate_merge_source_fields_inner(input, target, parent, false)
 }
 
-fn validate_merge_source_fields_inner(
+pub fn validate_merge_source_fields_inner(
     input: &Fields,
     target: &Fields,
     parent: &str,
@@ -605,7 +605,7 @@ fn validate_merge_source_fields_inner(
     Ok(())
 }
 
-fn validate_merge_source_type(
+pub fn validate_merge_source_type(
     input: &DataType,
     target: &DataType,
     path: &str,
@@ -660,7 +660,7 @@ fn validate_merge_source_type(
 /// Resolve and optimize a delete condition, as `WhenNotMatchedBySource::delete_if`
 /// does for SQL. Merge insert itself only runs DataFusion's simplifier, which
 /// cuts a timestamp literal to the column's unit.
-fn resolve_delete_expr(expr: &Expr, schema: &LanceSchema) -> Result<Expr> {
+pub fn resolve_delete_expr(expr: &Expr, schema: &LanceSchema) -> Result<Expr> {
     // The planner's schema has no table names. Lance adds `target` back.
     let unqualified = expr.clone().transform(|node| match node {
         Expr::Column(column) if column.relation == Some(TableReference::bare("target")) => Ok(

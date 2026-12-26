@@ -516,7 +516,7 @@ impl EmbeddingFunction for SentenceTransformersEmbeddings {
     }
 }
 
-fn from_cpu_storage<T: ArrowPrimitiveType>(
+pub fn from_cpu_storage<T: ArrowPrimitiveType>(
     buffer: &[T::Native],
     layout: &Layout,
     embeddings: &Tensor,

@@ -55,15 +55,15 @@ use lance_io::storage::{
     LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
 };
 
-mod create_secret;
-mod create_table;
-mod create_view;
+pub mod create_secret;
+pub mod create_table;
+pub mod create_view;
 
 pub use create_view::CreateViewBuilder;
 
 pub use create_secret::CreateSecretBuilder;
 
-pub(crate) fn merge_storage_options(
+pub fn merge_storage_options(
     store_params: &mut StorageParams,
     pairs: impl IntoIterator<Item = (String, String)>,
 ) {
@@ -83,7 +83,7 @@ pub(crate) fn merge_storage_options(
     store_params.storage_options_accessor = Some(Arc::new(accessor));
 }
 
-fn set_storage_options_provider(
+pub fn set_storage_options_provider(
     store_params: &mut StorageParams,
     provider: Arc<dyn StorageOptionsProvider>,
 ) {
@@ -101,13 +101,13 @@ fn set_storage_options_provider(
 /// after the first refresh. This wrapper merges the caller options into every
 /// provider result, with provider values winning overlapping keys.
 #[derive(Debug)]
-pub(crate) struct LayeredStorageOptionsProvider {
+pub struct LayeredStorageOptionsProvider {
     caller_options: HashMap<String, String>,
     inner: Arc<dyn StorageOptionsProvider>,
 }
 
 impl LayeredStorageOptionsProvider {
-    pub(crate) fn new(
+    pub fn new(
         caller_options: HashMap<String, String>,
         inner: Arc<dyn StorageOptionsProvider>,
     ) -> Self {
@@ -117,7 +117,7 @@ impl LayeredStorageOptionsProvider {
         }
     }
 
-    pub(crate) fn namespace_accessor(
+    pub fn namespace_accessor(
         namespace_client: Arc<dyn lance_namespace::LanceNamespace>,
         table_id: Vec<String>,
         caller_options: HashMap<String, String>,
@@ -293,7 +293,7 @@ impl std::fmt::Debug for OpenTableBuilder {
 }
 
 impl OpenTableBuilder {
-    pub(crate) fn new(
+    pub fn new(
         parent: Arc<dyn Database>,
         name: String,
         embedding_registry: Arc<dyn EmbeddingRegistry>,
@@ -319,7 +319,7 @@ impl OpenTableBuilder {
         }
     }
 
-    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
     }
@@ -713,7 +713,7 @@ impl CloneTableBuilder {
         }
     }
 
-    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
     }
@@ -2009,7 +2009,7 @@ pub struct ConnectBuilder {
 }
 
 #[cfg(feature = "remote")]
-const ENV_VARS_TO_STORAGE_OPTS: [(&str, &str); 1] =
+pub const ENV_VARS_TO_STORAGE_OPTS: [(&str, &str); 1] =
     [("AZURE_STORAGE_ACCOUNT_NAME", "azure_storage_account_name")];
 
 impl ConnectBuilder {

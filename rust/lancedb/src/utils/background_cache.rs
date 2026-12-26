@@ -12,9 +12,9 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 
-type SharedFut<V, E> = Shared<BoxFuture<'static, Result<V, Arc<E>>>>;
+pub type SharedFut<V, E> = Shared<BoxFuture<'static, Result<V, Arc<E>>>>;
 
-enum State<V, E> {
+pub enum State<V, E> {
     Empty,
     Current(V, clock::Instant),
     Refreshing {
@@ -49,7 +49,7 @@ impl<V: Clone, E> State<V, E> {
     }
 }
 
-struct CacheInner<V, E> {
+pub struct CacheInner<V, E> {
     state: State<V, E>,
     /// Advances on every state transition, fencing out stale cache writes.
     generation: u64,
@@ -85,7 +85,7 @@ impl<V: Clone, E> CacheInner<V, E> {
     }
 }
 
-enum Action<V, E> {
+pub enum Action<V, E> {
     Return(V),
     Wait(SharedFut<V, E>),
 }

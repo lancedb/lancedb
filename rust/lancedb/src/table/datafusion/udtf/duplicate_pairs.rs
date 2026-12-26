@@ -37,16 +37,16 @@ use crate::table::NativeTableExt;
 /// Version of the native task descriptor and its execution semantics.
 pub const DUPLICATE_PAIRS_OPERATOR_VERSION: u32 = 2;
 
-const CODE_STAGING_BYTES: usize = 16 * 1024 * 1024;
-const INDEX_READ_ROWS: usize = 8192;
-const VECTOR_BATCH_ROWS: usize = 8192;
-const VECTOR_BATCH_BYTES: usize = 16 * 1024 * 1024;
-const MIN_VECTOR_BATCH_ROWS: usize = 32;
-const ANCHOR_BLOCK_ROWS: usize = 32;
-const SCORING_CONCURRENCY: usize = 4;
-const MAX_COORDINATE_BYTES: usize = 8;
-const STAGED_ROW_OVERHEAD_BYTES: usize = 64;
-const PAIR_ROW_BYTES: usize = 20;
+pub const CODE_STAGING_BYTES: usize = 16 * 1024 * 1024;
+pub const INDEX_READ_ROWS: usize = 8192;
+pub const VECTOR_BATCH_ROWS: usize = 8192;
+pub const VECTOR_BATCH_BYTES: usize = 16 * 1024 * 1024;
+pub const MIN_VECTOR_BATCH_ROWS: usize = 32;
+pub const ANCHOR_BLOCK_ROWS: usize = 32;
+pub const SCORING_CONCURRENCY: usize = 4;
+pub const MAX_COORDINATE_BYTES: usize = 8;
+pub const STAGED_ROW_OVERHEAD_BYTES: usize = 64;
+pub const PAIR_ROW_BYTES: usize = 20;
 
 /// Configuration belongs to one immutable source snapshot. Threshold uses
 /// Lance's float32 index distance, including symmetric reconstructed distances

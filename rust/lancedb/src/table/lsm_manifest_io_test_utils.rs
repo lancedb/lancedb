@@ -98,7 +98,7 @@ impl ManifestIoTracker {
     }
 }
 
-struct InFlightGuard {
+pub struct InFlightGuard {
     tracker: Arc<ManifestIoTracker>,
     shard_id: Uuid,
 }
@@ -115,7 +115,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-fn manifest_shard_id(path: &ObjectPath, mem_wal_dir: &str) -> Option<Uuid> {
+pub fn manifest_shard_id(path: &ObjectPath, mem_wal_dir: &str) -> Option<Uuid> {
     let parts: Vec<&str> = path.as_ref().split('/').collect();
     let idx = parts.iter().position(|part| *part == mem_wal_dir)?;
     let shard_part = parts.get(idx + 1)?;
@@ -126,7 +126,7 @@ fn manifest_shard_id(path: &ObjectPath, mem_wal_dir: &str) -> Option<Uuid> {
     Uuid::parse_str(shard_part).ok()
 }
 
-fn manifest_io_error(shard_id: Uuid) -> storage::Error {
+pub fn manifest_io_error(shard_id: Uuid) -> storage::Error {
     storage::Error::Generic {
         store: "test",
         source: format!("injected manifest failure for shard {shard_id}").into(),
@@ -134,7 +134,7 @@ fn manifest_io_error(shard_id: Uuid) -> storage::Error {
 }
 
 #[derive(Debug)]
-struct ManifestIoWrapper(Arc<ManifestIoTracker>);
+pub struct ManifestIoWrapper(Arc<ManifestIoTracker>);
 
 impl BackendWrapper for ManifestIoWrapper {
     fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
@@ -146,7 +146,7 @@ impl BackendWrapper for ManifestIoWrapper {
 }
 
 #[derive(Debug)]
-struct ManifestIoStore {
+pub struct ManifestIoStore {
     inner: Arc<dyn StorageBackend>,
     tracker: Arc<ManifestIoTracker>,
 }

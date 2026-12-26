@@ -20,7 +20,7 @@ use crate::{
 
 // These parser diagnostics identify a rejected clause emitted by this SDK.
 // They do not identify the server build.
-fn with_catalog_pairing(mut error: Error, clause: &str) -> Error {
+pub fn with_catalog_pairing(mut error: Error, clause: &str) -> Error {
     if let Error::Sql {
         message,
         grpc_code,

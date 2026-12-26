@@ -111,7 +111,7 @@ pub(super) async fn set_unenforced_primary_key(
         .await
 }
 
-fn is_supported_pk_dtype(dtype: &DataType) -> bool {
+pub fn is_supported_pk_dtype(dtype: &DataType) -> bool {
     matches!(
         dtype,
         DataType::Int32

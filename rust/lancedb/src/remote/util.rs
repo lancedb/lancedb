@@ -17,12 +17,12 @@ use crate::{Result, arrow::SendableRecordBatchStream};
 
 use super::db::ServerVersion;
 
-fn has_dictionary(data: &ArrayData) -> bool {
+pub fn has_dictionary(data: &ArrayData) -> bool {
     matches!(data.data_type(), DataType::Dictionary(_, _))
         || data.child_data().iter().any(has_dictionary)
 }
 
-fn has_list_view(data: &ArrayData) -> bool {
+pub fn has_list_view(data: &ArrayData) -> bool {
     matches!(
         data.data_type(),
         DataType::ListView(_) | DataType::LargeListView(_)
@@ -32,7 +32,7 @@ fn has_list_view(data: &ArrayData) -> bool {
 // Arrow take on ordinary lists copies nested ListView ranges through
 // MutableArrayData, losing sharing. Select child row IDs instead, then apply
 // that selection recursively to the real children.
-fn take_dictionary_rows(
+pub fn take_dictionary_rows(
     array: &dyn Array,
     indices: &UInt64Array,
 ) -> std::result::Result<ArrayRef, ArrowError> {
@@ -86,7 +86,7 @@ fn take_dictionary_rows(
     ))
 }
 
-fn compact_list_view<O: OffsetSizeTrait>(
+pub fn compact_list_view<O: OffsetSizeTrait>(
     views: &GenericListViewArray<O>,
 ) -> std::result::Result<ArrayData, ArrowError> {
     let mut ranges: Vec<_> = (0..views.len())
@@ -143,7 +143,7 @@ fn compact_list_view<O: OffsetSizeTrait>(
         .build()
 }
 
-fn compact_dictionary_data(data: ArrayData) -> std::result::Result<ArrayData, ArrowError> {
+pub fn compact_dictionary_data(data: ArrayData) -> std::result::Result<ArrayData, ArrowError> {
     let data = match data.data_type() {
         DataType::Dictionary(_, _) => {
             let array = make_array(data);

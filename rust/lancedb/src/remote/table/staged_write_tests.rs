@@ -20,16 +20,16 @@ use crate::{Error, Table};
 
 use super::UnknownWriteOutcome;
 
-const UPLOAD: &str = "21889f67-0b51-47a4-973e-c051957ac650";
+pub const UPLOAD: &str = "21889f67-0b51-47a4-973e-c051957ac650";
 
-fn response(status: u16, body: impl Into<String>) -> http::Response<String> {
+pub fn response(status: u16, body: impl Into<String>) -> http::Response<String> {
     http::Response::builder()
         .status(status)
         .body(body.into())
         .unwrap()
 }
 
-fn describe() -> http::Response<String> {
+pub fn describe() -> http::Response<String> {
     response(
         200,
         r#"{"version":1,"schema":{"fields":[{"name":"id","type":{"type":"int32"},"nullable":true}]}}"#,
@@ -37,7 +37,7 @@ fn describe() -> http::Response<String> {
 }
 
 #[derive(Default)]
-struct Upload {
+pub struct Upload {
     creates: usize,
     completes: usize,
     aborts: usize,

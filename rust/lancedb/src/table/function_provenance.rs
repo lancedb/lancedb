@@ -23,10 +23,10 @@ use super::freshness::{is_sha256_hex, read_computed_object, write_computed_objec
 use crate::{Error, Result};
 
 pub(super) const METADATA_KEY: &str = "computed_refresh.function_provenance";
-const REFERENCE_PREFIX: &str = "v1:";
+pub const REFERENCE_PREFIX: &str = "v1:";
 // Older freshness collectors sweep every unreferenced .sig object.
-const EXTENSION: &str = "prov";
-const SHARD_CONCURRENCY: usize = 8;
+pub const EXTENSION: &str = "prov";
+pub const SHARD_CONCURRENCY: usize = 8;
 /// Maximum number of requested IDs or live rows in an unfiltered lookup.
 pub const MAX_ROWS: usize = 100_000;
 
@@ -62,32 +62,32 @@ pub struct Record {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Directory {
+pub struct Directory {
     shards: BTreeMap<u64, String>,
     // Resume cleanup in key order even when publications touch the same IDs.
     next_cleanup_key: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Shard {
+pub struct Shard {
     producers: Vec<Producer>,
     runs: Vec<Run>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Run {
+pub struct Run {
     first: u16,
     last: u16,
     producer: u16,
 }
 
-fn invalid(message: impl Into<String>) -> Error {
+pub fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput {
         message: message.into(),
     }
 }
 
-fn unreadable(message: impl std::fmt::Display) -> Error {
+pub fn unreadable(message: impl std::fmt::Display) -> Error {
     Error::Runtime {
         message: format!("Cannot read Function provenance: {message}"),
     }
@@ -107,7 +107,7 @@ async fn write(dataset: &Dataset, value: &impl Serialize) -> Result<String> {
     write_computed_object(dataset, &bytes, EXTENSION).await
 }
 
-fn root_digest(reference: &str) -> Result<&str> {
+pub fn root_digest(reference: &str) -> Result<&str> {
     reference
         .strip_prefix(REFERENCE_PREFIX)
         .filter(|digest| is_sha256_hex(digest))
@@ -306,7 +306,7 @@ pub async fn prepare(
     ))
 }
 
-fn over_limit() -> Error {
+pub fn over_limit() -> Error {
     invalid(format!(
         "Function provenance exceeds {MAX_ROWS} rows. Filter by row_id and request at most {MAX_ROWS} IDs at a time."
     ))
@@ -414,4 +414,4 @@ pub(super) async fn mark_referenced(
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

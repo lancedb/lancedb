@@ -15,7 +15,7 @@ use num_traits::{ToPrimitive, Zero};
 
 use crate::error::{Error, Result};
 
-pub(crate) fn infer_dimension<T: ArrowPrimitiveType>(
+pub fn infer_dimension<T: ArrowPrimitiveType>(
     list_arr: &GenericListArray<T::Native>,
 ) -> Result<Option<T::Native>>
 where

@@ -18,9 +18,9 @@ use futures::TryStreamExt;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
-const DEFAULT_SQL_LISTING_LIMIT: u32 = 1_000;
-const MAX_SQL_LISTING_LIMIT: u32 = 10_000;
-const NEXT_PAGE_TOKEN_METADATA_KEY: &str = "lancedb.next_page_token";
+pub const DEFAULT_SQL_LISTING_LIMIT: u32 = 1_000;
+pub const MAX_SQL_LISTING_LIMIT: u32 = 10_000;
+pub const NEXT_PAGE_TOKEN_METADATA_KEY: &str = "lancedb.next_page_token";
 
 impl SqlClient {
     pub(in crate::remote) async fn listing_page(
@@ -94,14 +94,14 @@ impl SqlClient {
 pub(super) fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
-fn is_string_type(data_type: &DataType) -> bool {
+pub fn is_string_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     )
 }
 
-fn extend_string_array(
+pub fn extend_string_array(
     column: &dyn Array,
     result: &mut Vec<String>,
     non_string_message: impl FnOnce() -> String,
@@ -126,7 +126,7 @@ fn extend_string_array(
     Ok(())
 }
 
-fn extend_string_list_column<O: OffsetSizeTrait>(
+pub fn extend_string_list_column<O: OffsetSizeTrait>(
     lists: &GenericListArray<O>,
     name: &str,
     values: &mut Vec<String>,

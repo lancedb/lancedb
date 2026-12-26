@@ -26,7 +26,7 @@ use crate::{
     data::scannable::{Scannable, sample_batch_bytes},
 };
 
-pub(crate) struct ScannableExec {
+pub struct ScannableExec {
     // We don't require Scannable to be Sync, so we wrap it in a Mutex to allow safe concurrent access.
     source: Arc<Mutex<Box<dyn Scannable>>>,
     num_rows: Option<usize>,
@@ -36,12 +36,12 @@ pub(crate) struct ScannableExec {
 
 /// A DataFusion provider backed by a rescannable [`Scannable`] source.
 #[derive(Debug)]
-pub(crate) struct ScannableProvider {
+pub struct ScannableProvider {
     source: Arc<Mutex<Box<dyn Scannable>>>,
 }
 
 impl ScannableProvider {
-    pub(crate) fn new(source: Box<dyn Scannable>) -> Self {
+    pub fn new(source: Box<dyn Scannable>) -> Self {
         Self {
             source: Arc::new(Mutex::new(source)),
         }
@@ -83,7 +83,7 @@ impl TableProvider for ScannableProvider {
     }
 }
 
-pub(crate) fn apply_projection(
+pub fn apply_projection(
     plan: Arc<dyn ExecutionPlan>,
     projection: Option<&Vec<usize>>,
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -257,14 +257,14 @@ impl ExecutionPlan for ScannableExec {
 /// A DataFusion `TableProvider` wrapper that reports an inexact lower-bound row count.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
-pub(crate) struct InexactRowCountProvider {
+pub struct InexactRowCountProvider {
     inner: Arc<dyn TableProvider>,
     prefix_rows: usize,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl InexactRowCountProvider {
-    pub(crate) fn new(inner: Arc<dyn TableProvider>, prefix_rows: usize) -> Self {
+    pub fn new(inner: Arc<dyn TableProvider>, prefix_rows: usize) -> Self {
         Self { inner, prefix_rows }
     }
 }
@@ -295,14 +295,14 @@ impl TableProvider for InexactRowCountProvider {
 /// execution while reporting `Precision::Inexact(prefix_rows)` for `num_rows`.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
-pub(crate) struct InexactRowCountExec {
+pub struct InexactRowCountExec {
     inner: Arc<dyn ExecutionPlan>,
     prefix_rows: usize,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl InexactRowCountExec {
-    pub(crate) fn new(inner: Arc<dyn ExecutionPlan>, prefix_rows: usize) -> Self {
+    pub fn new(inner: Arc<dyn ExecutionPlan>, prefix_rows: usize) -> Self {
         Self { inner, prefix_rows }
     }
 }

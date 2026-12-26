@@ -61,7 +61,7 @@ pub struct TableShardStats {
 
 impl TableShardStats {
     /// The newest SSTable generation, or `None` when the tier is empty.
-    pub(crate) fn newest_sstable_generation(&self) -> Option<u64> {
+    pub fn newest_sstable_generation(&self) -> Option<u64> {
         self.sstables.iter().map(|g| g.generation).max()
     }
 
@@ -71,7 +71,7 @@ impl TableShardStats {
     /// the whole target set, so a boolean would read as "no progress" for
     /// every pass but the last. Compaction drains oldest-first, so this
     /// decreases monotonically.
-    pub(crate) fn outstanding_sstables(&self, target: u64) -> usize {
+    pub fn outstanding_sstables(&self, target: u64) -> usize {
         self.sstables
             .iter()
             .filter(|g| g.generation <= target)
@@ -89,7 +89,7 @@ pub struct RTEStats {
 /// the table has no RTE write path.
 #[cfg(feature = "remote")]
 #[derive(Debug, Deserialize)]
-pub(crate) struct GetRTEStatsResponse {
+pub struct GetRTEStatsResponse {
     #[serde(default)]
     pub rte_stats: Option<RTEStats>,
     #[serde(default)]

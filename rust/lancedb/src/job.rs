@@ -3,7 +3,7 @@
 
 //! Handles to operations a server may run asynchronously.
 
-mod profile;
+pub mod profile;
 
 pub use profile::{
     FunctionProfile, FunctionProfileKind, FunctionProfileOptions, FunctionProfileStatus,
@@ -28,7 +28,7 @@ use crate::database::JobDescription;
 use crate::docs::DocLink;
 use crate::error::{Error, JobFailure, Result};
 
-mod state;
+pub mod state;
 pub use state::JobState;
 
 /// Arrow schema metadata carrying the next retained event page.
@@ -128,7 +128,7 @@ pub fn job_event_page_token(batches: &[RecordBatch]) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn job_detail_not_supported<T>(what: &str) -> Result<T> {
+pub fn job_detail_not_supported<T>(what: &str) -> Result<T> {
     Err(Error::NotSupported {
         message: DocLink::Jobs.append_to(format!("{what} is only available for server-side jobs")),
     })
@@ -136,7 +136,7 @@ fn job_detail_not_supported<T>(what: &str) -> Result<T> {
 
 /// Backend-specific tracking for an asynchronous operation.
 #[async_trait]
-pub(crate) trait JobHandle: Send + Sync {
+pub trait JobHandle: Send + Sync {
     /// Backend-specific id, when the operation has one.
     fn id(&self) -> Option<&str> {
         None
@@ -206,7 +206,7 @@ pub(crate) trait JobHandle: Send + Sync {
 
 /// A backend-neutral successful terminal result.
 #[derive(Clone)]
-pub(crate) struct TerminalResult {
+pub struct TerminalResult {
     value: Option<Value>,
     request_id: Option<String>,
 }
@@ -220,7 +220,7 @@ impl TerminalResult {
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn remote(value: Option<Value>, request_id: String) -> Self {
+    pub fn remote(value: Option<Value>, request_id: String) -> Self {
         Self {
             value,
             request_id: Some(request_id),
@@ -228,12 +228,12 @@ impl TerminalResult {
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn value(&self) -> Option<&Value> {
+    pub fn value(&self) -> Option<&Value> {
         self.value.as_ref()
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn with_value(mut self, value: Value) -> Self {
+    pub fn with_value(mut self, value: Value) -> Self {
         self.value = Some(value);
         self
     }
@@ -267,7 +267,7 @@ impl TerminalResult {
 /// for remote jobs, making the fallback unreachable in practice without the
 /// feature.
 #[cfg(feature = "remote")]
-fn remote_job_error(request_id: String, source: String) -> Error {
+pub fn remote_job_error(request_id: String, source: String) -> Error {
     Error::Http {
         source: source.into(),
         request_id,
@@ -276,15 +276,15 @@ fn remote_job_error(request_id: String, source: String) -> Error {
 }
 
 #[cfg(not(feature = "remote"))]
-fn remote_job_error(request_id: String, source: String) -> Error {
+pub fn remote_job_error(request_id: String, source: String) -> Error {
     Error::Runtime {
         message: format!("{source} (request_id={request_id})"),
     }
 }
 
-type ResultDecoder<T> = Arc<dyn Fn(TerminalResult) -> Result<T> + Send + Sync>;
+pub type ResultDecoder<T> = Arc<dyn Fn(TerminalResult) -> Result<T> + Send + Sync>;
 
-enum JobInner<T> {
+pub enum JobInner<T> {
     Handle {
         handle: Box<dyn JobHandle>,
         decode: ResultDecoder<T>,
@@ -295,7 +295,7 @@ enum JobInner<T> {
 /// What a handle last learned about its job. `state` is separate because an
 /// in-process job can report one but has no server-side record behind it.
 #[derive(Default)]
-struct JobCache {
+pub struct JobCache {
     state: Option<String>,
     lifecycle_state: Option<JobState>,
     description: Option<JobDescription>,
@@ -357,7 +357,7 @@ where
 impl Job<()> {
     /// A job whose operation finished before the handle was created. Its
     /// state is known without asking anyone, so the cache starts populated.
-    pub(crate) fn new_done() -> Self {
+    pub fn new_done() -> Self {
         Self {
             inner: JobInner::Completed(()),
             cache: RwLock::new(JobCache {
@@ -370,7 +370,7 @@ impl Job<()> {
     }
 
     #[cfg(any(feature = "remote", test))]
-    pub(crate) fn new(handle: Box<dyn JobHandle>) -> Self {
+    pub fn new(handle: Box<dyn JobHandle>) -> Self {
         Self {
             inner: JobInner::Handle {
                 handle,
@@ -383,7 +383,7 @@ impl Job<()> {
     /// A handle whose record the caller has already fetched, so the detail
     /// accessors answer without a second round trip.
     #[cfg(feature = "remote")]
-    pub(crate) fn opened(handle: Box<dyn JobHandle>, description: JobDescription) -> Self {
+    pub fn opened(handle: Box<dyn JobHandle>, description: JobDescription) -> Self {
         let job = Self::new(handle);
         {
             let mut cache = job.cache_write();
@@ -441,7 +441,7 @@ where
     T: Clone + DeserializeOwned + Send + Sync + 'static,
 {
     /// Construct a typed remote Job for a result-specific submit API.
-    pub(crate) fn new_typed(handle: Box<dyn JobHandle>) -> Self {
+    pub fn new_typed(handle: Box<dyn JobHandle>) -> Self {
         Self {
             inner: JobInner::Handle {
                 handle,
@@ -457,14 +457,14 @@ where
     T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     /// A typed job running as a task in this process.
-    pub(crate) fn spawned(task: JoinHandle<Result<T>>) -> Self {
+    pub fn spawned(task: JoinHandle<Result<T>>) -> Self {
         let job = Self::new_typed(Box::new(SpawnedJob::new(task)));
         job.cache_write().local_operation_id = Some(Uuid::new_v4().to_string());
         job
     }
 
     #[cfg(any(feature = "remote", test))]
-    pub(crate) fn from_query_task<F, Fut>(
+    pub fn from_query_task<F, Fut>(
         query_id: Uuid,
         task: JoinHandle<Result<T>>,
         cancel: F,
@@ -1130,7 +1130,7 @@ where
 }
 
 /// The lifecycle state a settled [`JobHandle::wait`] implies.
-fn terminal_state(settled: &Result<TerminalResult>) -> Option<&'static str> {
+pub fn terminal_state(settled: &Result<TerminalResult>) -> Option<&'static str> {
     match settled {
         Ok(_) => Some("finished"),
         Err(Error::JobFailed { .. }) => Some("failed"),
@@ -1143,7 +1143,7 @@ fn terminal_state(settled: &Result<TerminalResult>) -> Option<&'static str> {
 /// How an in-process operation ended. Cloneable so every waiter can be given
 /// the outcome; [`Error`] is not, so failures share one behind an [`Arc`].
 #[derive(Clone)]
-enum Outcome {
+pub enum Outcome {
     Succeeded(TerminalResult),
     Failed(Arc<Error>),
     Cancelled,
@@ -1168,15 +1168,15 @@ impl Outcome {
 /// Tracks an operation running as a task in this process. A second task
 /// watches the first so that aborting it still produces an outcome, and so
 /// that every caller of `wait` observes the same one.
-struct SpawnedJob {
+pub struct SpawnedJob {
     outcome: watch::Receiver<Option<Outcome>>,
     abort: AbortHandle,
     cancellation: Option<Cancellation>,
     id: Option<String>,
 }
 
-type CancellationFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-type Cancellation = Arc<dyn Fn() -> CancellationFuture + Send + Sync>;
+pub type CancellationFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+pub type Cancellation = Arc<dyn Fn() -> CancellationFuture + Send + Sync>;
 
 impl SpawnedJob {
     fn new<T>(task: JoinHandle<Result<T>>) -> Self

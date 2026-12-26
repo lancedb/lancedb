@@ -167,7 +167,7 @@ pub struct StagedWriteId {
 }
 
 impl StagedWriteId {
-    pub(crate) fn validate_scope(&self, enterprise_scope: Option<Uuid>) -> Result<()> {
+    pub fn validate_scope(&self, enterprise_scope: Option<Uuid>) -> Result<()> {
         if self.enterprise_scope == enterprise_scope {
             Ok(())
         } else {
@@ -228,7 +228,7 @@ pub(super) fn unsupported() -> Error {
     }
 }
 
-fn invalid(message: impl Into<String>) -> Error {
+pub fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput {
         message: message.into(),
     }

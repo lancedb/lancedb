@@ -34,19 +34,19 @@ use lance_datafusion::planner::Planner;
 use super::{LateralSource, MaterializedViewDefinition, ViewLateral, ViewProjection};
 use crate::{Error, Result};
 
-fn invalid(message: impl Into<String>) -> Error {
+pub fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput {
         message: message.into(),
     }
 }
 
-const SHAPE: &str = "a materialized view is defined by `SELECT columns FROM table \
+pub const SHAPE: &str = "a materialized view is defined by `SELECT columns FROM table \
     [, function(args) AS alias | , UNNEST(column) AS alias] [WHERE predicate] \
     [GROUP BY expr, ...] [LIMIT n]`";
 
 /// Whether `name` must be delimited to read back as this identifier: bare,
 /// the parser would take it as a keyword, or a different spelling.
-fn needs_quote(name: &str) -> bool {
+pub fn needs_quote(name: &str) -> bool {
     let plain = !name.is_empty()
         && name
             .chars()
@@ -143,7 +143,7 @@ pub fn canonical_expr(sql: &str) -> Result<String> {
 
 /// The column a bare `SELECT` item names: the last part of a plain or
 /// compound identifier, `None` for any other expression.
-fn column_ref_name(expr: &Expr) -> Option<String> {
+pub fn column_ref_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Identifier(ident) => Some(ident.value.clone()),
         Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.clone()),
@@ -177,14 +177,14 @@ pub fn parse(sql: &str) -> Result<MaterializedViewDefinition> {
 }
 
 /// Canonicalize an AST identifier's quoting to match [`ident_sql`].
-fn normalize_ident(ident: &mut Ident) {
+pub fn normalize_ident(ident: &mut Ident) {
     ident.quote_style = needs_quote(&ident.value).then_some('`');
 }
 
 /// One spelling per relation: `FROM t CROSS JOIN UNNEST(..)` is
 /// `FROM t, UNNEST(..)`, the alias always takes `AS`, and identifier positions
 /// that [`render`] formats with [`ident_sql`] carry canonical quoting.
-fn normalize_from(mut query: Query) -> Query {
+pub fn normalize_from(mut query: Query) -> Query {
     if let SetExpr::Select(select) = query.body.as_mut() {
         if select.from.len() == 1
             && select.from[0].joins.len() == 1
@@ -279,7 +279,7 @@ fn normalize_from(mut query: Query) -> Query {
     query
 }
 
-fn is_lateral_item(factor: &TableFactor) -> bool {
+pub fn is_lateral_item(factor: &TableFactor) -> bool {
     matches!(
         factor,
         TableFactor::UNNEST { .. }
@@ -288,7 +288,7 @@ fn is_lateral_item(factor: &TableFactor) -> bool {
     )
 }
 
-fn single_name(name: &ObjectName, what: &str) -> Result<String> {
+pub fn single_name(name: &ObjectName, what: &str) -> Result<String> {
     match name.0.as_slice() {
         [ObjectNamePart::Identifier(ident)] => Ok(ident.value.clone()),
         _ => Err(invalid(format!(
@@ -297,7 +297,7 @@ fn single_name(name: &ObjectName, what: &str) -> Result<String> {
     }
 }
 
-fn extract(query: &Query) -> Result<MaterializedViewDefinition> {
+pub fn extract(query: &Query) -> Result<MaterializedViewDefinition> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(invalid(format!("expected a SELECT; {SHAPE}")));
     };

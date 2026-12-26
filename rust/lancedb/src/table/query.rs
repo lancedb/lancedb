@@ -3,14 +3,14 @@
 
 use std::{borrow::Cow, sync::Arc};
 
-pub(crate) mod direct_take;
-mod fast_search;
-pub(crate) mod lsm;
-pub(crate) mod subquery_filter;
-mod subquery_names;
-mod tokenizer_models;
+pub mod direct_take;
+pub mod fast_search;
+pub mod lsm;
+pub mod subquery_filter;
+pub mod subquery_names;
+pub mod tokenizer_models;
 
-pub(crate) use subquery_filter::PreparedSubquery;
+pub use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
 use super::datafusion::{
@@ -68,7 +68,7 @@ pub enum AnyQuery {
 }
 
 impl AnyQuery {
-    pub(crate) fn base(&self) -> &QueryRequest {
+    pub fn base(&self) -> &QueryRequest {
         match self {
             Self::Query(query) => query,
             Self::VectorQuery(query) => &query.base,
@@ -114,7 +114,7 @@ impl AnyQuery {
     }
 
     /// Canonicalize this query in place immediately before backend dispatch.
-    pub(crate) fn canonicalize_in_place(&mut self) -> Result<()> {
+    pub fn canonicalize_in_place(&mut self) -> Result<()> {
         let ordered_results = self.resolved_ordered_results();
         let base = self.base_mut();
         base.ordered_results = ordered_results;
@@ -129,7 +129,7 @@ impl AnyQuery {
 
     /// Canonicalize the query immediately before backend dispatch, borrowing
     /// unchanged queries without cloning.
-    pub(crate) fn canonicalized(&self) -> Result<Cow<'_, Self>> {
+    pub fn canonicalized(&self) -> Result<Cow<'_, Self>> {
         let ordered_results = self.resolved_ordered_results();
         if ordered_results == self.base().ordered_results && !self.needs_sql_canonicalization() {
             return Ok(Cow::Borrowed(self));
@@ -140,7 +140,7 @@ impl AnyQuery {
     }
 
     /// Consume and canonicalize the query in place without an extra clone.
-    pub(crate) fn into_canonicalized(mut self) -> Result<Self> {
+    pub fn into_canonicalized(mut self) -> Result<Self> {
         self.canonicalize_in_place()?;
         Ok(self)
     }
@@ -181,11 +181,11 @@ pub async fn execute_query(
     execute_generic_query(table, query.as_ref(), options).await
 }
 
-struct NamespaceQueryAdmission {
+pub struct NamespaceQueryAdmission {
     resolved_vector_column: Option<String>,
 }
 
-fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
+pub fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
     // Branch and pinned-version handles are admitted: the outgoing request
     // carries `branch` and the explicitly pinned `version`, so the server
     // authorizes and reads the selected snapshot. Live handles send no
@@ -384,7 +384,7 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
         .is_some())
 }
 
-pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
+pub fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     let base = query.base();
     // DirectoryNamespace::query_table treats k = 0 as unbounded for non-vector scans
     // (including FTS) and falls back to k = 10 for vector queries.
@@ -494,14 +494,14 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     )
 }
 
-fn query_vector_dimension(arr: &Arc<dyn arrow_array::Array>) -> usize {
+pub fn query_vector_dimension(arr: &Arc<dyn arrow_array::Array>) -> usize {
     arr.as_any()
         .downcast_ref::<arrow_array::FixedSizeListArray>()
         .map(|fsl| fsl.value_length() as usize)
         .unwrap_or_else(|| arr.len())
 }
 
-fn is_namespace_pushdown_query_vector(arr: &Arc<dyn arrow_array::Array>) -> bool {
+pub fn is_namespace_pushdown_query_vector(arr: &Arc<dyn arrow_array::Array>) -> bool {
     if arr.as_any().is::<arrow_array::Float32Array>() {
         return !arr.is_empty();
     }
@@ -516,7 +516,7 @@ fn is_namespace_pushdown_query_vector(arr: &Arc<dyn arrow_array::Array>) -> bool
     false
 }
 
-fn exceeds_namespace_i32_bounds(query: &AnyQuery) -> bool {
+pub fn exceeds_namespace_i32_bounds(query: &AnyQuery) -> bool {
     let base = query.base();
     if base.limit.is_some_and(|v| i32::try_from(v).is_err())
         || base.offset.is_some_and(|v| i32::try_from(v).is_err())
@@ -534,7 +534,7 @@ fn exceeds_namespace_i32_bounds(query: &AnyQuery) -> bool {
     )
 }
 
-fn to_namespace_i32<T: TryInto<i32> + std::fmt::Display + Copy>(
+pub fn to_namespace_i32<T: TryInto<i32> + std::fmt::Display + Copy>(
     field: &str,
     value: T,
 ) -> Result<i32> {
@@ -584,7 +584,7 @@ pub async fn analyze_query_plan(
 
 /// Reject requests that ask for storage order in a query shape that cannot
 /// preserve it, or that also define a different result order.
-fn validate_scan_in_order(query: &AnyQuery) -> Result<()> {
+pub fn validate_scan_in_order(query: &AnyQuery) -> Result<()> {
     if query.base().scan_in_order != Some(true) {
         return Ok(());
     }
@@ -644,7 +644,7 @@ async fn execute_generic_query(
 /// trusted (non-empty data files, known `physical_rows`, known deletion count,
 /// and no arithmetic underflow). Mirrors `lance-table-runtime`'s fast-path
 /// trust rules.
-fn trusted_fragment_live_rows(fragment: &lance_table::format::Fragment) -> Option<usize> {
+pub fn trusted_fragment_live_rows(fragment: &lance_table::format::Fragment) -> Option<usize> {
     if fragment.files.is_empty() {
         return None;
     }
@@ -703,7 +703,7 @@ pub async fn create_plan(
     create_plan_canonical(table, query.as_ref(), options, None).await
 }
 
-fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool) -> bool {
+pub fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool) -> bool {
     selected.iter().any(|column| {
         matches_column(column)
             || (column.starts_with('`')
@@ -712,7 +712,7 @@ fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool)
     })
 }
 
-fn sql_may_reference_row_version(sql: &str) -> bool {
+pub fn sql_may_reference_row_version(sql: &str) -> bool {
     [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION]
         .iter()
         .any(|name| {
@@ -722,7 +722,7 @@ fn sql_may_reference_row_version(sql: &str) -> bool {
         })
 }
 
-fn validate_row_version_scan(
+pub fn validate_row_version_scan(
     dataset: &Arc<lance::Dataset>,
     request: &QueryRequest,
     scanner: Option<&Scanner>,
@@ -1044,7 +1044,7 @@ async fn create_plan_canonical(
 ///
 /// An int8 query must be exact: the cast alone would truncate a normalized float
 /// embedding to zeros, and turn values outside the int8 range into nulls.
-fn cast_query_values(
+pub fn cast_query_values(
     values: &arrow_array::ArrayRef,
     column: &str,
     element_type: &DataType,
@@ -1070,7 +1070,7 @@ fn cast_query_values(
     Ok(arrow::compute::cast(values, element_type)?)
 }
 
-fn configure_vector_nearest(
+pub fn configure_vector_nearest(
     vq: &VectorQueryRequest,
     query_vector: &arrow_array::ArrayRef,
     column: &str,
@@ -1130,7 +1130,7 @@ fn configure_vector_nearest(
     Ok(())
 }
 
-fn is_definition_only_index_segment(metadata: &lance_table::format::IndexMetadata) -> bool {
+pub fn is_definition_only_index_segment(metadata: &lance_table::format::IndexMetadata) -> bool {
     let no_files = metadata.files.as_ref().is_none_or(|files| files.is_empty());
     let covers_nothing = metadata
         .fragment_bitmap
@@ -1777,7 +1777,7 @@ async fn has_fts_index(dataset: &lance::Dataset) -> Result<bool> {
 }
 
 /// Supply the auto-projected score for an empty scan without an FTS index.
-fn add_zero_limit_score_column(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+pub fn add_zero_limit_score_column(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = plan.schema();
     if schema
         .column_with_name(lance_index::scalar::inverted::SCORE_COL)
@@ -1826,7 +1826,7 @@ async fn create_scanner_plan(
 /// top-level Arrow fields. This makes a missing leaf look unavailable even when it
 /// exists below a struct. Keep every other Lance/DataFusion error unchanged and
 /// enrich only this one schema error at the LanceDB query boundary.
-fn enrich_lance_field_not_found(
+pub fn enrich_lance_field_not_found(
     error: lance::Error,
     schema: &lance_core::datatypes::Schema,
 ) -> Error {
@@ -1837,7 +1837,7 @@ fn enrich_lance_field_not_found(
     field_not_found_error(field, &Schema::from(schema))
 }
 
-fn field_not_found_diagnostic(
+pub fn field_not_found_diagnostic(
     error: &(dyn std::error::Error + 'static),
     schema: &Schema,
 ) -> Option<Error> {
@@ -1845,7 +1845,7 @@ fn field_not_found_diagnostic(
     Some(field_not_found_error(field, schema))
 }
 
-fn field_not_found_error(field: &Column, schema: &Schema) -> Error {
+pub fn field_not_found_error(field: &Column, schema: &Schema) -> Error {
     let valid_fields = leaf_field_paths(schema);
     let mut message = format!("Schema error: No field named {}", field.quoted_flat_name());
     if !valid_fields.is_empty() {
@@ -1864,7 +1864,7 @@ fn field_not_found_error(field: &Column, schema: &Schema) -> Error {
     }
 }
 
-fn find_missing_field<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Column> {
+pub fn find_missing_field<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Column> {
     if let Some(DataFusionError::SchemaError(schema_error, _)) =
         error.downcast_ref::<DataFusionError>()
         && let SchemaError::FieldNotFound { field, .. } = schema_error.as_ref()
@@ -1875,7 +1875,7 @@ fn find_missing_field<'a>(error: &'a (dyn std::error::Error + 'static)) -> Optio
     error.source().and_then(find_missing_field)
 }
 
-fn leaf_field_paths(schema: &Schema) -> Vec<String> {
+pub fn leaf_field_paths(schema: &Schema) -> Vec<String> {
     fn format_segment(segment: &str) -> String {
         // Quote every segment instead of maintaining a SQL keyword list. Bare
         // lowercase names such as `true` can be parsed as expressions rather
@@ -1919,7 +1919,7 @@ fn leaf_field_paths(schema: &Schema) -> Vec<String> {
 
 // Take many execution plans and map them into a single plan that adds
 // a query_index column and unions them.
-pub(crate) fn create_multi_vector_plan(
+pub fn create_multi_vector_plan(
     plans: Vec<Arc<dyn ExecutionPlan>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if plans.is_empty() {
@@ -1973,10 +1973,10 @@ pub(crate) fn create_multi_vector_plan(
     Ok(Arc::new(repartitioned))
 }
 
-const ORDER_KEY_PREFIX: &str = "__lancedb_order_key_";
+pub const ORDER_KEY_PREFIX: &str = "__lancedb_order_key_";
 
 /// Select the `order_by` columns too, under names that [`sort_by_order_keys`] knows.
-fn select_with_order_keys(
+pub fn select_with_order_keys(
     select: &Select,
     order_by: &[ColumnOrdering],
     schema: &lance_core::datatypes::Schema,
@@ -2017,7 +2017,7 @@ fn select_with_order_keys(
 }
 
 /// Sort by the columns that [`select_with_order_keys`] added, and drop those.
-fn sort_by_order_keys(
+pub fn sort_by_order_keys(
     plan: Arc<dyn ExecutionPlan>,
     order_by: &[ColumnOrdering],
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2160,7 +2160,7 @@ async fn execute_namespace_query_with_capture(
 /// implemented by this server, so counting may fall back to a
 /// payload-free QueryTable count. Authorization and other errors are
 /// not fallback-eligible: they propagate.
-fn count_not_implemented(error: &lance::Error) -> bool {
+pub fn count_not_implemented(error: &lance::Error) -> bool {
     use lance_namespace::error::ErrorCode;
 
     // Native REST namespaces report an unimplemented operation as
@@ -2301,7 +2301,7 @@ pub(crate) async fn count_rows_via_namespace(
     Ok(Some(count))
 }
 
-fn unsupported_namespace_match_feature(match_query: &MatchQuery) -> Option<&'static str> {
+pub fn unsupported_namespace_match_feature(match_query: &MatchQuery) -> Option<&'static str> {
     if match_query.document_granularity.is_some() {
         return Some("document_granularity");
     }
@@ -2327,7 +2327,7 @@ fn unsupported_namespace_match_feature(match_query: &MatchQuery) -> Option<&'sta
     None
 }
 
-fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
+pub fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
     match query {
         FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
         FtsQuery::Match(match_query) => unsupported_namespace_match_feature(match_query),
@@ -2349,7 +2349,7 @@ fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
     }
 }
 
-fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableRequestFullTextQuery>> {
+pub fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableRequestFullTextQuery>> {
     if let Some(feature) = unsupported_namespace_fts_feature(&fts.query) {
         return Err(Error::NotSupported {
             message: format!(
@@ -2424,7 +2424,7 @@ async fn namespace_snapshot_selectors(
 }
 
 /// Convert a snapshot version to the namespace protocol's `i64`.
-fn namespace_version_i64(version: u64) -> Result<i64> {
+pub fn namespace_version_i64(version: u64) -> Result<i64> {
     i64::try_from(version).map_err(|_| Error::NotSupported {
         message: format!(
             "namespace QueryTable does not support version {version} above {}; execute the query locally",
@@ -2439,7 +2439,7 @@ fn namespace_version_i64(version: u64) -> Result<i64> {
 /// `branch` selects the branch server-side (`None` means main) and
 /// `version` pins an explicitly checked-out version (`None` reads the
 /// branch's latest).
-fn convert_to_namespace_query(
+pub fn convert_to_namespace_query(
     query: &AnyQuery,
     branch: Option<String>,
     version: Option<i64>,
@@ -2655,7 +2655,7 @@ fn convert_to_namespace_query(
     }
 }
 
-fn filter_to_sql(filter: &QueryFilter) -> Result<String> {
+pub fn filter_to_sql(filter: &QueryFilter) -> Result<String> {
     match filter {
         QueryFilter::Sql(sql) => Ok(sql.clone()),
         QueryFilter::Substrait(_) => Err(Error::NotSupported {
@@ -2666,7 +2666,7 @@ fn filter_to_sql(filter: &QueryFilter) -> Result<String> {
 }
 
 /// Extract query vector(s) from Arrow arrays into the namespace format.
-fn extract_query_vector(
+pub fn extract_query_vector(
     query_vectors: &[Arc<dyn arrow_array::Array>],
 ) -> Result<QueryTableRequestVector> {
     if query_vectors.is_empty() {
@@ -2695,7 +2695,7 @@ fn extract_query_vector(
 }
 
 /// Convert an Arrow array to a Vec<f32>.
-fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
+pub fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
     if arr.null_count() > 0 {
         return Err(Error::InvalidInput {
             message: "query vector must not contain null values".to_string(),
@@ -2728,7 +2728,7 @@ fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
 }
 
 /// Magic bytes that prefix (and suffix) the Arrow IPC *file* format.
-const ARROW_IPC_FILE_MAGIC: &[u8] = b"ARROW1";
+pub const ARROW_IPC_FILE_MAGIC: &[u8] = b"ARROW1";
 
 /// Parse Arrow IPC response from the namespace server.
 ///
@@ -2736,7 +2736,7 @@ const ARROW_IPC_FILE_MAGIC: &[u8] = b"ARROW1";
 /// format. REST/phalanx returns the file format (it begins with the `ARROW1`
 /// magic); reading that with a `StreamReader` fails with "failed to fill whole
 /// buffer". Detect the magic and pick the matching reader so both are handled.
-fn parse_arrow_ipc_stream(
+pub fn parse_arrow_ipc_stream(
     bytes: bytes::Bytes,
 ) -> Result<datafusion_execution::SendableRecordBatchStream> {
     use arrow_ipc::reader::{FileReader, StreamReader};

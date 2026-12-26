@@ -20,9 +20,9 @@ use crate::table::lsm_manifest_io_test_utils::{
     seed_bucketed_rte_table,
 };
 
-type ShardSummary = (Uuid, u32, u64, Vec<(u64, String)>);
+pub type ShardSummary = (Uuid, u32, u64, Vec<(u64, String)>);
 
-fn snapshot_summary(snapshots: &[ShardSnapshot]) -> Vec<ShardSummary> {
+pub fn snapshot_summary(snapshots: &[ShardSnapshot]) -> Vec<ShardSummary> {
     snapshots
         .iter()
         .map(|s| {
@@ -40,7 +40,7 @@ fn snapshot_summary(snapshots: &[ShardSnapshot]) -> Vec<ShardSummary> {
 }
 
 #[test]
-fn exclusion_watermark_preserves_first_duplicate_catchup_entry() {
+pub fn exclusion_watermark_preserves_first_duplicate_catchup_entry() {
     let shard = Uuid::from_u128(7);
     let details = MemWalIndexDetails {
         compacted_sstables: vec![CompactedSsTable::new(shard, 10)],

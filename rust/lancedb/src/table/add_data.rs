@@ -129,7 +129,7 @@ impl std::fmt::Debug for AddDataBuilder {
 }
 
 impl AddDataBuilder {
-    pub(crate) fn new(
+    pub fn new(
         parent: Arc<dyn BaseTable>,
         data: Box<dyn Scannable>,
         embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
@@ -261,7 +261,7 @@ impl AddDataBuilder {
         self.parent.clone().add(self).await
     }
 
-    pub(crate) fn is_overwrite(&self) -> bool {
+    pub fn is_overwrite(&self) -> bool {
         self.write_options
             .lance_write_params
             .as_ref()
@@ -274,7 +274,7 @@ impl AddDataBuilder {
     ///
     /// Returns the plan along with whether the input is rescannable (for retry
     /// decisions) and whether this is an overwrite operation.
-    pub(crate) fn into_plan(
+    pub fn into_plan(
         mut self,
         table_schema: &Schema,
         table_def: &TableDefinition,
@@ -357,11 +357,11 @@ pub struct PreprocessingOutput {
 /// If the types are not exactly the same, we will attempt to cast later - so that is also okay at this stage.
 ///
 /// If the nullability is different, that is also okay - we can relax nullability when casting.
-fn validate_schema(input: &Schema, table: &Schema) -> Result<()> {
+pub fn validate_schema(input: &Schema, table: &Schema) -> Result<()> {
     validate_fields(input.fields(), table.fields())
 }
 
-fn validate_fields(input: &Fields, table: &Fields) -> Result<()> {
+pub fn validate_fields(input: &Fields, table: &Fields) -> Result<()> {
     let mut names = HashSet::with_capacity(input.len());
     for field in input {
         if !names.insert(field.name()) {
@@ -383,7 +383,7 @@ fn validate_fields(input: &Fields, table: &Fields) -> Result<()> {
     Ok(())
 }
 
-fn validate_field(input: &Field, table: &Field) -> Result<()> {
+pub fn validate_field(input: &Field, table: &Field) -> Result<()> {
     // Blob coercion validates its children and permits dropping only
     // all-null range fields when targeting a legacy two-field layout.
     if table.is_blob_v2() {

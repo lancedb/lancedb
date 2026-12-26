@@ -17,7 +17,7 @@ pub(in crate::remote) enum SecretWriteOperation {
     Alter,
 }
 
-fn secret_info(batches: Vec<RecordBatch>) -> Result<SecretInfo> {
+pub fn secret_info(batches: Vec<RecordBatch>) -> Result<SecretInfo> {
     description(batches)
 }
 

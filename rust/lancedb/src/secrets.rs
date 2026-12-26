@@ -123,7 +123,7 @@ impl SecretBinding {
 }
 
 #[derive(Deserialize)]
-struct EnvSecretBindingWire {
+pub struct EnvSecretBindingWire {
     variable: String,
     secret_ref: SecretReference,
 }

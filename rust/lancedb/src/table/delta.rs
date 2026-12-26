@@ -78,7 +78,7 @@ impl DeltaScanOptions {
     }
 }
 
-const ROW_CHANGE_SYSTEM_COLUMNS: [&str; 3] =
+pub const ROW_CHANGE_SYSTEM_COLUMNS: [&str; 3] =
     [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
 
 /// Streaming row changes between two versions of an embedded LanceDB table.
@@ -472,7 +472,7 @@ async fn read_range_history(
     Ok((transactions, row_change_error))
 }
 
-fn row_change_error(
+pub fn row_change_error(
     begin_version: u64,
     end_version: u64,
     has_restore: bool,
@@ -533,7 +533,7 @@ pub(crate) async fn read_version_transaction(
 }
 
 #[derive(Clone, Copy)]
-enum DeltaRowChange {
+pub enum DeltaRowChange {
     Inserted,
     Updated,
     Upserted,
@@ -587,7 +587,7 @@ async fn resolve_endpoint(visible: &Dataset, endpoint: DeltaRef, field: &str) ->
     }
 }
 
-fn endpoint_error(error: lance::Error, field: &str, branch: Option<&str>) -> Error {
+pub fn endpoint_error(error: lance::Error, field: &str, branch: Option<&str>) -> Error {
     match error {
         lance::Error::VersionNotFound { message } => Error::InvalidInput {
             message: format!(
@@ -608,18 +608,18 @@ fn endpoint_error(error: lance::Error, field: &str, branch: Option<&str>) -> Err
     }
 }
 
-fn normalize_branch(branch: Option<&str>) -> Option<String> {
+pub fn normalize_branch(branch: Option<&str>) -> Option<String> {
     match branch {
         None | Some("main") => None,
         Some(name) => Some(name.to_string()),
     }
 }
 
-fn branch_label(branch: Option<&str>) -> &str {
+pub fn branch_label(branch: Option<&str>) -> &str {
     branch.unwrap_or("main")
 }
 
-fn resolve_delta_columns(
+pub fn resolve_delta_columns(
     dataset: &Dataset,
     version: u64,
     columns: &[String],
@@ -654,11 +654,11 @@ fn resolve_delta_columns(
     Ok(projection)
 }
 
-fn deleted_row_ids_schema() -> SchemaRef {
+pub fn deleted_row_ids_schema() -> SchemaRef {
     Arc::new(ArrowSchema::new(vec![Arc::new((*ROW_ID_FIELD).clone())]))
 }
 
-fn empty_stream(schema: SchemaRef) -> DatasetRecordBatchStream {
+pub fn empty_stream(schema: SchemaRef) -> DatasetRecordBatchStream {
     let batches = stream::empty::<std::result::Result<RecordBatch, DataFusionError>>();
     DatasetRecordBatchStream::new(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
 }

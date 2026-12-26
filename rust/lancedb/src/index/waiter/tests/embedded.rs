@@ -15,11 +15,11 @@ use tokio::time::Instant;
 use crate::connect;
 use crate::index::{Index, scalar::BTreeIndexBuilder};
 
-const COLUMN_COUNT: usize = 8;
-const STORE_DELAY: Duration = Duration::from_millis(25);
+pub const COLUMN_COUNT: usize = 8;
+pub const STORE_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Default)]
-struct ThrottlingWrapper {
+pub struct ThrottlingWrapper {
     stores: Mutex<Vec<Arc<DelayedBackend>>>,
 }
 

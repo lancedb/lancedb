@@ -80,7 +80,7 @@ impl CreateTableBuilder {
         self
     }
 
-    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
     }

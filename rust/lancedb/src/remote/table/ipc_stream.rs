@@ -3,7 +3,7 @@
 
 //! Incremental decoding of response bodies that use Arrow IPC stream framing.
 
-mod framing;
+pub mod framing;
 
 use framing::{FramingError, IpcFraming};
 
@@ -64,7 +64,7 @@ where
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
 }
 
-struct IpcStreamBody {
+pub struct IpcStreamBody {
     framing: IpcFraming,
     /// The part of the current chunk that has not been decoded yet.
     chunk: Buffer,
@@ -123,7 +123,7 @@ impl IpcStreamBody {
 /// because the Arrow format lets a writer end a stream by closing it. A decoder
 /// that has read the marker rejects any further input, which is the only way
 /// its API tells the two apart.
-fn read_end_of_stream(decoder: &mut StreamDecoder) -> bool {
+pub fn read_end_of_stream(decoder: &mut StreamDecoder) -> bool {
     decoder.finish().is_ok() && decoder.decode(&mut Buffer::from_slice_ref([0u8])).is_err()
 }
 

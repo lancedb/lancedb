@@ -50,7 +50,7 @@ impl std::fmt::Debug for RemoteCatalogOptions {
 }
 
 #[derive(Clone)]
-pub(crate) struct ScopedHeaderProvider {
+pub struct ScopedHeaderProvider {
     pub provider: Option<Arc<dyn HeaderProvider>>,
     pub database: Option<String>,
 }
@@ -64,7 +64,7 @@ impl std::fmt::Debug for ScopedHeaderProvider {
 }
 
 impl ScopedHeaderProvider {
-    pub(crate) fn apply(&self, headers: &mut HashMap<String, String>) {
+    pub fn apply(&self, headers: &mut HashMap<String, String>) {
         headers.retain(|name, _| {
             !name.eq_ignore_ascii_case("x-lancedb-database")
                 && !name.eq_ignore_ascii_case("x-lancedb-database-prefix")

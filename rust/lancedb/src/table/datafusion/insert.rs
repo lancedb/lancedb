@@ -27,7 +27,7 @@ use lance_table::format::{DataFile, Fragment};
 use crate::table::dataset::DatasetConsistencyWrapper;
 use crate::table::write_progress::WriteProgressTracker;
 
-pub(crate) static COUNT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+pub static COUNT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(ArrowSchema::new(vec![Field::new(
         "count",
         DataType::UInt64,
@@ -35,7 +35,7 @@ pub(crate) static COUNT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     )]))
 });
 
-fn operation_fragments(operation: &Operation) -> &[Fragment] {
+pub fn operation_fragments(operation: &Operation) -> &[Fragment] {
     match operation {
         Operation::Append { fragments } => fragments,
         Operation::Overwrite { fragments, .. } => fragments,
@@ -43,14 +43,14 @@ fn operation_fragments(operation: &Operation) -> &[Fragment] {
     }
 }
 
-fn count_rows_from_operation(operation: &Operation) -> u64 {
+pub fn count_rows_from_operation(operation: &Operation) -> u64 {
     operation_fragments(operation)
         .iter()
         .map(|f| f.num_rows().unwrap_or(0) as u64)
         .sum()
 }
 
-fn operation_fragments_mut(operation: &mut Operation) -> &mut Vec<Fragment> {
+pub fn operation_fragments_mut(operation: &mut Operation) -> &mut Vec<Fragment> {
     match operation {
         Operation::Append { fragments } => fragments,
         Operation::Overwrite { fragments, .. } => fragments,
@@ -58,7 +58,7 @@ fn operation_fragments_mut(operation: &mut Operation) -> &mut Vec<Fragment> {
     }
 }
 
-fn merge_transactions(mut transactions: Vec<Transaction>) -> Option<Transaction> {
+pub fn merge_transactions(mut transactions: Vec<Transaction>) -> Option<Transaction> {
     let mut first = transactions.pop()?;
 
     for txn in transactions {
@@ -76,13 +76,13 @@ fn merge_transactions(mut transactions: Vec<Transaction>) -> Option<Transaction>
 /// fragments. Nothing else references their data files, so remove them here
 /// instead of waiting for an explicit cleanup.
 #[derive(Debug)]
-struct UncommittedInsert {
+pub struct UncommittedInsert {
     dataset: Arc<Dataset>,
     inner: Mutex<UncommittedInsertInner>,
 }
 
 #[derive(Debug, Default)]
-struct UncommittedInsertInner {
+pub struct UncommittedInsertInner {
     transactions: Vec<Transaction>,
     aborted: bool,
 }
@@ -230,7 +230,7 @@ impl InsertExec {
         Self::new_with_tracker(ds_wrapper, dataset, input, write_params, None)
     }
 
-    pub(crate) fn new_with_tracker(
+    pub fn new_with_tracker(
         ds_wrapper: DatasetConsistencyWrapper,
         dataset: Arc<Dataset>,
         input: Arc<dyn ExecutionPlan>,
@@ -348,7 +348,7 @@ impl ExecutionPlan for InsertExec {
 
 impl InsertExec {
     // Native add needs the commit version; the SQL plan still returns only row counts.
-    pub(crate) fn execute_with_commit_version(
+    pub fn execute_with_commit_version(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
@@ -959,7 +959,7 @@ pub mod commit_hook {
         }
     }
 
-    pub(crate) fn partition_guard(uri: &str, partition: usize) -> Option<PartitionGuard> {
+    pub fn partition_guard(uri: &str, partition: usize) -> Option<PartitionGuard> {
         current(uri).map(|hook| PartitionGuard(hook.partition_dropped_signal(partition)))
     }
 

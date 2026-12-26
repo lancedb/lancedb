@@ -26,7 +26,7 @@ use super::bad_vector_values::is_vector_field;
 use crate::table::BadVectorDimensionHandling;
 use crate::{Error, Result};
 
-struct DimensionTarget {
+pub struct DimensionTarget {
     col_idx: usize,
     in_field: FieldRef,
     table_field: FieldRef,
@@ -35,7 +35,7 @@ struct DimensionTarget {
     is_mismatched_fsl: bool,
 }
 
-fn input_child_nullable(dt: &DataType) -> Option<bool> {
+pub fn input_child_nullable(dt: &DataType) -> Option<bool> {
     match dt {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
             Some(f.is_nullable())
@@ -172,7 +172,7 @@ pub fn handle_bad_vector_dimensions(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ReshapeMode {
+pub enum ReshapeMode {
     Null,
     Fill(f64),
 }
@@ -198,7 +198,7 @@ impl std::hash::Hash for ReshapeMode {
     }
 }
 
-fn wrap_reshape_selected(
+pub fn wrap_reshape_selected(
     input: Arc<dyn ExecutionPlan>,
     targets: &[DimensionTarget],
     config: &Arc<ConfigOptions>,
@@ -260,7 +260,7 @@ fn wrap_reshape_selected(
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct ValidDimensionVectorsUdf {
+pub struct ValidDimensionVectorsUdf {
     expected_dims: Vec<i32>,
     signature: Signature,
 }
@@ -338,7 +338,7 @@ impl ScalarUDFImpl for ValidDimensionVectorsUdf {
     }
 }
 
-fn mark_bad_list_dim_rows<O: OffsetSizeTrait>(
+pub fn mark_bad_list_dim_rows<O: OffsetSizeTrait>(
     array: &dyn Array,
     expected: usize,
     num_rows: usize,
@@ -363,7 +363,7 @@ fn mark_bad_list_dim_rows<O: OffsetSizeTrait>(
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct ReshapeBadDimensionsUdf {
+pub struct ReshapeBadDimensionsUdf {
     expected_dim: i32,
     out_item_field: FieldRef,
     col_nullable: bool,
@@ -472,7 +472,7 @@ impl ScalarUDFImpl for ReshapeBadDimensionsUdf {
     }
 }
 
-fn reshape_mismatched_fsl(
+pub fn reshape_mismatched_fsl(
     fsl: &FixedSizeListArray,
     expected_dim: usize,
     out_item_field: &FieldRef,
@@ -519,7 +519,7 @@ fn reshape_mismatched_fsl(
     }
 }
 
-fn reshape_list_to_fsl<O: OffsetSizeTrait>(
+pub fn reshape_list_to_fsl<O: OffsetSizeTrait>(
     list: &GenericListArray<O>,
     expected_dim: usize,
     out_item_field: &FieldRef,
@@ -596,7 +596,7 @@ fn reshape_list_to_fsl<O: OffsetSizeTrait>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reshape_list_typed<O: OffsetSizeTrait, T: ArrowPrimitiveType>(
+pub fn reshape_list_typed<O: OffsetSizeTrait, T: ArrowPrimitiveType>(
     list: &GenericListArray<O>,
     cast_values: &Arc<dyn Array>,
     base: usize,
@@ -697,11 +697,11 @@ fn reshape_list_typed<O: OffsetSizeTrait, T: ArrowPrimitiveType>(
     Ok((Arc::new(prim_out), parent_nulls_buf))
 }
 
-fn make_zero_primitive(dt: &DataType, len: usize) -> datafusion_common::Result<Arc<dyn Array>> {
+pub fn make_zero_primitive(dt: &DataType, len: usize) -> datafusion_common::Result<Arc<dyn Array>> {
     make_filled_primitive(dt, len, 0.0)
 }
 
-fn make_filled_primitive(
+pub fn make_filled_primitive(
     dt: &DataType,
     len: usize,
     fill_value: f64,

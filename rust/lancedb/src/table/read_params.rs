@@ -7,9 +7,9 @@ use lance::dataset::ReadParams;
 
 use crate::database::OpenTableRequest;
 
-const ASSUMED_INDEX_ENTRY_SIZE_BYTES: usize = 20 * 1024 * 1024;
+pub const ASSUMED_INDEX_ENTRY_SIZE_BYTES: usize = 20 * 1024 * 1024;
 
-fn resolved_cache_capacity(
+pub fn resolved_cache_capacity(
     override_bytes: Option<usize>,
     parent_capacity: Option<u64>,
     fallback_default: usize,

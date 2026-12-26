@@ -27,9 +27,9 @@ use crate::query::{
 };
 use crate::table::{OptimizeAction, WriteOptions};
 
-mod duplicates;
-mod fallback;
-mod offsets;
+pub mod duplicates;
+pub mod fallback;
+pub mod offsets;
 
 async fn create_take_table(
     dir: &tempfile::TempDir,

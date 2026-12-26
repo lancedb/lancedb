@@ -6,25 +6,25 @@
 //! building client/server applications with LanceDB or as a client for some
 //! other custom LanceDB service.
 
-mod authz;
+pub mod authz;
 pub mod catalog;
-pub(crate) mod client;
-pub(crate) mod db;
-pub(crate) mod job;
+pub mod client;
+pub mod db;
+pub mod job;
 pub mod oauth;
-mod retry;
-pub(crate) mod sql;
-mod storage_integration;
-pub(crate) mod table;
-pub(crate) mod token_cache;
-pub(crate) mod util;
+pub mod retry;
+pub mod sql;
+pub mod storage_integration;
+pub mod table;
+pub mod token_cache;
+pub mod util;
 
-const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
-const ARROW_FILE_CONTENT_TYPE: &str = "application/vnd.apache.arrow.file";
+pub const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
+pub const ARROW_FILE_CONTENT_TYPE: &str = "application/vnd.apache.arrow.file";
 #[cfg(test)]
-const JSON_CONTENT_TYPE: &str = "application/json";
+pub const JSON_CONTENT_TYPE: &str = "application/json";
 
-fn extract_job_id(body: &str) -> Option<String> {
+pub fn extract_job_id(body: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()?
         .get("job_id")?

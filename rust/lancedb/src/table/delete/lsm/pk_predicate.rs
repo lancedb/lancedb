@@ -112,7 +112,7 @@ pub fn build_pk_filter_expr(pk_columns: &[String], key_batch: &RecordBatch) -> R
 
 /// Combine a non-empty list of expressions into a balanced binary tree so
 /// recursive cloning and resolution stay `O(log N)` deep instead of `O(N)`.
-fn balanced_reduce(mut exprs: Vec<DfExpr>, combine: impl Fn(DfExpr, DfExpr) -> DfExpr) -> DfExpr {
+pub fn balanced_reduce(mut exprs: Vec<DfExpr>, combine: impl Fn(DfExpr, DfExpr) -> DfExpr) -> DfExpr {
     debug_assert!(!exprs.is_empty());
     while exprs.len() > 1 {
         let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
@@ -129,14 +129,14 @@ fn balanced_reduce(mut exprs: Vec<DfExpr>, combine: impl Fn(DfExpr, DfExpr) -> D
     exprs.pop().expect("exprs is non-empty")
 }
 
-fn scalar_at(col: &dyn Array, row: usize) -> Result<ScalarValue> {
+pub fn scalar_at(col: &dyn Array, row: usize) -> Result<ScalarValue> {
     ScalarValue::try_from_array(col, row).map_err(|e| Error::Runtime {
         message: format!("delete: failed to read primary key scalar: {e}"),
     })
 }
 
 /// Parse a SQL delete predicate into a primary-key-only [`RecordBatch`].
-fn pk_batch_from_sql(
+pub fn pk_batch_from_sql(
     predicate: &str,
     schema: &ArrowSchema,
     pk_columns: &[String],
@@ -166,7 +166,7 @@ fn pk_batch_from_sql(
     pk_batch_from_sql_expr(expr, schema, pk_columns)
 }
 
-fn pk_batch_from_sql_expr(
+pub fn pk_batch_from_sql_expr(
     expr: SqlExpr,
     schema: &ArrowSchema,
     pk_columns: &[String],
@@ -248,7 +248,7 @@ fn pk_batch_from_sql_expr(
     })
 }
 
-fn collect_sql_and_eqs(
+pub fn collect_sql_and_eqs(
     expr: SqlExpr,
     cols: &mut Vec<String>,
     vals: &mut Vec<SqlExpr>,
@@ -278,21 +278,21 @@ fn collect_sql_and_eqs(
     }
 }
 
-fn unnest_sql(expr: SqlExpr) -> SqlExpr {
+pub fn unnest_sql(expr: SqlExpr) -> SqlExpr {
     match expr {
         SqlExpr::Nested(inner) => unnest_sql(*inner),
         other => other,
     }
 }
 
-fn unnest_sql_ref(expr: &SqlExpr) -> &SqlExpr {
+pub fn unnest_sql_ref(expr: &SqlExpr) -> &SqlExpr {
     match expr {
         SqlExpr::Nested(inner) => unnest_sql_ref(inner),
         other => other,
     }
 }
 
-fn sql_column_name(expr: &SqlExpr) -> Result<String> {
+pub fn sql_column_name(expr: &SqlExpr) -> Result<String> {
     match expr {
         SqlExpr::Identifier(id) => Ok(id.value.clone()),
         SqlExpr::CompoundIdentifier(_) => Err(Error::InvalidInput {
@@ -307,7 +307,7 @@ fn sql_column_name(expr: &SqlExpr) -> Result<String> {
     }
 }
 
-fn sql_column_list(expr: &SqlExpr) -> Result<Vec<String>> {
+pub fn sql_column_list(expr: &SqlExpr) -> Result<Vec<String>> {
     match expr {
         SqlExpr::Tuple(items) => items.iter().map(sql_column_name).collect(),
         SqlExpr::Nested(inner) => sql_column_list(inner),
@@ -315,7 +315,7 @@ fn sql_column_list(expr: &SqlExpr) -> Result<Vec<String>> {
     }
 }
 
-fn sql_value_list(expr: SqlExpr) -> Result<Vec<SqlExpr>> {
+pub fn sql_value_list(expr: SqlExpr) -> Result<Vec<SqlExpr>> {
     match expr {
         SqlExpr::Tuple(items) => Ok(items),
         SqlExpr::Nested(inner) => sql_value_list(*inner),
@@ -323,7 +323,7 @@ fn sql_value_list(expr: SqlExpr) -> Result<Vec<SqlExpr>> {
     }
 }
 
-fn build_pk_array_from_sql(
+pub fn build_pk_array_from_sql(
     dt: &DataType,
     exprs: &[&SqlExpr],
 ) -> std::result::Result<ArrayRef, String> {
@@ -384,7 +384,7 @@ fn build_pk_array_from_sql(
     }
 }
 
-fn sql_int_key_array<T>(exprs: &[&SqlExpr]) -> std::result::Result<ArrayRef, String>
+pub fn sql_int_key_array<T>(exprs: &[&SqlExpr]) -> std::result::Result<ArrayRef, String>
 where
     T: ArrowPrimitiveType,
     T::Native: TryFrom<i128>,
@@ -400,7 +400,7 @@ where
     Ok(Arc::new(PrimitiveArray::<T>::from_iter_values(values)))
 }
 
-fn parse_sql_int(expr: &SqlExpr) -> std::result::Result<i128, String> {
+pub fn parse_sql_int(expr: &SqlExpr) -> std::result::Result<i128, String> {
     match unnest_sql_ref(expr) {
         SqlExpr::Value(v) => match &v.value {
             Value::Number(s, false) => s
@@ -424,7 +424,7 @@ fn parse_sql_int(expr: &SqlExpr) -> std::result::Result<i128, String> {
     }
 }
 
-fn parse_sql_str(expr: &SqlExpr) -> std::result::Result<String, String> {
+pub fn parse_sql_str(expr: &SqlExpr) -> std::result::Result<String, String> {
     match unnest_sql_ref(expr) {
         SqlExpr::Value(v) => match &v.value {
             Value::SingleQuotedString(s) => Ok(s.clone()),
@@ -438,7 +438,7 @@ fn parse_sql_str(expr: &SqlExpr) -> std::result::Result<String, String> {
     }
 }
 
-fn parse_sql_bool(expr: &SqlExpr) -> std::result::Result<bool, String> {
+pub fn parse_sql_bool(expr: &SqlExpr) -> std::result::Result<bool, String> {
     match unnest_sql_ref(expr) {
         SqlExpr::Value(v) => match v.value {
             Value::Boolean(b) => Ok(b),
@@ -450,7 +450,7 @@ fn parse_sql_bool(expr: &SqlExpr) -> std::result::Result<bool, String> {
 
 /// Parse a `X'0A1B'` literal the way Lance filters do: with an odd number of
 /// digits, the first digit is a byte of its own.
-fn parse_sql_binary(expr: &SqlExpr) -> std::result::Result<Vec<u8>, String> {
+pub fn parse_sql_binary(expr: &SqlExpr) -> std::result::Result<Vec<u8>, String> {
     let digits = match unnest_sql_ref(expr) {
         SqlExpr::Value(v) => match &v.value {
             Value::HexStringLiteral(s) => s
@@ -472,7 +472,7 @@ fn parse_sql_binary(expr: &SqlExpr) -> std::result::Result<Vec<u8>, String> {
 
 /// Convert a DataFusion [`DfExpr`] delete predicate into a primary-key-only
 /// [`RecordBatch`].
-fn pk_batch_from_df_expr(
+pub fn pk_batch_from_df_expr(
     expr: &DfExpr,
     schema: &ArrowSchema,
     pk_columns: &[String],
@@ -545,7 +545,7 @@ fn pk_batch_from_df_expr(
     })
 }
 
-fn collect_df_and_eqs(
+pub fn collect_df_and_eqs(
     expr: &DfExpr,
     cols: &mut Vec<String>,
     vals: &mut Vec<ScalarValue>,
@@ -575,7 +575,7 @@ fn collect_df_and_eqs(
     }
 }
 
-fn df_column_name(expr: &DfExpr) -> Result<String> {
+pub fn df_column_name(expr: &DfExpr) -> Result<String> {
     match expr {
         DfExpr::Column(col) if col.relation.is_none() => Ok(col.name.clone()),
         DfExpr::Column(col) => Err(Error::InvalidInput {
@@ -589,7 +589,7 @@ fn df_column_name(expr: &DfExpr) -> Result<String> {
     }
 }
 
-fn df_literal_value(expr: &DfExpr) -> Result<ScalarValue> {
+pub fn df_literal_value(expr: &DfExpr) -> Result<ScalarValue> {
     match expr {
         DfExpr::Literal(val, _) => Ok(val.clone()),
         DfExpr::Negative(inner) => match df_literal_value(inner)? {
@@ -612,7 +612,7 @@ fn df_literal_value(expr: &DfExpr) -> Result<ScalarValue> {
     }
 }
 
-fn build_pk_array_from_scalars(
+pub fn build_pk_array_from_scalars(
     dt: &DataType,
     scalars: &[&ScalarValue],
 ) -> std::result::Result<ArrayRef, String> {
@@ -673,7 +673,7 @@ fn build_pk_array_from_scalars(
     }
 }
 
-fn scalar_int_key_array<T>(scalars: &[&ScalarValue]) -> std::result::Result<ArrayRef, String>
+pub fn scalar_int_key_array<T>(scalars: &[&ScalarValue]) -> std::result::Result<ArrayRef, String>
 where
     T: ArrowPrimitiveType,
     T::Native: TryFrom<i128>,
@@ -689,7 +689,7 @@ where
     Ok(Arc::new(PrimitiveArray::<T>::from_iter_values(values)))
 }
 
-fn parse_scalar_int(val: &ScalarValue) -> std::result::Result<i128, String> {
+pub fn parse_scalar_int(val: &ScalarValue) -> std::result::Result<i128, String> {
     match val {
         ScalarValue::Int8(Some(v)) => Ok(*v as i128),
         ScalarValue::Int16(Some(v)) => Ok(*v as i128),
@@ -703,7 +703,7 @@ fn parse_scalar_int(val: &ScalarValue) -> std::result::Result<i128, String> {
     }
 }
 
-fn parse_scalar_str(val: &ScalarValue) -> std::result::Result<String, String> {
+pub fn parse_scalar_str(val: &ScalarValue) -> std::result::Result<String, String> {
     match val {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
@@ -712,14 +712,14 @@ fn parse_scalar_str(val: &ScalarValue) -> std::result::Result<String, String> {
     }
 }
 
-fn parse_scalar_bool(val: &ScalarValue) -> std::result::Result<bool, String> {
+pub fn parse_scalar_bool(val: &ScalarValue) -> std::result::Result<bool, String> {
     match val {
         ScalarValue::Boolean(Some(b)) => Ok(*b),
         other => Err(format!("expected a boolean key literal, got `{other}`")),
     }
 }
 
-fn parse_scalar_binary(val: &ScalarValue) -> std::result::Result<Vec<u8>, String> {
+pub fn parse_scalar_binary(val: &ScalarValue) -> std::result::Result<Vec<u8>, String> {
     match val {
         ScalarValue::Binary(Some(b))
         | ScalarValue::LargeBinary(Some(b))
@@ -731,7 +731,7 @@ fn parse_scalar_binary(val: &ScalarValue) -> std::result::Result<Vec<u8>, String
 
 /// Validate that the predicate binds every primary-key column exactly once and
 /// produces at least one key tuple.
-fn validate_bound_pk_columns(
+pub fn validate_bound_pk_columns(
     cols: &[String],
     pk_columns: &[String],
     num_rows: usize,

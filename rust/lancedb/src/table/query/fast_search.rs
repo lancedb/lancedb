@@ -150,9 +150,9 @@ async fn check_index_metrics(
     Err(Error::InvalidInput { message })
 }
 
-const LEGACY_VECTOR_DETAILS: &str = "lance.table.VectorIndexDetails";
+pub const LEGACY_VECTOR_DETAILS: &str = "lance.table.VectorIndexDetails";
 
-fn has_metric_details(name: &str) -> bool {
+pub fn has_metric_details(name: &str) -> bool {
     name.eq_ignore_ascii_case("lance.index.pb.VectorIndexDetails")
         || name.eq_ignore_ascii_case("lance.index.VectorIndexDetails")
 }
@@ -179,4 +179,4 @@ pub(super) fn metric_from_index_metadata(index: &IndexMetadata) -> Option<Distan
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

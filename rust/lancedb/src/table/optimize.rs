@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 pub use chrono::Duration;
 pub use lance::dataset::optimize::{CompactionMode, CompactionOptions, IndexRemapMode};
 
-const MAX_ARROW_FIXED_SIZE_LIST_CHILD_INDEX: u64 = u32::MAX as u64;
+pub const MAX_ARROW_FIXED_SIZE_LIST_CHILD_INDEX: u64 = u32::MAX as u64;
 
 /// Actual outcome of one remote compaction job, returned by its job handle.
 ///
@@ -62,7 +62,7 @@ pub struct CompactionResult {
     pub fragments_removed: Option<u64>,
 }
 
-struct PrecomputedCompactionPlanner {
+pub struct PrecomputedCompactionPlanner {
     plan: Mutex<Option<CompactionPlan>>,
 }
 
@@ -90,7 +90,7 @@ impl CompactionPlanner for PrecomputedCompactionPlanner {
     }
 }
 
-fn sq_vector_dimension(data_type: &DataType) -> Option<i32> {
+pub fn sq_vector_dimension(data_type: &DataType) -> Option<i32> {
     match data_type {
         DataType::FixedSizeList(_, dimension) => Some(*dimension),
         DataType::List(field) => match field.data_type() {
@@ -101,7 +101,7 @@ fn sq_vector_dimension(data_type: &DataType) -> Option<i32> {
     }
 }
 
-fn segment_touches_fragments(
+pub fn segment_touches_fragments(
     fragment_ids: Option<impl IntoIterator<Item = u32>>,
     affected_fragments: &HashSet<u64>,
 ) -> bool {
@@ -112,7 +112,7 @@ fn segment_touches_fragments(
     })
 }
 
-fn oversized_sq_partition(
+pub fn oversized_sq_partition(
     partition_sizes: impl IntoIterator<Item = u64>,
     dimension: u64,
 ) -> Option<u64> {
@@ -234,7 +234,7 @@ pub struct CompactionOverrides {
 }
 
 impl CompactionOverrides {
-    pub(crate) fn into_options(self) -> CompactionOptions {
+    pub fn into_options(self) -> CompactionOptions {
         let mut options = CompactionOptions::default();
         if let Some(target) = self.target_rows_per_fragment {
             options.target_rows_per_fragment = target;

@@ -45,7 +45,7 @@ pub struct CleanupResult {
 }
 
 #[derive(serde::Deserialize)]
-struct CleanupResultWire {
+pub struct CleanupResultWire {
     failed_deletes: Option<u64>,
     format_version: u32,
     min_age_seconds: u64,
@@ -93,7 +93,7 @@ pub struct CleanupPlan {
     pub bytes_to_remove: u64,
 }
 
-fn preview_version<'de, D: serde::Deserializer<'de>>(
+pub fn preview_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<u32, D::Error> {
     let version = <u32 as serde::Deserialize>::deserialize(deserializer)?;

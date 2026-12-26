@@ -1,0 +1,20 @@
+[package]
+name = "nb_lancedb"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nb_lancedb"
+crate-type = ["cdylib", "staticlib"]
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 8
+debug = false
+strip = true
+
+[dependencies.lancedb]
+path = "../../../../rust/lancedb"
+
+[workspace]

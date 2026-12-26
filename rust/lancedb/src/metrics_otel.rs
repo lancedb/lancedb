@@ -43,7 +43,7 @@ use metrics_util::registry::{Registry, Storage};
 
 /// Bucket boundaries used when a histogram has no registered bounds. Covers a
 /// broad latency range so unknown histograms still produce useful buckets.
-const DEFAULT_BOUNDS: &[f64] = &[
+pub const DEFAULT_BOUNDS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
@@ -109,10 +109,10 @@ pub struct MetricPoint {
 }
 
 /// Catalog of described metrics, keyed by metric name.
-static CATALOG: LazyLock<Mutex<HashMap<String, CatalogEntry>>> =
+pub static CATALOG: LazyLock<Mutex<HashMap<String, CatalogEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-struct CatalogEntry {
+pub struct CatalogEntry {
     kind: MetricKind,
     unit: Option<String>,
     description: String,
@@ -120,13 +120,13 @@ struct CatalogEntry {
 
 /// Per-metric histogram bucket boundaries, keyed by metric name. Producers
 /// register their recommended bounds before any metric is recorded.
-static HISTOGRAM_BOUNDS: LazyLock<RwLock<HashMap<String, Arc<[f64]>>>> =
+pub static HISTOGRAM_BOUNDS: LazyLock<RwLock<HashMap<String, Arc<[f64]>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// The installed recorder's registry, available once installation succeeds.
-static REGISTRY: OnceLock<Arc<Registry<Key, LanceStorage>>> = OnceLock::new();
+pub static REGISTRY: OnceLock<Arc<Registry<Key, LanceStorage>>> = OnceLock::new();
 
-fn bounds_for(name: &str) -> Arc<[f64]> {
+pub fn bounds_for(name: &str) -> Arc<[f64]> {
     HISTOGRAM_BOUNDS
         .read()
         .unwrap()
@@ -138,7 +138,7 @@ fn bounds_for(name: &str) -> Arc<[f64]> {
 /// A histogram that buckets samples at record time into fixed boundaries,
 /// keeping a cumulative count and sum. Bucketing eagerly keeps memory bounded
 /// (unlike retaining raw samples) and produces Prometheus-style `le` buckets.
-struct BucketedHistogram {
+pub struct BucketedHistogram {
     /// Sorted, finite upper bounds. A sample `v` falls in the first bucket whose
     /// bound is `>= v`; samples above all bounds fall in the implicit `+Inf`
     /// bucket stored as the final entry of `counts`.
@@ -217,7 +217,7 @@ impl metrics::HistogramFn for BucketedHistogram {
 
 /// Storage backing the registry. Counters and gauges are plain atomics (as in
 /// `metrics_util`'s `AtomicStorage`); histograms use [`BucketedHistogram`].
-struct LanceStorage;
+pub struct LanceStorage;
 
 impl Storage<Key> for LanceStorage {
     type Counter = Arc<AtomicU64>;
@@ -240,7 +240,7 @@ impl Storage<Key> for LanceStorage {
     }
 }
 
-struct LanceRecorder {
+pub struct LanceRecorder {
     registry: Arc<Registry<Key, LanceStorage>>,
 }
 
@@ -294,7 +294,7 @@ impl Recorder for LanceRecorder {
 
 /// Register the recommended histogram bounds for every metric-emitting
 /// subsystem. New subsystems add their `histogram_bounds()` here.
-fn register_bounds() {
+pub fn register_bounds() {
     let mut bounds = HISTOGRAM_BOUNDS.write().unwrap();
     for (name, values) in lance_io::storage::metrics::histogram_bounds() {
         bounds.insert((*name).to_string(), Arc::from(*values));
@@ -304,17 +304,17 @@ fn register_bounds() {
 /// Describe every metric-emitting subsystem so the catalog is populated. Must
 /// run after the recorder is installed. New subsystems add their
 /// `describe_metrics()` here.
-fn describe_all() {
+pub fn describe_all() {
     lance_io::storage::metrics::describe_metrics();
 }
 
-fn labels(key: &Key) -> HashMap<String, String> {
+pub fn labels(key: &Key) -> HashMap<String, String> {
     key.labels()
         .map(|label| (label.key().to_string(), label.value().to_string()))
         .collect()
 }
 
-fn collect_points(registry: &Registry<Key, LanceStorage>) -> Vec<MetricPoint> {
+pub fn collect_points(registry: &Registry<Key, LanceStorage>) -> Vec<MetricPoint> {
     let mut points = Vec::new();
     for (key, handle) in registry.get_counter_handles() {
         points.push(MetricPoint {

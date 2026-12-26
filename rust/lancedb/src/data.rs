@@ -4,6 +4,6 @@
 //! Data types, schema coercion, and data cleaning and etc.
 
 pub mod inspect;
-pub(crate) mod list_cast;
+pub mod list_cast;
 pub mod sanitize;
 pub mod scannable;

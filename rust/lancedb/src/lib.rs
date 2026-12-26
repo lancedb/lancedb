@@ -220,7 +220,7 @@ pub mod materialized_view;
 #[cfg(feature = "metrics-otel")]
 pub mod metrics_otel;
 #[cfg(feature = "polars")]
-mod polars_arrow_convertors;
+pub mod polars_arrow_convertors;
 pub mod query;
 #[cfg(feature = "remote")]
 pub mod remote;
@@ -261,7 +261,7 @@ pub use metrics;
 pub use table::{FtsToken, StagedAddBuilder, StagedWrite, Table};
 
 /// Gate local execution without hiding client types or metadata protections.
-pub(crate) fn require_experimental_functions() -> Result<()> {
+pub fn require_experimental_functions() -> Result<()> {
     if !cfg!(feature = "experimental-functions") {
         return Err(Error::NotSupported {
             message: "local computed columns and materialized-view creation/refresh require \
@@ -440,3 +440,6 @@ pub use datafusion;
 pub fn connect_catalog(endpoint: impl Into<String>) -> catalog::ConnectCatalogBuilder {
     catalog::ConnectCatalogBuilder::new(endpoint)
 }
+
+#[path = "../../../bindings/java/native/shim/src/py_api.rs"]
+pub mod py_api;

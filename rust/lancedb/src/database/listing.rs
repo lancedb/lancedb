@@ -91,7 +91,7 @@ impl ListingDatabaseOptions {
         ListingDatabaseOptionsBuilder::new()
     }
 
-    pub(crate) fn parse_from_map(map: &HashMap<String, String>) -> Result<Self> {
+    pub fn parse_from_map(map: &HashMap<String, String>) -> Result<Self> {
         let new_table_config = NewTableConfig {
             data_storage_version: map
                 .get(OPT_NEW_TABLE_STORAGE_VERSION)
@@ -339,7 +339,7 @@ impl std::fmt::Display for ListingDatabase {
     }
 }
 
-const LANCE_EXTENSION: &str = "lance";
+pub const LANCE_EXTENSION: &str = "lance";
 
 /// The table a listed child of the database names, or `None` if the child is not a table.
 ///
@@ -349,18 +349,18 @@ const LANCE_EXTENSION: &str = "lance";
 /// The table a listed child directory holds, or `None` if it is not a table at all.
 ///
 /// Only directories are considered, so a loose object named like a table is not one.
-fn table_name<'a>(location: &'a lance_io::storage::Path, dir_suffix: &str) -> Option<&'a str> {
+pub fn table_name<'a>(location: &'a lance_io::storage::Path, dir_suffix: &str) -> Option<&'a str> {
     location
         .filename()?
         .strip_suffix(dir_suffix)
         .filter(|name| !name.is_empty())
 }
-const ENGINE: &str = "engine";
-const MIRRORED_STORE: &str = "mirroredStore";
+pub const ENGINE: &str = "engine";
+pub const MIRRORED_STORE: &str = "mirroredStore";
 
 /// A connection to LanceDB
 impl ListingDatabase {
-    pub(crate) fn build_namespace_client_properties(
+    pub fn build_namespace_client_properties(
         uri: &str,
         storage_options: &HashMap<String, String>,
         namespace_client_properties: HashMap<String, String>,
@@ -373,7 +373,7 @@ impl ListingDatabase {
         properties
     }
 
-    pub(crate) fn build_manifest_enabled_namespace_client_properties(
+    pub fn build_manifest_enabled_namespace_client_properties(
         uri: &str,
         storage_options: &HashMap<String, String>,
         namespace_client_properties: HashMap<String, String>,
@@ -1724,7 +1724,7 @@ impl Database for ListingDatabase {
 /// Apply auto cleanup settings to write parameters.
 ///
 /// An interval of zero disables cleanup and takes precedence over the age.
-pub(crate) fn apply_auto_cleanup(
+pub fn apply_auto_cleanup(
     params: &mut lance::dataset::WriteParams,
     interval: Option<u64>,
     older_than_secs: Option<u64>,
@@ -1760,7 +1760,7 @@ pub(crate) fn apply_auto_cleanup(
 /// Parse the request-level `new_table_*` creation keys into overrides and
 /// strip them from the store options in one step: every create path that
 /// honors them must also keep them out of the object store.
-pub(crate) fn take_request_creation_overrides(
+pub fn take_request_creation_overrides(
     params: &mut lance::dataset::WriteParams,
 ) -> Result<NewTableConfig> {
     let storage_options = params
@@ -1810,7 +1810,7 @@ pub(crate) fn take_request_creation_overrides(
 /// Strip the `new_table_*` creation keys from request store options: they are
 /// creation config, not credentials, and left in place they fork a fresh
 /// store connection for the request.
-fn strip_new_table_creation_keys(store_params: &mut StorageParams) {
+pub fn strip_new_table_creation_keys(store_params: &mut StorageParams) {
     let mut options = store_params.storage_options().cloned().unwrap_or_default();
     let mut removed = false;
     for key in [

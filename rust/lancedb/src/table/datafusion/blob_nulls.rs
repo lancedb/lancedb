@@ -46,7 +46,7 @@ pub(super) fn has_descriptor(field: &Field) -> bool {
 /// Resolve static struct accesses without confusing a scalar sibling with the
 /// entire root column. Track descriptor ancestors too: `blob.size` is scalar,
 /// but still requires the descriptor validity mask before evaluation.
-fn referenced_field<'a>(expr: &Expr, schema: &'a Schema) -> Option<(&'a Field, bool)> {
+pub fn referenced_field<'a>(expr: &Expr, schema: &'a Schema) -> Option<(&'a Field, bool)> {
     match expr {
         Expr::Column(column) => Some((schema.field_with_name(&column.name).ok()?, false)),
         Expr::ScalarFunction(call)
@@ -88,7 +88,7 @@ pub(super) fn references_descriptor(expr: &Expr, schema: &Schema) -> Result<bool
     Ok(found)
 }
 
-fn nullable_descriptor_fields(field: &FieldRef) -> FieldRef {
+pub fn nullable_descriptor_fields(field: &FieldRef) -> FieldRef {
     let data_type = match field.data_type() {
         DataType::Struct(fields) if is_descriptor(field) => DataType::Struct(
             fields
@@ -122,7 +122,7 @@ pub(super) fn read_schema(schema: &Schema) -> Schema {
 
 /// Preserve value buffers, offsets, metadata, and existing child nulls. Only
 /// validity buffers are combined; this never materializes blob payloads.
-fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -> Result<ArrayRef> {
+pub fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -> Result<ArrayRef> {
     if !has_descriptor(field) {
         return Ok(array.clone());
     }
@@ -189,7 +189,7 @@ fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -
 }
 
 #[derive(Debug)]
-struct MaskBlobNulls {
+pub struct MaskBlobNulls {
     source: Arc<dyn PhysicalExpr>,
     field: FieldRef,
 }

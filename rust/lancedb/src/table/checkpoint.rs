@@ -31,7 +31,7 @@ use crate::{Error, Result, Table};
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(crate) enum CheckpointRequest<'a> {
+pub enum CheckpointRequest<'a> {
     Baseline {},
     Observe {
         shard_id: &'a str,
@@ -40,13 +40,13 @@ pub(crate) enum CheckpointRequest<'a> {
     },
 }
 
-pub(crate) struct CheckpointStats {
+pub struct CheckpointStats {
     pub stats: RTEStats,
     pub checkpoint: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
-struct CheckpointDiagnostic {
+pub struct CheckpointDiagnostic {
     #[serde(default)]
     cursors: HashMap<String, String>,
     shard_id: Option<String>,
@@ -102,7 +102,7 @@ async fn checkpoint_stats(
 /// `None` for anything with no retry story: a `TableNotFound` that
 /// `check_table_response` already translated, or a connection failure that
 /// never reached the server. Both are terminal.
-fn status_of(e: &Error) -> Option<u16> {
+pub fn status_of(e: &Error) -> Option<u16> {
     #[cfg(feature = "remote")]
     {
         match e {
@@ -128,13 +128,13 @@ fn status_of(e: &Error) -> Option<u16> {
 /// it is also a 503 that stays a 503, so retrying spends one budget and then
 /// reports the server's own message — cheaper than parsing the body for the
 /// namespace code it would take to tell the two apart.
-fn is_retryable(e: &Error) -> bool {
+pub fn is_retryable(e: &Error) -> bool {
     matches!(status_of(e), Some(429 | 503))
 }
 
 /// 421: the owning node holds no claim. Only `flush` re-claims and replays,
 /// so this cannot be retried in place — the caller has to start over.
-fn is_lost_claim(e: &Error) -> bool {
+pub fn is_lost_claim(e: &Error) -> bool {
     status_of(e) == Some(421)
 }
 
@@ -144,7 +144,7 @@ fn is_lost_claim(e: &Error) -> bool {
 /// Fixed rather than configurable, matching `wait_for_index`. It costs
 /// nothing on an already-converged table and at most one interval of tail
 /// latency after the final pass lands.
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Cap on re-issues from `flush` after a 421, so a crash-looping node cannot
 /// turn flush → compact → 421 → flush into a spin.
@@ -153,18 +153,18 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// evaporating is a broken node, while contention is routine and wants a real
 /// budget. One shared counter let a merely contended table exhaust this cap
 /// and then blame a claim it never lost.
-const MAX_REISSUES: usize = 3;
+pub const MAX_REISSUES: usize = 3;
 
 /// Retryable faults tolerated on a *single* request, reset on every success —
 /// scattered contention across a long checkpoint must not accumulate toward a
 /// cap. Roughly 16s of retrying against the backoff below.
-const MAX_RETRIES: usize = 8;
+pub const MAX_RETRIES: usize = 8;
 
 /// Backoff between retries, doubling up to [`RETRY_BACKOFF_MAX`]. Latch
 /// contention clears in about the time one pass takes, so start small; a
 /// saturated pool wants the ceiling.
-const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(100);
-const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
+pub const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(100);
+pub const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// Sleep before re-issuing a retryable request.
 async fn backoff(attempt: usize) {
@@ -176,14 +176,14 @@ async fn backoff(attempt: usize) {
 
 /// Whether the drain loop finished or needs the table re-claimed first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckpointOutcome {
+pub enum CheckpointOutcome {
     Done,
     ReissueFromFlush,
 }
 
 /// What one LSM request produced: its value, or word that the owning node
 /// holds no claim and only `flush` can get it back.
-enum Attempt<T> {
+pub enum Attempt<T> {
     Ok(T),
     ReissueFromFlush,
 }

@@ -17,10 +17,10 @@ use crate::error::{Error, Result};
 use crate::rerankers::linear_combination::ReturnScore;
 use crate::rerankers::{RELEVANCE_SCORE, Reranker, relevance_score_field};
 
-const DEFAULT_MODEL_NAME: &str = "rerank-english-v3.0";
-const DEFAULT_COLUMN: &str = "text";
-const DEFAULT_BASE_URL: &str = "https://api.cohere.com/v1/rerank";
-const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_MODEL_NAME: &str = "rerank-english-v3.0";
+pub const DEFAULT_COLUMN: &str = "text";
+pub const DEFAULT_BASE_URL: &str = "https://api.cohere.com/v1/rerank";
+pub const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 
 /// Reranks search results using the Cohere Rerank API.
 ///
@@ -322,7 +322,7 @@ impl CohereReranker {
 }
 
 #[derive(Serialize)]
-struct CohereRerankRequest<'a> {
+pub struct CohereRerankRequest<'a> {
     model: &'a str,
     query: &'a str,
     documents: &'a [String],
@@ -331,17 +331,17 @@ struct CohereRerankRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct CohereRerankResponse {
+pub struct CohereRerankResponse {
     results: Vec<CohereRerankResult>,
 }
 
 #[derive(Deserialize)]
-struct CohereRerankResult {
+pub struct CohereRerankResult {
     index: usize,
     relevance_score: f64,
 }
 
-fn is_loopback_endpoint(endpoint: &str) -> bool {
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
     let Ok(parsed) = url::Url::parse(endpoint) else {
         return false;
     };
@@ -355,7 +355,7 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
     }
 }
 
-fn call_cohere_rerank(
+pub fn call_cohere_rerank(
     endpoint: &str,
     api_key: &str,
     model: &str,
@@ -414,7 +414,7 @@ fn call_cohere_rerank(
     })
 }
 
-fn validate_string_column(array: &dyn Array, column_name: &str) -> Result<()> {
+pub fn validate_string_column(array: &dyn Array, column_name: &str) -> Result<()> {
     match array.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(()),
         other => Err(Error::InvalidInput {
@@ -425,7 +425,7 @@ fn validate_string_column(array: &dyn Array, column_name: &str) -> Result<()> {
     }
 }
 
-fn extract_documents(array: &dyn Array, column_name: &str) -> Result<Vec<String>> {
+pub fn extract_documents(array: &dyn Array, column_name: &str) -> Result<Vec<String>> {
     match array.data_type() {
         DataType::Utf8 => {
             let arr = array

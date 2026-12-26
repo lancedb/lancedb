@@ -20,7 +20,7 @@ use object_store::local::LocalFileSystem;
 use async_trait::async_trait;
 
 #[derive(Debug)]
-struct MirroringObjectStore {
+pub struct MirroringObjectStore {
     primary: Arc<dyn StorageBackend>,
     secondary: Arc<dyn StorageBackend>,
     secondary_directories: Option<Arc<LocalFileSystem>>,
@@ -37,7 +37,7 @@ impl std::fmt::Display for MirroringObjectStore {
     }
 }
 
-trait PrimaryOnly {
+pub trait PrimaryOnly {
     fn primary_only(&self) -> bool;
 }
 
@@ -230,7 +230,7 @@ async fn remove_local_directory(store: &LocalFileSystem, location: &Path) -> Res
 }
 
 #[derive(Debug)]
-struct MirroringUpload {
+pub struct MirroringUpload {
     primary: Box<dyn MultipartUpload>,
     secondary: Box<dyn MultipartUpload>,
 }
@@ -275,7 +275,7 @@ impl MirroringObjectStoreWrapper {
         }
     }
 
-    pub(crate) fn new_local(secondary: LocalFileSystem) -> Self {
+    pub fn new_local(secondary: LocalFileSystem) -> Self {
         let secondary = Arc::new(secondary);
         Self {
             secondary: from_object_store(secondary.clone()),

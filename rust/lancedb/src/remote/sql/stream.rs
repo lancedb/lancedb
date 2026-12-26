@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::sql::{QueryDescription, QueryHandle, QueryStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Lifecycle {
+pub enum Lifecycle {
     Running,
     /// Every row has been received.
     Finished,
@@ -38,7 +38,7 @@ enum Lifecycle {
 
 /// A failed statement, keeping the message `describe` reports it with -- not
 /// `Runtime error: …` again when `describe` wraps it in a runtime error.
-fn failure(error: &Error) -> Lifecycle {
+pub fn failure(error: &Error) -> Lifecycle {
     Lifecycle::Failed(match error {
         Error::Runtime { message } => message.clone(),
         other => other.to_string(),
@@ -59,7 +59,7 @@ pub(super) struct StreamingQuery {
     deadline_task: StdMutex<Option<tokio::task::AbortHandle>>,
 }
 
-struct PreparedStream {
+pub struct PreparedStream {
     schema: SchemaRef,
     first: Option<RecordBatch>,
     rest: Option<ResultEndpointStream>,
@@ -71,7 +71,7 @@ struct PreparedStream {
 /// task was cancelled -- puts them back, so the next reader finds the query as
 /// this one did. A query cancelled meanwhile has its rows dropped instead,
 /// which ends the call.
-struct Borrowed<'a> {
+pub struct Borrowed<'a> {
     query: &'a StreamingQuery,
     rows: Option<ResultEndpointStream>,
 }
@@ -102,10 +102,10 @@ impl Drop for Borrowed<'_> {
 
 pub(super) const PROTOCOL_HEADER: &str = "lancedb-sql-protocol";
 pub(super) const PROTOCOL_VERSION: &str = "adaptive-v1";
-const MATERIALIZED_VIEW_JOB_HANDLE_HEADER: &str = "x-lancedb-mv-job-handle";
-const MATERIALIZED_VIEW_JOB_HANDLE_VALUE: &str = "early";
-const MATERIALIZED_VIEW_JOB_HANDLE_ACK: &[u8] = b"early-v1";
-const RESPONSE_TYPE_URL: &str = "type.googleapis.com/lancedb.sql.QueryResponse";
+pub const MATERIALIZED_VIEW_JOB_HANDLE_HEADER: &str = "x-lancedb-mv-job-handle";
+pub const MATERIALIZED_VIEW_JOB_HANDLE_VALUE: &str = "early";
+pub const MATERIALIZED_VIEW_JOB_HANDLE_ACK: &[u8] = b"early-v1";
+pub const RESPONSE_TYPE_URL: &str = "type.googleapis.com/lancedb.sql.QueryResponse";
 
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct QueryResponse {
@@ -114,7 +114,7 @@ pub(super) struct QueryResponse {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct CommandTicket {
+pub struct CommandTicket {
     #[prost(bytes = "vec", tag = "2")]
     command: Vec<u8>,
 }

@@ -42,7 +42,7 @@ impl TestConnection {
     }
 }
 
-struct TestProcess {
+pub struct TestProcess {
     child: Child,
 }
 

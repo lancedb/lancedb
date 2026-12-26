@@ -18,7 +18,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_index::scalar::FullTextSearchQuery;
 use tempfile::tempdir;
 
-fn make_batch(ids: &[i32], labels: &[&str]) -> RecordBatch {
+pub fn make_batch(ids: &[i32], labels: &[&str]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("label", DataType::Utf8, true),
@@ -35,7 +35,7 @@ fn make_batch(ids: &[i32], labels: &[&str]) -> RecordBatch {
     .unwrap()
 }
 
-fn make_nullable_batch(ids: &[i32], scores: &[Option<i32>]) -> RecordBatch {
+pub fn make_nullable_batch(ids: &[i32], scores: &[Option<i32>]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("score", DataType::Int32, true),
@@ -50,7 +50,7 @@ fn make_nullable_batch(ids: &[i32], scores: &[Option<i32>]) -> RecordBatch {
     .unwrap()
 }
 
-fn collect_ids(batches: &[RecordBatch]) -> Vec<i32> {
+pub fn collect_ids(batches: &[RecordBatch]) -> Vec<i32> {
     batches
         .iter()
         .flat_map(|batch| {
@@ -772,7 +772,7 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
     assert_eq!(cont_fields, page2_fields);
 }
 
-fn make_vector_batch(ids: &[i32], labels: &[&str], vectors: &[[f32; 2]]) -> RecordBatch {
+pub fn make_vector_batch(ids: &[i32], labels: &[&str], vectors: &[[f32; 2]]) -> RecordBatch {
     let dim = 2i32;
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -805,7 +805,7 @@ fn make_vector_batch(ids: &[i32], labels: &[&str], vectors: &[[f32; 2]]) -> Reco
     .unwrap()
 }
 
-fn make_highdim_vector_batch(ids: &[i32], dim: usize) -> RecordBatch {
+pub fn make_highdim_vector_batch(ids: &[i32], dim: usize) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new(

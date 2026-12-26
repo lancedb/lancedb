@@ -297,7 +297,7 @@ impl PluginIndexBuilder {
     }
 }
 
-fn json_kind(value: &serde_json::Value) -> &'static str {
+pub fn json_kind(value: &serde_json::Value) -> &'static str {
     match value {
         serde_json::Value::Null => "null",
         serde_json::Value::Bool(_) => "a boolean",
@@ -372,7 +372,7 @@ pub fn is_single_quoted_phrase(text: &str) -> bool {
     !escaped
 }
 
-fn validate_fts_query_columns(
+pub fn validate_fts_query_columns(
     query: &FtsQuery,
     columns: &[String],
 ) -> std::result::Result<(), String> {

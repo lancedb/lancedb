@@ -2,20 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 pub mod blobs;
-mod cleanup;
+pub mod cleanup;
 pub mod insert;
-mod ipc_stream;
-mod optimize;
+pub mod ipc_stream;
+pub mod optimize;
 #[cfg(test)]
-mod pagination_tests;
-mod prewarm;
+pub mod pagination_tests;
+pub mod prewarm;
 #[cfg(test)]
-mod profile_tests;
-mod receipt;
+pub mod profile_tests;
+pub mod receipt;
 #[cfg(test)]
-mod staged_write_tests;
+pub mod staged_write_tests;
 #[cfg(test)]
-mod write_tests;
+pub mod write_tests;
 
 use self::insert::{RemoteWriteExec, WriteOp};
 use self::receipt::JobReceipt;
@@ -108,18 +108,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
 
-const REQUEST_TIMEOUT_HEADER: HeaderName = HeaderName::from_static("x-request-timeout-ms");
-const MIN_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-version");
-const MIN_TIMESTAMP_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-timestamp");
-const MIN_READ_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-read-version");
-const VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-version");
-const QUERY_SNAPSHOT_HEADER: &str = "x-lancedb-query-snapshot";
-const PAGINATION_VERSION_HEADER: HeaderName =
+pub const REQUEST_TIMEOUT_HEADER: HeaderName = HeaderName::from_static("x-request-timeout-ms");
+pub const MIN_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-version");
+pub const MIN_TIMESTAMP_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-timestamp");
+pub const MIN_READ_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-read-version");
+pub const VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-version");
+pub const QUERY_SNAPSHOT_HEADER: &str = "x-lancedb-query-snapshot";
+pub const PAGINATION_VERSION_HEADER: HeaderName =
     HeaderName::from_static("x-lancedb-pagination-version");
-const NEXT_PAGE_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-lancedb-next-page-token");
+pub const NEXT_PAGE_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-lancedb-next-page-token");
 
 /// Encode an index name as one safe path segment.
-fn encode_index_name(name: &str) -> Result<Cow<'_, str>> {
+pub fn encode_index_name(name: &str) -> Result<Cow<'_, str>> {
     // Percent-encoding preserves dot segments, which URL parsing would normalize
     // into another route. All other name characters are safe after encoding.
     if matches!(name, "" | "." | "..") {
@@ -130,7 +130,7 @@ fn encode_index_name(name: &str) -> Result<Cow<'_, str>> {
     Ok(urlencoding::encode(name))
 }
 
-fn default_index_name_candidates(canonical_column: &str) -> Vec<String> {
+pub fn default_index_name_candidates(canonical_column: &str) -> Vec<String> {
     let mut candidates = vec![format!("{canonical_column}_idx")];
     if let Ok(parts) = lance_core::datatypes::parse_field_path(canonical_column) {
         let unquoted = format!("{}_idx", parts.join("."));
@@ -141,7 +141,7 @@ fn default_index_name_candidates(canonical_column: &str) -> Vec<String> {
     candidates
 }
 
-fn valid_query_snapshot_identity(value: &str) -> bool {
+pub fn valid_query_snapshot_identity(value: &str) -> bool {
     value.strip_prefix("v1:").is_some_and(|digest| {
         digest.len() == 64
             && digest
@@ -150,7 +150,7 @@ fn valid_query_snapshot_identity(value: &str) -> bool {
     })
 }
 
-fn check_query_snapshot_response(
+pub fn check_query_snapshot_response(
     expected: Option<&str>,
     response: &reqwest::Response,
 ) -> Result<()> {
@@ -166,9 +166,9 @@ fn check_query_snapshot_response(
     Ok(())
 }
 
-const QUERY_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-query-version");
+pub const QUERY_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-query-version");
 
-fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
+pub fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
     let version = headers
         .get(&QUERY_VERSION_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -183,15 +183,15 @@ fn query_response_snapshot(headers: &HeaderMap) -> (Option<u64>, Option<&str>) {
 
 /// Asks for stream framing, which is decoded as it arrives. Servers that do not
 /// stream query results ignore this and answer with file framing.
-const QUERY_ACCEPT: &str =
+pub const QUERY_ACCEPT: &str =
     "application/vnd.apache.arrow.stream, application/vnd.apache.arrow.file;q=0.9";
-const METRIC_TYPE_KEY: &str = "metric_type";
-const INDEX_TYPE_KEY: &str = "index_type";
-const SCHEMA_CACHE_TTL: Duration = Duration::from_secs(30);
-const SCHEMA_CACHE_REFRESH_WINDOW: Duration = Duration::from_secs(5);
-const SCHEMA_SELECTOR_CHANGED: &str = "table selector changed while fetching schema";
+pub const METRIC_TYPE_KEY: &str = "metric_type";
+pub const INDEX_TYPE_KEY: &str = "index_type";
+pub const SCHEMA_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const SCHEMA_CACHE_REFRESH_WINDOW: Duration = Duration::from_secs(5);
+pub const SCHEMA_SELECTOR_CHANGED: &str = "table selector changed while fetching schema";
 
-fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
+pub fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
     match query {
         // Combined-fields queries do not expose a document granularity option.
         FtsQuery::CombinedFields(_) => false,
@@ -219,7 +219,7 @@ fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
     }
 }
 
-fn contains_combined_fields(query: &FtsQuery) -> bool {
+pub fn contains_combined_fields(query: &FtsQuery) -> bool {
     match query {
         FtsQuery::CombinedFields(_) => true,
         FtsQuery::Boost(query) => {
@@ -239,7 +239,7 @@ fn contains_combined_fields(query: &FtsQuery) -> bool {
 /// `x-lancedb-min-timestamp`, and `x-lancedb-min-read-version`) sent on table
 /// requests.
 #[derive(Debug, Default, Clone, Copy)]
-struct FreshnessState {
+pub struct FreshnessState {
     /// Identifies the handle timeline that produced this state. Explicit
     /// checkout operations advance the generation so responses from older
     /// in-flight requests cannot repopulate the new timeline's constraints.
@@ -283,7 +283,7 @@ impl FreshnessState {
 
 /// Snapshot of the headers that should be attached to a single table request.
 #[derive(Debug, Default, Clone, Copy)]
-struct FreshnessHeaders {
+pub struct FreshnessHeaders {
     generation: u64,
     min_version: Option<u64>,
     min_timestamp: Option<SystemTime>,
@@ -291,7 +291,7 @@ struct FreshnessHeaders {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ReadSnapshot {
+pub struct ReadSnapshot {
     version: Option<u64>,
     freshness_state: FreshnessState,
     freshness: FreshnessHeaders,
@@ -357,11 +357,11 @@ impl FreshnessHeaders {
     }
 }
 
-fn committed_response_version(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub fn committed_response_version(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers.get(&VERSION_HEADER)?.to_str().ok()?.parse().ok()
 }
 
-fn track_read_version(freshness: &Mutex<FreshnessState>, version: u64) {
+pub fn track_read_version(freshness: &Mutex<FreshnessState>, version: u64) {
     if version == 0 {
         return;
     }
@@ -369,7 +369,7 @@ fn track_read_version(freshness: &Mutex<FreshnessState>, version: u64) {
     state.min_read_version = Some(state.min_read_version.map_or(version, |v| v.max(version)));
 }
 
-fn track_read_version_for_generation(
+pub fn track_read_version_for_generation(
     freshness: &Mutex<FreshnessState>,
     generation: u64,
     version: u64,
@@ -387,7 +387,7 @@ fn track_read_version_for_generation(
 /// baseline on the submitting handle, so a later read cannot be served
 /// from a cache older than the completed fill. A handle pinned by checkout
 /// at completion keeps its time-travel view instead.
-struct FreshnessJob<S: HttpSend> {
+pub struct FreshnessJob<S: HttpSend> {
     inner: RemoteJob<S>,
     freshness: Arc<Mutex<FreshnessState>>,
     version: Arc<RwLock<Option<u64>>>,
@@ -396,7 +396,7 @@ struct FreshnessJob<S: HttpSend> {
 }
 
 #[derive(Clone, Copy)]
-enum TrackedJobResult {
+pub enum TrackedJobResult {
     None,
     RefreshColumn,
     RefreshColumns,
@@ -533,7 +533,7 @@ impl<S: HttpSend> FreshnessJob<S> {
 /// A registry-backed materialized-view refresh. Registry completion is only
 /// the first half of `wait`; the submitting handle still has to observe the
 /// committed table version before reporting the typed refresh result.
-struct MaterializedViewRefreshJob<S: HttpSend> {
+pub struct MaterializedViewRefreshJob<S: HttpSend> {
     inner: RemoteJob<S>,
     client: RestfulLanceDbClient<S>,
     db_name: String,
@@ -634,7 +634,7 @@ impl<S: HttpSend> crate::job::JobHandle for MaterializedViewRefreshJob<S> {
     }
 }
 
-fn compute_min_timestamp(
+pub fn compute_min_timestamp(
     state: &FreshnessState,
     interval: Option<Duration>,
     now: SystemTime,
@@ -651,22 +651,22 @@ fn compute_min_timestamp(
     }
 }
 
-fn quote_sql_identifier(identifier: &str) -> String {
+pub fn quote_sql_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-fn quote_sql_string(value: &str) -> String {
+pub fn quote_sql_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn freshness_headers_snapshot(
+pub fn freshness_headers_snapshot(
     freshness: &Mutex<FreshnessState>,
     interval: Option<Duration>,
 ) -> FreshnessHeaders {
     freshness_state_snapshot(freshness, interval).1
 }
 
-fn freshness_state_snapshot(
+pub fn freshness_state_snapshot(
     freshness: &Mutex<FreshnessState>,
     interval: Option<Duration>,
 ) -> (FreshnessState, FreshnessHeaders) {
@@ -693,7 +693,7 @@ fn freshness_state_snapshot(
 
 /// Normalize a branch selector: trim whitespace and treat `""` or `"main"` as
 /// the (absent) main branch, matching the server's convention.
-fn normalize_branch(branch: Option<String>) -> Option<String> {
+pub fn normalize_branch(branch: Option<String>) -> Option<String> {
     branch
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value != "main")
@@ -838,7 +838,7 @@ pub struct RemoteTable<S: HttpSend = Sender> {
 /// is an error, is cut off, or is never read because the caller cancelled. The
 /// version is unknown then, so later reads ask for a snapshot by time, as they
 /// do after [`BaseTable::checkout_latest`].
-struct SchemaWriteGuard {
+pub struct SchemaWriteGuard {
     schema_cache: BackgroundCache<SchemaRef, Error>,
     freshness: Arc<Mutex<FreshnessState>>,
     request: FreshnessHeaders,
@@ -1236,7 +1236,7 @@ impl<S: HttpSend> RemoteTable<S> {
     ///
     /// Best effort: opening a table does not require a valid schema. If
     /// decoding fails, the next schema read fetches it and reports errors.
-    pub(crate) fn seed_schema(&self, describe_body: &str) {
+    pub fn seed_schema(&self, describe_body: &str) {
         let Ok(description) = serde_json::from_str::<TableDescription>(describe_body) else {
             return;
         };
@@ -2805,7 +2805,7 @@ impl<S: HttpSend> RemoteTable<S> {
     }
 }
 
-fn is_old_server_missing_k_error(error: &Error) -> bool {
+pub fn is_old_server_missing_k_error(error: &Error) -> bool {
     let Some(status) = error.status_code() else {
         return false;
     };
@@ -2823,7 +2823,7 @@ fn is_old_server_missing_k_error(error: &Error) -> bool {
         && (message.contains("`k`") || message.contains("'k'") || message.contains("\"k\""))
 }
 
-fn with_stream_metadata(
+pub fn with_stream_metadata(
     stream: SendableRecordBatchStream,
     metadata: HashMap<String, String>,
 ) -> SendableRecordBatchStream {
@@ -2843,7 +2843,7 @@ fn with_stream_metadata(
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
 }
 
-fn select_explicitly_includes(select: &Select, name: &str) -> bool {
+pub fn select_explicitly_includes(select: &Select, name: &str) -> bool {
     match select {
         Select::All => false,
         Select::Columns(cols) => cols
@@ -2854,7 +2854,7 @@ fn select_explicitly_includes(select: &Select, name: &str) -> bool {
     }
 }
 
-fn strip_scoring_columns(
+pub fn strip_scoring_columns(
     stream: Pin<Box<dyn RecordBatchStream + Send>>,
     drop_distance: bool,
     drop_score: bool,
@@ -2890,7 +2890,7 @@ fn strip_scoring_columns(
     Box::pin(RecordBatchStreamAdapter::new(new_schema, batches))
 }
 
-fn restore_projection_order(
+pub fn restore_projection_order(
     stream: Pin<Box<dyn RecordBatchStream + Send>>,
     select: &Select,
 ) -> Pin<Box<dyn RecordBatchStream + Send>> {
@@ -2937,7 +2937,7 @@ fn restore_projection_order(
 }
 
 #[derive(Deserialize)]
-struct TableDescription {
+pub struct TableDescription {
     version: u64,
     schema: JsonSchema,
     location: Option<String>,
@@ -2948,7 +2948,7 @@ struct TableDescription {
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
-fn schema_from_description(schema: JsonSchema) -> Result<SchemaRef> {
+pub fn schema_from_description(schema: JsonSchema) -> Result<SchemaRef> {
     let schema: arrow_schema::Schema = schema.try_into()?;
     // Reading a schema must remain possible with newer binding metadata.
     let bindings = crate::table::computed_columns::function_bindings(&schema).unwrap_or_default();
@@ -2978,14 +2978,14 @@ fn schema_from_description(schema: JsonSchema) -> Result<SchemaRef> {
 /// How a response body frames its Arrow IPC payload. `fetch_blobs` answers with stream
 /// framing, and `/query` with stream framing only on servers that stream query results,
 /// so the reader is picked per response.
-enum ArrowIpcFraming {
+pub enum ArrowIpcFraming {
     File,
     Stream,
 }
 
 /// A response with no `Content-Type` uses file framing, preserving this helper's
 /// behavior before `fetch_blobs` introduced stream responses.
-fn resolve_arrow_ipc_framing(
+pub fn resolve_arrow_ipc_framing(
     content_type: Option<&str>,
     request_id: &str,
 ) -> Result<ArrowIpcFraming> {
@@ -3014,7 +3014,7 @@ fn resolve_arrow_ipc_framing(
 /// The body of an all-null `add_columns`: the server reads the fields to
 /// add straight off the schema message, so nothing but the field list is
 /// worth sending.
-fn write_ipc_schema(schema: &arrow_schema::Schema) -> Result<Vec<u8>> {
+pub fn write_ipc_schema(schema: &arrow_schema::Schema) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     {
         let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut body, schema)?;
@@ -3024,7 +3024,7 @@ fn write_ipc_schema(schema: &arrow_schema::Schema) -> Result<Vec<u8>> {
 }
 
 /// Strip media-type parameters before matching against the Arrow content types.
-fn base_media_type(content_type: &str) -> &str {
+pub fn base_media_type(content_type: &str) -> &str {
     match content_type.split_once(';') {
         Some((media_type, _parameters)) => media_type.trim(),
         None => content_type.trim(),
@@ -3034,7 +3034,7 @@ fn base_media_type(content_type: &str) -> &str {
 /// Extract an Error from Arc<Error>, reconstructing if the Arc is shared.
 /// This is needed because `Shared` futures cache results internally, so
 /// `Arc::try_unwrap` typically fails.
-fn unwrap_shared_error(arc: Arc<Error>) -> Error {
+pub fn unwrap_shared_error(arc: Arc<Error>) -> Error {
     match Arc::try_unwrap(arc) {
         Ok(err) => err,
         Err(arc) => arc.clone_shared().unwrap_or_else(|| match &*arc {
@@ -3231,7 +3231,7 @@ mod test_utils {
 }
 
 #[derive(Debug)]
-struct UnknownWriteOutcome {
+pub struct UnknownWriteOutcome {
     upload_id: String,
     source: Error,
 }
@@ -3252,7 +3252,7 @@ impl std::error::Error for UnknownWriteOutcome {
     }
 }
 
-fn multipart_outcome_error(upload_id: &str, err: Error) -> Error {
+pub fn multipart_outcome_error(upload_id: &str, err: Error) -> Error {
     let (request_id, status_code) = match &err {
         Error::Http {
             request_id,
@@ -3645,7 +3645,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
 /// The server returns this as an RFC 3339 string (e.g. `"2026-06-18T21:37:36.637Z"`),
 /// but older deployments sent a unix timestamp in milliseconds. Accept both so the
 /// client works against any server version.
-fn deserialize_created_at<'de, D>(
+pub fn deserialize_created_at<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<DateTime<Utc>>, D::Error>
 where
@@ -3669,7 +3669,7 @@ where
     }
 }
 
-fn next_page_token(
+pub fn next_page_token(
     page_token: Option<String>,
     seen_tokens: &mut HashSet<String>,
     operation: &str,
@@ -3689,13 +3689,13 @@ fn next_page_token(
 }
 
 #[derive(Deserialize)]
-struct ListIndicesResponse {
+pub struct ListIndicesResponse {
     indexes: Vec<IndexListEntry>,
     page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct IndexListEntry {
+pub struct IndexListEntry {
     index_name: String,
     columns: Vec<String>,
     // Present on enriched responses; absent on legacy servers.
@@ -3897,7 +3897,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
 /// Remote inserts only transmit `mode`; file and row-group sizing is managed by
 /// the server. Silently dropping these values would produce a different layout
 /// than the caller requested.
-fn ensure_remote_add_supports_write_params(write_params: Option<&WriteParams>) -> Result<()> {
+pub fn ensure_remote_add_supports_write_params(write_params: Option<&WriteParams>) -> Result<()> {
     let Some(write_params) = write_params else {
         return Ok(());
     };
@@ -6686,12 +6686,12 @@ impl MergeInsertRequest {
     /// A single column serializes to `?on=a`, exactly what clients sent before
     /// `on` became a list, so a server that predates composite keys sees no
     /// change from a single-column caller.
-    pub(crate) fn on_query_params(&self) -> Vec<(&str, &str)> {
+    pub fn on_query_params(&self) -> Vec<(&str, &str)> {
         self.on.iter().map(|col| ("on", col.as_str())).collect()
     }
 }
 
-fn is_true(b: &bool) -> bool {
+pub fn is_true(b: &bool) -> bool {
     *b
 }
 

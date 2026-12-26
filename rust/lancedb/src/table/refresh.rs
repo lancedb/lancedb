@@ -655,7 +655,7 @@ pub struct RefreshColumnResult {
     pub version: u64,
 }
 
-struct RefreshExecution {
+pub struct RefreshExecution {
     result: RefreshColumnResult,
     source_version: u64,
     published_version: Option<u64>,
@@ -762,7 +762,7 @@ async fn execute_refresh_column_with_source(
 
 /// One computed column's share of a refresh: the files it writes, read from
 /// `dataset`, and the input state to stamp once they commit.
-struct StagedFill {
+pub struct StagedFill {
     /// Rows that gained a value.
     rows_filled: u64,
     replacements: Vec<lance::dataset::transaction::DataReplacementGroup>,
@@ -1066,7 +1066,7 @@ async fn ensure_no_rte_spec(dataset: &Dataset) -> Result<()> {
 }
 
 /// The SQL expression `column` is declared with.
-fn declared_expression(dataset: &Dataset, column: &str) -> Result<String> {
+pub fn declared_expression(dataset: &Dataset, column: &str) -> Result<String> {
     let schema = ArrowSchema::from(dataset.schema());
     let field = schema
         .field_with_name(column)
@@ -1096,13 +1096,13 @@ fn declared_expression(dataset: &Dataset, column: &str) -> Result<String> {
 ///
 /// Lance's dialect delimits with backticks, so a double-quoted name would
 /// parse as a string literal rather than a column.
-pub(crate) fn quote_identifier(name: &str) -> String {
+pub fn quote_identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
 /// Assemble the batch evaluation runs against: the bound roots, in read-schema
 /// order. Built by name so scan-side column order never matters.
-fn evaluation_batch(
+pub fn evaluation_batch(
     batch: &RecordBatch,
     bound: &BoundExpression,
 ) -> lance_core::Result<RecordBatch> {
@@ -1126,7 +1126,7 @@ fn evaluation_batch(
 
 /// Evaluate the expression over `batch`, materializing a constant result to
 /// the batch's length.
-fn evaluate(bound: &BoundExpression, batch: &RecordBatch) -> lance_core::Result<ArrayRef> {
+pub fn evaluate(bound: &BoundExpression, batch: &RecordBatch) -> lance_core::Result<ArrayRef> {
     let value = bound
         .physical
         .evaluate(batch)
@@ -1139,7 +1139,7 @@ fn evaluate(bound: &BoundExpression, batch: &RecordBatch) -> lance_core::Result<
     }
 }
 
-fn materialized_blob_ids(schema: &LanceSchema, paths: &[String]) -> Result<HashSet<u32>> {
+pub fn materialized_blob_ids(schema: &LanceSchema, paths: &[String]) -> Result<HashSet<u32>> {
     paths
         .iter()
         .map(|path| {
@@ -1164,7 +1164,7 @@ fn materialized_blob_ids(schema: &LanceSchema, paths: &[String]) -> Result<HashS
         .collect()
 }
 
-fn configure_blob_inputs(
+pub fn configure_blob_inputs(
     scanner: &mut lance::dataset::scanner::Scanner,
     schema: &LanceSchema,
     bound: &BoundExpression,
@@ -1176,7 +1176,7 @@ fn configure_blob_inputs(
     Ok(())
 }
 
-fn blob_array_from_binary(
+pub fn blob_array_from_binary(
     array: &ArrayRef,
     target_field: &ArrowField,
 ) -> lance_core::Result<ArrayRef> {

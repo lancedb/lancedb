@@ -22,13 +22,13 @@ use crate::table::BaseTable;
 use crate::{Table, connect};
 
 #[derive(Clone, Copy, Debug)]
-enum Reply {
+pub enum Reply {
     FailBeforeWrite,
     LoseAfterWrite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
+pub enum Target {
     Journal,
     Decision,
     Rejection,
@@ -55,14 +55,14 @@ impl Target {
 }
 
 #[derive(Debug, Default)]
-struct Gate {
+pub struct Gate {
     reached: Notify,
     resume: Notify,
     persisted: AtomicBool,
 }
 
 #[derive(Debug, Default)]
-struct Faults {
+pub struct Faults {
     next_put: Mutex<Option<(Target, Reply, usize)>>,
     delete_journal: AtomicBool,
     next_pause: Mutex<Option<(Target, Arc<Gate>)>>,
@@ -102,7 +102,7 @@ impl Faults {
 }
 
 #[derive(Debug)]
-struct FaultWrapper(Arc<Faults>);
+pub struct FaultWrapper(Arc<Faults>);
 
 impl BackendWrapper for FaultWrapper {
     fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
@@ -114,7 +114,7 @@ impl BackendWrapper for FaultWrapper {
 }
 
 #[derive(Debug)]
-struct FaultStore {
+pub struct FaultStore {
     inner: Arc<dyn StorageBackend>,
     faults: Arc<Faults>,
 }
@@ -125,7 +125,7 @@ impl fmt::Display for FaultStore {
     }
 }
 
-fn io_fault(message: &'static str) -> storage::Error {
+pub fn io_fault(message: &'static str) -> storage::Error {
     storage::Error::Generic {
         store: "test",
         source: message.into(),
@@ -270,7 +270,7 @@ impl StorageBackend for FaultStore {
     }
 }
 
-fn row(id: i32) -> RecordBatch {
+pub fn row(id: i32) -> RecordBatch {
     record_batch!(("id", Int32, [id])).unwrap()
 }
 
@@ -327,7 +327,7 @@ async fn metadata(dir: &tempfile::TempDir, id: &str) -> Vec<String> {
     paths
 }
 
-fn data_files(dir: &tempfile::TempDir) -> BTreeSet<std::path::PathBuf> {
+pub fn data_files(dir: &tempfile::TempDir) -> BTreeSet<std::path::PathBuf> {
     std::fs::read_dir(dir.path().join("items.lance/data"))
         .unwrap()
         .map(|entry| entry.unwrap().path())

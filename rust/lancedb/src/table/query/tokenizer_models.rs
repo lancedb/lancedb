@@ -91,7 +91,7 @@ pub(super) async fn prepare(dataset: &Dataset, query: &FtsQuery) -> Result<()> {
     Ok(())
 }
 
-fn targets(
+pub fn targets(
     query: &FtsQuery,
     matches: &impl Fn(Option<&str>, Option<DocumentGranularity>) -> bool,
 ) -> bool {

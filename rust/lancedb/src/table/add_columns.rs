@@ -50,7 +50,7 @@ impl std::fmt::Debug for AddColumnsBuilder {
 }
 
 impl AddColumnsBuilder {
-    pub(crate) fn new(parent: Arc<dyn BaseTable>) -> Self {
+    pub fn new(parent: Arc<dyn BaseTable>) -> Self {
         Self {
             parent,
             transforms: Vec::new(),

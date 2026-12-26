@@ -48,7 +48,7 @@ pub(super) fn run_length_encode_sorted(mut offsets: Vec<u64>) -> Vec<(u64, usize
     runs
 }
 
-fn splice_row_offset(
+pub fn splice_row_offset(
     batch: Option<RecordBatch>,
     offsets: &[u64],
     projection: &DirectProjection,

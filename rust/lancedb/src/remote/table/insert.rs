@@ -62,7 +62,7 @@ pub enum WriteResult {
 }
 
 #[derive(Debug, Clone, Default)]
-struct WriteFreshness {
+pub struct WriteFreshness {
     state: Option<Arc<Mutex<FreshnessState>>>,
     read_consistency_interval: Option<Duration>,
 }
@@ -421,7 +421,7 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
 /// These values are identical for every part; only the part id and streamed
 /// body differ between requests. Bundling them keeps the per-part helpers from
 /// each threading the same handful of arguments.
-struct PartRequestCtx<'a, S: HttpSend> {
+pub struct PartRequestCtx<'a, S: HttpSend> {
     client: &'a RestfulLanceDbClient<S>,
     freshness: &'a WriteFreshness,
     identifier: &'a str,
@@ -700,7 +700,7 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
     }
 }
 
-fn retryable_part_error(err: &Error, statuses: &[reqwest::StatusCode]) -> bool {
+pub fn retryable_part_error(err: &Error, statuses: &[reqwest::StatusCode]) -> bool {
     match err {
         Error::Http {
             status_code: Some(status),

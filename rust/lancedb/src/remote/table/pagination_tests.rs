@@ -27,12 +27,12 @@ use crate::remote::client::{ClientConfig, RestfulLanceDbClient, RetryConfig};
 use crate::remote::db::ServerVersion;
 use crate::table::BaseTable;
 
-fn sample_batch(ids: &[i32]) -> RecordBatch {
+pub fn sample_batch(ids: &[i32]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
     RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(ids.to_vec()))]).unwrap()
 }
 
-fn ipc_stream_bytes(batches: &[RecordBatch]) -> Vec<u8> {
+pub fn ipc_stream_bytes(batches: &[RecordBatch]) -> Vec<u8> {
     let schema = batches[0].schema();
     let mut buf = Vec::new();
     let mut writer = StreamWriter::try_new(&mut buf, &schema).unwrap();
@@ -43,7 +43,7 @@ fn ipc_stream_bytes(batches: &[RecordBatch]) -> Vec<u8> {
     buf
 }
 
-fn remote_query(table: Arc<RemoteTable<crate::remote::client::test_utils::MockSender>>) -> Query {
+pub fn remote_query(table: Arc<RemoteTable<crate::remote::client::test_utils::MockSender>>) -> Query {
     Query::new(table)
 }
 
@@ -437,7 +437,7 @@ async fn test_remote_interrupted_stream_never_publishes_next_page_token() {
     server.await.unwrap();
 }
 
-fn sample_vector_batch(ids: &[i32], distances: &[f32]) -> RecordBatch {
+pub fn sample_vector_batch(ids: &[i32], distances: &[f32]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("_distance", DataType::Float32, true),
@@ -452,7 +452,7 @@ fn sample_vector_batch(ids: &[i32], distances: &[f32]) -> RecordBatch {
     .unwrap()
 }
 
-fn make_lpt1_token_for_version(version: u64) -> String {
+pub fn make_lpt1_token_for_version(version: u64) -> String {
     use lance::dataset::SnapshotIdentity;
     use lance::dataset::scanner::pagination::{
         CursorState, PageTokenV1, ScanResumePoint, encode_page_token,

@@ -69,28 +69,28 @@ pub const MAX_PARTITION_BUCKETS: usize = 4096;
 
 /// Number of small non-negative integer split keys (`0..64`) routed through an
 /// O(1) direct lookup table in the hot scatter loop.
-const DENSE_KEY_LIMIT: usize = 64;
+pub const DENSE_KEY_LIMIT: usize = 64;
 
 /// Initial row capacity for a newly created bucket (`16 * 8 = 128` bytes),
 /// ensuring sparse multi-key inputs (e.g., 201+ single-row keys) do not
 /// over-allocate full 512 KiB slabs.
-const INITIAL_BUCKET_CAP: usize = 16;
+pub const INITIAL_BUCKET_CAP: usize = 16;
 
 /// Accounted per-bucket metadata overhead (struct fields + map/table slot).
-const BUCKET_OVERHEAD_BYTES: usize = 128;
+pub const BUCKET_OVERHEAD_BYTES: usize = 128;
 
 /// Minimum and maximum slab sizes in rows (`2 KiB`..`512 KiB` of `u64`s).
-const MIN_SLAB_ROWS: usize = 256;
-const MAX_SLAB_ROWS: usize = 65_536;
+pub const MIN_SLAB_ROWS: usize = 256;
+pub const MAX_SLAB_ROWS: usize = 65_536;
 
 /// Maximum open spill file descriptors kept cached simultaneously.
-const MAX_OPEN_SPILL_FDS: usize = 64;
+pub const MAX_OPEN_SPILL_FDS: usize = 64;
 
 /// Maximum inline byte length for Arrow `ByteView` values.
-const MAX_INLINE_VIEW_LEN: u32 = 12;
+pub const MAX_INLINE_VIEW_LEN: u32 = 12;
 
 /// Maximum chunk target bytes for fallback DataFusion input slicing.
-const MAX_CHUNK_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CHUNK_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 pub mod test_hooks {
@@ -131,7 +131,7 @@ pub mod test_hooks {
     }
 }
 
-fn resources_exhausted_error(column: &str, detail: impl std::fmt::Display) -> Error {
+pub fn resources_exhausted_error(column: &str, detail: impl std::fmt::Display) -> Error {
     Error::Other {
         message: format!(
             "Failed to execute sort by {column}: Resources exhausted: {detail}. \
@@ -142,7 +142,7 @@ fn resources_exhausted_error(column: &str, detail: impl std::fmt::Display) -> Er
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SplitKey {
+pub enum SplitKey {
     Value(i128),
     Null,
 }
@@ -165,7 +165,7 @@ impl Ord for SplitKey {
     }
 }
 
-fn is_supported_split_int_type(dt: &DataType) -> bool {
+pub fn is_supported_split_int_type(dt: &DataType) -> bool {
     matches!(
         dt,
         DataType::Int8
@@ -179,7 +179,7 @@ fn is_supported_split_int_type(dt: &DataType) -> bool {
     )
 }
 
-fn build_constant_split_array(key: SplitKey, dt: &DataType, len: usize) -> Result<ArrayRef> {
+pub fn build_constant_split_array(key: SplitKey, dt: &DataType, len: usize) -> Result<ArrayRef> {
     match key {
         SplitKey::Null => Ok(new_null_array(dt, len)),
         SplitKey::Value(v) => match dt {
@@ -198,7 +198,7 @@ fn build_constant_split_array(key: SplitKey, dt: &DataType, len: usize) -> Resul
     }
 }
 
-fn build_bucket_batch(
+pub fn build_bucket_batch(
     schema: &SchemaRef,
     row_id_idx: usize,
     split_id_idx: usize,
@@ -217,7 +217,7 @@ fn build_bucket_batch(
     Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
-fn extract_split_key_at(array: &dyn Array, idx: usize) -> SplitKey {
+pub fn extract_split_key_at(array: &dyn Array, idx: usize) -> SplitKey {
     if array.is_null(idx) {
         return SplitKey::Null;
     }
@@ -234,7 +234,7 @@ fn extract_split_key_at(array: &dyn Array, idx: usize) -> SplitKey {
     }
 }
 
-struct SplitBucket {
+pub struct SplitBucket {
     key: SplitKey,
     bucket_idx: usize,
     full_slabs: Vec<Vec<u64>>,
@@ -254,7 +254,7 @@ impl SplitBucket {
 
 /// LRU-capped open spill file descriptor cache so even 4096 spilled buckets
 /// never exhaust OS file descriptor limits.
-struct SpillFileCache {
+pub struct SpillFileCache {
     open_files: HashMap<usize, File>,
     lru_order: VecDeque<usize>,
     created_buckets: std::collections::HashSet<usize>,
@@ -332,7 +332,7 @@ impl SpillFileCache {
     }
 }
 
-struct SplitBucketPartitioner {
+pub struct SplitBucketPartitioner {
     memory_limit: usize,
     slab_rows: usize,
     temp_dir_cfg: TemporaryDirectory,
@@ -634,7 +634,7 @@ impl SplitBucketPartitioner {
 }
 
 /// Emits an ordered list of buckets (spilled + in-memory) as a `SendableRecordBatchStream`.
-fn buckets_into_stream(
+pub fn buckets_into_stream(
     ordered_buckets: Vec<SplitBucket>,
     spill_dir: Option<TempDir>,
     schema: SchemaRef,
@@ -979,7 +979,7 @@ pub(super) async fn sort_by_split_id(
 // Fallback chunked, compacted DataFusion external sorter
 // ---------------------------------------------------------------------------
 
-fn compact_null_buffer(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
+pub fn compact_null_buffer(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
     let nulls = nulls?;
     let null_count = nulls.null_count();
     if null_count == 0 {
@@ -996,7 +996,7 @@ fn compact_null_buffer(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
     Some(NullBuffer::new(compact_bool))
 }
 
-fn concat_run_nulls(
+pub fn concat_run_nulls(
     array: &dyn Array,
     runs: &[(usize, usize)],
     total_len: usize,
@@ -1017,7 +1017,7 @@ fn concat_run_nulls(
 /// shared `span_map` without calling Arrow's `.gc()` (which amplifies shared
 /// non-inline views). Each unique `(buf_idx, offset, len)` non-inline span is
 /// copied once across all runs into exact-capacity output buffers.
-fn compact_byte_view_runs<T: ByteViewType>(
+pub fn compact_byte_view_runs<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
     runs: &[(usize, usize)],
     total_len: usize,
@@ -1094,7 +1094,7 @@ fn compact_byte_view_runs<T: ByteViewType>(
     ))
 }
 
-fn compact_dictionary_runs<K: ArrowDictionaryKeyType>(
+pub fn compact_dictionary_runs<K: ArrowDictionaryKeyType>(
     dict: &DictionaryArray<K>,
     runs: &[(usize, usize)],
     total_len: usize,
@@ -1156,7 +1156,7 @@ fn compact_dictionary_runs<K: ArrowDictionaryKeyType>(
     )?))
 }
 
-fn compact_list_runs<O: OffsetSizeTrait>(
+pub fn compact_list_runs<O: OffsetSizeTrait>(
     array: &GenericListArray<O>,
     runs: &[(usize, usize)],
     total_len: usize,
@@ -1205,7 +1205,7 @@ fn compact_list_runs<O: OffsetSizeTrait>(
     )?))
 }
 
-fn compact_list_view_runs<O: OffsetSizeTrait>(
+pub fn compact_list_view_runs<O: OffsetSizeTrait>(
     array: &GenericListViewArray<O>,
     runs: &[(usize, usize)],
     total_len: usize,
@@ -1284,7 +1284,7 @@ fn compact_list_view_runs<O: OffsetSizeTrait>(
     )?))
 }
 
-fn compact_map_runs(m: &MapArray, runs: &[(usize, usize)], total_len: usize) -> Result<ArrayRef> {
+pub fn compact_map_runs(m: &MapArray, runs: &[(usize, usize)], total_len: usize) -> Result<ArrayRef> {
     let offsets = m.value_offsets();
     let nulls = concat_run_nulls(m, runs, total_len);
     let mut new_offsets = Vec::<i32>::with_capacity(total_len + 1);
@@ -1341,7 +1341,7 @@ fn compact_map_runs(m: &MapArray, runs: &[(usize, usize)], total_len: usize) -> 
 /// runs from `values` in a single pass per leaf column, preserving shared
 /// `Utf8View`/`BinaryView` spans, ordered dictionary categories, `ListView`
 /// interval sharing, and explicit lengths on zero-field / zero-width arrays.
-fn compact_array_runs(values: &dyn Array, runs: &[(usize, usize)]) -> Result<ArrayRef> {
+pub fn compact_array_runs(values: &dyn Array, runs: &[(usize, usize)]) -> Result<ArrayRef> {
     let total_len: usize = runs.iter().map(|&(s, e)| e - s).sum();
     if total_len == 0 {
         return Ok(new_empty_array(values.data_type()));
@@ -1469,7 +1469,7 @@ pub fn compact_batch_sliced(batch: &RecordBatch) -> Result<RecordBatch> {
 
 /// Per-column deduplication state for pre-allocation byte estimation so
 /// duplicate `ByteView` spans and repeated `Dictionary` entries are charged once.
-enum ColumnEstimateState {
+pub enum ColumnEstimateState {
     ByteView(HashSet<(u32, u32, u32)>),
     Dictionary {
         seen_keys: HashSet<usize>,
@@ -1503,7 +1503,7 @@ impl ColumnEstimateState {
     }
 }
 
-fn estimate_byte_view_row<T: ByteViewType>(
+pub fn estimate_byte_view_row<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
     row: usize,
     seen: &mut HashSet<(u32, u32, u32)>,
@@ -1524,7 +1524,7 @@ fn estimate_byte_view_row<T: ByteViewType>(
     bytes
 }
 
-fn dict_key_usize(array: &dyn Array, row: usize) -> Option<usize> {
+pub fn dict_key_usize(array: &dyn Array, row: usize) -> Option<usize> {
     if array.is_null(row) {
         return None;
     }
@@ -1550,7 +1550,7 @@ fn dict_key_usize(array: &dyn Array, row: usize) -> Option<usize> {
     }
 }
 
-fn dict_values(array: &dyn Array) -> Option<&dyn Array> {
+pub fn dict_values(array: &dyn Array) -> Option<&dyn Array> {
     match array.data_type() {
         DataType::Dictionary(k, _) => match k.as_ref() {
             DataType::Int8 => Some(array.as_dictionary::<Int8Type>().values().as_ref()),
@@ -1567,7 +1567,7 @@ fn dict_values(array: &dyn Array) -> Option<&dyn Array> {
     }
 }
 
-fn estimate_array_row_bytes(
+pub fn estimate_array_row_bytes(
     array: &dyn Array,
     row: usize,
     state: &mut ColumnEstimateState,
@@ -1746,7 +1746,7 @@ pub fn estimate_next_chunk_rows(
 
 /// Produces ONE budget-admitted, compacted chunk starting at `offset` in `batch`,
 /// returning `(compacted_chunk, rows_consumed)`.
-fn next_compacted_chunk(
+pub fn next_compacted_chunk(
     batch: &RecordBatch,
     offset: usize,
     chunk_budget: usize,
@@ -1805,7 +1805,7 @@ pub fn split_and_compact_batch(
     Ok(out)
 }
 
-fn unique_tie_breaker_column_name(schema: &Schema) -> String {
+pub fn unique_tie_breaker_column_name(schema: &Schema) -> String {
     let mut candidate = "__lancedb_perm_sort_seq".to_string();
     while schema.index_of(&candidate).is_ok() {
         candidate.push('_');
@@ -1814,7 +1814,7 @@ fn unique_tie_breaker_column_name(schema: &Schema) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct SpilledIpcRun {
+pub struct SpilledIpcRun {
     path: PathBuf,
     max_merge_batch_bytes: usize,
     max_raw_batch_bytes: usize,
@@ -1830,7 +1830,7 @@ struct SpilledIpcRun {
 /// - `RowConverter` key encoding (`1.5 * key_bytes` + `16 B/row` for `usize`
 ///   offsets + null/alignment overhead, or `24 B/row` with an 8-byte FIFO seq),
 /// - `indices: Vec<u32>` + per-row sizing (`8 B/row`).
-fn estimate_run_sort_peak_bytes(
+pub fn estimate_run_sort_peak_bytes(
     total_bytes: usize,
     key_bytes: usize,
     num_rows: usize,
@@ -1848,7 +1848,7 @@ fn estimate_run_sort_peak_bytes(
 
 /// Estimates live memory held by one active spilled IPC batch inside
 /// `KWayMergeState` (`batch` + `RowConverter` keys + `row_sizes: Vec<u32>`).
-fn estimate_merge_batch_footprint(
+pub fn estimate_merge_batch_footprint(
     batch: &RecordBatch,
     sort_col_idx: usize,
     has_seq: bool,
@@ -1864,7 +1864,7 @@ fn estimate_merge_batch_footprint(
         .max(1)
 }
 
-fn build_row_converter(
+pub fn build_row_converter(
     sort_schema: &Schema,
     sort_col_idx: usize,
     seq_col_idx: Option<usize>,
@@ -1883,7 +1883,7 @@ fn build_row_converter(
     RowConverter::new(fields).map_err(Error::from)
 }
 
-fn convert_sort_keys(
+pub fn convert_sort_keys(
     converter: &RowConverter,
     batch: &RecordBatch,
     sort_col_idx: usize,
@@ -1900,7 +1900,7 @@ fn convert_sort_keys(
 /// Concatenates accumulated in-memory batches into one run and computes its
 /// deterministic sorted row permutation without materializing any compacted
 /// output copies up front.
-fn sort_run_indices(
+pub fn sort_run_indices(
     mut batches: Vec<RecordBatch>,
     sort_schema: &SchemaRef,
     sort_col_idx: usize,
@@ -1948,7 +1948,7 @@ fn sort_run_indices(
 /// - When `compact_for_spill` is `false` (streaming an already-admitted in-memory
 ///   run), `take_record_batch` shares `Arc<Buffer>` references for view payloads
 ///   instead of duplicating shared buffers across output chunks.
-fn take_next_sorted_chunk(
+pub fn take_next_sorted_chunk(
     merged: &RecordBatch,
     indices: &[u32],
     start: usize,
@@ -1998,7 +1998,7 @@ fn take_next_sorted_chunk(
 
 /// Creates a fresh private spill file exclusively (`O_CREAT | O_EXCL`, `0o600`
 /// on Unix) so spill writers never truncate or follow a pre-existing file/symlink.
-fn create_private_spill_file(path: &std::path::Path, context: &str) -> Result<File> {
+pub fn create_private_spill_file(path: &std::path::Path, context: &str) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -2016,7 +2016,7 @@ fn create_private_spill_file(path: &std::path::Path, context: &str) -> Result<Fi
 /// directly to an Arrow IPC spill file one chunk at a time, dropping each chunk
 /// immediately after writing so peak RAM never grows with the number of chunks.
 #[allow(clippy::too_many_arguments)]
-fn write_sorted_run_to_ipc(
+pub fn write_sorted_run_to_ipc(
     path: PathBuf,
     batches: Vec<RecordBatch>,
     schema: &SchemaRef,
@@ -2079,7 +2079,7 @@ fn write_sorted_run_to_ipc(
     })
 }
 
-struct ActiveRunBatch {
+pub struct ActiveRunBatch {
     batch: RecordBatch,
     rows: Rows,
     cursor: usize,
@@ -2096,7 +2096,7 @@ impl ActiveRunBatch {
     }
 }
 
-fn compute_batch_row_sizes(batch: &RecordBatch) -> Vec<u32> {
+pub fn compute_batch_row_sizes(batch: &RecordBatch) -> Vec<u32> {
     let mut states: Vec<ColumnEstimateState> = batch
         .schema()
         .fields()
@@ -2116,7 +2116,7 @@ fn compute_batch_row_sizes(batch: &RecordBatch) -> Vec<u32> {
 
 /// Binary min-heap storing active run indices ordered by their current sort key
 /// bytes without copying key payloads.
-fn heap_push(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>], run_idx: usize) {
+pub fn heap_push(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>], run_idx: usize) {
     heap.push(run_idx);
     let mut idx = heap.len() - 1;
     while idx > 0 {
@@ -2132,7 +2132,7 @@ fn heap_push(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>], run_idx: 
     }
 }
 
-fn heap_pop(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>]) -> Option<usize> {
+pub fn heap_pop(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>]) -> Option<usize> {
     if heap.is_empty() {
         return None;
     }
@@ -2167,7 +2167,7 @@ fn heap_pop(heap: &mut Vec<usize>, active: &[Option<ActiveRunBatch>]) -> Option<
     min
 }
 
-struct KWayMergeState {
+pub struct KWayMergeState {
     readers: Vec<Option<StreamReader<BufReader<File>>>>,
     active: Vec<Option<ActiveRunBatch>>,
     pending_refill: Option<usize>,
@@ -2338,7 +2338,7 @@ impl KWayMergeState {
     }
 }
 
-fn data_type_has_view_or_dict(dt: &DataType) -> bool {
+pub fn data_type_has_view_or_dict(dt: &DataType) -> bool {
     match dt {
         DataType::Utf8View | DataType::BinaryView | DataType::Dictionary(_, _) => true,
         DataType::Struct(fields) => fields
@@ -2358,7 +2358,7 @@ fn data_type_has_view_or_dict(dt: &DataType) -> bool {
     }
 }
 
-fn schema_has_view_or_dict(schema: &Schema) -> bool {
+pub fn schema_has_view_or_dict(schema: &Schema) -> bool {
     schema
         .fields()
         .iter()
@@ -2369,7 +2369,7 @@ fn schema_has_view_or_dict(schema: &Schema) -> bool {
 /// merged simultaneously while keeping `sum(active_run_footprints) + output_headroom`
 /// within `memory_limit`. Returns `ResourcesExhausted` if even the minimum
 /// 2-way merge would exceed `memory_limit`.
-fn choose_merge_fan_in(
+pub fn choose_merge_fan_in(
     runs: &VecDeque<SpilledIpcRun>,
     memory_limit: usize,
     chunk_budget: usize,

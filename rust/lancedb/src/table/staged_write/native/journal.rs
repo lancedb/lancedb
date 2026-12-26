@@ -31,7 +31,7 @@ pub(super) enum Entry {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-enum Decision {
+pub enum Decision {
     Release,
     Submit { first_version: u64 },
 }
@@ -54,7 +54,7 @@ impl Disposition {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct Terminal {
+pub struct Terminal {
     session: SessionMarker,
     disposition: Disposition,
 }
@@ -344,7 +344,7 @@ impl Journal {
     }
 }
 
-fn metadata_error(error: serde_json::Error) -> Error {
+pub fn metadata_error(error: serde_json::Error) -> Error {
     Error::Runtime {
         message: format!("invalid staged write metadata: {error}"),
     }

@@ -52,7 +52,7 @@ use crate::utils::default_vector_column;
 /// source blocked by cross-generation PK dedup fetches exactly `k` and can return
 /// fewer than `k` live rows; upserts routinely create such blocked candidates, so
 /// widen the per-source fetch to keep result pages filled.
-const LSM_OVERFETCH_FACTOR: f64 = 2.0;
+pub const LSM_OVERFETCH_FACTOR: f64 = 2.0;
 
 /// Build the LSM read plan for an RTE-routed query.
 ///
@@ -177,7 +177,7 @@ pub async fn count_lsm_rows(
 ///
 /// A `where` filter is intentionally *not* rejected: every arm routes through
 /// [`LsmScanner`], which applies it as a prefilter (see [`base_scanner`]).
-fn reject_unsupported(query: &VectorQueryRequest) -> Result<()> {
+pub fn reject_unsupported(query: &VectorQueryRequest) -> Result<()> {
     let unsupported = |what: &str| {
         Err(Error::NotSupported {
             message: format!(
@@ -259,7 +259,7 @@ fn reject_unsupported(query: &VectorQueryRequest) -> Result<()> {
 }
 
 /// Primary-key column names from the dataset's unenforced primary key.
-fn pk_columns(dataset: &Dataset) -> Result<Vec<String>> {
+pub fn pk_columns(dataset: &Dataset) -> Result<Vec<String>> {
     let pk: Vec<String> = dataset
         .schema()
         .unenforced_primary_key()
@@ -290,7 +290,7 @@ fn pk_columns(dataset: &Dataset) -> Result<Vec<String>> {
 ///
 /// An empty `index_names` (a plain scan) uses the compaction watermark alone.
 /// First occurrence per shard mirrors Lance's `compacted_generation_for_shard`.
-fn exclusion_watermarks(
+pub fn exclusion_watermarks(
     details: &MemWalIndexDetails,
     index_names: &[String],
 ) -> HashMap<Uuid, u64> {
@@ -428,7 +428,7 @@ async fn build_read_context(
 /// Convert a shard manifest into a read snapshot (current + not-yet-compacted
 /// flushed SSTables). SSTable generations at or below the shard's compaction
 /// watermark are already in the base table and are skipped.
-fn snapshot_from_manifest(
+pub fn snapshot_from_manifest(
     shard_id: Uuid,
     manifest: &ShardManifest,
     compacted: &HashMap<Uuid, u64>,
@@ -447,7 +447,7 @@ fn snapshot_from_manifest(
 }
 
 /// Columns selected by the query, if an explicit projection was requested.
-fn selected_columns(query: &VectorQueryRequest) -> Option<Vec<String>> {
+pub fn selected_columns(query: &VectorQueryRequest) -> Option<Vec<String>> {
     match &query.base.select {
         Select::Columns(columns) => Some(columns.clone()),
         _ => None,
@@ -456,7 +456,7 @@ fn selected_columns(query: &VectorQueryRequest) -> Option<Vec<String>> {
 
 /// Non-negative `Option<usize>` limit/offset as the `Option<i64>` the scanner
 /// expects.
-fn as_i64(value: Option<usize>) -> Option<i64> {
+pub fn as_i64(value: Option<usize>) -> Option<i64> {
     value.map(|v| v as i64)
 }
 
@@ -465,7 +465,7 @@ fn as_i64(value: Option<usize>) -> Option<i64> {
 /// The filter set here is applied as a prefilter across every arm — plain scan,
 /// full-text search, and vector search — since all three terminate on this
 /// scanner's `create_plan`.
-fn base_scanner(
+pub fn base_scanner(
     dataset: &Dataset,
     dir_id: &str,
     query: &VectorQueryRequest,
@@ -512,7 +512,7 @@ fn base_scanner(
     Ok(scanner)
 }
 
-fn enrich_filter_error(error: DataFusionError, schema: &ArrowSchema, context: &str) -> Error {
+pub fn enrich_filter_error(error: DataFusionError, schema: &ArrowSchema, context: &str) -> Error {
     super::field_not_found_diagnostic(&error, schema).unwrap_or_else(|| Error::InvalidInput {
         message: format!("{context}: {error}"),
     })
@@ -602,7 +602,7 @@ async fn fts_plan(
 ///
 /// An unnamed set names nothing and covers everything, so the stored list alone
 /// cannot answer this.
-fn spec_maintains(details: &MemWalIndexDetails, name: &str) -> bool {
+pub fn spec_maintains(details: &MemWalIndexDetails, name: &str) -> bool {
     details.maintain_all_indexes || details.maintained_indexes.iter().any(|n| n == name)
 }
 
@@ -610,7 +610,7 @@ fn spec_maintains(details: &MemWalIndexDetails, name: &str) -> bool {
 ///
 /// The spec is intent; a MemTable built before the index joined the set
 /// contributes nothing to an indexed read, so its rows would go missing.
-fn resident_memtables_carry(
+pub fn resident_memtables_carry(
     in_memory: &HashMap<Uuid, InMemoryMemTables>,
     carries: impl Fn(&InMemoryMemTableRef) -> bool,
 ) -> bool {
@@ -726,7 +726,7 @@ async fn arm_maintained_index_names(
 /// wrong one could drop SSTables the used index has not caught up to. Otherwise
 /// returns the name only when it is maintained (else the caller falls back to the
 /// compaction watermark).
-fn resolve_single_index(
+pub fn resolve_single_index(
     mut names: Vec<String>,
     details: &MemWalIndexDetails,
     arm: &str,
@@ -750,7 +750,7 @@ fn resolve_single_index(
 /// Drop the primary-key columns Lance appends internally for dedup when the user's
 /// explicit projection did not request them, and drop unrequested auto-projected
 /// scoring columns (`_distance` / `_score`) when `disable_scoring_autoprojection` is set.
-fn restore_projection(
+pub fn restore_projection(
     plan: Arc<dyn ExecutionPlan>,
     query: &VectorQueryRequest,
     pk_columns: &[String],
@@ -900,7 +900,7 @@ async fn vector_plan(
 
 /// Whether `column` stores binary (uint8) vectors, which the LSM vector planner
 /// does not support.
-fn is_binary_vector_column(schema: &ArrowSchema, column: &str) -> bool {
+pub fn is_binary_vector_column(schema: &ArrowSchema, column: &str) -> bool {
     matches!(
         schema.field_with_name(column).map(|f| f.data_type()),
         Ok(DataType::FixedSizeList(field, _)) if matches!(field.data_type(), DataType::UInt8)
@@ -1513,4 +1513,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod manifest_io_tests;
+pub mod manifest_io_tests;

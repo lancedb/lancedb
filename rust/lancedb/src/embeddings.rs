@@ -91,7 +91,7 @@ pub trait EmbeddingFunction: std::fmt::Debug + Send + Sync {
     feature = "bedrock",
     feature = "sentence-transformers"
 ))]
-fn embed_present_texts(
+pub fn embed_present_texts(
     function: &dyn EmbeddingFunction,
     source: ArrayRef,
     skip_empty: bool,
@@ -149,7 +149,7 @@ impl EmbeddingDefinition {
         }
     }
 
-    pub(crate) fn dest_name(&self) -> String {
+    pub fn dest_name(&self) -> String {
         self.dest_column
             .clone()
             .unwrap_or_else(|| format!("{}_embedding", self.source_column))
@@ -280,7 +280,7 @@ impl<R: RecordBatchReader> WithEmbeddings<R> {
 }
 
 /// The rows of a batch to embed for one embedding column.
-struct EmbeddingInput<'a> {
+pub struct EmbeddingInput<'a> {
     definition: &'a EmbeddingDefinition,
     function: &'a Arc<dyn EmbeddingFunction>,
     source: ArrayRef,
@@ -292,7 +292,7 @@ struct EmbeddingInput<'a> {
 ///
 /// Vectors already in the batch are kept, so a column without nulls is skipped
 /// and otherwise only the source values of its null rows are returned.
-fn embedding_inputs<'a>(
+pub fn embedding_inputs<'a>(
     batch: &RecordBatch,
     embeddings: &'a [(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
 ) -> Result<Vec<EmbeddingInput<'a>>> {
@@ -326,7 +326,7 @@ fn embedding_inputs<'a>(
 ///
 /// When multiple embedding functions are defined, they are computed in parallel using
 /// scoped threads. For a single embedding function, computation is done inline.
-fn compute_embedding_arrays(
+pub fn compute_embedding_arrays(
     batch: &RecordBatch,
     inputs: &[EmbeddingInput<'_>],
 ) -> Result<Vec<ArrayRef>> {
@@ -379,7 +379,7 @@ fn compute_embedding_arrays(
 /// can't hold computed vectors. Items that aren't floating point, or are
 /// narrower than those of `dest`, can't hold them either and take the item type
 /// of `dest`.
-pub(crate) fn provided_vector_type(input: &DataType, dest: &DataType) -> DataType {
+pub fn provided_vector_type(input: &DataType, dest: &DataType) -> DataType {
     let DataType::FixedSizeList(dest_item, dest_dim) = dest else {
         return dest.clone();
     };
@@ -407,7 +407,7 @@ pub(crate) fn provided_vector_type(input: &DataType, dest: &DataType) -> DataTyp
 ///
 /// A vector that doesn't fit is an error, not a null that would be embedded as
 /// if it were missing.
-pub(crate) fn cast_provided_embeddings(
+pub fn cast_provided_embeddings(
     mut batch: RecordBatch,
     embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
     schema: &SchemaRef,
@@ -468,7 +468,7 @@ pub fn compute_output_schema(
 }
 
 /// The column definitions for a schema returned by [`compute_output_schema`].
-pub(crate) fn embedding_column_definitions(
+pub fn embedding_column_definitions(
     output_schema: &SchemaRef,
     embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
 ) -> Vec<ColumnDefinition> {
@@ -487,7 +487,7 @@ pub(crate) fn embedding_column_definitions(
 }
 
 /// Add computed embeddings to the batch their inputs came from.
-fn add_embeddings(
+pub fn add_embeddings(
     batch: RecordBatch,
     inputs: &[EmbeddingInput<'_>],
     embedding_arrays: Vec<ArrayRef>,
@@ -518,7 +518,7 @@ fn add_embeddings(
 
 /// Put `computed`, which has one row per true value in `missing`, into the null
 /// rows of the embedding column `name`.
-fn fill_missing(
+pub fn fill_missing(
     batch: RecordBatch,
     name: &str,
     missing: &BooleanArray,

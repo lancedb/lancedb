@@ -12,7 +12,7 @@ use crate::storage_integration::{
 use crate::utils::{validate_database_name, validate_namespace, validate_secret_name};
 use crate::{Error, Result};
 
-fn invalid(message: impl Into<String>) -> Error {
+pub fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput {
         message: message.into(),
     }
@@ -22,7 +22,7 @@ pub(super) fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn literal(value: &str) -> String {
+pub fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
@@ -32,7 +32,7 @@ pub(super) fn object_name(name: &str, namespace: &[String]) -> Result<String> {
     Ok(identifier(name))
 }
 
-fn secret_name(reference: &SecretReference) -> Result<String> {
+pub fn secret_name(reference: &SecretReference) -> Result<String> {
     validate_secret_name(&reference.name)?;
     validate_namespace(&reference.namespace_path)?;
     let mut parts = Vec::new();
@@ -214,7 +214,7 @@ pub(super) fn create_sql(
     Ok(sql)
 }
 
-fn string_value(column: &dyn Array, row: usize) -> Option<&str> {
+pub fn string_value(column: &dyn Array, row: usize) -> Option<&str> {
     if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
         Some(array.value(row))
     } else if let Some(array) = column.as_any().downcast_ref::<LargeStringArray>() {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-pub(crate) mod background_cache;
+pub mod background_cache;
 
 use std::sync::Arc;
 
@@ -26,28 +26,28 @@ use datafusion_physical_plan::SendableRecordBatchStream;
 
 /// The maximum length of a table name. Table names are used in URLs and in the keys used with the
 /// object store.
-const MAX_TABLE_NAME_CHARS: usize = 128;
+pub const MAX_TABLE_NAME_CHARS: usize = 128;
 
 /// The maximum length of a component of a namespace.
-const MAX_NAMESPACE_NAME_CHARS: usize = 64;
+pub const MAX_NAMESPACE_NAME_CHARS: usize = 64;
 
 /// The maximum number of namespace components that are allowed.
-const MAX_NAMESPACE_COMPONENTS: usize = 10;
+pub const MAX_NAMESPACE_COMPONENTS: usize = 10;
 
 /// The maximum length of a view name.
-const MAX_VIEW_NAME_CHARS: usize = 128;
+pub const MAX_VIEW_NAME_CHARS: usize = 128;
 
 /// The maximum length of a secret name.
-const MAX_SECRET_NAME_CHARS: usize = 128;
+pub const MAX_SECRET_NAME_CHARS: usize = 128;
 
 /// The maximum length of a function name.
-const MAX_FUNCTION_NAME_CHARS: usize = 128;
+pub const MAX_FUNCTION_NAME_CHARS: usize = 128;
 
 /// The maximum length of a property graph name.
-const MAX_PROPERTY_GRAPH_NAME_CHARS: usize = 128;
+pub const MAX_PROPERTY_GRAPH_NAME_CHARS: usize = 128;
 
 /// The maximum length of a database name.
-const MAX_DB_NAME_CHARS: usize = 64;
+pub const MAX_DB_NAME_CHARS: usize = 64;
 
 pub trait PatchStoreParam {
     fn patch_with_store_wrapper(
@@ -101,7 +101,7 @@ impl PatchReadParam for ReadParams {
 
 /// Translate a string into something that can be safely logged. This involves removing control
 /// characters that could be used in an exploit like CVE-2003-0063.
-fn sanitize(input: &str) -> String {
+pub fn sanitize(input: &str) -> String {
     input.chars().filter(|c| !c.is_control()).collect()
 }
 
@@ -135,7 +135,7 @@ pub fn validate_table_name(name: &str) -> Result<()> {
 }
 
 /// Validate that an input string contains alphanumerics, or dashes, underscores, and periods.
-fn validate_view_or_namespace_or_secret(input: &str, kind: &str, max_len: usize) -> Result<()> {
+pub fn validate_view_or_namespace_or_secret(input: &str, kind: &str, max_len: usize) -> Result<()> {
     if input.is_empty() || input == "." || input == ".." {
         return Err(Error::InvalidInput {
             message: format!("Illegal {} '{}'.", kind, input),
@@ -300,7 +300,7 @@ pub fn validate_database_name(name: &str) -> Result<()> {
 }
 
 /// Find one default column to create index or perform vector query.
-pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result<String> {
+pub fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result<String> {
     // Try to find a vector column.
     let mut all_vectors = Vec::new();
     for field in schema.fields() {
@@ -350,7 +350,7 @@ pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result
 }
 
 /// Collect the path and dimension of each list column, and if its type is supported.
-fn collect_vector_columns(
+pub fn collect_vector_columns(
     field: &Field,
     path: &mut Vec<String>,
     candidates: &mut Vec<(String, usize, bool)>,
@@ -373,7 +373,7 @@ fn collect_vector_columns(
     path.pop();
 }
 
-pub(crate) fn resolve_arrow_field_path(schema: &Schema, column: &str) -> Result<(String, Field)> {
+pub fn resolve_arrow_field_path(schema: &Schema, column: &str) -> Result<(String, Field)> {
     lance_core::datatypes::parse_field_path(column).map_err(|e| Error::InvalidInput {
         message: format!("Invalid field path `{}`: {}", column, e),
     })?;
@@ -401,14 +401,14 @@ pub(crate) fn resolve_arrow_field_path(schema: &Schema, column: &str) -> Result<
     Ok((canonical_path, Field::from(*field)))
 }
 
-pub(crate) struct ResolvedFtsField {
+pub struct ResolvedFtsField {
     pub canonical_path: String,
     pub terminal_field: Field,
     pub list_depth: usize,
 }
 
 /// Canonicalize a public FTS field path while keeping Arrow list item names hidden.
-pub(crate) fn resolve_lance_fts_field_path(
+pub fn resolve_lance_fts_field_path(
     schema: &lance_core::datatypes::Schema,
     column: &str,
 ) -> Result<ResolvedFtsField> {
@@ -490,7 +490,7 @@ pub(crate) fn resolve_lance_fts_field_path(
     })
 }
 
-fn fts_field_not_found(schema: &lance_core::datatypes::Schema, column: &str) -> Error {
+pub fn fts_field_not_found(schema: &lance_core::datatypes::Schema, column: &str) -> Error {
     Error::Schema {
         message: format!(
             "Field path `{}` not found in schema. Available field paths: {}",
@@ -500,7 +500,7 @@ fn fts_field_not_found(schema: &lance_core::datatypes::Schema, column: &str) -> 
     }
 }
 
-fn find_public_fts_field_path_by_id(
+pub fn find_public_fts_field_path_by_id(
     field: &lance_core::datatypes::Field,
     field_id: i32,
     path: &mut Vec<String>,
@@ -525,7 +525,7 @@ fn find_public_fts_field_path_by_id(
     }
 }
 
-pub(crate) fn public_fts_field_path_by_id(
+pub fn public_fts_field_path_by_id(
     schema: &lance_core::datatypes::Schema,
     field_id: i32,
 ) -> Result<String> {
@@ -542,7 +542,7 @@ pub(crate) fn public_fts_field_path_by_id(
     })
 }
 
-pub(crate) fn resolve_arrow_fts_field_path(
+pub fn resolve_arrow_fts_field_path(
     schema: &Schema,
     column: &str,
 ) -> Result<(String, Field)> {
@@ -586,24 +586,24 @@ pub fn supported_fts_data_type(dtype: &DataType) -> bool {
     supports_fts_field(&Field::new("value", dtype.clone(), true))
 }
 
-pub(crate) fn supports_btree_field(field: &Field) -> bool {
+pub fn supports_btree_field(field: &Field) -> bool {
     supports_min_max_index(&BTreeIndexPlugin, field)
 }
 
-pub(crate) fn supports_zonemap_field(field: &Field) -> bool {
+pub fn supports_zonemap_field(field: &Field) -> bool {
     supports_min_max_index(&ZoneMapIndexPlugin, field)
 }
 
-fn supports_min_max_index(plugin: &dyn BasicTrainer, field: &Field) -> bool {
+pub fn supports_min_max_index(plugin: &dyn BasicTrainer, field: &Field) -> bool {
     // Lance accepts the Null type at training time, but these indexes lose IS NULL matches.
     !field.data_type().is_null() && supports_scalar_index(plugin, field)
 }
 
-pub(crate) fn supports_scalar_index(plugin: &dyn BasicTrainer, field: &Field) -> bool {
+pub fn supports_scalar_index(plugin: &dyn BasicTrainer, field: &Field) -> bool {
     plugin.new_training_request("{}", field).is_ok()
 }
 
-fn supports_fts_field(field: &Field) -> bool {
+pub fn supports_fts_field(field: &Field) -> bool {
     if field.data_type().is_binary() && !lance_arrow::json::is_json_field(field) {
         return false;
     }
@@ -618,7 +618,7 @@ fn supports_fts_field(field: &Field) -> bool {
 }
 
 /// Validate FTS input without losing the logical type in field metadata.
-pub(crate) fn validate_fts_field(field: &Field) -> Result<()> {
+pub fn validate_fts_field(field: &Field) -> Result<()> {
     if supports_fts_field(field) {
         return Ok(());
     }
@@ -666,7 +666,7 @@ pub fn string_to_datatype(s: &str) -> Option<DataType> {
     (&json_type).try_into().ok()
 }
 
-enum TimeoutState {
+pub enum TimeoutState {
     NotStarted {
         timeout: std::time::Duration,
     },

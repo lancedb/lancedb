@@ -50,7 +50,7 @@ impl SubjectKind {
     }
 }
 
-const KINDS: [SubjectKind; 6] = [
+pub const KINDS: [SubjectKind; 6] = [
     SubjectKind::PrincipalId,
     SubjectKind::PrincipalName,
     SubjectKind::GroupId,
@@ -103,7 +103,7 @@ pub struct Subject {
     value: String,
 }
 
-fn invalid(message: &str) -> Error {
+pub fn invalid(message: &str) -> Error {
     // Never include the selector: it may contain an API key.
     Error::InvalidInput {
         message: message.into(),

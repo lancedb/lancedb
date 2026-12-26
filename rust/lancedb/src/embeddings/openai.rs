@@ -287,11 +287,11 @@ impl OpenAIEmbeddingFunction {
 }
 
 /// The most inputs that one embedding request may hold.
-const MAX_INPUTS_PER_REQUEST: usize = 2048;
+pub const MAX_INPUTS_PER_REQUEST: usize = 2048;
 /// The most tokens that one embedding request may hold, summed over its inputs.
-const MAX_TOKENS_PER_REQUEST: usize = 300_000;
+pub const MAX_TOKENS_PER_REQUEST: usize = 300_000;
 /// The most tokens of one input, for every OpenAI embedding model.
-const MAX_TOKENS_PER_INPUT: usize = 8192;
+pub const MAX_TOKENS_PER_INPUT: usize = 8192;
 
 /// How many of the texts with the given byte lengths go into each request, in order, so that
 /// each request stays within OpenAI's limits.
@@ -299,7 +299,7 @@ const MAX_TOKENS_PER_INPUT: usize = 8192;
 /// A text has at most as many tokens as bytes, and more than [`MAX_TOKENS_PER_INPUT`] only if
 /// OpenAI refuses it anyway. Its byte length, capped at that limit, bounds its tokens without a
 /// tokenizer. This can send smaller requests than counting the tokens would.
-fn request_sizes(byte_lengths: impl IntoIterator<Item = usize>) -> Vec<usize> {
+pub fn request_sizes(byte_lengths: impl IntoIterator<Item = usize>) -> Vec<usize> {
     let mut sizes = Vec::new();
     let (mut count, mut tokens) = (0, 0);
     for len in byte_lengths {
@@ -318,7 +318,7 @@ fn request_sizes(byte_lengths: impl IntoIterator<Item = usize>) -> Vec<usize> {
     sizes
 }
 
-fn ordered_embedding_values(
+pub fn ordered_embedding_values(
     embeddings: &[Embedding],
     expected_count: usize,
     n_dims: usize,

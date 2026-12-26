@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-enum DirectTakeMode {
+pub enum DirectTakeMode {
     RowIdsUnique(Vec<u64>),
     RowIdsDedupOnce {
         requested: Vec<u64>,

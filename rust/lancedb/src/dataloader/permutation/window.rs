@@ -41,7 +41,7 @@ pub const WINDOW_START_COL: &str = "window_start";
 pub const WINDOW_LENGTH_CONFIG_KEY: &str = "window_length";
 
 /// Windows generated per batch while building a permutation.
-const WINDOWS_PER_BATCH: u64 = 64 * 1024;
+pub const WINDOWS_PER_BATCH: u64 = 64 * 1024;
 
 /// Which windows of the base table a permutation contains.
 ///
@@ -102,7 +102,7 @@ pub(super) fn window_length(plan: &Schema) -> Result<Option<i32>> {
 /// One batch holds every row of its windows, which can be more than the 2 GiB
 /// that 32-bit offsets can address. Values nested in lists and maps, and extension
 /// types, keep their offsets, so [`rows_to_windows`] fails if they need more.
-fn wide_field(field: &Field) -> Field {
+pub fn wide_field(field: &Field) -> Field {
     // An extension type decides how it is stored.
     if field.metadata().contains_key(ARROW_EXT_NAME_KEY) {
         return field.clone();
@@ -190,7 +190,7 @@ impl ScanOptions {
     }
 }
 
-fn invalid(message: String) -> Error {
+pub fn invalid(message: String) -> Error {
     Error::InvalidInput { message }
 }
 
@@ -370,14 +370,14 @@ async fn scan_offsets(
 }
 
 /// Group ascending offsets into ranges without gaps.
-fn contiguous(offsets: &[u64]) -> impl Iterator<Item = Range<u64>> + '_ {
+pub fn contiguous(offsets: &[u64]) -> impl Iterator<Item = Range<u64>> + '_ {
     offsets
         .chunk_by(|a, b| a.checked_add(1) == Some(*b))
         .map(|chunk| chunk[0]..chunk[chunk.len() - 1] + 1)
 }
 
 /// Collects the runs windows are cut from, joining ranges split across batches.
-struct Runs {
+pub struct Runs {
     windows: FixedWindows,
     open: Range<u64>,
     key: Option<OwnedRow>,

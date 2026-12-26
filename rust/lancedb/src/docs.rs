@@ -30,11 +30,11 @@ pub const SMALL_FRAGMENT_WARN_COUNT_THRESHOLD: usize = 100;
 /// emitting a one-time index-maintenance warning.
 pub const UNINDEXED_ROWS_WARN_THRESHOLD: u64 = 1_000_000;
 
-static SDK_UTM_CONTENT: OnceLock<String> = OnceLock::new();
+pub static SDK_UTM_CONTENT: OnceLock<String> = OnceLock::new();
 
-static SMALL_FRAGMENTS_WARNED: LazyLock<Mutex<HashSet<String>>> =
+pub static SMALL_FRAGMENTS_WARNED: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-static UNINDEXED_ROWS_WARNED: LazyLock<Mutex<HashSet<String>>> =
+pub static UNINDEXED_ROWS_WARNED: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Record which SDK and version are running in this process for `utm_content`.
@@ -217,7 +217,7 @@ impl DocLink {
         self.url_with_content(sdk_utm_content())
     }
 
-    pub(crate) fn url_with_content(self, utm_content: &str) -> String {
+    pub fn url_with_content(self, utm_content: &str) -> String {
         let path = self.path();
         let medium = self.medium().as_str();
         let campaign = self.campaign();
@@ -244,13 +244,13 @@ impl DocLink {
     }
 }
 
-fn is_warned(set: &Mutex<HashSet<String>>, table_key: &str) -> bool {
+pub fn is_warned(set: &Mutex<HashSet<String>>, table_key: &str) -> bool {
     set.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(table_key)
 }
 
-fn mark_warned(set: &Mutex<HashSet<String>>, table_key: &str) -> bool {
+pub fn mark_warned(set: &Mutex<HashSet<String>>, table_key: &str) -> bool {
     set.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(table_key.to_string())
@@ -270,7 +270,7 @@ pub(crate) async fn check_table_maintenance_warnings(dataset: &Dataset, table_ke
     }
 }
 
-pub(crate) fn check_small_fragments_warning(dataset: &Dataset, table_key: &str) -> Option<String> {
+pub fn check_small_fragments_warning(dataset: &Dataset, table_key: &str) -> Option<String> {
     if is_warned(&SMALL_FRAGMENTS_WARNED, table_key) {
         return None;
     }
@@ -298,7 +298,7 @@ pub(crate) fn check_small_fragments_warning(dataset: &Dataset, table_key: &str) 
     }
 }
 
-fn segment_supports_optimize_without_io(segment: &lance_table::format::IndexMetadata) -> bool {
+pub fn segment_supports_optimize_without_io(segment: &lance_table::format::IndexMetadata) -> bool {
     let Some(raw_details) = segment.index_details.as_ref() else {
         return false;
     };

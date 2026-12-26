@@ -25,14 +25,14 @@ use super::super::{
 use crate::blob::{BlobDescriptor, BlobDescriptorSource, BlobRangeRequest};
 use crate::table::BaseTable;
 
-const SNAPSHOT_A: &str = "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const INLINE_FOUR_BYTES_B64: &str = "AQIDBA==";
+pub const SNAPSHOT_A: &str = "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub const INLINE_FOUR_BYTES_B64: &str = "AQIDBA==";
 
-fn blob_table_schema() -> Schema {
+pub fn blob_table_schema() -> Schema {
     Schema::new(vec![Field::new("image", DataType::LargeBinary, true)])
 }
 
-fn describe_response(version: u64) -> http::Response<Vec<u8>> {
+pub fn describe_response(version: u64) -> http::Response<Vec<u8>> {
     let json_schema = JsonSchema::try_from(&blob_table_schema()).unwrap();
     let body = serde_json::to_vec(&json!({
         "version": version,
@@ -48,14 +48,14 @@ fn describe_response(version: u64) -> http::Response<Vec<u8>> {
         .unwrap()
 }
 
-fn min_read_version_header(request: &reqwest::Request) -> Option<u64> {
+pub fn min_read_version_header(request: &reqwest::Request) -> Option<u64> {
     request
         .headers()
         .get(&MIN_READ_VERSION_HEADER)
         .map(|value| value.to_str().unwrap().parse::<u64>().unwrap())
 }
 
-fn lagging_count_rows_response(
+pub fn lagging_count_rows_response(
     request: &reqwest::Request,
     seen: &StdMutex<Vec<Option<u64>>>,
     fresh_version: u64,
@@ -75,7 +75,7 @@ fn lagging_count_rows_response(
         .unwrap()
 }
 
-fn blob_locations_response(body: serde_json::Value, version: u64) -> http::Response<Vec<u8>> {
+pub fn blob_locations_response(body: serde_json::Value, version: u64) -> http::Response<Vec<u8>> {
     http::Response::builder()
         .status(StatusCode::OK)
         .header(VERSION_HEADER, version.to_string())
@@ -84,7 +84,7 @@ fn blob_locations_response(body: serde_json::Value, version: u64) -> http::Respo
         .unwrap()
 }
 
-fn packed_descriptor_query_response(
+pub fn packed_descriptor_query_response(
     row_id: u64,
     size: u64,
     query_version: u64,

@@ -21,18 +21,18 @@ use datafusion::sql::sqlparser::ast::{
 };
 
 /// The name DataFusion looks up for `ident`.
-fn normalized(ident: &Ident) -> String {
+pub fn normalized(ident: &Ident) -> String {
     match ident.quote_style {
         Some(_) => ident.value.clone(),
         None => ident.value.to_ascii_lowercase(),
     }
 }
 
-fn is_folded(ident: &Ident) -> bool {
+pub fn is_folded(ident: &Ident) -> bool {
     normalized(ident) != ident.value
 }
 
-fn quoted(name: String) -> Ident {
+pub fn quoted(name: String) -> Ident {
     Ident::with_quote('"', name)
 }
 
@@ -60,9 +60,9 @@ pub(super) fn bind_columns(statement: &mut Statement, tables: &HashMap<String, S
 }
 
 /// Name and schema of a table in `FROM`. The schema is `None` if unknown.
-type Relation = (String, Option<SchemaRef>);
+pub type Relation = (String, Option<SchemaRef>);
 
-struct Selects<'a> {
+pub struct Selects<'a> {
     tables: &'a HashMap<String, SchemaRef>,
 }
 
@@ -104,7 +104,7 @@ impl Selects<'_> {
 
 /// A semi or anti join returns the columns of one side only. The other side is
 /// visible in its own `ON` and nowhere else.
-fn drop_hidden(joined: &mut Vec<Relation>, operator: &JoinOperator) {
+pub fn drop_hidden(joined: &mut Vec<Relation>, operator: &JoinOperator) {
     let right = joined.len() - 1;
     match operator {
         JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => joined.truncate(right),
@@ -179,7 +179,7 @@ impl VisitorMut for Selects<'_> {
 }
 
 /// Binds the names of one `SELECT`, without those of its nested queries.
-struct Names {
+pub struct Names {
     relations: Vec<Relation>,
     /// Output columns that win over the columns of the tables.
     outputs: HashSet<String>,
@@ -292,7 +292,7 @@ impl VisitorMut for Names {
 }
 
 /// Quote a column and its struct fields where the exact spelling exists.
-fn bind_path(fields: &[&FieldRef], parts: &mut [Ident]) {
+pub fn bind_path(fields: &[&FieldRef], parts: &mut [Ident]) {
     let Some((ident, rest)) = parts.split_first_mut() else {
         return;
     };

@@ -44,9 +44,9 @@ use crate::table::{BaseTable, WriteOptions};
 use crate::view::ViewDescription;
 
 pub mod listing;
-pub(crate) mod listing_staging;
+pub mod listing_staging;
 pub mod namespace;
-pub(crate) mod read_freshness;
+pub mod read_freshness;
 
 pub trait DatabaseOptions {
     fn serialize_into_map(&self, map: &mut HashMap<String, String>);
@@ -55,7 +55,7 @@ pub trait DatabaseOptions {
 /// Returns `true` when `start_after` is strictly past every possible string
 /// starting with `prefix`, so an ascending lexicographical listing can return
 /// empty without querying the backend.
-pub(crate) fn prefix_past_start_after(prefix: &str, start_after: Option<&str>) -> bool {
+pub fn prefix_past_start_after(prefix: &str, start_after: Option<&str>) -> bool {
     start_after.is_some_and(|start_after| !start_after.starts_with(prefix) && start_after > prefix)
 }
 
@@ -492,52 +492,52 @@ pub enum ResumeJobStatus {
     NotPaused,
 }
 
-fn job_op_not_supported<T>(what: &str) -> Result<T> {
+pub fn job_op_not_supported<T>(what: &str) -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::Jobs.append_to(format!("{what} is not supported by this database")),
     })
 }
 
-fn materialized_view_op_not_supported<T>(what: &str) -> Result<T> {
+pub fn materialized_view_op_not_supported<T>(what: &str) -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::MaterializedViews
             .append_to(format!("{what} is not supported by this database")),
     })
 }
 
-fn function_catalog_not_supported<T>() -> Result<T> {
+pub fn function_catalog_not_supported<T>() -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::Functions
             .append_to("Function catalog operations are not supported by this database"),
     })
 }
 
-fn gpu_class_catalog_not_supported<T>() -> Result<T> {
+pub fn gpu_class_catalog_not_supported<T>() -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::GpuClasses
             .append_to("GPU class discovery is supported only by LanceDB Enterprise"),
     })
 }
 
-fn secret_catalog_not_supported<T>() -> Result<T> {
+pub fn secret_catalog_not_supported<T>() -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::Secrets.append_to("Secret operations are not supported by this database"),
     })
 }
 
-fn view_ops_not_supported<T>() -> Result<T> {
+pub fn view_ops_not_supported<T>() -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::Views.append_to("View operations are not supported by this database"),
     })
 }
 
-fn property_graph_ops_not_supported<T>() -> Result<T> {
+pub fn property_graph_ops_not_supported<T>() -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: "Property graph operations are not supported by this database".to_string(),
     })
 }
 
-fn sql_not_supported<T>() -> Result<T> {
+pub fn sql_not_supported<T>() -> Result<T> {
     Err(crate::error::Error::NotSupported {
         message: DocLink::Sql.append_to("SQL is not supported by this database"),
     })
@@ -1110,7 +1110,7 @@ pub trait Database:
 }
 
 /// Inherit the committed Managed Blob policy when an exist-ok request omits it.
-fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+pub fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
     if let (None, Some(policy)) = (
         requested.metadata().get(MANAGED_BLOBS_META_KEY),
         existing.metadata().get(MANAGED_BLOBS_META_KEY),
@@ -1129,7 +1129,7 @@ fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> 
 ///
 /// Lance doesn't store every Arrow detail (such as the name and nullability of a fixed-size
 /// list's child), so also accept a schema that it stores as the existing one.
-pub(crate) fn matches_existing_schema(requested: &Schema, existing: &Schema) -> bool {
+pub fn matches_existing_schema(requested: &Schema, existing: &Schema) -> bool {
     requested == existing
         || lance::datatypes::Schema::try_from(requested)
             .is_ok_and(|schema| Schema::from(&schema) == *existing)
@@ -1140,7 +1140,7 @@ pub(crate) fn matches_existing_schema(requested: &Schema, existing: &Schema) -> 
 /// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
 /// authorizes any cross-authority `initial_bases` requested by the caller without adding
 /// empty bindings for same-authority bases (which use primary / `base_<id>.*` options).
-pub(crate) fn exist_ok_base_store_params(
+pub fn exist_ok_base_store_params(
     table_uri: &str,
     storage_options: Option<&HashMap<String, String>>,
     write_params: Option<&lance::dataset::WriteParams>,

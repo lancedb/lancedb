@@ -56,7 +56,7 @@ use super::{ARROW_STREAM_CONTENT_TYPE, extract_job_id};
 use futures::TryStreamExt;
 
 #[cfg(feature = "remote")]
-fn direct_catalog_resource_error(error: Error) -> Error {
+pub fn direct_catalog_resource_error(error: Error) -> Error {
     let Error::JobFailed { failure, .. } = &error else {
         return error;
     };
@@ -85,7 +85,7 @@ fn direct_catalog_resource_error(error: Error) -> Error {
 
 // Request structure for the remote clone table API
 #[derive(serde::Serialize)]
-struct RemoteCloneTableRequest {
+pub struct RemoteCloneTableRequest {
     source_location: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_version: Option<u64>,
@@ -171,7 +171,7 @@ impl RemoteDatabaseOptions {
         RemoteDatabaseOptionsBuilder::new()
     }
 
-    pub(crate) fn parse_from_map(map: &HashMap<String, String>) -> Result<Self> {
+    pub fn parse_from_map(map: &HashMap<String, String>) -> Result<Self> {
         let api_key = map.get(OPT_REMOTE_API_KEY).cloned();
         let region = map.get(OPT_REMOTE_REGION).cloned();
         let host_override = map.get(OPT_REMOTE_HOST_OVERRIDE).cloned();
@@ -264,7 +264,7 @@ pub struct RemoteDatabase<S: HttpSend = Sender> {
 }
 
 #[derive(Clone)]
-struct NamespaceHeaderProviderContext {
+pub struct NamespaceHeaderProviderContext {
     header_provider: Arc<dyn HeaderProvider>,
 }
 
@@ -324,13 +324,13 @@ pub struct RemoteHostOverrides {
 }
 
 impl RemoteDatabase {
-    pub(crate) fn authz(&self) -> Arc<dyn crate::authz::Authorization> {
+    pub fn authz(&self) -> Arc<dyn crate::authz::Authorization> {
         Arc::new(super::authz::RemoteAuthorization {
             client: self.client.clone(),
         })
     }
 
-    pub(crate) fn try_new(
+    pub fn try_new(
         uri: &str,
         api_key: &str,
         region: &str,
@@ -359,7 +359,7 @@ impl RemoteDatabase {
         )
     }
 
-    pub(crate) fn for_catalog(
+    pub fn for_catalog(
         endpoint: &str,
         name: Option<&str>,
         options: &super::catalog::RemoteCatalogOptions,
@@ -657,7 +657,7 @@ impl From<&CreateTableMode> for &'static str {
     }
 }
 
-fn build_compound_identifier(name: &str, namespace: &[String]) -> Result<String> {
+pub fn build_compound_identifier(name: &str, namespace: &[String]) -> Result<String> {
     validate_namespace(namespace)?;
     let mut identifier = namespace.join("$");
     if !namespace.is_empty() {
@@ -670,7 +670,7 @@ fn build_compound_identifier(name: &str, namespace: &[String]) -> Result<String>
 /// Build a full path to a table. Note that we do not need to percent-encode
 /// this when using it in a URL because the validation functions ensure that
 /// only URL-safe characters are present.
-fn build_table_identifier(name: &str, namespace: &[String]) -> Result<String> {
+pub fn build_table_identifier(name: &str, namespace: &[String]) -> Result<String> {
     validate_table_name(name)?;
     build_compound_identifier(name, namespace)
 }
@@ -679,7 +679,7 @@ fn build_table_identifier(name: &str, namespace: &[String]) -> Result<String> {
 /// Note that we do not need to percent-encode this when using it in a URL
 /// because validate_namespace ensures that only URL-safe characters are
 /// present.
-fn build_namespace_identifier(namespace: &[String]) -> Result<String> {
+pub fn build_namespace_identifier(namespace: &[String]) -> Result<String> {
     validate_namespace(namespace)?;
     if namespace.is_empty() {
         // According to the namespace spec, use delimiter to represent root namespace
@@ -692,13 +692,13 @@ fn build_namespace_identifier(namespace: &[String]) -> Result<String> {
 /// Build a full path to a property graph. Note that we do not need to
 /// percent-encode this when using it in a URL because the validation functions
 /// ensure that only URL-safe characters are present.
-fn build_property_graph_identifier(name: &str, namespace: &[String]) -> Result<String> {
+pub fn build_property_graph_identifier(name: &str, namespace: &[String]) -> Result<String> {
     validate_property_graph_name(name)?;
     build_compound_identifier(name, namespace)
 }
 
 #[derive(serde::Deserialize)]
-struct RemoteListJobRow {
+pub struct RemoteListJobRow {
     job_id: String,
     #[serde(default)]
     table: String,
@@ -729,7 +729,7 @@ struct RemoteListJobRow {
 }
 
 #[derive(serde::Deserialize)]
-struct RemoteListJobsResponse {
+pub struct RemoteListJobsResponse {
     #[serde(default)]
     jobs: Vec<RemoteListJobRow>,
     #[serde(default)]
@@ -737,7 +737,7 @@ struct RemoteListJobsResponse {
 }
 
 #[derive(serde::Deserialize)]
-struct RemoteListPropertyGraphsResponse {
+pub struct RemoteListPropertyGraphsResponse {
     #[serde(default)]
     property_graphs: Vec<String>,
     #[serde(default)]

@@ -23,14 +23,14 @@ use crate::table::{AddDataBuilder, RTEWriteSpec};
 use crate::{Error, Table, index::Index};
 
 #[derive(Clone, Copy, Debug)]
-enum Fault {
+pub enum Fault {
     Close,
     Timeout,
     Status(u16),
 }
 
 #[derive(Default)]
-struct State {
+pub struct State {
     creates: usize,
     completes: usize,
     aborts: usize,

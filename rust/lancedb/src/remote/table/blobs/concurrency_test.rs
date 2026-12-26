@@ -61,7 +61,7 @@ pub(super) fn enable_blob_ranges(
     table.seed_blob_ranges_capability(&headers);
 }
 
-fn ipc_stream_response(
+pub fn ipc_stream_response(
     batch: &RecordBatch,
     version: Option<u64>,
     query_version: Option<u64>,
@@ -127,7 +127,7 @@ pub(super) fn json_locations_response(
         .unwrap()
 }
 
-fn descriptor_array(rows: &[Option<(BlobKind, u64)>]) -> StructArray {
+pub fn descriptor_array(rows: &[Option<(BlobKind, u64)>]) -> StructArray {
     let kinds = rows
         .iter()
         .map(|row| row.map_or(0, |(kind, _)| kind as u8))
@@ -220,7 +220,7 @@ pub(super) fn parse_filter_ids(filter: &str) -> Vec<u64> {
         .collect()
 }
 
-fn presigned_payload(row_id: u64, len: usize) -> Vec<u8> {
+pub fn presigned_payload(row_id: u64, len: usize) -> Vec<u8> {
     vec![(row_id % 251) as u8; len]
 }
 

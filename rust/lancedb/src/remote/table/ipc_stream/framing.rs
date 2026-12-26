@@ -17,7 +17,7 @@ pub(super) enum FramingError {
 }
 
 #[derive(Clone, Copy)]
-enum Frame {
+pub enum Frame {
     Header {
         bytes: [u8; 4],
         read: usize,

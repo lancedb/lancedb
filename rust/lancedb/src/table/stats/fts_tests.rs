@@ -26,13 +26,13 @@ use crate::index::scalar::{BitmapIndexBuilder, FtsIndexBuilder};
 use crate::table::{CompactionOptions, OptimizeAction};
 
 #[derive(Default, Debug)]
-struct ConcurrencyProbeState {
+pub struct ConcurrencyProbeState {
     seen_paths: Mutex<HashSet<Path>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
 }
 
-struct InFlightGuard<'a>(&'a AtomicUsize);
+pub struct InFlightGuard<'a>(&'a AtomicUsize);
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
@@ -41,7 +41,7 @@ impl Drop for InFlightGuard<'_> {
 }
 
 #[derive(Debug)]
-struct ConcurrencyProbeWrapper(Arc<ConcurrencyProbeState>);
+pub struct ConcurrencyProbeWrapper(Arc<ConcurrencyProbeState>);
 
 impl BackendWrapper for ConcurrencyProbeWrapper {
     fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
@@ -53,7 +53,7 @@ impl BackendWrapper for ConcurrencyProbeWrapper {
 }
 
 #[derive(Debug)]
-struct ConcurrencyProbeStore {
+pub struct ConcurrencyProbeStore {
     inner: Arc<dyn StorageBackend>,
     state: Arc<ConcurrencyProbeState>,
 }

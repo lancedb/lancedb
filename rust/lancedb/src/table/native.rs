@@ -150,7 +150,7 @@ impl std::fmt::Display for NativeTable {
 /// direct `{uri}/tree/{branch}` URI. Returns `Ok(true)` for a valid non-main branch
 /// (including nested branches such as `"team/exp"`), `Ok(false)` for `"main"`, and
 /// `Err(...)` for malformed branch names.
-fn validate_direct_branch_name(branch: &str) -> Result<bool> {
+pub fn validate_direct_branch_name(branch: &str) -> Result<bool> {
     if branch == "main" {
         return Ok(false);
     }
@@ -606,7 +606,7 @@ impl NativeTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
     }
 
-    pub(crate) fn mem_index_registry(&self) -> MemIndexRegistry {
+    pub fn mem_index_registry(&self) -> MemIndexRegistry {
         self.mem_index_registry
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -622,7 +622,7 @@ impl NativeTable {
     }
 
     /// Attach the read-freshness baseline handle (namespace connections only).
-    pub(crate) fn with_freshness(mut self, freshness: TableFreshness) -> Self {
+    pub fn with_freshness(mut self, freshness: TableFreshness) -> Self {
         self.dataset = self.dataset.with_freshness(Some(freshness.clone()));
         self.freshness = Some(freshness);
         self
@@ -630,7 +630,7 @@ impl NativeTable {
 
     /// Build a sibling `NativeTable` with the same identity but a different
     /// (independent) dataset wrapper — used to hand out branch-scoped handles.
-    pub(crate) fn with_dataset(&self, dataset: dataset::DatasetConsistencyWrapper) -> Self {
+    pub fn with_dataset(&self, dataset: dataset::DatasetConsistencyWrapper) -> Self {
         Self {
             name: self.name.clone(),
             namespace: self.namespace.clone(),
@@ -665,7 +665,7 @@ impl NativeTable {
     /// without a trailing separator so `create_from_namespace` (`declare_table`)
     /// and `open_from_namespace` (`describe_table`) agree on `Dataset::uri()` and
     /// `SnapshotIdentity`, while preserving branch suffixes (e.g. `.../tree/<branch>`).
-    pub(crate) fn canonicalize_namespace_table_uri(uri: &str) -> String {
+    pub fn canonicalize_namespace_table_uri(uri: &str) -> String {
         fn normalize_local_path(path: &std::path::Path) -> Option<String> {
             let normalized: std::path::PathBuf = path.components().collect();
             normalized.to_str().map(str::to_owned)
@@ -1056,7 +1056,7 @@ impl NativeTable {
         super::freshness::compaction_keeps_row_order(&dataset, version).await
     }
 
-    pub(crate) fn is_dataset_already_exists_lance_error(err: &lance::Error) -> bool {
+    pub fn is_dataset_already_exists_lance_error(err: &lance::Error) -> bool {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
             return true;
         }

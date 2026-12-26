@@ -34,7 +34,7 @@ use crate::storage_integration::{CreateStorageIntegrationRequest, SecretReferenc
 use crate::table::BaseTable;
 
 #[test]
-fn server_info_survives_flight_error_and_job_wrapping() {
+pub fn server_info_survives_flight_error_and_job_wrapping() {
     for with_job in [false, true] {
         let mut status = tonic::Status::invalid_argument("invalid query");
         status
@@ -81,7 +81,7 @@ fn server_info_survives_flight_error_and_job_wrapping() {
 }
 
 #[derive(Debug, Default)]
-struct DelayedHeaderProvider {
+pub struct DelayedHeaderProvider {
     delay_next: AtomicBool,
 }
 
@@ -95,7 +95,7 @@ impl HeaderProvider for DelayedHeaderProvider {
     }
 }
 
-fn assert_overall_timeout<T>(result: Result<T>, operation: &str) {
+pub fn assert_overall_timeout<T>(result: Result<T>, operation: &str) {
     match result {
         Err(Error::Runtime { message }) => {
             assert_eq!(message, format!("SQL query {operation} timed out"));
@@ -110,7 +110,7 @@ async fn collect_result(query: &Query) -> Result<Vec<RecordBatch>> {
 }
 
 #[derive(Debug)]
-struct CapturedHeaders {
+pub struct CapturedHeaders {
     database: String,
     namespace_path: String,
     request_id: String,
@@ -121,10 +121,10 @@ struct CapturedHeaders {
 }
 
 /// Every exchange's statement and the parameter row it arrived with.
-type ReceivedExchanges = Arc<std::sync::Mutex<Vec<(String, Option<RecordBatch>)>>>;
+pub type ReceivedExchanges = Arc<std::sync::Mutex<Vec<(String, Option<RecordBatch>)>>>;
 
 #[derive(Clone)]
-struct TestSqlService {
+pub struct TestSqlService {
     adaptive: bool,
     defer: bool,
     invalid_decision: bool,
@@ -160,7 +160,7 @@ struct TestSqlService {
 
 /// Counts a response stream being dropped, which is how a server sees a call
 /// end -- by the client cancelling it or by the rows running out.
-struct DropSignal(Arc<AtomicUsize>);
+pub struct DropSignal(Arc<AtomicUsize>);
 
 impl Drop for DropSignal {
     fn drop(&mut self) {
@@ -784,7 +784,7 @@ impl FlightService for TestSqlService {
     }
 }
 
-fn description_batch(document: serde_json::Value) -> RecordBatch {
+pub fn description_batch(document: serde_json::Value) -> RecordBatch {
     let schema = Schema::new(vec![Field::new("description", DataType::Utf8, false)]).with_metadata(
         HashMap::from([("lancedb.describe.format".into(), "json".into())]),
     );
@@ -795,7 +795,7 @@ fn description_batch(document: serde_json::Value) -> RecordBatch {
     .unwrap()
 }
 
-fn parameter_row() -> RecordBatch {
+pub fn parameter_row() -> RecordBatch {
     let vector = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
         [Some([0.1_f32, 1e-45, -0.0].map(Some))],
         3,
@@ -807,7 +807,7 @@ fn parameter_row() -> RecordBatch {
     .unwrap()
 }
 
-fn parameterized(query: &str, parameters: RecordBatch) -> ExecuteQueryRequest {
+pub fn parameterized(query: &str, parameters: RecordBatch) -> ExecuteQueryRequest {
     ExecuteQueryRequest {
         parameters: Some(parameters),
         ..ExecuteQueryRequest::new(query)
@@ -2634,7 +2634,7 @@ async fn submits_polls_fetches_cancels_and_reuses_client() {
 }
 
 #[test]
-fn normalizes_supported_uris() {
+pub fn normalizes_supported_uris() {
     assert_eq!(
         normalize_sql_host_override("grpc://localhost").unwrap(),
         SqlTarget {
@@ -2666,7 +2666,7 @@ fn normalizes_supported_uris() {
 }
 
 #[test]
-fn derives_plaintext_endpoint_from_host_override() {
+pub fn derives_plaintext_endpoint_from_host_override() {
     assert_eq!(
         resolve_sql_host_override(Some("http://localhost:10024"), None, "").unwrap(),
         SqlTarget {
@@ -2684,7 +2684,7 @@ fn derives_plaintext_endpoint_from_host_override() {
 }
 
 #[test]
-fn rejects_unsafe_or_ambiguous_endpoints() {
+pub fn rejects_unsafe_or_ambiguous_endpoints() {
     assert!(normalize_sql_host_override("ftp://localhost").is_err());
     assert!(normalize_sql_host_override("grpc://user@localhost").is_err());
     assert!(normalize_sql_host_override("grpc://localhost/path").is_err());
@@ -2692,7 +2692,7 @@ fn rejects_unsafe_or_ambiguous_endpoints() {
 }
 
 #[test]
-fn validates_namespace_components() {
+pub fn validates_namespace_components() {
     assert!(validate_namespace_path(&[]).is_ok());
     assert!(validate_namespace_path(&["events".into(), "raw".into()]).is_ok());
     assert!(validate_namespace_path(&["events$raw".into()]).is_err());
@@ -2701,7 +2701,7 @@ fn validates_namespace_components() {
 }
 
 #[test]
-fn validates_metadata_with_header_map() {
+pub fn validates_metadata_with_header_map() {
     let mut headers = HeaderMap::new();
     insert_header(&mut headers, "X-Custom-Header", "value").unwrap();
     assert_eq!(headers.get("x-custom-header").unwrap(), "value");
@@ -3198,7 +3198,7 @@ async fn remote_optimize_full_rejects_explicit_pruning_options() {
     assert_rejected_before_submission(None, None, Some(true)).await;
 }
 
-fn sql_listing_batch(column: &str, values: &[&str], token: Option<&str>) -> RecordBatch {
+pub fn sql_listing_batch(column: &str, values: &[&str], token: Option<&str>) -> RecordBatch {
     let mut columns: Vec<(&str, ArrayRef)> = Vec::new();
     if column == "name" {
         columns.push((
@@ -4590,7 +4590,7 @@ async fn view_listing_uses_server_continuation_tokens() {
 }
 
 #[test]
-fn sql_status_keeps_input_category_and_request_ids() {
+pub fn sql_status_keeps_input_category_and_request_ids() {
     for (code, category) in [
         (tonic::Code::InvalidArgument, "column_not_found"),
         (tonic::Code::InvalidArgument, "schema_mismatch"),
@@ -4652,7 +4652,7 @@ fn sql_status_keeps_input_category_and_request_ids() {
 }
 
 #[test]
-fn sql_status_reports_structured_resource_identity() {
+pub fn sql_status_reports_structured_resource_identity() {
     let mut status = tonic::Status::not_found("Function 'missing' was not found");
     status
         .metadata_mut()
@@ -4901,7 +4901,7 @@ async fn remote_optimize_branch_options_are_not_dropped() {
     shutdown.send(()).unwrap();
 }
 
-fn prewarm_result() -> RecordBatch {
+pub fn prewarm_result() -> RecordBatch {
     RecordBatch::try_from_iter([
         (
             "job_id",
@@ -4915,7 +4915,7 @@ fn prewarm_result() -> RecordBatch {
     .unwrap()
 }
 
-fn receipt_test_table(
+pub fn receipt_test_table(
     sql: SqlClient,
 ) -> RemoteTable<crate::remote::client::test_utils::MockSender> {
     RemoteTable::new_with_sql_client(
