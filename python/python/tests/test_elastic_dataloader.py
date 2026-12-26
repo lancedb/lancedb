@@ -8856,6 +8856,29 @@ def test_rank_safety_rejects_incomplete_or_invalid_rank(lance_table, tmp_path):
             StreamingDataset(lance_table, rank=rank, world_size=2)
 
 
+def _pass_only_one_before_init(table, init):
+    datasets = [
+        StreamingDataset(table, num_splits=NUM_SPLITS, **kwargs)
+        for kwargs in ({"rank": 0}, {"world_size": 1})
+    ]
+    unpickled = StreamingDataset.__new__(StreamingDataset)
+    unpickled.__setstate__(datasets[0].__getstate__())
+    init()
+    for dataset in (*datasets, unpickled):
+        loader = StreamingDataLoader(dataset, batch_size=2)
+        # Pickling is how the dataset reaches a spawned DataLoader worker.
+        for read in (lambda: next(iter(dataset)), lambda: next(iter(loader))):
+            with pytest.raises(ValueError, match="must be passed together"):
+                read()
+        with pytest.raises(ValueError, match="must be passed together"):
+            dataset.__getstate__()
+    return True
+
+
+def test_rank_safety_late_group_rejects_incomplete_rank(lance_table, tmp_path):
+    assert all(_run_ranks(tmp_path, _pass_only_one_before_init))
+
+
 def _omit_rank_with_random_seed(table, init):
     kwargs = {"num_splits": NUM_SPLITS, "shuffle_seed": None}
     early = StreamingDataset(table, **kwargs)

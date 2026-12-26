@@ -1168,6 +1168,19 @@ def _infer_rank() -> Optional[tuple[int, int]]:
     return group
 
 
+def _check_rank_pair(rank: Optional[int], world_size: Optional[int]) -> None:
+    """Reject a lone rank or world size in a job with more than one rank."""
+    if (rank is None) == (world_size is None):
+        return
+    group = _default_process_group()
+    if (rank or 0) > 0 or (world_size or 1) > 1 or (group is not None and group[1] > 1):
+        raise ValueError(
+            "rank and world_size must be passed together in a job with more "
+            "than one rank; omit both to use the default torch.distributed "
+            "process group"
+        )
+
+
 def _default_worker_start_method() -> str:
     """Return the worker start method used when the caller omits a context."""
     if "forkserver" in get_all_start_methods():
@@ -1681,7 +1694,8 @@ class StreamingDataset(IterableDataset):
         passing only one of them when the default group has more than one rank.
         Without an initialized group, omitting both reads the whole table in one
         process.  A group initialized after construction is picked up when
-        iteration starts, in which case ``num_splits`` must have been passed.
+        iteration starts: passing only one of them is then checked again, and
+        omitting both requires ``num_splits``.
 
         Pass both explicitly when the default group is not the data-parallel
         group.  With tensor or pipeline parallelism, ranks that share a batch
@@ -2012,23 +2026,15 @@ class StreamingDataset(IterableDataset):
             )
             io_queue_depth = prefetch_batches
 
+        _check_rank_pair(rank, world_size)
+        # Checked again once a process group exists; see _refresh_rank.
+        self._passed_rank_pair = (rank, world_size)
         self._rank_omitted = rank is None and world_size is None
         if self._rank_omitted:
             rank, world_size = _infer_rank() or (0, 1)
         else:
-            incomplete = rank is None or world_size is None
             rank = 0 if rank is None else rank
             world_size = 1 if world_size is None else world_size
-            if incomplete and (
-                rank > 0
-                or world_size > 1
-                or (_default_process_group() or (0, 1))[1] > 1
-            ):
-                raise ValueError(
-                    "rank and world_size must be passed together in a job with more "
-                    "than one rank; omit both to use the default torch.distributed "
-                    "process group"
-                )
         if not 0 <= rank < world_size:
             raise ValueError(
                 f"rank ({rank}) must be at least 0 and less than "
@@ -2671,9 +2677,11 @@ class StreamingDataset(IterableDataset):
     def _refresh_rank(self) -> None:
         """Follow the default process group when the caller omitted the rank.
 
-        The group may be initialized after construction. Without a group, as in a
-        spawned DataLoader worker, keep the assignment made in the parent.
+        The group may be initialized after construction, so a lone rank or world
+        size is checked again too. Without a group, as in a spawned DataLoader
+        worker, keep the assignment made in the parent.
         """
+        _check_rank_pair(*self._passed_rank_pair)
         inferred = _infer_rank() if self._rank_omitted else None
         if inferred is None or inferred == (self._rank, self._world_size):
             return
@@ -4149,6 +4157,7 @@ class StreamingDataset(IterableDataset):
         perm_table_inline = state.pop("_perm_table", None)
         self.__dict__.update(state)
         self._rank_omitted = getattr(self, "_rank_omitted", False)
+        self._passed_rank_pair = getattr(self, "_passed_rank_pair", (None, None))
         self._uses_random_seed = getattr(self, "_uses_random_seed", False)
         self._uses_external_plan = getattr(self, "_uses_external_plan", False)
         self._plan_version = getattr(self, "_plan_version", None)

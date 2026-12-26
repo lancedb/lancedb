@@ -82,8 +82,8 @@ for sample in ds:
 ## Choosing the rank {#choosing-the-rank}
 
 Pass `rank` and `world_size` together, or omit both. When both are omitted, `StreamingDataset` uses the default
-`torch.distributed` process group. If no group is initialized, it reads the whole table in one process. Passing only a
-`rank` above 0 or only a `world_size` above 1 raises an error.
+`torch.distributed` process group. If no group is initialized, it reads the whole table in one process. Passing only
+one of them in a job with more than one rank raises an error, at the latest when iteration starts.
 
 Pass the same integer `shuffle_seed` on every rank. With `shuffle_seed=None`, each rank draws its own random seed, so
 ranks can read the same rows and skip others. When shuffling on more than one rank, this raises an error if `rank` and
