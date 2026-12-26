@@ -667,6 +667,21 @@ def test_stored_queries_and_legacy_layouts_are_read():
     assert read({"kind": "select", "source_table": "people"}).query == (
         "SELECT * FROM people"
     )
+    assert (
+        read(
+            {
+                "kind": "namespaced_select",
+                "source_table": "123",
+                "source_namespace": ["0ns"],
+                "projections": [
+                    {"output": "0col", "expression": "a + 1"},
+                    {"output": "café", "expression": "b"},
+                    {"output": "_ok2", "expression": "c"},
+                ],
+            }
+        ).query
+        == "SELECT a + 1 AS `0col`, b AS `café`, c AS _ok2 FROM `0ns`.`123`"
+    )
 
     # Unsupported stored layouts are reported, never guessed at.
     for unsupported in (

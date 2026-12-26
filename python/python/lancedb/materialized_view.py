@@ -97,7 +97,14 @@ def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition
 
 
 def _legacy_ident(name: str) -> str:
-    if name and all(c == "_" or c.islower() or c.isdigit() for c in name):
+    if (
+        name
+        and name[0].isascii()
+        and (name[0] == "_" or name[0].islower())
+        and all(
+            c.isascii() and (c == "_" or c.islower() or c.isdigit()) for c in name[1:]
+        )
+    ):
         return name
     return _quote_identifier(name)
 
