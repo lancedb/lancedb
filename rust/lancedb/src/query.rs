@@ -4720,8 +4720,9 @@ mod tests {
         datatypes::{Int8Type, Int32Type, UInt8Type},
     };
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatch, RecordBatchIterator,
-        StringArray, StructArray, cast::AsArray, types::Float32Type,
+        ArrayRef, FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatch,
+        RecordBatchIterator, StringArray, StructArray, UInt8Array, cast::AsArray,
+        types::Float32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
@@ -6798,6 +6799,93 @@ mod tests {
             .collect::<Vec<_>>();
         found.sort();
         assert_eq!(found, expected);
+    }
+
+    // Each query has its own scan here, because of the offset or the binary vectors.
+    #[rstest::rstest]
+    #[case::selected(Select::All, "id")]
+    #[case::not_selected(Select::columns(&["extra"]), "id")]
+    #[case::other_case(Select::columns(&["extra"]), "ID")]
+    #[case::nested(Select::All, "meta.rank")]
+    #[case::nested_not_selected(Select::dynamic(&[("double", "id * 2")]), "meta.rank")]
+    #[case::expression(Select::expr_projection(&[("extra", crate::expr::col("extra"))]), "id")]
+    #[tokio::test]
+    async fn test_vector_batch_search_orders_all_rows(
+        #[case] select: Select,
+        #[case] key: &str,
+        #[values(false, true)] binary: bool,
+        #[values(false, true)] descending: bool,
+    ) {
+        let ids = Int32Array::from_iter_values(0..8);
+        let vectors: Arc<dyn Array> = if binary {
+            let values = (0..8).map(|i| Some(vec![Some(1_u8 << i), Some(0)]));
+            Arc::new(FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+                values, 2,
+            ))
+        } else {
+            let values = (0..8).map(|i| Some(vec![Some(i as f32), Some(0.0)]));
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(values, 2))
+        };
+        let rank = ArrowField::new("rank", DataType::Int32, true);
+        let meta = StructArray::from(vec![(Arc::new(rank), Arc::new(ids.clone()) as ArrayRef)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("extra", DataType::Int32, false),
+            ArrowField::new("meta", meta.data_type().clone(), false),
+            ArrowField::new("vector", vectors.data_type().clone(), false),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(ids.clone()),
+            Arc::new(ids),
+            Arc::new(meta),
+            vectors,
+        ];
+        let table = connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("vectors", RecordBatch::try_new(schema, columns).unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        // The queries find rows 6 and 7, 4 and 5, and so on.
+        let mut query = table.query().nearest_to(&[0.0, 0.0]).unwrap();
+        let queries = [6, 4, 2, 0].map(|i| -> Arc<dyn Array> {
+            if binary {
+                Arc::new(UInt8Array::from(vec![3_u8 << i, 0]))
+            } else {
+                Arc::new(Float32Array::from(vec![i as f32 + 0.5, 0.0]))
+            }
+        });
+        query.request.query_vector = queries.to_vec();
+        if binary {
+            query = query.distance_type(DistanceType::Hamming).limit(2);
+        } else {
+            query = query.limit(1).offset(1);
+        }
+        let ordering = ColumnOrdering {
+            ascending: !descending,
+            nulls_first: false,
+            column_name: key.to_string(),
+        };
+        let unordered = collect_one_batch(&query.clone().select(select.clone())).await;
+        let results = collect_one_batch(&query.select(select).order_by(Some(vec![ordering]))).await;
+
+        assert_eq!(results.schema(), unordered.schema());
+        let names = ["id", "extra", "double"];
+        let name = names
+            .iter()
+            .find(|name| results.column_by_name(name).is_some())
+            .unwrap();
+        let found = results[*name].as_primitive::<Int32Type>().values().to_vec();
+        let mut expected = found.clone();
+        expected.sort();
+        if descending {
+            expected.reverse();
+        }
+        assert_eq!(found, expected);
+        assert_eq!(found.len(), if binary { 8 } else { 4 });
     }
 
     #[rstest::rstest]
