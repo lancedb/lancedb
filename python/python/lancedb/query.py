@@ -12,7 +12,7 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as AbcIterable, Sequence as AbcSequence
 from concurrent.futures import ThreadPoolExecutor
-from copy import copy, deepcopy
+from copy import copy
 from datetime import timedelta
 from enum import Enum
 from itertools import islice
@@ -23,7 +23,6 @@ from typing import (
     Any,
     Dict,
     Iterable,
-    Iterator,
     List,
     Literal,
     Mapping,
@@ -41,7 +40,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
-from pydantic_core import PydanticUndefined, SchemaValidator
+from pydantic_core import PydanticUndefined
 from typing_extensions import Annotated
 
 from lancedb._lancedb import (
@@ -59,9 +58,7 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
-from .pydantic import (
-    _hashable_map_key,
-)
+from .pydantic import _hashable_map_key
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -87,6 +84,7 @@ from .util import (
     inf_vector_column_query,
 )
 from . import _wal_hybrid  # WAL-PK-FUSION: delete.
+from ._map_keys import MapModelReader, collection_maps, has_list_keys
 from ._blob import (
     BLOB_MODE_TO_HANDLING,
     FetchBlobsAsync,
@@ -279,287 +277,22 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     return value
 
 
-def _nested_keys(value: Any) -> Iterator[Any]:
-    """All keys of the dicts in `value`."""
-    if isinstance(value, Mapping):
-        yield from value
-        value = value.values()
-    elif not isinstance(value, (list, tuple)):
-        return
-    for item in value:
-        if not isinstance(item, (float, int, str, bytes)):  # vectors are long
-            yield from _nested_keys(item)
-
-
-def _has_collection_keys(value: Any) -> bool:
-    return any(isinstance(key, (tuple, frozenset)) for key in _nested_keys(value))
-
-
-def _same_result(left: Any, right: Any) -> bool:
-    try:
-        return type(left) is type(right) and bool(left == right)
-    except Exception:
-        return True  # it cannot be ruled out
-
-
-# Schemas that hand their input to another one, and where they keep it.
-_WRAPPED_SCHEMAS = {
-    "definitions": "schema",
-    "nullable": "schema",
-    "default": "schema",
-    "custom-error": "schema",
-    "function-after": "schema",
-    "lax-or-strict": "lax_schema",
-    "json-or-python": "python_schema",
-}
-
-
-class _MapKeyCheck:
-    """Finds map keys that Pydantic makes equal, such as (1, 2) and (2, 1) for a
-    frozenset. It would only keep the last of their values.
-
-    This follows a row through the schema of its model instead of looking at the
-    result, because a validator can return anything.
-    """
-
-    def __init__(self) -> None:
-        self._definitions: Dict[str, Any] = {}
-        # By the ids of a schema and its configuration, which the model keeps alive.
-        self._validators: Dict[Tuple[int, int], SchemaValidator] = {}
-        self._recorders: Dict[Tuple[int, int], Tuple[SchemaValidator, list]] = {}
-        self._configs: Dict[int, List[Any]] = {}
-        self._outer_config: Any = None
-        self._checked: Dict[Tuple[int, int, int], Any] = {}
-
-    def check_row(self, row: Dict[str, Any], schema: Any) -> None:
-        self._checked.clear()
-        self.check(row, schema)
-
-    def check(self, value: Any, schema: Any, config: Any = None) -> None:
-        """Raise a ValueError if `schema` loses entries of a map in `value`."""
-        key = id(value), id(schema), id(config)
-        if key in self._checked or not _has_collection_keys(value):
-            return
-        self._checked[key] = value  # which also keeps its id in use
-        kind = schema["type"]
-        if kind == "definitions":
-            self._definitions.update({d["ref"]: d for d in schema["definitions"]})
-        if kind in _WRAPPED_SCHEMAS:
-            self.check(value, schema[_WRAPPED_SCHEMAS[kind]], config)
-        elif kind == "definition-ref":
-            self.check(value, self._definitions[schema["schema_ref"]], config)
-        elif kind == "dict" and isinstance(value, Mapping):
-            if "keys_schema" in schema:
-                keys = {
-                    self._validate(key, schema["keys_schema"], config) for key in value
-                }
-                if len(keys) < len(value):
-                    raise ValueError(
-                        "Cannot convert Arrow map with a duplicate map key to a dict"
-                    )
-            if "values_schema" in schema:
-                for item in value.values():
-                    self.check(item, schema["values_schema"], config)
-        elif kind == "model" and schema.get("custom_init"):
-            self._check_init(value, schema)
-        elif kind in ("model", "dataclass"):
-            for config in self._model_configs(schema.get("config")):
-                self.check(value, schema["schema"], config)
-        elif kind == "typed-dict" and "config" in schema:
-            for config in self._model_configs(schema["config"]):
-                self._check_fields(value, schema, config)
-        elif kind in ("model-fields", "dataclass-args", "typed-dict"):
-            self._check_fields(value, schema, config)
-        elif kind in ("list", "generator") and isinstance(value, (list, tuple)):
-            if "items_schema" in schema:
-                for item in value:
-                    self.check(item, schema["items_schema"], config)
-        elif kind == "tuple" and isinstance(value, (list, tuple)):
-            items = list(schema["items_schema"])
-            variadic = schema.get("variadic_item_index")
-            if variadic is not None:
-                repeat = len(value) - len(items) + 1
-                items[variadic : variadic + 1] = [items[variadic]] * repeat
-            for item, item_schema in zip(value, items):
-                self.check(item, item_schema, config)
-        elif kind == "chain":
-            *steps, last = schema["steps"]
-            for step in steps:
-                self.check(value, step, config)
-                result = self._validate(value, step, config)
-                self._keep_keys(value, result)
-                value = result
-            self.check(value, last, config)
-        elif kind in ("union", "tagged-union"):
-            self._check_union(value, schema, config)
-        elif kind in ("function-before", "function-wrap"):
-            self._check_function(value, schema, config)
-        elif kind not in ("any", "is-instance"):
-            raise self._unchecked()
-
-    def _model_configs(self, config: Any) -> List[Any]:
-        """The settings that can apply inside a model. For types that several fields
-        share, older versions of Pydantic use those of the outermost model."""
-        if self._outer_config is None:
-            self._outer_config = config or {}
-        if id(config) not in self._configs:
-            own = {"title", "validate_by_alias", "validate_by_name", "populate_by_name"}
-            inner = config or {}
-            outer = {k: v for k, v in self._outer_config.items() if k not in own}
-            outer.update({k: v for k, v in inner.items() if k in own})
-            same = not self._definitions or outer == inner
-            self._configs[id(config)] = [config] if same else [config, outer]
-        return self._configs[id(config)]
-
-    def _unchecked(self) -> ValueError:
-        return ValueError("Cannot check for a duplicate map key after validation")
-
-    def _keep_keys(self, value: Any, result: Any) -> None:
-        """Refuse a result with fewer keys, which can hide those that became equal."""
-        before, after = (
-            sum(not isinstance(key, str) for key in _nested_keys(item))
-            for item in (value, result)
-        )
-        if after < before:
-            raise self._unchecked()
-
-    def _validator(self, schema: Any, config: Any) -> SchemaValidator:
-        if self._definitions:
-            definitions = list(self._definitions.values())
-            schema = {
-                "type": "definitions",
-                "schema": schema,
-                "definitions": definitions,
-            }
-        return SchemaValidator(schema, config)
-
-    def _validate(self, value: Any, schema: Any, config: Any) -> Any:
-        """What Pydantic makes of `value` at this place in the schema of the model."""
-        key = id(schema), id(config)
-        if key not in self._validators:
-            self._validators[key] = self._validator(schema, config)
-        return self._run(self._validators[key].validate_python, value)
-
-    def _check_fields(self, value: Any, schema: Any, config: Any) -> None:
-        fields = schema["fields"]
-        if isinstance(fields, list):
-            fields = {field["name"]: field for field in fields}
-        options = config or {}
-        read = set()
-        for name, field in fields.items():
-            alias = field.get("validation_alias")
-            paths = []
-            if alias is not None and options.get("validate_by_alias", True):
-                if isinstance(alias, str):
-                    paths = [[alias]]
-                else:
-                    paths = alias if isinstance(alias[0], list) else [alias]
-            if not paths or options.get(
-                "validate_by_name", options.get("populate_by_name", False)
-            ):
-                paths = [*paths, [name]]
-            read.update(path[0] for path in paths)
-            for path in paths:
-                item = pydantic.AliasPath(*path).search_dict_for_path(value)
-                if item is not PydanticUndefined:
-                    self.check(item, field["schema"], config)
-                    break
-        if "extras_schema" in schema:
-            for name in value.keys() - read:
-                self.check(value[name], schema["extras_schema"], config)
-
-    def _check_union(self, value: Any, schema: Any, config: Any) -> None:
-        """Check the choice that Pydantic takes. If it is not clear which one that is,
-        check all that accept the value."""
-        choices = schema["choices"]
-        choices = choices.values() if isinstance(choices, dict) else choices
-        result = self._validate(value, schema, config)
-        accepted = []
-        for choice in choices:
-            choice = choice[0] if isinstance(choice, tuple) else choice
-            if not isinstance(choice, dict):
-                continue  # another tag for one of the choices
-            try:
-                accepted.append((choice, self._validate(value, choice, config)))
-            except ValueError as error:
-                if not isinstance(error.__cause__, pydantic.ValidationError):
-                    raise
-        if not accepted:
-            raise self._unchecked()
-        taken = [c for c, parsed in accepted if _same_result(parsed, result)]
-        for choice in taken or [choice for choice, _ in accepted]:
-            self.check(value, choice, config)
-
-    def _check_function(self, value: Any, schema: Any, config: Any) -> None:
-        """Check what a validator hands to the schema that it runs before or around."""
-        key = id(schema), id(config)
-        if key not in self._recorders:
-            inputs: list = []
-            inner = self._validator(schema["schema"], config)
-
-            def record(item: Any) -> Any:
-                inputs.append(deepcopy(item))
-                return inner.validate_python(item)
-
-            function = {"type": "no-info", "function": record}
-            recorder = {"type": "function-plain", "function": function}
-            validator = self._validator({**schema, "schema": recorder}, config)
-            self._recorders[key] = validator, inputs
-        validator, inputs = self._recorders[key]
-        inputs.clear()
-        self._run(validator.validate_python, value)
-        self._check_inputs(value, inputs, schema["schema"], config)
-
-    def _check_init(self, value: Any, schema: Any) -> None:
-        """Check what the `__init__` of a model hands to Pydantic."""
-        cls, inputs = schema["cls"], []
-
-        class Recorder:
-            def validate_python(self, item: Any, **options: Any) -> Any:
-                inputs.append(deepcopy(item))
-                return cls.__pydantic_validator__.validate_python(item, **options)
-
-        instance = cls.__new__(cls)
-        object.__setattr__(instance, "__dict__", {"__pydantic_validator__": Recorder()})
-        self._run(lambda item: instance.__init__(**item), value)
-        for config in self._model_configs(schema.get("config")):
-            self._check_inputs(value, inputs, schema["schema"], config)
-
-    def _run(self, function: Any, value: Any) -> Any:
-        try:
-            return function(deepcopy(value))
-        except Exception as error:
-            # For example a validator that needs the other fields.
-            raise self._unchecked() from error
-
-    def _check_inputs(self, value: Any, inputs: list, schema: Any, config: Any) -> None:
-        if not inputs:
-            raise self._unchecked()
-        for item in list(inputs):
-            self._keep_keys(value, item)
-            self.check(item, schema, config)
-
-
 def _table_to_models(model: type[T], table: pa.Table) -> List[T]:
-    """Preserve ordered keys until each Pydantic field has validated its input."""
+    """Read the rows of `table` as models, with maps as the dicts Pydantic expects."""
     rows = table.to_pylist()
     map_fields = [field for field in table.schema if type_contains_map(field.type)]
+    list_keys = [field.name for field in map_fields if has_list_keys(field.type)]
+    checked = []
     for row in rows:
         for field in map_fields:
             row[field.name] = _maps_to_dicts(row[field.name], field.type)
-    unchecked = [
-        row
-        for row in rows
-        if any(_has_collection_keys(row[field.name]) for field in map_fields)
-    ]
+        checked.append(any(collection_maps(row[name]) for name in list_keys))
     _rename_to_aliases(model, rows)
-    unchecked = deepcopy(unchecked)  # validators can change their input
-    models = [model(**row) for row in rows]
-    if unchecked:
-        check = _MapKeyCheck()
-        for row in unchecked:
-            check.check_row(row, model.__pydantic_core_schema__)
-    return models
+    reader = MapModelReader()
+    return [
+        reader.read(model, row) if check else model(**row)
+        for row, check in zip(rows, checked)
+    ]
 
 
 # Columns a query adds to its results next to the table's own columns.
