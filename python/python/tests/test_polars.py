@@ -3,6 +3,7 @@
 
 """Polars lacks some Arrow types, so reads convert those columns."""
 
+import datetime as dt
 import warnings
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from lancedb.util import arrow_to_polars, to_polars_arrow
 pl = pytest.importorskip("polars")
 
 UUID_BYTES = UUID(int=7).bytes
+INDIA = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 
 def _extension(name: str) -> dict:
@@ -33,6 +35,16 @@ JSON = pa.field("v", pa.string(), metadata=_extension("arrow.json"))
 UUIDS = pa.field("v", pa.binary(16), metadata=_extension("arrow.uuid"))
 
 COLUMNS = {
+    "offset": (
+        pa.field("v", pa.timestamp("us", "+05:30")),
+        [dt.datetime(2024, 5, 1, 10, tzinfo=INDIA), None],
+        pl.Datetime("us", "UTC"),
+    ),
+    "nested offset": (
+        pa.field("v", pa.list_(pa.struct([("at", pa.timestamp("ms", "-03:30"))]))),
+        [[{"at": dt.datetime(2024, 5, 1, 10, tzinfo=INDIA)}, {"at": None}], None],
+        pl.List(pl.Struct({"at": pl.Datetime("ms", "UTC")})),
+    ),
     "json": (JSON, ['{"a":1}', None], pl.String),
     "uuid": (UUIDS, [UUID_BYTES, None], pl.Binary),
     "nested": (
@@ -143,6 +155,17 @@ def test_table_to_polars_reads_extension_types(extension_table):
     batches = list(dataset.to_batches())
     assert all(batch.schema == dataset.schema for batch in batches)
     _check(pl.from_arrow(batches), values, dtype)
+
+
+def test_whole_hour_offsets_keep_their_local_time(tmp_path):
+    zones = {"+14:00": "Etc/GMT-14", "-0800": "Etc/GMT+8", "-12:00": "Etc/GMT+12"}
+    at = dt.datetime(2024, 5, 1, 10, tzinfo=INDIA)
+    data = {zone: pa.array([at], pa.timestamp("us", zone)) for zone in zones}
+    table = lancedb.connect(tmp_path).create_table("test", pa.table(data))
+    for frame in [table.search().to_polars(), table.to_polars().collect()]:
+        for zone, name in zones.items():
+            assert frame[zone].dtype == pl.Datetime("us", name)
+            assert frame[zone].to_list() == [at]
 
 
 @pytest.mark.parametrize(

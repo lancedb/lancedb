@@ -4773,6 +4773,8 @@ class Table(ABC):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        Timestamps with an offset such as ``+05:30``, which Polars has no zone for,
+        become UTC timestamps.
         Values outside the categories of an Enum column become null, with a warning.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
@@ -9115,6 +9117,8 @@ class LanceTable(Table):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        Timestamps with an offset such as ``+05:30``, which Polars has no zone for,
+        become UTC timestamps.
         Values outside the categories of an Enum column become null, with a warning.
 
         Parameters
