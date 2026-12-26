@@ -130,6 +130,8 @@ def _added_child(
         for field in data_type:
             child_path = f"{path}.{field.name}"
             if field.name not in children:
+                if pa.types.is_null(field.type):
+                    continue
                 return child_path
             found = _added_child(field.type, children[field.name].type, child_path)
             if found is not None:
@@ -709,15 +711,8 @@ def _from_iterable(
             _validate_batch_extensions(batch.schema, schema, target_schema)
             if target_schema is not None:
                 batch = _align_batch_columns(batch, schema)
-            if resolved_nulls or (
-                batch.schema != schema
-                and (
-                    normalized_lists
-                    or any(_has_list_view(field.type) for field in batch.schema)
-                )
-            ):
-                _check_no_added_children(batch.schema, schema)
             if resolved_nulls or batch.schema != schema:
+                _check_no_added_children(batch.schema, schema)
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
