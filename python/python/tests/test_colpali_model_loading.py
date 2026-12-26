@@ -867,3 +867,73 @@ def test_colpali_used_provider_stays_equal(fake_backends):
     provider.ndims()
     assert provider != unused
     assert provider == _restore(provider)
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_colpali_rejects_raw_non_finite_model_outputs(monkeypatch, kind, bad_value):
+    from contextlib import nullcontext
+
+    import numpy as np
+
+    class FakeTensor(np.ndarray):
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def bool(self):
+            return self.astype(bool)
+
+        def numpy(self):
+            return np.asarray(self)
+
+    class FakeBatch(dict):
+        def to(self, device):
+            return self
+
+    def make_output(**kwargs):
+        arr = np.array([[[bad_value, 1.0]]], dtype=np.float32)
+        return arr.view(FakeTensor)
+
+    class FakeModel:
+        device = "cpu"
+
+        def __call__(self, **kwargs):
+            return make_output(**kwargs)
+
+    mask = np.array([[1]]).view(FakeTensor)
+    processor = SimpleNamespace(
+        process_queries=lambda _: FakeBatch(attention_mask=mask),
+        process_images=lambda _: FakeBatch(attention_mask=mask),
+    )
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        float32="f32",
+        no_grad=nullcontext,
+        nan_to_num=lambda t: np.nan_to_num(np.asarray(t)).view(FakeTensor),
+    )
+    monkeypatch.setattr(colpali, "attempt_import_or_raise", lambda *a, **kw: fake_torch)
+
+    provider = colpali.ColPaliEmbeddings.model_construct(
+        name="colpali",
+        model_name="vidore/colpali-v1.3",
+        device="cpu",
+        batch_size=2,
+        pooling_strategy=None,
+        _model=FakeModel(),
+        _processor=processor,
+        _token_pooler=None,
+    )
+    monkeypatch.setattr(provider, "_prepare_images", lambda _: ["img"])
+
+    generate = (
+        provider.generate_text_embeddings
+        if kind == "text"
+        else provider.generate_image_embeddings
+    )
+    with pytest.raises(
+        ValueError, match="ColPali returned non-finite token embeddings"
+    ):
+        generate(["input"])
