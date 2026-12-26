@@ -2209,6 +2209,10 @@ class Permutation:
         outside that window raises an error. The batch is returned as-is,
         including a one-element list. For a single row, use
         [__getitem__][lancedb.permutation.Permutation.__getitem__].
+
+        After [with_shared_rows][lancedb.permutation.Permutation.with_shared_rows],
+        this returns a [WindowBatch][lancedb.permutation.WindowBatch] that holds the
+        transformed rows.
         """
         self._ensure_open()
 
@@ -2260,6 +2264,10 @@ class Permutation:
         `"pandas"` and `"polars"` stay one-row frames. `"numpy"` stays a
         one-row ndarray. `"python_col"`, `"torch_dict"`, and `"torch_col"`
         stay a dict or tensor covering that single row.
+
+        After [with_shared_rows][lancedb.permutation.Permutation.with_shared_rows],
+        this returns a [WindowBatch][lancedb.permutation.WindowBatch] of one window
+        for every transform.
 
         [__getitems__][lancedb.permutation.Permutation.__getitems__] and
         `take_offsets` still return the transformed batch. A list-producing
