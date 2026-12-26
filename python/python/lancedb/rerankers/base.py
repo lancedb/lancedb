@@ -61,7 +61,9 @@ class Reranker(ABC):
             opntions are "relevance" or "all"
             The type of score to return. If "relevance", will return only the relevance
             score. If "all", will return all scores from the vector and FTS search along
-            with the relevance score.
+            with the relevance score. For a vector-only search, "relevance" removes
+            ``_distance`` and keeps a table column named ``_score``. For a text-only
+            search it is the other way around.
 
         """
         if return_score not in ["relevance", "all"]:
