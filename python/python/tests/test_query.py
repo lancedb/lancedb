@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import warnings
 
 import lancedb
+from lancedb.background_loop import LOOP
 from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection
@@ -908,6 +909,28 @@ async def test_async_vector_query_to_pandas_nested_blob_bytes(tmp_db_async):
         {"label": "one", "blob": b"one"},
         {"label": "two", "blob": b"two"},
     ]
+
+
+def test_to_pandas_without_flatten_keeps_blob_handles(tmp_db):
+    pytest.importorskip("lance")
+    table = _create_blob_v2_query_table(tmp_db, "flatten_false")
+    query = table.search().where("id = 1")
+
+    async def to_pandas_async(flatten):
+        return await table._table.query().where("id = 1").to_pandas(flatten=flatten)
+
+    for flatten in (None, False):
+        for df in (
+            query.to_pandas(flatten=flatten),
+            LOOP.run(to_pandas_async(flatten)),
+        ):
+            _assert_lazy_blob(df["blob"][0], b"one")
+
+    # 0 equals False, but it is not a valid depth.
+    with pytest.raises(ValueError, match="positive integer for flatten"):
+        query.to_pandas(flatten=0)
+    with pytest.raises(ValueError, match="positive integer for flatten"):
+        LOOP.run(to_pandas_async(0))
 
 
 def test_blob_v2_vector_projection_and_plain_scan_options(tmp_db, monkeypatch):

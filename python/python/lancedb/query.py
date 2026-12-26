@@ -3164,7 +3164,7 @@ class LanceQueryBuilder(ABC):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
@@ -3182,6 +3182,9 @@ class LanceQueryBuilder(ABC):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        if flatten is False:
+            # The same as None. The checks below compare with None.
+            flatten = None
         self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
@@ -8477,7 +8480,7 @@ class AsyncQueryBase(object):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
@@ -8496,6 +8499,9 @@ class AsyncQueryBase(object):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        if flatten is False:
+            # The same as None. The checks below compare with None.
+            flatten = None
         self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
@@ -11150,7 +11156,7 @@ class BaseQueryBuilder(object):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
