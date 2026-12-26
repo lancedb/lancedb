@@ -12181,6 +12181,24 @@ def test_append_reusable_row_batches_preserves_json_and_map(mem_db, on_bad_vecto
     ]
 
 
+@pytest.mark.parametrize("empty", [list, lambda: iter([]), lambda: iter([[]])])
+@pytest.mark.parametrize("with_blob", [False, True])
+def test_write_no_rows_with_nested_extension_column(
+    mem_db: DBConnection, empty, with_blob
+):
+    tensor = pa.fixed_shape_tensor(pa.float32(), [2])
+    schema = pa.schema([("id", pa.int64()), ("value", pa.struct([("t", tensor)]))])
+    if with_blob:
+        schema = schema.append(lancedb.blob("image"))
+
+    table = mem_db.create_table("t", empty(), schema=schema)
+    table.add(empty())
+    table.merge_insert("id").when_not_matched_insert_all().execute(empty())
+
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     """Test creating table with empty list data and schema
 

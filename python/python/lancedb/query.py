@@ -52,7 +52,7 @@ from lancedb._lancedb import (
 )
 from lancedb.background_loop import LOOP
 from . import __version__
-from .arrow import AsyncRecordBatchReader
+from .arrow import AsyncRecordBatchReader, _empty_table_for_schema
 from .dependencies import pandas as pd
 from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
@@ -5970,7 +5970,7 @@ def _empty_hybrid_results(
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
-    empty = combined_schema.empty_table()
+    empty = _empty_table_for_schema(combined_schema)
     empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:
         empty = empty.drop(["_rowid"])
@@ -6461,7 +6461,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             if payload["_rowid"].to_pylist() != row_ids:
                 raise RuntimeError("Hybrid search could not fetch the ranked rows")
         else:
-            payload = take.output_schema().empty_table()
+            payload = _empty_table_for_schema(take.output_schema())
 
         result = payload.drop(["_rowid"])
         for field, column in zip(ranked.schema, ranked.columns):
