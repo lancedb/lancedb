@@ -475,6 +475,79 @@ describe("Embedded update with Arrow values", () => {
         { k: "c", v: null },
         { k: "d", v: 4 },
       ]);
+
+      // Nested structs and nested lists of structs unify keys recursively.
+      const nestedStructSchema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "nestedStructs",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field(
+                  "a",
+                  new Struct([
+                    new Field("x", new Int32(), true),
+                    new Field("y", new Int32(), true),
+                  ]),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "nestedLists",
+          new List(
+            new Field(
+              "item",
+              new List(new Field("item", itemStruct, true)),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nestedTable = await db.createTable(
+        "nested_structs",
+        [
+          {
+            id: 1,
+            nestedStructs: [{ a: { x: 0, y: 0 } }],
+            nestedLists: [[{ k: "init", v: 0 }]],
+          },
+        ],
+        { schema: nestedStructSchema },
+      );
+
+      await nestedTable.update({
+        where: "id = 1",
+        values: {
+          nestedStructs: [{ a: { x: 1 } }, { a: { x: 1, y: 2 } }],
+          nestedLists: [[{ k: "a" }], [{ k: "b", v: 1 }]],
+        },
+      });
+
+      const [nestedUpdated] = await nestedTable
+        .query()
+        .where("id = 1")
+        .toArray();
+      expect(
+        Array.from(
+          nestedUpdated.nestedStructs,
+          (item: { toJSON(): { a: { toJSON(): unknown } } }) => ({
+            a: item.toJSON().a.toJSON(),
+          }),
+        ),
+      ).toEqual([{ a: { x: 1, y: null } }, { a: { x: 1, y: 2 } }]);
+      expect(
+        Array.from(nestedUpdated.nestedLists, (inner: Iterable<{ toJSON(): unknown }>) =>
+          Array.from(inner, (item) => item.toJSON()),
+        ),
+      ).toEqual([[{ k: "a", v: null }], [{ k: "b", v: 1 }]]);
     });
   });
 });

@@ -219,7 +219,11 @@ function temporalCastType(type: DataType | undefined): string | undefined {
   return undefined;
 }
 
-function toSqlLiteral(value: IntoSql, type?: DataType): string {
+function toSqlLiteral(
+  value: IntoSql,
+  type?: DataType,
+  shape?: ValueShape,
+): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
@@ -261,14 +265,12 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         ? type.children[0].type
         : undefined;
     const temporalType = temporalCastType(childType);
-    const structKeys = collectStructKeys(value);
+    const elementShape = mergeShape(
+      shape?.kind === "list" ? shape.element : undefined,
+      collectArrayElementShape(value),
+    );
     const elements = value.map((item) => {
-      const literal =
-        structKeys !== undefined &&
-        isPlainObject(item) &&
-        Object.keys(item).length > 0
-          ? plainObjectToSql(item, childType, structKeys)
-          : toSqlLiteral(item, childType);
+      const literal = toSqlLiteral(item, childType, elementShape);
       // make_array needs a common type even when a date list mixes typed
       // Date expressions, ISO strings, and nulls.
       return temporalType === undefined
@@ -299,7 +301,11 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
   } else if (isAnyArrayBuffer(value)) {
     return `X'${Buffer.from(value).toString("hex")}'`;
   } else if (isPlainObject(value)) {
-    return plainObjectToSql(value, type);
+    return plainObjectToSql(
+      value,
+      type,
+      shape?.kind === "struct" ? shape : undefined,
+    );
   } else {
     throw new Error(
       `Unsupported value type: ${typeof value} value: (${value})`,
@@ -307,35 +313,73 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
   }
 }
 
-function collectStructKeys(items: unknown[]): string[] | undefined {
-  const keys = new Set<string>();
-  let count = 0;
-  for (const item of items) {
-    if (isPlainObject(item)) {
-      count++;
-      for (const key of Object.keys(item)) {
-        keys.add(key);
-      }
-    }
+type ValueShape =
+  | { kind: "struct"; fields: Map<string, ValueShape | undefined> }
+  | { kind: "list"; element: ValueShape | undefined };
+
+function inferValueShape(value: unknown): ValueShape | undefined {
+  if (Array.isArray(value)) {
+    const element = collectArrayElementShape(value);
+    return element === undefined ? undefined : { kind: "list", element };
   }
-  return count > 1 && keys.size > 0 ? Array.from(keys) : undefined;
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 0) {
+      return undefined;
+    }
+    const fields = new Map<string, ValueShape | undefined>();
+    for (const key of keys) {
+      fields.set(key, inferValueShape(value[key]));
+    }
+    return { kind: "struct", fields };
+  }
+  return undefined;
+}
+
+function mergeShape(
+  a: ValueShape | undefined,
+  b: ValueShape | undefined,
+): ValueShape | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  if (a.kind === "struct" && b.kind === "struct") {
+    const fields = new Map(a.fields);
+    for (const [key, bField] of b.fields) {
+      fields.set(key, mergeShape(fields.get(key), bField));
+    }
+    return { kind: "struct", fields };
+  }
+  if (a.kind === "list" && b.kind === "list") {
+    return { kind: "list", element: mergeShape(a.element, b.element) };
+  }
+  return undefined;
+}
+
+function collectArrayElementShape(items: unknown[]): ValueShape | undefined {
+  let shape: ValueShape | undefined;
+  for (const item of items) {
+    shape = mergeShape(shape, inferValueShape(item));
+  }
+  return shape;
 }
 
 function plainObjectToSql(
   value: Record<string, IntoSql | undefined>,
   type?: DataType,
-  keys?: string[],
+  shape?: Extract<ValueShape, { kind: "struct" }>,
 ): string {
-  const objectKeys = keys ?? Object.keys(value);
-  if (objectKeys.length === 0) {
+  const ownKeys = Object.keys(value);
+  if (ownKeys.length === 0) {
     throw new Error(
       `Unsupported value type: ${typeof value} value: (${value})`,
     );
   }
+  const objectKeys = shape !== undefined ? Array.from(shape.fields.keys()) : ownKeys;
   const children =
     type !== undefined && DataType.isStruct(type) ? type.children : undefined;
   const args = objectKeys.flatMap((key) => {
     const childType = children?.find((field) => field.name === key)?.type;
+    const childShape = shape?.fields.get(key);
     const entryValue = Object.prototype.hasOwnProperty.call(value, key)
       ? value[key]
       : undefined;
@@ -344,6 +388,7 @@ function plainObjectToSql(
       toSqlLiteral(
         entryValue === undefined ? null : (entryValue as IntoSql),
         childType,
+        childShape,
       ),
     ];
   });

@@ -113,6 +113,15 @@ test("toSQL serializes plain objects as named_struct", () => {
   expect(toSQL([{ k: "b", v: 2 }, null, { k: "c" }])).toBe(
     "make_array(named_struct('k', 'b', 'v', 2), NULL, named_struct('k', 'c', 'v', NULL))",
   );
+  expect(toSQL([{ a: { x: 1 } }, { a: { x: 1, y: 2 } }])).toBe(
+    "make_array(named_struct('a', named_struct('x', 1, 'y', NULL)), named_struct('a', named_struct('x', 1, 'y', 2)))",
+  );
+  expect(toSQL([[{ k: "a" }], [{ k: "b", v: 1 }]])).toBe(
+    "make_array(make_array(named_struct('k', 'a', 'v', NULL)), make_array(named_struct('k', 'b', 'v', 1)))",
+  );
+  expect(toSQL([{ a: [{ k: "x" }] }, { a: [{ k: "y", v: 2 }] }])).toBe(
+    "make_array(named_struct('a', make_array(named_struct('k', 'x', 'v', NULL))), named_struct('a', make_array(named_struct('k', 'y', 'v', 2))))",
+  );
   const nullProto = Object.assign(Object.create(null), { x: 1 });
   expect(toSQL(nullProto)).toBe("named_struct('x', 1)");
   const otherRealm: IntoSql = runInNewContext("({ x: 1, y: 'a' })");
