@@ -835,8 +835,9 @@ class RemoteTable(Table):
             What to do if any of the vectors are not the same size or contains NaNs.
             One of "error", "drop", "fill".
             For a multivector column (a list of vectors per row), a row is bad if
-            any of its vectors is null or bad, and "fill" repairs each vector of the
-            row. Null and empty multivector rows are kept.
+            any of its non-null vectors is bad, and "fill" repairs each non-null
+            vector while keeping null inner vectors null. Null and empty
+            multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional

@@ -2724,8 +2724,9 @@ def _sanitize_data(
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
         How to handle vectors with incorrect sizes, NaNs, or null elements.
         For a multivector column (a list of vectors per row), a row is bad if
-        any of its vectors is null or bad, and "fill" repairs each vector of the
-        row. Null and empty multivector rows are kept.
+        any of its non-null vectors is bad, and "fill" repairs each non-null
+        vector while keeping null inner vectors null. Null and empty multivector
+        rows are kept.
     fill_value : float, default 0.0
         The value to use when filling vectors. Only used if on_bad_vectors="fill".
         NaN or null elements and missing trailing elements are replaced with this
@@ -5631,8 +5632,9 @@ class Table(ABC):
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
             For a multivector column (a list of vectors per row), a row is bad if
-            any of its vectors is null or bad, and "fill" repairs each vector of the
-            row. Null and empty multivector rows are kept.
+            any of its non-null vectors is bad, and "fill" repairs each non-null
+            vector while keeping null inner vectors null. Null and empty
+            multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional
@@ -9864,8 +9866,9 @@ class LanceTable(Table):
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
             For a multivector column (a list of vectors per row), a row is bad if
-            any of its vectors is null or bad, and "fill" repairs each vector of the
-            row. Null and empty multivector rows are kept.
+            any of its non-null vectors is bad, and "fill" repairs each non-null
+            vector while keeping null inner vectors null. Null and empty
+            multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional
@@ -10058,8 +10061,9 @@ class LanceTable(Table):
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
             For a multivector column (a list of vectors per row), a row is bad if
-            any of its vectors is null or bad, and "fill" repairs each vector of the
-            row. Null and empty multivector rows are kept.
+            any of its non-null vectors is bad, and "fill" repairs each non-null
+            vector while keeping null inner vectors null. Null and empty
+            multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         embedding_functions: list of EmbeddingFunctionModel, default None
@@ -11589,13 +11593,13 @@ def _handle_bad_multivector_column(
 ) -> pa.RecordBatch:
     """Apply ``on_bad_vectors`` to a multivector column, a list of vectors per row.
 
-    A non-null row is bad when any of its vectors is null, has a NaN or null
+    A non-null row is bad when any of its non-null vectors has a NaN or null
     element, or has a length other than ``expected_dim``. "drop" removes the
-    row and "null" replaces the row with null. "fill" repairs each vector of
-    the row as for a single vector column, and a null vector becomes a vector
-    of ``fill_value``. Null rows and empty rows are kept as they are, so
-    ``preserve_parent_nulls`` is accepted only to match the single vector
-    handler.
+    row and "null" replaces the row with null. "fill" repairs each non-null
+    vector of the row as for a single vector column, and keeps null inner
+    vectors null. Null rows, empty rows, and null inner vectors are kept as
+    they are, so ``preserve_parent_nulls`` is accepted only to match the single
+    vector handler.
     """
     position = data.column_names.index(vector_column_name)
     rows = data[vector_column_name]
@@ -11636,7 +11640,7 @@ def _handle_bad_multivector_column(
         has_nan = pa.array([False] * len(vectors))
     lengths = pc.list_value_length(vectors)
     has_wrong_dim = pc.fill_null(pc.not_equal(lengths, dim), False)
-    is_bad = pc.or_(pc.or_(has_nan, has_wrong_dim), pc.is_null(lengths))
+    is_bad = pc.or_(has_nan, has_wrong_dim)
 
     any_bad = pc.any(is_bad).as_py()
     if any_bad:
@@ -11657,9 +11661,11 @@ def _handle_bad_multivector_column(
                 raise ValueError(
                     "`fill_value` must not be None if `on_bad_vectors` is 'fill'"
                 )
+            is_null_vector = pc.is_null(vectors)
             vectors = _fill_bad_vector_values(vectors, dim, fill_value)
-        elif on_bad_vectors not in ("drop", "null"):
-            raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
+            vectors = pc.if_else(
+                is_null_vector, pa.scalar(None, type=vectors.type), vectors
+            )
 
     if vectors is not original_vectors:
         rows = _rebuild_multivectors(rows, vectors)
@@ -13386,8 +13392,9 @@ class AsyncTable:
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
             For a multivector column (a list of vectors per row), a row is bad if
-            any of its vectors is null or bad, and "fill" repairs each vector of the
-            row. Null and empty multivector rows are kept.
+            any of its non-null vectors is bad, and "fill" repairs each non-null
+            vector while keeping null inner vectors null. Null and empty
+            multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: callable or tqdm-like, optional

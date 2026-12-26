@@ -78,9 +78,10 @@ fn is_vector_or_multivector_field(field: &Field) -> bool {
 /// Wraps the input plan with a projection that checks vector and multivector
 /// columns for NaN or null elements.
 ///
-/// Non-vector columns pass through unchanged. Whole null vectors and empty or
-/// null multivector rows pass through unchanged. In a multivector column, a row
-/// is rejected if any of its vectors is null or has a NaN or null element.
+/// Non-vector columns pass through unchanged. Whole null vectors, empty or
+/// null multivector rows, and null inner vectors inside a multivector pass
+/// through unchanged. In a multivector column, a row is rejected only if any of
+/// its non-null vectors has a NaN or null element.
 pub fn reject_nan_vectors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     handle_bad_vector_values(input, BadVectorValueHandling::Error)
 }
@@ -490,7 +491,7 @@ impl ScalarUDFImpl for FillBadVectorsUdf {
                     return Ok(ColumnarValue::Array(array));
                 }
 
-                let new_fsl = fill_fsl(fsl, dim, self.fill_value, false)?;
+                let new_fsl = fill_fsl(fsl, dim, self.fill_value)?;
                 Ok(ColumnarValue::Array(Arc::new(new_fsl)))
             }
         }
@@ -649,7 +650,6 @@ fn fill_fsl(
     fsl: &FixedSizeListArray,
     dim: usize,
     fill_value: f64,
-    replace_null_vectors: bool,
 ) -> datafusion_common::Result<FixedSizeListArray> {
     let child_field = match fsl.data_type() {
         DataType::FixedSizeList(field, _) => field.clone(),
@@ -666,25 +666,13 @@ fn fill_fsl(
         match fsl.values().data_type() {
             DataType::Float16 => fill_float_values::<Float16Type>(
                 fsl,
-                dim,
                 half::f16::from_f64(fill_value),
                 half::f16::is_nan,
-                replace_null_vectors,
             )?,
-            DataType::Float32 => fill_float_values::<Float32Type>(
-                fsl,
-                dim,
-                fill_value as f32,
-                f32::is_nan,
-                replace_null_vectors,
-            )?,
-            DataType::Float64 => fill_float_values::<Float64Type>(
-                fsl,
-                dim,
-                fill_value,
-                f64::is_nan,
-                replace_null_vectors,
-            )?,
+            DataType::Float32 => {
+                fill_float_values::<Float32Type>(fsl, fill_value as f32, f32::is_nan)?
+            }
+            DataType::Float64 => fill_float_values::<Float64Type>(fsl, fill_value, f64::is_nan)?,
             other => {
                 return Err(DataFusionError::Internal(format!(
                     "fill_bad_vectors unsupported vector child type {other}"
@@ -693,26 +681,19 @@ fn fill_fsl(
         }
     };
 
-    let nulls = if replace_null_vectors {
-        None
-    } else {
-        fsl.nulls().cloned()
-    };
     Ok(FixedSizeListArray::try_new_with_length(
         child_field,
         fsl.value_length(),
         filled_values,
-        nulls,
+        fsl.nulls().cloned(),
         fsl.len(),
     )?)
 }
 
 fn fill_float_values<T: ArrowPrimitiveType>(
     fsl: &FixedSizeListArray,
-    dim: usize,
     fill_value: T::Native,
     is_nan: impl Fn(T::Native) -> bool,
-    replace_null_vectors: bool,
 ) -> datafusion_common::Result<Arc<dyn Array>> {
     let values = fsl
         .values()
@@ -726,15 +707,9 @@ fn fill_float_values<T: ArrowPrimitiveType>(
         })?;
     let raw = values.values();
     let child_nulls = values.nulls().filter(|n| n.null_count() > 0);
-    let parent_nulls = if replace_null_vectors {
-        fsl.nulls().filter(|n| n.null_count() > 0)
-    } else {
-        None
-    };
     let mut out = Vec::with_capacity(raw.len());
     for (idx, &v) in raw.iter().enumerate() {
-        let in_null_vector = parent_nulls.is_some_and(|n| n.is_null(idx / dim));
-        if in_null_vector || child_nulls.is_some_and(|n| n.is_null(idx)) || is_nan(v) {
+        if child_nulls.is_some_and(|n| n.is_null(idx)) || is_nan(v) {
             out.push(fill_value);
         } else {
             out.push(v);

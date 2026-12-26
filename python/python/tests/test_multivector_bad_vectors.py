@@ -181,24 +181,85 @@ def test_multivector_value_and_list_types(mem_db, value_type, large, bad):
     assert _rows(table) == {0: CLEAN, 2: None, 3: []}
 
 
-def test_null_token_in_multivector_is_bad(mem_db):
-    """A null vector inside a non-null multivector counts as a bad vector."""
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_null_token_in_multivector_is_kept(operation):
+    """Null inner vectors are kept under every policy, like null single vectors."""
     vector_type = _multivector_type()
-    data = pa.table(
+    clean = pa.table(
         {
             "id": pa.array([0, 1], pa.int64()),
             "vector": pa.array([CLEAN, [[5.0] * DIM, None]], vector_type),
         }
     )
-    table = mem_db.create_table("t", schema=data.schema)
+    for policy in ("error", *POLICIES):
+        table = _write_with_schema(
+            operation, clean.schema, clean, on_bad_vectors=policy, fill_value=7.0
+        )
+        assert _rows(table) == {0: CLEAN, 1: [[5.0] * DIM, None]}, policy
+
+    # Mixing a bad non-null vector with a null inner vector still applies the policy.
+    mixed = pa.table(
+        {
+            "id": pa.array([0, 1, 2], pa.int64()),
+            "vector": pa.array(
+                [
+                    [[5.0] * DIM, None],
+                    [[5.0, float("nan"), 5.0, 5.0], None],
+                    [None],
+                ],
+                vector_type,
+            ),
+        }
+    )
     with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
-        table.add(data)
-    table.add(data, on_bad_vectors="drop")
-    table.add(data.slice(1), on_bad_vectors="fill", fill_value=7.0)
-    assert table.to_arrow()["vector"].to_pylist() == [
-        CLEAN,
-        [[5.0] * DIM, [7.0] * DIM],
-    ]
+        _write_with_schema(operation, mixed.schema, mixed)
+    expected = {
+        "drop": {0: [[5.0] * DIM, None], 2: [None]},
+        "fill": {
+            0: [[5.0] * DIM, None],
+            1: [[5.0, 7.0, 5.0, 5.0], None],
+            2: [None],
+        },
+        "null": {0: [[5.0] * DIM, None], 1: None, 2: [None]},
+    }
+    for policy, rows in expected.items():
+        table = _write_with_schema(
+            operation, mixed.schema, mixed, on_bad_vectors=policy, fill_value=7.0
+        )
+        assert _rows(table) == rows, policy
+
+    # Wrong-dimension non-null vector beside a null inner vector.
+    wrong_dim = pa.table(
+        {
+            "id": pa.array([0, 1], pa.int64()),
+            "vector": pa.array(
+                [[[1.0, 2.0], None], [None]], pa.list_(pa.list_(pa.float32()))
+            ),
+        }
+    )
+    filled_wrong_dim = _write_with_schema(
+        operation, _schema(), wrong_dim, on_bad_vectors="fill", fill_value=7.0
+    )
+    assert _rows(filled_wrong_dim) == {
+        0: [[1.0, 2.0, 7.0, 7.0], None],
+        1: [None],
+    }
+
+    # float16 mixed bad vector and null inner vector.
+    f16_vals = pa.array(
+        np.array([5.0, np.nan, 5.0, 5.0, 1.0, 2.0, 3.0, 4.0], dtype=np.float16)
+    )
+    f16_inner = pa.FixedSizeListArray.from_arrays(
+        f16_vals, DIM, mask=pa.array([False, True])
+    )
+    f16_mv = pa.ListArray.from_arrays(pa.array([0, 2], pa.int32()), f16_inner).cast(
+        _multivector_type(pa.float16())
+    )
+    f16_data = pa.table({"id": pa.array([0], pa.int64()), "vector": f16_mv})
+    filled_f16 = _write_with_schema(
+        operation, f16_data.schema, f16_data, on_bad_vectors="fill", fill_value=7.0
+    )
+    assert _rows(filled_f16) == {0: [[5.0, 7.0, 5.0, 5.0], None]}
 
 
 def test_multivector_list_input_follows_target_schema(mem_db):
@@ -278,16 +339,13 @@ def _write_with_schema(operation, schema, data, **kwargs):
 
 @pytest.mark.parametrize("operation", OPERATIONS)
 def test_multivector_of_null_vectors(operation):
-    """[None] arrives as list<null>: a row holding one null vector."""
+    """[None] arrives as list<null>: a row holding one null vector is kept."""
     data = [{"id": 0, "vector": [None]}]
-    with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
-        _write_with_schema(operation, _schema(), data)
-    expected = {"drop": {}, "fill": {0: [[9.0] * DIM]}, "null": {0: None}}
-    for policy, rows in expected.items():
+    for policy in ("error", *POLICIES):
         table = _write_with_schema(
             operation, _schema(), data, on_bad_vectors=policy, fill_value=9.0
         )
-        assert _rows(table) == rows, policy
+        assert _rows(table) == {0: [None]}, policy
 
 
 WIDE = 128
@@ -457,11 +515,9 @@ def test_multivector_fixed_size_outer_list_target_schema(operation):
             "vector": pa.array([[None], None, [None]], type=pa.list_(pa.null(), 1)),
         }
     )
-    with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
-        _write_with_schema(operation, schema, null_outer)
-    dropped = _write_with_schema(operation, schema, null_outer, on_bad_vectors="drop")
-    assert _rows(dropped) == {1: None}
-    filled = _write_with_schema(
-        operation, schema, null_outer, on_bad_vectors="fill", fill_value=9.0
-    )
-    assert _rows(filled) == {0: [[9.0, 9.0]], 1: None, 2: [[9.0, 9.0]]}
+    for policy in ("error", *POLICIES):
+        kept = _write_with_schema(
+            operation, schema, null_outer, on_bad_vectors=policy, fill_value=9.0
+        )
+        assert kept.schema.field("vector").type == target_type
+        assert _rows(kept) == {0: [None], 1: None, 2: [None]}, policy

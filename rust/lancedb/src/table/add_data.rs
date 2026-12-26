@@ -50,9 +50,9 @@ pub struct AddResult {
 #[derive(Debug, Clone, Copy)]
 pub enum NaNVectorBehavior {
     /// Reject any vectors containing NaN values or null elements (the default).
-    /// Whole null vectors are allowed. In a multivector column, a row is
-    /// rejected if any of its vectors is null or has a NaN or null element;
-    /// null and empty rows are allowed.
+    /// Whole null vectors are allowed. In a multivector column, null rows,
+    /// empty rows, and null inner vectors are allowed; a row is rejected only
+    /// if any of its non-null vectors has a NaN or null element.
     Error,
     /// Allow NaN values and null elements to be added, but they will not be indexed
     /// for search.
@@ -68,26 +68,26 @@ impl Default for NaNVectorBehavior {
 
 /// How to handle NaN values and null elements in vector and multivector columns.
 ///
-/// Whole-null vectors (where the parent row itself is null) and empty
-/// multivector rows are always preserved when the column is nullable. In a
-/// multivector column (`List` or `LargeList` of fixed-size float vectors), a
-/// non-null row is bad if any inner vector is null or contains a NaN or null
-/// element.
+/// Whole-null vectors (where the parent row itself is null), empty
+/// multivector rows, and null inner vectors inside a multivector are always
+/// preserved when the column is nullable (and null inner vectors are preserved
+/// under every policy). In a multivector column (`List` or `LargeList` of
+/// fixed-size float vectors), a non-null row is bad only if any non-null inner
+/// vector contains a NaN or null element.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum BadVectorValueHandling {
     /// Reject any vectors containing NaN values or null elements (the default).
     #[default]
     Error,
-    /// Drop rows whose vectors (or multivector rows) contain null inner vectors,
-    /// NaN values, or null elements.
+    /// Drop rows whose vectors (or non-null inner vectors in a multivector row)
+    /// contain NaN values or null elements.
     Drop,
     /// Replace bad vectors (or bad multivector rows) with null.
     ///
     /// Returns an error if a bad vector is written to a non-nullable column.
     Null,
     /// Replace NaN values or null elements inside valid vectors with a fill
-    /// value. For multivector columns, null inner vectors are also filled with
-    /// the fill value.
+    /// value. For multivector columns, null inner vectors remain null.
     Fill(f64),
 }
 
@@ -192,9 +192,10 @@ impl AddDataBuilder {
     ///
     /// By default, any vectors containing NaN values or null elements will be
     /// rejected with an error, since these vectors cannot be indexed for search.
-    /// Whole null vectors are allowed. In a multivector column, a row is rejected
-    /// if any of its vectors is null or has a NaN or null element; null and empty
-    /// rows are allowed. Setting this to `Keep` will allow NaN values
+    /// Whole null vectors are allowed. In a multivector column, null rows,
+    /// empty rows, and null inner vectors are allowed; a row is rejected only
+    /// if any of its non-null vectors has a NaN or null element. Setting this
+    /// to `Keep` will allow NaN values
     /// and null elements to be added to the table, but these vectors will not be
     /// indexed and will not be searchable.
     #[deprecated(note = "Use `on_bad_vector_values` instead")]
@@ -210,11 +211,11 @@ impl AddDataBuilder {
     /// Configure how NaN values and null elements inside vector and multivector
     /// columns are handled.
     ///
-    /// Whole-null and empty multivector rows are preserved. For a non-null
-    /// multivector row, any null inner vector or NaN/null element marks the row
-    /// as bad; `Drop` removes the row, `Null` replaces the row with null, and
-    /// `Fill` repairs each inner vector (filling null inner vectors with the
-    /// fill value).
+    /// Whole-null multivector rows, empty multivector rows, and null inner
+    /// vectors are preserved. For a non-null multivector row, only a non-null
+    /// inner vector containing a NaN or null element marks the row as bad;
+    /// `Drop` removes the row, `Null` replaces the row with null, and `Fill`
+    /// repairs each non-null inner vector while keeping null inner vectors null.
     pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
         self.on_nan_vectors = None;
         self.on_bad_vector_values = handling;

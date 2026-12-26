@@ -16,8 +16,8 @@ use super::{
     checked_vector_dim, downcast_fsl, fill_fsl, fsl_has_bad_values, non_nullable_bad_vector_err,
 };
 
-/// Checks the vectors of each valid multivector row. A null vector inside a
-/// valid row is bad. Vectors under null rows are skipped.
+/// Checks the vectors of each valid multivector row. Null inner vectors and
+/// vectors under null rows are skipped.
 pub(super) fn multivectors_have_bad_values<O: OffsetSizeTrait>(
     list: &GenericListArray<O>,
 ) -> datafusion_common::Result<bool> {
@@ -27,14 +27,14 @@ pub(super) fn multivectors_have_bad_values<O: OffsetSizeTrait>(
         vectors.value_length(),
         vectors.values().len(),
     )?;
-    if list.is_empty() || list.null_count() == list.len() {
+    if list.is_empty() || dim == 0 || list.null_count() == list.len() {
         return Ok(false);
     }
     let offsets = list.value_offsets();
     let rows_have_bad_values = |start: usize, end: usize| -> datafusion_common::Result<bool> {
         let first = offsets[start].as_usize();
         let rows = vectors.slice(first, offsets[end].as_usize() - first);
-        Ok(rows.null_count() > 0 || (dim > 0 && fsl_has_bad_values(&rows, dim)?))
+        fsl_has_bad_values(&rows, dim)
     };
     match list.nulls().filter(|nulls| nulls.null_count() > 0) {
         None => rows_have_bad_values(0, list.len()),
@@ -59,6 +59,9 @@ pub(super) fn mark_bad_multivector_rows<O: OffsetSizeTrait>(
         vectors.value_length(),
         vectors.values().len(),
     )?;
+    if dim == 0 {
+        return Ok(());
+    }
     let offsets = list.value_offsets();
     for (row, keep_slot) in valid.iter_mut().enumerate() {
         if !*keep_slot || list.is_null(row) {
@@ -70,7 +73,7 @@ pub(super) fn mark_bad_multivector_rows<O: OffsetSizeTrait>(
             continue;
         }
         let rows = vectors.slice(first, last - first);
-        if rows.null_count() > 0 || (dim > 0 && fsl_has_bad_values(&rows, dim)?) {
+        if fsl_has_bad_values(&rows, dim)? {
             *keep_slot = false;
         }
     }
@@ -130,7 +133,7 @@ pub(super) fn fill_bad_multivectors<O: OffsetSizeTrait>(
         vectors.value_length(),
         vectors.values().len(),
     )?;
-    let filled_vectors = fill_fsl(vectors, dim, fill_value, true)?;
+    let filled_vectors = fill_fsl(vectors, dim, fill_value)?;
     let new_list = GenericListArray::<O>::try_new(
         list_item_field(list.data_type())?,
         list.offsets().clone(),

@@ -87,18 +87,20 @@ fn check_multivectors<O: OffsetSizeTrait>(offset: impl Fn(usize) -> O) {
     check_no_nans(&list.slice(4, 1)).unwrap();
     assert_bad_vector(check_no_nans(&list.slice(1, 2)));
 
-    // A null vector inside a valid row is bad, but not inside a null row.
+    // A null vector inside a valid or null row is allowed, even with bad values
+    // in its underlying child buffer.
     let with_null_vector = make_fsl(
         2,
-        Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]),
+        Float32Array::from(vec![Some(1.0), Some(2.0), Some(f32::NAN), None]),
         Some(vec![true, false].into()),
     );
     let rows = offsets(&[0, 2]);
-    assert_bad_vector(check_no_nans(&make_multivectors(
+    check_no_nans(&make_multivectors(
         with_null_vector.clone(),
         rows.clone(),
         None,
-    )));
+    ))
+    .unwrap();
     check_no_nans(&make_multivectors(
         with_null_vector,
         rows,
@@ -125,10 +127,11 @@ async fn run_multivector_handling<O: OffsetSizeTrait>(offset: impl Fn(usize) -> 
 
     // Row 0: [[1, 2]] (valid)
     // Row 1: [[NaN, 4]] (bad float)
-    // Row 2: [null] (null inner vector)
+    // Row 2: [null] (null inner vector with masked bad backing values, valid)
     // Row 3: [[5, null]] (null float component)
     // Row 4: [] (empty, valid)
     // Row 5: null (outer null, valid)
+    // Row 6: [[NaN, 8], null] (mixed bad vector and null inner vector)
     let vectors = make_fsl(
         2,
         Float32Array::from(vec![
@@ -136,19 +139,23 @@ async fn run_multivector_handling<O: OffsetSizeTrait>(offset: impl Fn(usize) -> 
             Some(2.0),
             Some(f32::NAN),
             Some(4.0),
-            Some(99.0),
-            Some(98.0),
+            Some(f32::NAN),
+            None,
             Some(5.0),
             None,
             Some(f32::NAN),
             None,
+            Some(f32::NAN),
+            Some(8.0),
+            Some(99.0),
+            None,
         ]),
-        Some(vec![true, true, false, true, true].into()),
+        Some(vec![true, true, false, true, true, true, false].into()),
     );
     let rows = make_multivectors(
         vectors,
-        offsets(&[0, 1, 2, 3, 4, 4, 5]),
-        Some(vec![true, true, true, true, true, false].into()),
+        offsets(&[0, 1, 2, 3, 4, 4, 5, 7]),
+        Some(vec![true, true, true, true, true, false, true].into()),
     );
     let mv_field = Arc::new(Field::new("mv", rows.data_type().clone(), true));
     let schema = Arc::new(Schema::new(vec![
@@ -158,7 +165,7 @@ async fn run_multivector_handling<O: OffsetSizeTrait>(offset: impl Fn(usize) -> 
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5, 6])),
             Arc::new(rows),
         ],
     )
@@ -169,7 +176,7 @@ async fn run_multivector_handling<O: OffsetSizeTrait>(offset: impl Fn(usize) -> 
         handle_bad_vector_values(input_plan(batch.clone()), BadVectorValueHandling::Error).unwrap();
     assert!(collect(plan, ctx.clone()).await.is_err());
 
-    // Drop: keeps rows 0, 4, 5
+    // Drop: keeps rows 0, 2, 4, 5
     let plan =
         handle_bad_vector_values(input_plan(batch.clone()), BadVectorValueHandling::Drop).unwrap();
     let out = collect(plan, ctx.clone()).await.unwrap();
@@ -178,21 +185,23 @@ async fn run_multivector_handling<O: OffsetSizeTrait>(offset: impl Fn(usize) -> 
         .as_any()
         .downcast_ref::<Int32Array>()
         .unwrap();
-    assert_eq!(ids.values(), &[0, 4, 5]);
+    assert_eq!(ids.values(), &[0, 2, 4, 5]);
 
-    // Null: marks rows 1, 2, 3 null; keeps 0, 4 valid and 5 null
+    // Null: marks rows 1, 3, 6 null; keeps 0, 2, 4 valid and 5 null
     let plan =
         handle_bad_vector_values(input_plan(batch.clone()), BadVectorValueHandling::Null).unwrap();
     let out = collect(plan, ctx.clone()).await.unwrap();
     let mv = out[0].column(1).as_list::<O>();
     assert!(mv.is_valid(0));
     assert!(mv.is_null(1));
-    assert!(mv.is_null(2));
+    assert!(mv.is_valid(2));
     assert!(mv.is_null(3));
     assert!(mv.is_valid(4));
     assert!(mv.is_null(5));
+    assert!(mv.is_null(6));
 
-    // Fill(-1.0): repairs NaN, null component, and null inner vector; keeps outer null and empty row
+    // Fill(-1.0): repairs NaN and null components in non-null vectors while
+    // keeping outer null, empty row, and null inner vectors null.
     let plan = handle_bad_vector_values(
         input_plan(batch.clone()),
         BadVectorValueHandling::Fill(-1.0),
@@ -206,19 +215,32 @@ async fn run_multivector_handling<O: OffsetSizeTrait>(offset: impl Fn(usize) -> 
     assert!(mv.is_valid(3));
     assert!(mv.is_valid(4));
     assert!(mv.is_null(5));
+    assert!(mv.is_valid(6));
     let inner = mv.values().as_fixed_size_list();
-    assert_eq!(inner.null_count(), 0);
+    assert!(inner.is_valid(0));
+    assert!(inner.is_valid(1));
+    assert!(inner.is_null(2));
+    assert!(inner.is_valid(3));
+    assert!(inner.is_valid(5));
+    assert!(inner.is_null(6));
     let vals = inner
         .values()
         .as_any()
         .downcast_ref::<Float32Array>()
         .unwrap();
-    assert_eq!(
-        &vals.values()[0..8],
-        &[1.0, 2.0, -1.0, 4.0, -1.0, -1.0, 5.0, -1.0]
-    );
+    assert_eq!(&vals.values()[0..4], &[1.0, 2.0, -1.0, 4.0]);
+    assert_eq!(&vals.values()[6..8], &[5.0, -1.0]);
+    assert_eq!(&vals.values()[10..12], &[-1.0, 8.0]);
 
-    // Sliced list covering only clean row 0 and empty row 4 should succeed under Error
+    // Sliced list covering only null inner vector row 2 should succeed under Error.
+    let null_inner_slice = batch.slice(2, 1);
+    let plan =
+        handle_bad_vector_values(input_plan(null_inner_slice), BadVectorValueHandling::Error)
+            .unwrap();
+    let out = collect(plan, ctx.clone()).await.unwrap();
+    assert_eq!(out[0].num_rows(), 1);
+
+    // Sliced list covering only empty row 4 and outer null row 5 should succeed under Error.
     let sliced = batch.slice(4, 2);
     let plan = handle_bad_vector_values(input_plan(sliced), BadVectorValueHandling::Error).unwrap();
     let out = collect(plan, ctx.clone()).await.unwrap();
@@ -284,23 +306,21 @@ async fn test_fill_bad_multivector_values_f16_and_f64() {
         handle_bad_vector_values(input_plan(batch), BadVectorValueHandling::Fill(-2.0)).unwrap();
     let out = collect(plan, ctx).await.unwrap();
 
-    let out16 = out[0]
+    let out16_fsl = out[0]
         .column(0)
         .as_list::<i32>()
         .values()
-        .as_fixed_size_list()
+        .as_fixed_size_list();
+    assert!(out16_fsl.is_valid(0));
+    assert!(out16_fsl.is_null(1));
+    let out16 = out16_fsl
         .values()
         .as_any()
         .downcast_ref::<Float16Array>()
         .unwrap();
     assert_eq!(
-        out16.values(),
-        &[
-            f16::from_f32(-2.0),
-            f16::from_f32(2.0),
-            f16::from_f32(-2.0),
-            f16::from_f32(-2.0),
-        ]
+        &out16.values()[0..2],
+        &[f16::from_f32(-2.0), f16::from_f32(2.0)]
     );
     let out64 = out[0]
         .column(1)
@@ -425,14 +445,18 @@ async fn test_fill_bad_multivectors_zero_width_null_inner_vector() {
         true,
     )]));
     let batch = RecordBatch::try_new(schema, vec![Arc::new(mv)]).unwrap();
-    let plan =
-        handle_bad_vector_values(input_plan(batch), BadVectorValueHandling::Fill(0.0)).unwrap();
-    let out = collect(plan, ctx).await.unwrap();
-    let out_mv = out[0].column(0).as_list::<i32>();
-    assert_eq!(out_mv.len(), 1);
-    assert_eq!(out_mv.offsets().as_ref(), &[0, 1]);
-    let inner = out_mv.values().as_fixed_size_list();
-    assert_eq!(inner.len(), 1);
-    assert_eq!(inner.value_length(), 0);
-    assert_eq!(inner.null_count(), 0);
+    for handling in [
+        BadVectorValueHandling::Error,
+        BadVectorValueHandling::Fill(0.0),
+    ] {
+        let plan = handle_bad_vector_values(input_plan(batch.clone()), handling).unwrap();
+        let out = collect(plan, ctx.clone()).await.unwrap();
+        let out_mv = out[0].column(0).as_list::<i32>();
+        assert_eq!(out_mv.len(), 1);
+        assert_eq!(out_mv.offsets().as_ref(), &[0, 1]);
+        let inner = out_mv.values().as_fixed_size_list();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner.value_length(), 0);
+        assert!(inner.is_null(0));
+    }
 }
