@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::add_columns::MixedColumns;
+use super::add_columns::{MixedColumns, SchemaMetadataUpdate};
 use super::computed_columns;
 use super::{BaseTable, ColumnKind, NativeTable, TableDefinition};
 use crate::{Error, Result};
@@ -144,6 +144,7 @@ pub(crate) async fn execute_add_columns(
     table: &NativeTable,
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
+    schema_metadata: Option<SchemaMetadataUpdate>,
 ) -> Result<AddColumnsResult> {
     let dataset = table.dataset.writable_dataset().await?;
     crate::materialized_view::ensure_not_a_view(
@@ -172,7 +173,14 @@ pub(crate) async fn execute_add_columns(
         }
         _ => {}
     }
-    commit_add_columns_on(table, (*dataset).clone(), transforms, read_columns).await
+    commit_add_columns_on(
+        table,
+        (*dataset).clone(),
+        transforms,
+        read_columns,
+        schema_metadata,
+    )
+    .await
 }
 
 /// Declare validated computed columns, as one output group when `group` is
@@ -194,6 +202,7 @@ pub(crate) async fn execute_declare(
         table,
         (*dataset).clone(),
         NewColumnTransform::AllNulls(Arc::new(schema)),
+        None,
         None,
     )
     .await
@@ -355,6 +364,7 @@ pub(crate) async fn execute_add_mixed(
             table,
             dataset,
             NewColumnTransform::AllNulls(null_schema),
+            None,
             None,
         )
         .await;
@@ -530,15 +540,27 @@ pub(crate) async fn commit_add_columns(
     read_columns: Option<Vec<String>>,
 ) -> Result<AddColumnsResult> {
     let dataset = (*table.dataset.writable_dataset().await?).clone();
-    commit_add_columns_on(table, dataset, transforms, read_columns).await
+    commit_add_columns_on(table, dataset, transforms, read_columns, None).await
 }
 
+/// Apply metadata to the same snapshot used for the column backfill.
 async fn commit_add_columns_on(
     table: &NativeTable,
     mut dataset: Dataset,
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
+    schema_metadata: Option<SchemaMetadataUpdate>,
 ) -> Result<AddColumnsResult> {
+    if let Some(update) = schema_metadata {
+        let entries = update(&ArrowSchema::from(dataset.schema()))?;
+        // Lance commits the new columns merged into `dataset.schema()`, keeping
+        // its metadata, so entries set on this private copy land in the same
+        // commit. On failure the copy is dropped and the table is unchanged.
+        Arc::make_mut(&mut dataset.manifest)
+            .schema
+            .metadata
+            .extend(entries);
+    }
     // Null columns change only the manifest. Any other transform computes data
     // before it commits, and that work must stop with the caller.
     let only_commits = matches!(transforms, NewColumnTransform::AllNulls(_));

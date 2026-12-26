@@ -5,6 +5,7 @@
 
 use arrow_schema::SchemaRef;
 use chrono::{DateTime, Utc};
+pub use lance::dataset::BatchUDF;
 pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
