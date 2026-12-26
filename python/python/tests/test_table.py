@@ -12124,6 +12124,81 @@ def test_optimize_selected_indices(tmp_db: DBConnection):
     assert prior.to_arrow().to_pylist() == [{"id": 1, "category": 10}]
 
 
+def test_optimize_index_options_sync(mem_db: DBConnection):
+    table = mem_db.create_table("test", [{"id": 1, "text": "one"}])
+    table.create_index("text", config=FTS())
+    table.create_index("id", config=BTree())
+    table.add([{"id": 2, "text": "two"}])
+
+    table.optimize(
+        compaction_options={"max_rows_per_group": 2},
+        index_options={"index_names": ["text_idx"], "num_indices_to_merge": 0},
+    )
+
+    text_stats = table.index_stats("text_idx")
+    assert text_stats.num_indices == 2
+    assert text_stats.num_unindexed_rows == 0
+    assert table.index_stats("id_idx").num_unindexed_rows == 1
+
+    table.optimize()
+    assert table.index_stats("id_idx").num_unindexed_rows == 0
+
+
+@pytest.mark.asyncio
+async def test_optimize_index_options_ivf_delta(mem_db_async: AsyncConnection):
+    # The smaller cluster is below 25% of the target partition size (50).
+    table = await mem_db_async.create_table(
+        "test",
+        [{"vector": [0.0, 1.0] if row < 90 else [1.0, 0.0]} for row in range(100)],
+    )
+    await table.create_index("vector", config=IvfFlat(num_partitions=2))
+    await table.add([{"vector": [0.0, 1.0]}])
+
+    await table.optimize(index_options={"num_indices_to_merge": 0})
+
+    stats = await table.index_stats("vector_idx")
+    assert stats.num_indices == 2
+    assert stats.num_indexed_rows == 101
+    assert stats.num_unindexed_rows == 0
+
+
+@pytest.mark.parametrize(
+    ("index_options", "message"),
+    [
+        ({"num_indices_to_merge": -1}, "must be an integer"),
+        ({"num_indices_to_merge": 2**32}, "must be an integer"),
+        ({"max_rows_per_task": 0}, "must be an integer"),
+        ({"max_rows_per_segment": True}, "must be an integer"),
+        ({"max_rows_to_consolidate": 2**53}, "must be an integer"),
+        (
+            {"max_rows_to_consolidate": 10, "num_indices_to_merge": 0},
+            "cannot be combined",
+        ),
+        (
+            {"enable_partition_rebalancing": True, "max_rows_per_task": 10},
+            "cannot be combined",
+        ),
+        ({"index_name": ["id_idx"]}, "Unsupported index option: index_name"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_optimize_index_options_validation(
+    mem_db_async: AsyncConnection, index_options, message
+):
+    table = await mem_db_async.create_table("test", [{"id": 1}])
+    await table.add([{"id": 2}])
+    version = await table.version()
+    versions = await table.list_versions()
+
+    with pytest.warns(UserWarning, match="concurrent"):
+        with pytest.raises(ValueError, match=message):
+            await table.optimize(
+                cleanup_older_than=timedelta(0), index_options=index_options
+            )
+    assert await table.version() == version
+    assert await table.list_versions() == versions
+
+
 def test_optimize_retains_tagged_versions(tmp_db: DBConnection):
     # A tagged version older than the cleanup cutoff must be retained, not make
     # optimize() fail part-way (after compaction, before the index step).

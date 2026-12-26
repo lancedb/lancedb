@@ -870,6 +870,44 @@ IndexConfigType = Union[
 ]
 
 
+class OptimizeIndicesOptions(TypedDict, total=False):
+    """Settings for the index update in LanceDB Embedded table optimization.
+
+    The keys match the keyword arguments of
+    [Table.optimize_indices][lancedb.table.Table.optimize_indices].
+    Row limits must be between 1 and 9,007,199,254,740,991. Rebalancing
+    cannot be combined with a per-task or per-segment row limit.
+    """
+
+    num_indices_to_merge: Optional[int]
+    """Number of recent segments to merge (0 to 4,294,967,295). Zero requests a
+    delta update for new rows. For vector indexes, ``retrain=True`` overrides
+    the merge count, and ``enable_partition_rebalancing=True`` can still
+    trigger a merge. Omit to use Lance's default merge policy."""
+
+    enable_partition_rebalancing: bool
+    """Allow IVF partition rebalancing with an explicit merge count."""
+
+    index_names: Optional[List[str]]
+    """Names of the indexes to update. Omit to update every index. Unmatched
+    names are ignored, as in ``optimize_indices()``. In ``optimize()``,
+    matching happens after compaction and cleanup."""
+
+    retrain: bool
+    """Rebuild vector indexes and retrain their models with the current data."""
+
+    max_rows_per_task: Optional[int]
+    """Positive row limit for packing fragments into build tasks."""
+
+    max_rows_per_segment: Optional[int]
+    """Positive row limit for packing output segments."""
+
+    max_rows_to_consolidate: Optional[int]
+    """Positive row budget for merging complete vector index segments. This
+    leaves unindexed rows alone and is incompatible with a merge count,
+    rebalancing, retraining, and a per-segment row limit."""
+
+
 class CompactionOptions(TypedDict, total=False):
     """Options that control file compaction during table optimization.
 
@@ -6764,18 +6802,19 @@ class Table(ABC):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
+        index_options: Optional[OptimizeIndicesOptions] = None,
     ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
 
         .. note::
 
-            On a LanceDB Enterprise (remote) table, only compaction is
-            currently supported. Pruning old versions and index optimization
-            are silently skipped there instead of being attempted, so this
-            call returns successfully, with zeroed pruning statistics, once
-            the compaction job has been submitted; it does not wait for that
-            job to finish. Remote compaction supports per-job
+            LanceDB Enterprise supports compaction only. A valid
+            ``index_options`` dictionary (including an empty one), a valid
+            explicit ``cleanup_older_than``, or ``delete_unverified=True``
+            raises ``NotImplementedError`` before job submission. A compaction-only
+            call returns with zeroed pruning statistics after submitting the
+            job. Enterprise compaction supports per-job
             ``target_rows_per_fragment``, ``max_source_rows``, ``io_buffer_size``,
             and ``batch_size``. Omitted fields inherit table tuning, then
             deployment/built-in defaults. Other non-default compaction settings raise
@@ -6828,6 +6867,19 @@ class Table(ABC):
             requires every index to store row addresses and support fragment
             reuse. With a default vector index, this setting raises ``ValueError``
             when compaction rewrites fragments.
+        index_options: OptimizeIndicesOptions, optional
+            Settings for the index step on LanceDB Embedded. The keys match
+            [Table.optimize_indices][lancedb.table.Table.optimize_indices].
+            Omit to update all indexes with Lance's default merge policy.
+            Compaction and cleanup apply to the whole table.
+
+        Raises
+        ------
+        ValueError
+            If index settings contain unknown keys, out-of-range limits, or
+            incompatible options. This check runs before compaction or cleanup.
+        NotImplementedError
+            If index settings are supplied for LanceDB Enterprise.
 
         Returns
         -------
@@ -6845,6 +6897,12 @@ class Table(ABC):
         optimize should be run frequently.  A good rule of thumb is to run optimize if
         you have added or modified 100,000 or more records or run more than 20 data
         modification operations.
+
+        Examples
+        --------
+        >>> table.optimize(  # doctest: +SKIP
+        ...     index_options={"index_names": ["vector_idx"], "num_indices_to_merge": 0}
+        ... )
         """
 
     def optimize_indices(
@@ -10529,6 +10587,7 @@ class LanceTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
+        index_options: Optional[OptimizeIndicesOptions] = None,
     ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
@@ -10578,6 +10637,19 @@ class LanceTable(Table):
             requires every index to store row addresses and support fragment
             reuse. With a default vector index, this setting raises ``ValueError``
             when compaction rewrites fragments.
+        index_options: OptimizeIndicesOptions, optional
+            Settings for the index step on LanceDB Embedded. The keys match
+            [Table.optimize_indices][lancedb.table.Table.optimize_indices].
+            Omit to update all indexes with Lance's default merge policy.
+            Compaction and cleanup apply to the whole table.
+
+        Raises
+        ------
+        ValueError
+            If index settings contain unknown keys, out-of-range limits, or
+            incompatible options. This check runs before compaction or cleanup.
+        NotImplementedError
+            If index settings are supplied for LanceDB Enterprise.
 
         Returns
         -------
@@ -10595,12 +10667,19 @@ class LanceTable(Table):
         optimize should be run frequently.  A good rule of thumb is to run optimize if
         you have added or modified 100,000 or more records or run more than 20 data
         modification operations.
+
+        Examples
+        --------
+        >>> table.optimize(  # doctest: +SKIP
+        ...     index_options={"index_names": ["vector_idx"], "num_indices_to_merge": 0}
+        ... )
         """
         return LOOP.run(
             self._table._do_optimize(
                 _optimize_cleanup_since_ms(cleanup_older_than, retrain),
                 delete_unverified,
                 compaction_options,
+                index_options,
             )
         )
 
@@ -15533,18 +15612,19 @@ class AsyncTable:
         delete_unverified: bool = False,
         retrain=False,
         compaction_options: Optional[CompactionOptions] = None,
+        index_options: Optional[OptimizeIndicesOptions] = None,
     ) -> OptimizeStats:
         """
         Optimize the on-disk data and indices for better performance.
 
         .. note::
 
-            On a LanceDB Enterprise (remote) table, only compaction is
-            currently supported. Pruning old versions and index optimization
-            are silently skipped there instead of being attempted, so this
-            call returns successfully, with zeroed pruning statistics, once
-            the compaction job has been submitted; it does not wait for that
-            job to finish. Remote compaction supports per-job
+            LanceDB Enterprise supports compaction only. A valid
+            ``index_options`` dictionary (including an empty one), a valid
+            explicit ``cleanup_older_than``, or ``delete_unverified=True``
+            raises ``NotImplementedError`` before job submission. A compaction-only
+            call returns with zeroed pruning statistics after submitting the
+            job. Enterprise compaction supports per-job
             ``target_rows_per_fragment``, ``max_source_rows``, ``io_buffer_size``,
             and ``batch_size``. Omitted fields inherit table tuning, then
             deployment/built-in defaults. Other non-default compaction settings raise
@@ -15597,6 +15677,19 @@ class AsyncTable:
             requires every index to store row addresses and support fragment
             reuse. With a default vector index, this setting raises ``ValueError``
             when compaction rewrites fragments.
+        index_options: OptimizeIndicesOptions, optional
+            Settings for the index step on LanceDB Embedded. The keys match
+            [Table.optimize_indices][lancedb.table.Table.optimize_indices].
+            Omit to update all indexes with Lance's default merge policy.
+            Compaction and cleanup apply to the whole table.
+
+        Raises
+        ------
+        ValueError
+            If index settings contain unknown keys, out-of-range limits, or
+            incompatible options. This check runs before compaction or cleanup.
+        NotImplementedError
+            If index settings are supplied for LanceDB Enterprise.
 
         Returns
         -------
@@ -15614,11 +15707,18 @@ class AsyncTable:
         optimize should be run frequently.  A good rule of thumb is to run optimize if
         you have added or modified 100,000 or more records or run more than 20 data
         modification operations.
+
+        Examples
+        --------
+        >>> await table.optimize(  # doctest: +SKIP
+        ...     index_options={"index_names": ["vector_idx"], "num_indices_to_merge": 0}
+        ... )
         """
         return await self._do_optimize(
             _optimize_cleanup_since_ms(cleanup_older_than, retrain),
             delete_unverified,
             compaction_options,
+            index_options,
         )
 
     async def _do_optimize(
@@ -15626,11 +15726,13 @@ class AsyncTable:
         cleanup_since_ms: Optional[int],
         delete_unverified: bool,
         compaction_options: Optional[CompactionOptions] = None,
+        index_options: Optional[OptimizeIndicesOptions] = None,
     ) -> OptimizeStats:
         return await self._inner.optimize(
             cleanup_since_ms=cleanup_since_ms,
             delete_unverified=delete_unverified,
             compaction_options=compaction_options,
+            index_options=index_options,
         )
 
     async def optimize_indices(

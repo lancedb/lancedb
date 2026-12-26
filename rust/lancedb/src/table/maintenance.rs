@@ -149,21 +149,16 @@ impl Table {
         delete_unverified: Option<bool>,
         index_options: Option<OptimizeOptions>,
     ) -> Result<OptimizeStats> {
-        if let Some(native) = self.as_native() {
-            return optimize::execute_optimize_full(
-                native,
-                options.into_options(),
-                older_than,
-                before_timestamp,
-                delete_unverified,
-                index_options.unwrap_or_default(),
-            )
-            .await;
-        }
-        if index_options.is_some() {
-            return Err(Error::NotSupported {
-                message: "Index optimization options are only supported on LanceDB Embedded".into(),
-            });
+        if self.as_native().is_some() || index_options.is_some() {
+            return self
+                .optimize_full_with_index_options(
+                    options.into_options(),
+                    older_than,
+                    before_timestamp,
+                    delete_unverified,
+                    index_options,
+                )
+                .await;
         }
         if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
             return Err(Error::NotSupported { message: "pruning is not supported in LanceDB Enterprise; omit pruning options to run compaction only".into() });
@@ -228,6 +223,28 @@ impl Table {
         before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
         delete_unverified: Option<bool>,
     ) -> Result<OptimizeStats> {
+        self.optimize_full_with_index_options(
+            compaction_options,
+            older_than,
+            before_timestamp,
+            delete_unverified,
+            None,
+        )
+        .await
+    }
+
+    /// Run the binding maintenance cycle with full compaction settings and optional
+    /// index settings. Bindings must validate index options before calling.
+    /// LanceDB Enterprise rejects explicit index settings before job submission.
+    #[doc(hidden)]
+    pub async fn optimize_full_with_index_options(
+        &self,
+        compaction_options: CompactionOptions,
+        older_than: Option<chrono::Duration>,
+        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        delete_unverified: Option<bool>,
+        index_options: Option<OptimizeOptions>,
+    ) -> Result<OptimizeStats> {
         if let Some(native) = self.as_native() {
             return optimize::execute_optimize_full(
                 native,
@@ -235,9 +252,14 @@ impl Table {
                 older_than,
                 before_timestamp,
                 delete_unverified,
-                OptimizeOptions::default(),
+                index_options.unwrap_or_default(),
             )
             .await;
+        }
+        if index_options.is_some() {
+            return Err(Error::NotSupported {
+                message: "Index optimization options are only supported on LanceDB Embedded".into(),
+            });
         }
         if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
             return Err(Error::NotSupported {
@@ -259,5 +281,42 @@ impl Table {
             compaction,
             prune: Some(RemovalStats::default()),
         })
+    }
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{remote::table::RemoteTable, table::BaseTable};
+
+    #[tokio::test]
+    async fn remote_optimize_rejects_index_options_without_transport() {
+        let table: Arc<dyn BaseTable> = Arc::new(RemoteTable::new_mock(
+            "items".into(),
+            |request| -> http::Response<String> {
+                panic!("unexpected request: {}", request.url().path());
+            },
+            None,
+        ));
+        let error = Table::from(table)
+            .optimize_with_options(
+                Default::default(),
+                None,
+                None,
+                Some(false),
+                Some(OptimizeOptions::default()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::NotSupported { message }
+                    if message == "Index optimization options are only supported on LanceDB Embedded"
+            ),
+            "{error:?}"
+        );
     }
 }

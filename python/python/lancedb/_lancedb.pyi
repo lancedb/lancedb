@@ -41,6 +41,7 @@ from lance_namespace import (
 )
 from .remote import ClientConfig
 from .scannable import Scannable
+from .table import OptimizeIndicesOptions
 from .types import BaseTokenizerType
 
 __version__: str
@@ -1129,6 +1130,7 @@ class Table:
         cleanup_since_ms: Optional[int] = None,
         delete_unverified: Optional[bool] = None,
         compaction_options: Optional[Dict[str, Any]] = None,
+        index_options: Optional[OptimizeIndicesOptions] = None,
     ) -> OptimizeStats: ...
     async def optimize_indices(
         self,

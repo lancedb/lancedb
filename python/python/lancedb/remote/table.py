@@ -87,6 +87,7 @@ from ..table import (
     CompactionOptions,
     CompactionResult,
     IndexStatistics,
+    OptimizeIndicesOptions,
     Query,
     StagedWrite,
     Table,
@@ -1117,13 +1118,14 @@ class RemoteTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
+        index_options: Optional[OptimizeIndicesOptions] = None,
     ) -> OptimizeStats:
         """Compact the table's data files via a durable, asynchronous
-        Enterprise job. Pruning old versions and index optimization are not
-        yet supported remotely, so this call skips them and returns
-        successfully with zeroed pruning statistics once the compaction job
-        has been submitted; it does not wait for that job to finish. The
-        per-job options ``target_rows_per_fragment``, ``max_source_rows``,
+        Enterprise job and return zeroed pruning statistics after submission.
+        A valid ``index_options`` dictionary (including an empty one), a valid
+        explicit ``cleanup_older_than``, or ``delete_unverified=True`` raises
+        ``NotImplementedError`` before job submission.
+        The per-job options ``target_rows_per_fragment``, ``max_source_rows``,
         ``io_buffer_size``, and ``batch_size`` are supported on compatible
         servers. Omitted fields inherit table tuning, then deployment/built-in
         defaults. Other non-default settings raise ``NotImplementedError``
@@ -1136,6 +1138,7 @@ class RemoteTable(Table):
                 delete_unverified=delete_unverified,
                 retrain=retrain,
                 compaction_options=compaction_options,
+                index_options=index_options,
             )
         )
 
