@@ -389,6 +389,20 @@ def test_dry_run_ignores_field_metadata(make_type, value):
     assert batch.schema.equals(data, check_metadata=True)
 
 
+def test_dry_run_ignores_metadata_of_null_rows_with_required_values():
+    items = pa.list_(pa.field("item", pa.int64(), nullable=False), 1)
+    schema = pa.schema([("value", items)])
+
+    @function(input_schema=schema, output_schema=pa.string())
+    def show(value: pa.Array) -> pa.Array:
+        return pa.array([str(item) for item in value.to_pylist()])
+
+    batch = pa.record_batch([pa.array([None, [1]], items)], schema=schema)
+    result = show.dry_run(batch.replace_schema_metadata({"unit": "m"}))
+
+    assert result.values.to_pylist() == ["None", "[1]"]
+
+
 def test_dry_run_rejects_nested_arrow_extension_metadata():
     @function(
         input_schema=pa.schema([("text", pa.list_(pa.string()))]),

@@ -136,11 +136,11 @@ def _without_metadata(batch: pa.RecordBatch) -> pa.RecordBatch:
 
     Extension types are declared by field metadata, so those fields keep theirs."""
     schema = pa.schema([_without_field_metadata(field) for field in batch.schema])
-    if batch.schema.equals(schema, check_metadata=True):
-        return batch
-    columns = [column.cast(field.type) for column, field in zip(batch.columns, schema)]
     # A batch without columns still has rows.
-    return pa.RecordBatch.from_arrays(columns, schema=schema) if columns else batch
+    if not batch.columns or batch.schema.equals(schema, check_metadata=True):
+        return batch
+    # A cast would reject nulls in rows that are null themselves.
+    return pa.RecordBatch.from_arrays(batch.columns, schema=schema)
 
 
 _WORKER_START = """
