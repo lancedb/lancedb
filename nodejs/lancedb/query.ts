@@ -32,7 +32,7 @@ import {
   bindErrorTranslator,
   materializeLanceError,
 } from "./errors";
-import { Expr } from "./expr";
+import { Expr, filterToSql } from "./expr";
 import { withHandle } from "./handle";
 import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
@@ -1535,11 +1535,7 @@ export class StandardQueryBase<
    */
   where(predicate: string | Expr): this {
     this.doCall((inner: NativeQueryType) => {
-      if (predicate instanceof Expr) {
-        inner.onlyIf(predicate.toSql());
-      } else {
-        inner.onlyIf(predicate);
-      }
+      inner.onlyIf(filterToSql(predicate));
     });
     return this;
   }

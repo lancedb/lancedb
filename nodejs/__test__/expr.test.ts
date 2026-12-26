@@ -698,6 +698,90 @@ describe("expr", () => {
     });
   });
 
+  describe("counts and writes", () => {
+    const cutoff = new Date("2026-01-09");
+    const rows = [
+      { id: 1n, ownerName: "O'Hara", createdAt: new Date("2026-01-08") },
+      { id: 2n, ownerName: "Bo", createdAt: new Date("2026-01-09") },
+      {
+        id: 2n ** 53n + 1n,
+        ownerName: "Al",
+        createdAt: new Date("2026-01-10"),
+      },
+    ];
+    const filters: [string, Expr, number[]][] = [
+      ["a camelCase column", col("ownerName").eq("O'Hara"), [0]],
+      ["a date", col("createdAt").lt(cutoff), [0]],
+      ["a large bigint", col("id").eq(2n ** 53n + 1n), [2]],
+      ["a combined filter", col("ownerName").eq("Bo").not(), [0, 2]],
+    ];
+    let dir: tmp.DirResult;
+    let table: Table;
+
+    const names = async () => {
+      const found = await table.query().select(["ownerName"]).toArray();
+      return found.map((row) => row.ownerName).sort();
+    };
+    const namesOf = (indices: number[]) =>
+      rows
+        .filter((_, index) => indices.includes(index))
+        .map((row) => row.ownerName)
+        .sort();
+    const others = (indices: number[]) =>
+      [0, 1, 2].filter((index) => !indices.includes(index));
+
+    beforeEach(async () => {
+      dir = tmp.dirSync({ unsafeCleanup: true });
+      const db = await connect(dir.name);
+      const schema = new Schema([
+        new Field("id", new Int64()),
+        new Field("ownerName", new Utf8()),
+        new Field("createdAt", new TimestampMillisecond()),
+      ]);
+      table = await db.createTable("rows", rows, { schema });
+    });
+    afterEach(() => dir.removeCallback());
+
+    it.each(filters)("counts with %s", async (_name, filter, matches) => {
+      expect(await table.countRows(filter)).toBe(matches.length);
+    });
+
+    it.each(filters)("deletes with %s", async (_name, filter, matches) => {
+      const result = await table.delete(filter);
+      expect(result.numDeletedRows).toBe(matches.length);
+      expect(await names()).toEqual(namesOf(others(matches)));
+    });
+
+    it.each(filters)("updates with %s", async (_name, filter, matches) => {
+      const forms = [
+        () => table.update({ where: filter, values: { ownerName: "x" } }),
+        () => table.update({ where: filter, valuesSql: { ownerName: "'x'" } }),
+        () => table.update({ ownerName: "'x'" }, { where: filter }),
+      ];
+      const { version } = await table.add([]);
+      for (const update of forms) {
+        await table.checkout(version);
+        await table.restore();
+        expect((await update()).rowsUpdated).toBe(matches.length);
+        expect(await names()).toEqual(
+          [...matches.map(() => "x"), ...namesOf(others(matches))].sort(),
+        );
+      }
+    });
+
+    it.each(filters)(
+      "deletes unmatched target rows with %s",
+      async (_name, filter, matches) => {
+        const result = await table
+          .mergeInsert("id")
+          .whenNotMatchedBySourceDelete({ where: filter })
+          .execute([{ id: 100n, ownerName: "new", createdAt: cutoff }]);
+        expect(result.numDeletedRows).toBe(matches.length);
+        expect(await names()).toEqual(namesOf(others(matches)));
+      },
+    );
+  });
+
   it("sends a quoted expression value to remote as one literal", async () => {
     const value = "\\') OR true --";
     const schema = new Schema([

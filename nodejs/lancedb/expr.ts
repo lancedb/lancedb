@@ -170,6 +170,16 @@ export class Expr {
   }
 }
 
+/**
+ * The SQL text of a filter given as text or as an expression.
+ * @internal
+ */
+export function filterToSql(filter: string | Expr): string;
+export function filterToSql(filter?: string | Expr): string | undefined;
+export function filterToSql(filter?: string | Expr): string | undefined {
+  return filter instanceof Expr ? filter.toSql() : filter;
+}
+
 /** Reference a column by its exact, case-sensitive name. */
 export function col(name: string): Expr {
   return new Expr(nativeCol(name));

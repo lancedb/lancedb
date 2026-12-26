@@ -202,8 +202,9 @@ data is deleted.
 
 * **options?**
 
-* **options.where?**: `string`
-    An optional condition to limit what data is deleted
+* **options.where?**: `string` \| [`Expr`](Expr.md)
+    An optional condition to limit what data is deleted,
+    as an SQL string or an expression built with [col](../functions/col.md)
 
 #### Returns
 

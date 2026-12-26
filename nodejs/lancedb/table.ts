@@ -60,6 +60,7 @@ import {
   installLanceErrorTranslation,
   originalNative,
 } from "./errors";
+import { Expr, filterToSql } from "./expr";
 import {
   type FunctionErrorRowsOptions,
   type FunctionFailedRow,
@@ -340,14 +341,15 @@ export interface UpdateOptions {
   /**
    * A filter that limits the scope of the update.
    *
-   * This should be an SQL filter expression.
+   * This should be an SQL filter expression, or an {@link Expr} built with
+   * {@link col}.
    *
    * Only rows that satisfy the expression will be updated.
    *
    * For example, this could be 'my_col == 0' to replace all instances
    * of 0 in a column with some other default value.
    */
-  where: string;
+  where: string | Expr;
 }
 
 /** Settings for data-cache prewarm submissions and metadata previews. */
@@ -783,14 +785,21 @@ export abstract class Table {
    * fixed 8-byte width is independent of user column types, so the
    * count still succeeds without transferring payloads.
    * Authorization failures never fall back: they propagate.
+   * @param filter - Count only the rows that satisfy this filter: an SQL
+   * string, or an expression built with {@link col}
    */
-  abstract countRows(filter?: string): Promise<number>;
+  abstract countRows(filter?: string | Expr): Promise<number>;
   /**
    * Delete the rows that satisfy the predicate.
+   * @param predicate - An SQL string, or an expression built with {@link col}
    * @returns {Promise<DeleteResult>} A promise that resolves to an object
    * containing the new version number of the table
+   * @example
+   * ```ts
+   * await table.delete(col("createdAt").lt(new Date("2026-01-09")));
+   * ```
    */
-  abstract delete(predicate: string): Promise<DeleteResult>;
+  abstract delete(predicate: string | Expr): Promise<DeleteResult>;
   /**
    * Create an index to speed up queries.
    *
@@ -2401,15 +2410,15 @@ export class LocalTable extends Table {
         columns = Object.entries(optsOrUpdates as Record<string, string>);
         predicate = options?.where;
     }
-    return await inner.update(predicate, columns);
+    return await inner.update(filterToSql(predicate), columns);
   }
 
-  async countRows(filter?: string): Promise<number> {
-    return await this.inner.countRows(filter);
+  async countRows(filter?: string | Expr): Promise<number> {
+    return await this.inner.countRows(filterToSql(filter));
   }
 
-  async delete(predicate: string): Promise<DeleteResult> {
-    return await this.inner.delete(predicate);
+  async delete(predicate: string | Expr): Promise<DeleteResult> {
+    return await this.inner.delete(filterToSql(predicate));
   }
 
   async createIndex(column: string, options?: Partial<IndexOptions>) {
