@@ -10,6 +10,7 @@ import sys
 import types
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
@@ -578,6 +579,10 @@ def _pydantic_model_to_fields(model: pydantic.BaseModel) -> List[pa.Field]:
     ]
 
 
+# Track only the current path so sibling fields can share a nested model.
+_active_models: ContextVar[tuple[type, ...]] = ContextVar("_active_models", default=())
+
+
 def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
     def _safe_issubclass(candidate: Any, base: type) -> bool:
         try:
@@ -587,12 +592,19 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
 
     tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
-        if _safe_issubclass(tp, pydantic.RootModel):
-            return _pydantic_to_arrow_type(tp.model_fields["root"])
         if _safe_issubclass(tp, pydantic.BaseModel):
-            # Struct
-            fields = _pydantic_model_to_fields(tp)
-            return pa.struct(fields)
+            path = _active_models.get()
+            if tp in path:
+                raise TypeError(
+                    f"Cannot convert recursive model {tp.__name__} to an Arrow schema"
+                )
+            token = _active_models.set((*path, tp))
+            try:
+                if _safe_issubclass(tp, pydantic.RootModel):
+                    return _pydantic_to_arrow_type(tp.model_fields["root"])
+                return pa.struct(_pydantic_model_to_fields(tp))
+            finally:
+                _active_models.reset(token)
         if _safe_issubclass(tp, Blob):
             return _resolve_blob_type()()
         if _safe_issubclass(tp, FixedSizeListMixin):
@@ -828,7 +840,8 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     Raises
     ------
     TypeError
-        If a field has a type with no Arrow equivalent. A ``Tuple`` field becomes
+        If a model is recursive or a field has no Arrow equivalent.
+        A ``Tuple`` field becomes
         an Arrow list, so all its elements must have the same type, as in
         ``Tuple[int, int]`` or ``Tuple[float, ...]``; for a fixed set of fields
         with different types, such as ``Tuple[int, str]``, use a nested
