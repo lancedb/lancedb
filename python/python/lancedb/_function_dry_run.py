@@ -109,17 +109,38 @@ def _prepare_dry_run_inputs(
     return {name: _initialization_value(name, value) for name, value in init.items()}
 
 
+def _without_field_metadata(field: pa.Field) -> pa.Field:
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_without_field_metadata(child) for child in data_type])
+    elif pa.types.is_map(data_type):
+        data_type = pa.map_(
+            _without_field_metadata(data_type.key_field),
+            _without_field_metadata(data_type.item_field),
+            keys_sorted=data_type.keys_sorted,
+        )
+    elif pa.types.is_fixed_size_list(data_type):
+        item = _without_field_metadata(data_type.value_field)
+        data_type = pa.list_(item, data_type.list_size)
+    elif pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
+        item = _without_field_metadata(data_type.value_field)
+        make = pa.list_ if pa.types.is_list(data_type) else pa.large_list
+        data_type = make(item)
+    if any(key.startswith(b"ARROW:extension:") for key in field.metadata or ()):
+        return field.with_type(data_type)
+    return field.with_type(data_type).remove_metadata()
+
+
 def _without_metadata(batch: pa.RecordBatch) -> pa.RecordBatch:
     """Remove what a Function can't declare, such as the metadata pandas adds.
 
     Extension types are declared by field metadata, so those fields keep theirs."""
-    batch = batch.replace_schema_metadata(None)
-    for index, field in enumerate(batch.schema):
-        if field.metadata and b"ARROW:extension:name" not in field.metadata:
-            batch = batch.set_column(
-                index, field.remove_metadata(), batch.column(index)
-            )
-    return batch
+    schema = pa.schema([_without_field_metadata(field) for field in batch.schema])
+    if batch.schema.equals(schema, check_metadata=True):
+        return batch
+    columns = [column.cast(field.type) for column, field in zip(batch.columns, schema)]
+    # A batch without columns still has rows.
+    return pa.RecordBatch.from_arrays(columns, schema=schema) if columns else batch
 
 
 _WORKER_START = """
