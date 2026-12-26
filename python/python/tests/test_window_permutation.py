@@ -643,6 +643,30 @@ def test_window_offsets_streaming(frames):
         _streaming(frames, plan(None)).load_state_dict(state)
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [["id", "pad.time.id"], {"x": "id", "m": "pad.time.id"}],
+    ids=["list", "dict"],
+)
+def test_window_offsets_streaming_resumes_with_masks(frames, columns):
+    plan = _offset_plan(frames).execute()
+    names = columns if isinstance(columns, dict) else {name: name for name in columns}
+    expected = [
+        {name: sample[source] for name, source in names.items()}
+        for sample in _lerobot_samples()
+    ]
+
+    dataset = _streaming(frames, plan, columns=columns, transform=None)
+    iterator = iter(dataset)
+    head = [next(iterator) for _ in range(5)]
+    state = dataset.state_dict()
+    iterator.close()
+    resumed = _streaming(frames, plan, columns=columns, transform=None)
+    resumed.load_state_dict(state)
+    assert head == expected[:5]
+    assert list(resumed) == expected[5:]
+
+
 def _streaming(frames, plan, **kwargs):
     pytest.importorskip("torch")
     from lancedb.streaming import StreamingDataset

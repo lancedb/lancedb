@@ -385,13 +385,16 @@ impl FixedWindows {
             };
             for same_key in same_keys {
                 let key_row = keys.as_ref().map(|keys| keys.row(same_key.start));
-                if let (Some(time), Some(times)) = (&mut time, &times) {
-                    if runs.key.as_ref().map(|key| key.row()) != key_row {
-                        time.last = None;
-                    }
-                    time.check(times, same_key.clone(), &batch)?;
-                }
+                let mut first = same_key.start;
                 for range in contiguous(&offsets[same_key.clone()]) {
+                    let rows = first..first + (range.end - range.start) as usize;
+                    first = rows.end;
+                    if let (Some(time), Some(times)) = (&mut time, &times) {
+                        if !runs.continues(range.start, key_row) {
+                            time.last = None;
+                        }
+                        time.check(times, rows, &batch)?;
+                    }
                     if !runs.push(range, key_row)?
                         && let Some(ScannedColumn { name, index, .. }) = &key
                     {
@@ -581,9 +584,7 @@ impl TimeOrder {
                 )));
             }
         }
-        if !rows.is_empty() {
-            self.last = Some(times.row(rows.end - 1).owned());
-        }
+        self.last = Some(times.row(rows.end - 1).owned());
         Ok(())
     }
 }
@@ -646,6 +647,15 @@ impl Runs {
         }
     }
 
+    fn has_key(&self, key: Option<Row<'_>>) -> bool {
+        self.key.as_ref().map(|key| key.row()) == key
+    }
+
+    /// Whether the row at offset `start` belongs to the open run.
+    fn continues(&self, start: u64, key: Option<Row<'_>>) -> bool {
+        start == self.open.end && self.has_key(key)
+    }
+
     /// Add rows. Returns false if their key already ended in an earlier run.
     fn push(&mut self, rows: Range<u64>, key: Option<Row<'_>>) -> Result<bool> {
         if rows.start < self.open.end {
@@ -653,14 +663,13 @@ impl Runs {
                 message: "row offsets were not read in ascending order".into(),
             });
         }
-        let same_key = self.key.as_ref().map(|key| key.row()) == key;
-        if same_key && rows.start == self.open.end {
+        if self.continues(rows.start, key) {
             self.open.end = rows.end;
             return Ok(true);
         }
         self.close();
         self.open = rows;
-        if !same_key {
+        if !self.has_key(key) {
             self.key = key.map(|key| key.owned());
             if let Some(key) = &self.key {
                 return Ok(self.seen.insert(key.clone()));
@@ -1134,15 +1143,51 @@ mod tests {
         assert!(error.contains("different columns"), "{error}");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn time_order_is_checked_across_batches() {
+    async fn the_clock_may_restart_after_a_gap(
+        #[values(None, Some("run"))] key: Option<&str>,
+        #[values(false, true)] split_at_gap: bool,
+    ) {
+        let batch = |times: &[i32]| {
+            let runs = Arc::new(Int32Array::from(vec![0; times.len()])) as ArrayRef;
+            let times = Arc::new(Int32Array::from(times.to_vec())) as ArrayRef;
+            RecordBatch::try_from_iter([("run", runs), ("time", times)]).unwrap()
+        };
+        let times = [0, 1, 2, 9, 0, 1, 2];
+        let (first, rest) = times.split_at(if split_at_gap { 4 } else { times.len() });
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db.create_table("frames", batch(first)).execute().await;
+        let table = table.unwrap();
+        if !rest.is_empty() {
+            table.add(batch(rest)).execute().await.unwrap();
+        }
+        let mut spec = WindowSpec::fixed(2, 1).with_time_column("time");
+        if let Some(key) = key {
+            spec = spec.with_key(key);
+        }
+        let builder = || PermutationBuilder::new(table.clone()).with_windows(spec.clone());
+        let filtered = builder().with_filter("time < 9".into());
+        assert_eq!(starts(filtered).await, [0, 1, 4, 5]);
+        let error = builder().build().await.map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("time = 0 at row offset 4"), "{error}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn time_order_is_checked_across_batches(
+        #[values(None, Some("episode"))] key: Option<&str>,
+    ) {
         let table = frames(&[10]).await;
         let late = RecordBatch::try_from_iter([
             ("t", Arc::new(Int32Array::from(vec![4])) as ArrayRef),
             ("episode", Arc::new(StringArray::from(vec!["ep0"])) as _),
         ]);
         table.add(late.unwrap()).execute().await.unwrap();
-        let spec = WindowSpec::fixed_by_key(2, 1, "episode").with_time_column("t");
+        let mut spec = WindowSpec::fixed(2, 1).with_time_column("t");
+        if let Some(key) = key {
+            spec = spec.with_key(key);
+        }
         let plan = PermutationBuilder::new(table).with_windows(spec).build();
         let error = plan.await.map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("t = 4 at row offset 10"), "{error}");

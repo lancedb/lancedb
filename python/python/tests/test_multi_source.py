@@ -82,6 +82,32 @@ def test_multi_source_reads_each_table_once(tables, monkeypatch):
     assert [len(server.query_bodies) for server in servers] == [1, 2]
 
 
+def test_multi_source_reads_once_per_offset_list(tmp_path):
+    """Columns with the same offsets share a read, as do those without offsets."""
+    db = lancedb.connect(tmp_path)
+    names = ["state", "force", "action", "episode", "task"]
+    arm = db.create_table("arm", pa.table({name: range(8) for name in names}))
+    server = TableServer(arm)
+    offsets = {"state": [-1, 0], "force": [-1, 0], "action": range(3)}
+    with mock_remote_table(server) as remote:
+        plan = permutation_builder(remote).windows(offsets=offsets).execute()
+        windows = Permutation.from_tables(remote, plan)
+        reader = MultiSource(
+            {"all": windows, "listed": windows.select_columns(list(offsets))}
+        )
+        for source, reads in (("all", 3), ("listed", 2)):
+            reader[source, 0]
+            server.query_bodies.clear()
+            samples = reader.__getitems__([(source, i) for i in (5, 0, 5, 2)])
+            assert [sample.data["state"] for sample in samples] == [
+                [4, 5],
+                [0, 0],
+                [4, 5],
+                [1, 2],
+            ]
+            assert len(server.query_bodies) == reads
+
+
 def test_multi_source_reads_permutations(tables):
     """Splits, windows and formats of each source apply."""
     (kitchen, droid), _ = tables

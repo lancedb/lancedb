@@ -396,7 +396,8 @@ class PermutationBuilder:
         out, and `select_columns(["action", "pad.time.action"])` keeps it.  SQL in
         `select_columns` gets the window of the columns it uses, which must have the
         same offsets.  Columns with the same offsets are read together, so a batch
-        takes one read for each distinct list of offsets.
+        takes one read for each distinct list of offsets, plus one if it has columns
+        without offsets.
 
         Every column of a window is a fixed-size list.  Its items keep the type and
         metadata of the base table's column, except that text and binary values use
@@ -2268,6 +2269,9 @@ class MultiSource:
     chooses how much to read from each source, and never divides samples between
     ranks, so a training framework's own sampler can do all three.
 
+    Each source is asked once per batch; a source with per-field offsets reads its
+    table once per distinct offset list, plus once if it has columns without offsets.
+
     It fulfills the pytorch Dataset contract for samplers that yield
     `(source, index)` pairs.  It has no length, because only the sampler knows how many
     samples there are.  Use `lengths` to build a sampler.
@@ -2340,8 +2344,9 @@ class MultiSource:
         its source raises `IndexError`.  A row that is no longer in the table is an
         error too, so a batch is never shorter than the request.
 
-        Each source is asked once for all of its samples, and the sources are read at
-        the same time.
+        Each source is asked once per batch, for all of its samples, and the sources
+        are read at the same time.  A source with per-field offsets reads its table once
+        per distinct offset list, plus once if it has columns without offsets.
         """
         # For each source, the indices to read and their positions in the result
         wanted: dict[str, tuple[list[int], list[int]]] = {}

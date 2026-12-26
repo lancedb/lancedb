@@ -2543,9 +2543,7 @@ class StreamingDataset(IterableDataset):
         )
         self._output_schema_fingerprint: Optional[str] = None
         try:
-            output_schema = _resolve_output_schema(
-                provenance_table, self._columns, base_only=base_only
-            )
+            output_schema = self._projected_schema(provenance_table, base_only)
             fingerprint = _schema_fingerprint(output_schema)
         except Exception:
             if pack_sequences is not None and (
@@ -4268,6 +4266,24 @@ class StreamingDataset(IterableDataset):
                 "rows."
             )
 
+    def _projected_schema(self, provenance_table, base_only: bool) -> pa.Schema:
+        """The schema that identifies this dataset's columns in a checkpoint.
+
+        Windows with offsets have mask columns that the base table does not, so
+        their schema comes from the permutation. Other plans use the base table's.
+        """
+        if (
+            self._perm_table is None
+            or "window_anchor" not in self._perm_table.schema.names
+        ):
+            return _resolve_output_schema(
+                provenance_table, self._columns, base_only=base_only
+            )
+        windows = Permutation.from_tables(self._table, self._perm_table)
+        if self._columns is not None:
+            windows = windows.select_columns(self._columns)
+        return windows.schema
+
     def _ensure_output_schema_fingerprint(self) -> str:
         if self._output_schema_fingerprint is None:
             base_version, _ = _extract_plan_base_pin(self._perm_table)
@@ -4276,9 +4292,7 @@ class StreamingDataset(IterableDataset):
                 self._table, self._table_version, self._table_branch, strict=base_only
             )
             self._output_schema_fingerprint = _schema_fingerprint(
-                _resolve_output_schema(
-                    provenance_table, self._columns, base_only=base_only
-                )
+                self._projected_schema(provenance_table, base_only)
             )
         return self._output_schema_fingerprint
 
