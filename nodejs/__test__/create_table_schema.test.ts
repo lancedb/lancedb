@@ -3,6 +3,7 @@
 
 import {
   Binary,
+  Data,
   Decimal,
   Dictionary,
   Field,
@@ -125,6 +126,66 @@ describe("createTable with an Arrow table and a schema", () => {
     expect(second.info).toBeNull();
   });
 
+  it("ignores text below a null struct or list", async () => {
+    // A null row can have any text in its children.
+    const text = vectorFromArray(["no JSON", '{"a":1}', "{"], new Utf8());
+    const nulls = { nullCount: 2, nullBitmap: new Uint8Array(8).fill(0b010) };
+    const nest = (item: Field) => {
+      const struct = new Struct([item]);
+      const list = new List(item);
+      const structs = new List(new Field("item", struct, true));
+      return [struct, list, structs].map(
+        (type, i) => new Field(`c${i}`, type, true),
+      );
+    };
+    const source = nest(new Field("json", new Utf8(), false));
+    const [struct, list, structs] = source.map(({ type }) => type);
+    const valueOffsets = Int32Array.of(0, 1, 2, 3);
+    const children = [text.data[0]];
+    const columns: Data[] = [
+      makeData({ type: struct as Struct, length: 3, ...nulls, children }),
+      makeData({
+        type: list as List,
+        length: 3,
+        ...nulls,
+        valueOffsets,
+        child: text.data[0],
+      }),
+      makeData({
+        type: structs as List,
+        length: 3,
+        ...nulls,
+        valueOffsets,
+        child: makeData({
+          type: structs.children[0].type as Struct,
+          length: 3,
+          nullCount: 0,
+          children,
+        }),
+      }),
+    ];
+    const data = new Table(
+      new Schema(source),
+      Object.fromEntries(columns.map((c, i) => [`c${i}`, new Vector([c])])),
+    );
+
+    const table = await db.createTable("hidden", data, {
+      schema: new Schema(nest(makeJsonField("json", false))),
+    });
+
+    const rows = (await table.query().toArrow()).toArray();
+    const values = rows.map(({ c0, c1, c2 }) => [
+      c0?.json,
+      c1?.get(0),
+      c2?.get(0).json,
+    ]);
+    expect(values).toEqual([
+      [undefined, undefined, undefined],
+      ['{"a":1}', '{"a":1}', '{"a":1}'],
+      [undefined, undefined, undefined],
+    ]);
+  });
+
   it("converts a blob column of a table without rows", async () => {
     const data = new Table(new Schema([new Field("raw", new Binary(), true)]));
 
@@ -153,6 +214,10 @@ describe("createTable with an Arrow table and a schema", () => {
       new Field("json", new List(makeJsonField("item")), true),
     ]);
 
+    const items = convertDeclaredExtensions(data, schema).schema.fields.map(
+      ({ type }) => type.children[0].metadata.get("ARROW:extension:name"),
+    );
+    expect(items).toEqual(["lance.blob.v2", "arrow.json"]);
     const table = await db.createTable("empty_lists", data, { schema });
 
     const rows = (await table.query().toArrow()).toArray();
@@ -253,6 +318,8 @@ describe("createTable with an Arrow table and a schema", () => {
     const converted = convertDeclaredExtensions(data, schema);
 
     const raw = tableFromIPC(tableToIPC(converted)).getChild("raw")!;
+    const [item] = raw.type.children[0].type.children;
+    expect(item.metadata.get("ARROW:extension:name")).toBe("lance.blob.v2");
     expect(raw.length).toBe(1);
     expect(raw.get(0).length).toBe(0);
   });

@@ -5018,7 +5018,7 @@ const EXTENSION_NAME_KEY = "ARROW:extension:name";
  * Convert the plain columns that `schema` declares as blob or JSON columns.
  *
  * Without this they are stored as binary or text columns.  A field of a struct
- * and the items of a list are converted too.  All other columns and fields are
+ * and the items of a `List` are converted too.  All other columns and fields are
  * passed on as they are.
  *
  * @internal
@@ -5034,6 +5034,7 @@ export function convertDeclaredExtensions(
     row,
     new Field("", new Struct(schema.fields), false),
     batches.map((batch) => batch.data),
+    batches.map(() => undefined),
   );
   if (converted === undefined) {
     return table;
@@ -5050,11 +5051,16 @@ export function convertDeclaredExtensions(
   );
 }
 
-/** Returns undefined if there is nothing to convert. */
+/**
+ * Returns undefined if there is nothing to convert.
+ *
+ * `hidden` marks the values of each chunk that are below a null struct or list.
+ */
 function convertDeclaredExtension(
   source: Field,
   declared: Field,
   chunks: ArrowData[],
+  hidden: (Uint8Array | undefined)[],
 ): { field: Field; chunks: ArrowData[] } | undefined {
   if (source.metadata.has(EXTENSION_NAME_KEY)) {
     return undefined;
@@ -5079,9 +5085,13 @@ function convertDeclaredExtension(
     const target = new Schema([
       new Field(source.name, declared.type, true, metadata),
     ]);
-    const converted = chunks.map((data) => {
+    const converted = chunks.map((data, chunk) => {
       const values = data.length > 0 ? new Vector([data]) : [null];
-      const records = Array.from(values, (value) => ({ [source.name]: value }));
+      const records = Array.from(values, (value, index) => ({
+        // Lance parses all JSON text, but a hidden value can be any text.
+        [source.name]:
+          isJson && value !== null && hidden[chunk]?.[index] ? "null" : value,
+      }));
       const { batches } = makeArrowTable(records, { schema: target });
       return batches[0].data.children[0].slice(0, data.length);
     });
@@ -5103,6 +5113,9 @@ function convertDeclaredExtension(
   if (isList) {
     chunks = chunks.map(trimListItems);
   }
+  const hiddenChildren = chunks.map((data, chunk) =>
+    hideChildrenOfNulls(data, hidden[chunk]),
+  );
   const targets: Field[] = declared.type.children;
   let changed = false;
   const children = (source.type.children as Field[]).map((child, index) => {
@@ -5112,7 +5125,12 @@ function convertDeclaredExtension(
     const childChunks = chunks.map((data) => data.children[index]);
     const converted =
       matches.length === 1
-        ? convertDeclaredExtension(child, matches[0], childChunks)
+        ? convertDeclaredExtension(
+            child,
+            matches[0],
+            childChunks,
+            hiddenChildren,
+          )
         : undefined;
     changed ||= converted !== undefined;
     return converted ?? { field: child, chunks: childChunks };
@@ -5136,6 +5154,29 @@ function convertDeclaredExtension(
       ),
     ),
   };
+}
+
+/** Mark the children of a struct or list column that are below a null. */
+function hideChildrenOfNulls(
+  data: ArrowData,
+  hidden: Uint8Array | undefined,
+): Uint8Array | undefined {
+  if (hidden === undefined && data.nullCount === 0) {
+    return undefined;
+  }
+  const isList = DataType.isList(data.type);
+  const children = new Uint8Array(
+    isList ? data.children[0].length : data.length,
+  );
+  for (let i = 0; i < data.length; i++) {
+    if (hidden?.[i] || !data.getValid(i)) {
+      const [start, end] = isList
+        ? [data.valueOffsets[i], data.valueOffsets[i + 1]]
+        : [i, i + 1];
+      children.fill(1, start, end);
+    }
+  }
+  return children;
 }
 
 /**
