@@ -91,6 +91,40 @@ def test_alias_collision_does_not_change_persisted_table(tmp_path, monkeypatch):
     assert reopened.search("alpha").limit(1).to_list()[0]["text"] == "alpha"
 
 
+def test_unregistered_subclass_does_not_inherit_parent_alias(tmp_path, monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+    monkeypatch.setattr(registry, "_safe_to_restore", set(registry._safe_to_restore))
+
+    class ParentEmbedding(FirstEmbedding):
+        pass
+
+    class UnregisteredChild(ParentEmbedding):
+        pass
+
+    registry.register("parent-alias", safe_to_restore=True)(ParentEmbedding)
+    sub = UnregisteredChild.create(max_retries=0)
+
+    class Row(LanceModel):
+        text: str = sub.SourceField()
+        vector: Vector(2) = sub.VectorField()
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("rows", schema=Row)
+    stored = json.loads(table.schema.metadata[b"embedding_functions"])
+    assert stored[0]["name"] == "UnregisteredChild"
+
+    with pytest.raises(
+        ValueError, match="Embedding function 'UnregisteredChild' is not registered"
+    ):
+        lancedb.connect(tmp_path).open_table("rows").embedding_functions
+
+    with pytest.raises(
+        RuntimeError, match="Embedding function 'UnregisteredChild' is not registered"
+    ):
+        db.create_table("auto_embed", schema=Row, data=[{"text": "alpha"}])
+
+
 @pytest.fixture
 def node_embedding(monkeypatch):
     registry = get_registry()

@@ -722,9 +722,8 @@ def _is_trusted_function(func) -> bool:
 
 
 def _registered_name(func: EmbeddingFunction) -> str:
-    return getattr(
-        func, "__embedding_function_registry_alias__", func.__class__.__name__
-    )
+    cls = func.__class__
+    return cls.__dict__.get("__embedding_function_registry_alias__", cls.__name__)
 
 
 def _canonical_config(args: dict) -> str:
