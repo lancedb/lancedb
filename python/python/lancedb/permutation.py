@@ -1143,6 +1143,9 @@ class Permutation:
     def identity(cls, table: Table) -> "Permutation":
         """
         Creates an identity permutation for the given table.
+
+        For an RTE-enabled table, the permutation reads the published base rows.
+        Pending WAL writes are included once they reach the base table.
         """
         return Permutation.from_tables(table, None, None)
 
