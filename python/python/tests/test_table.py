@@ -9705,7 +9705,9 @@ async def test_async_update_python_objects_to_json_column(
         (1.5, "1.5"),
         (True, "true"),
         (np.int64(5), "5"),
+        (1.0, "1"),
         (np.float32(0.1), "0.1"),
+        (np.float16(-9296), "-9296"),
         (np.bool_(False), "false"),
         (Decimal("1.25"), "1.25"),
     ],
@@ -9753,8 +9755,9 @@ def test_write_scalars_to_json_columns(mem_db, operation, value, expected):
         ([0.5, None], ["0.5", None]),
         ([True, False], ["true", "false"]),
         ([1, {"a": 1}, float("nan"), None], ["1", '{"a":1}', None, None]),
+        ([{"a": 1}, Decimal("NaN"), np.float32("nan")], ['{"a":1}', None, None]),
     ],
-    ids=["int", "float", "bool", "object"],
+    ids=["int", "float", "bool", "object", "missing"],
 )
 def test_add_dataframe_scalars_to_json_column(mem_db, values, expected):
     pd = pytest.importorskip("pandas")
@@ -9764,6 +9767,52 @@ def test_add_dataframe_scalars_to_json_column(mem_db, values, expected):
     table.add(pd.DataFrame({"payload": values}))
 
     assert table.to_arrow()["payload"].to_pylist() == expected
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("operation", ["create", "add", "merge"])
+@pytest.mark.parametrize(
+    "missing",
+    [float("nan"), np.float32("nan"), Decimal("NaN"), np.datetime64("NaT")],
+    ids=["float", "float32", "Decimal", "datetime64"],
+)
+def test_dataframe_missing_values_in_nested_json_stay_null(mem_db, operation, missing):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("info", pa.struct([pa.field("payload", pa.json_())])),
+            pa.field("items", pa.list_(pa.json_())),
+            pa.field("tags", pa.map_(pa.string(), pa.json_())),
+        ]
+    )
+    values = [missing, {"a": 1}]
+    frame = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "info": [{"payload": value} for value in values],
+            "items": [[value, 2] for value in values],
+            "tags": [{"key": value} for value in values],
+        }
+    )
+    if operation == "create":
+        table = mem_db.create_table("json_missing", frame, schema=schema)
+    else:
+        table = mem_db.create_table("json_missing", schema=schema)
+        if operation == "merge":
+            table.merge_insert("id").when_not_matched_insert_all().execute(frame)
+        else:
+            table.add(frame)
+
+    assert table.to_arrow().sort_by("id").drop_columns("id").to_pylist() == [
+        {"info": {"payload": None}, "items": [None, "2"], "tags": [("key", None)]},
+        {
+            "info": {"payload": '{"a":1}'},
+            "items": ['{"a":1}', "2"],
+            "tags": [("key", '{"a":1}')],
+        },
+    ]
+    assert table.count_rows("info.payload IS NULL") == 1
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")

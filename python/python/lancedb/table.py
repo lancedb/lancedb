@@ -3694,23 +3694,33 @@ def _json_serialization_plans(
 
 def _json_text(value: Any) -> Any:
     """JSON text for a Python or NumPy value, or `value` itself if it has none."""
-    if isinstance(value, np.floating):
+    if isinstance(value, np.float32):
         value = float(str(value))  # np.float32(0.1) is 0.1, not 0.10000000149
+    elif isinstance(value, np.floating):
+        value = float(value)
     elif isinstance(value, (np.bool_, np.integer)):
         value = value.item()
     if isinstance(value, (float, Decimal)) and math.isinf(value):
         return value  # it would be read back as null
     if isinstance(value, Decimal):
         return str(value)
-    if isinstance(value, (bool, int, float, dict, list)):
+    if isinstance(value, float):
+        text = json.dumps(value)
+        # Arrow writes 1.0 as 1 in a column that only has floats.
+        return text.removesuffix(".0") if abs(value) < 1e10 else text
+    if isinstance(value, (bool, int, dict, list)):
         return json.dumps(value)
     return value
 
 
-def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
+def _serialize_json_value(
+    value: Any, plan: _JsonSerializationPlan, in_frame: bool = False
+) -> Any:
     if value is None or isinstance(value, str):
         return value
     if _is_json_field(plan.arrow_field):
+        if in_frame and pd.api.types.is_scalar(value) and pd.isna(value):
+            return None  # NaN and its like are missing values in pandas
         return _json_text(value)
 
     if plan.children is not None and isinstance(value, dict):
@@ -3718,7 +3728,7 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
         for child_name, child_plan in plan.children.items():
             if child_name not in value:
                 continue
-            child_value = _serialize_json_value(value[child_name], child_plan)
+            child_value = _serialize_json_value(value[child_name], child_plan, in_frame)
             if child_value is not value[child_name]:
                 if serialized is None:
                     serialized = dict(value)
@@ -3728,7 +3738,7 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
     if plan.item is not None and isinstance(value, (list, tuple)):
         serialized = None
         for index, item in enumerate(value):
-            serialized_item = _serialize_json_value(item, plan.item)
+            serialized_item = _serialize_json_value(item, plan.item, in_frame)
             if serialized_item is not item:
                 if serialized is None:
                     serialized = list(value)
@@ -3739,7 +3749,7 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
         if isinstance(value, dict):
             serialized_dict: Optional[dict] = None
             for index, (key, item) in enumerate(value.items()):
-                serialized_item = _serialize_json_value(item, plan.map_item)
+                serialized_item = _serialize_json_value(item, plan.map_item, in_frame)
                 if serialized_item is not item:
                     if serialized_dict is None:
                         serialized_dict = dict(list(value.items())[:index])
@@ -3754,7 +3764,7 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
                 if not isinstance(entry, (list, tuple)) or len(entry) != 2:
                     return value
                 key, item = entry
-                serialized_item = _serialize_json_value(item, plan.map_item)
+                serialized_item = _serialize_json_value(item, plan.map_item, in_frame)
                 if serialized_item is not item:
                     if serialized_entries is None:
                         serialized_entries = list(value)
@@ -3810,12 +3820,8 @@ def _serialize_json_frame(
             continue
         column = frame[field_name]
         if column.dtype == object:
-            # NaN is a missing value in pandas, so leave it for Arrow to turn to null.
             values = [
-                value
-                if isinstance(value, float) and np.isnan(value)
-                else _serialize_json_value(value, plan)
-                for value in column
+                _serialize_json_value(value, plan, in_frame=True) for value in column
             ]
             if all(new is old for new, old in zip(values, column)):
                 continue
