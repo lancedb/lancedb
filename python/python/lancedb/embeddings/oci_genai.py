@@ -257,6 +257,24 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self.generate_embeddings(texts, **kwargs)
 
+    # Retry each OCI request rather than the whole call, so a setting that is
+    # missing or wrong is reported at once.
+    def compute_query_embeddings_with_retry(
+        self, query: str, *args, **kwargs
+    ) -> List[Union[List[float], None]]:
+        if self._overrides(
+            OCIGenAIEmbeddings,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
+        return self._generate_embeddings(
+            self.sanitize_input(query),
+            max_retries=self.max_retries,
+            input_type=self.query_input_type,
+        )
+
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Union[List[float], None]]:
@@ -304,9 +322,9 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
 
         batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
         bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
-        if self.max_concurrency > 1 and len(bounds) > 1:
-            # Initialize the cached client before starting worker threads.
-            _ = self._client
+        # Create the cached client before any request or worker thread needs it.
+        self._resolve_compartment_id()
+        self._init_client(max_retries)
         failed = threading.Event()
 
         fixed_expected_dims = (
@@ -410,6 +428,16 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         ):
             raise ValueError("OCI response is missing embeddings")
         return embeddings
+
+    def _init_client(self, max_retries: int) -> None:
+        def init():
+            return self._client
+
+        # These types only read local files, so a wrong profile or path fails the
+        # same way each time. The others fetch credentials over the network.
+        if max_retries > 0 and self.auth_type not in ("API_KEY", "SECURITY_TOKEN"):
+            init = retry_with_exponential_backoff(init, max_retries=max_retries)
+        init()
 
     def _resolve_compartment_id(self) -> str:
         compartment_id = self.compartment_id or os.environ.get("OCI_COMPARTMENT_ID")
