@@ -4427,6 +4427,32 @@ def test_ensure_vector_query_nested_empty_list():
         ensure_vector_query([[]])
 
 
+def test_ensure_vector_query_normalizes_ints_and_numpy_and_rejects_invalid():
+    assert ensure_vector_query([1, 2]) == [1.0, 2.0]
+    assert ensure_vector_query([[1, 2], [3, 4]]) == [[1.0, 2.0], [3.0, 4.0]]
+    assert ensure_vector_query(np.array([1, 2], dtype=np.int32)) == [1.0, 2.0]
+    assert ensure_vector_query(np.array([[1.0, 2.0]], dtype=np.float32)) == [[1.0, 2.0]]
+
+    for invalid in (
+        None,
+        "bad",
+        1,
+        1.5,
+        True,
+        [True],
+        [1.0, "bad"],
+        [[1.0], [2.0, "bad"]],
+        np.array([], dtype=np.float32),
+        np.array([[[1.0]]], dtype=np.float32),
+        np.array(["a", "b"]),
+        np.ma.array([1, 2], mask=[False, True]),
+        [np.timedelta64(3, "ns")],
+        [np.timedelta64(3, "D")],
+    ):
+        with pytest.raises(ValueError):
+            ensure_vector_query(invalid)
+
+
 @pytest.mark.parametrize("query", [[], np.array([], dtype=np.float32)])
 def test_vector_query_builder_empty_vector(table, query):
     with pytest.raises(ValueError, match="^Query vector must not be empty$"):
