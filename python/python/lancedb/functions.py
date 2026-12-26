@@ -2906,9 +2906,8 @@ def _loaded_submodules(
     return found
 
 
-def _read_before_assigned(module_source: str) -> set[str]:
-    """Names that a class body reads before it assigns them, as in
-    `limit: int = limit`. The first of these is the value in the module."""
+def _class_global_references(module_source: str) -> set[str]:
+    """Module lookups that the symbol table can mistake for class attributes."""
     found: set[str] = set()
     pending = [compile(module_source, "<function>", "exec", dont_inherit=True)]
     while pending:
@@ -2921,9 +2920,14 @@ def _read_before_assigned(module_source: str) -> set[str]:
         for instruction in dis.get_instructions(code):
             if instruction.opname == "STORE_NAME":
                 assigned.add(instruction.argval)
+            elif instruction.opname == "LOAD_GLOBAL":
+                # Inlined comprehension bodies bypass the class namespace,
+                # even if the class has already assigned this name.
+                found.add(instruction.argval)
             elif instruction.opname == "LOAD_NAME" and (
                 instruction.argval not in assigned
             ):
+                # A class default like `limit: int = limit` reads the module first.
                 read.add(instruction.argval)
         found |= read & assigned
     return found
@@ -2945,7 +2949,7 @@ def _module_references(module_source: str) -> set[str]:
         for child in table.get_children():
             visit(child, found)
 
-    found = _read_before_assigned(module_source)
+    found = _class_global_references(module_source)
     module = symtable.symtable(module_source, "<function>", "exec")
     for symbol in module.get_symbols():
         if (
