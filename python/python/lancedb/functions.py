@@ -3928,6 +3928,10 @@ class _SourcePackager:
                         "definition would shadow"
                     )
                 continue
+            if name == "__name__":
+                # Classes take their module from this name, and look up the types of
+                # their fields there. So it has to be the name of the artifact.
+                continue
             if name in namespace:
                 self._bind(name, namespace[name], definition=definition)
             elif not hasattr(builtins, name):
