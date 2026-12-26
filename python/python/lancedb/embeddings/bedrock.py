@@ -10,55 +10,24 @@ import threading
 from contextlib import closing
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Callable, List, Literal, Union
 
 import numpy as np
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
-from .base import (
-    EmbeddingFunction,
-    TextEmbeddingFunction,
-    UntrustedEmbeddingConfigError,
-    _bounded_batch_size,
-    _slice_bounds,
-)
+from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
 from .registry import register
 from .utils import (
     IMAGES,
     TEXT,
-    MissingEmbeddingConfigError,
     RetryStopped,
-    _InvalidEmbeddingConfigError,
-    _get_http_status,
     _is_float32_coordinate,
     retry_with_exponential_backoff,
 )
 
 if TYPE_CHECKING:
     from PIL.Image import Image
-
-
-class _BedrockClientError(ValueError):
-    """Raised when invoking a Bedrock text model fails.
-
-    Preserves HTTP status and response metadata so LanceDB's retry helper
-    treats permanent 4xx errors and retryable AWS throttling codes the same
-    way as the original botocore exception.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: Optional[int] = None,
-        response: object = None,
-    ):
-        super().__init__(message)
-        if status_code is not None:
-            self.status_code = status_code
-        if response is not None:
-            self.response = response
 
 
 def _validate_embedding(embedding: object, provider: str) -> List[float]:
@@ -233,14 +202,7 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
 
 @register("bedrock-text")
 class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
-    """Embed text using Amazon Bedrock models.
-
-    Install ``boto3`` to use this embedding function. Missing ``boto3`` or
-    ``botocore`` raises ``ImportError`` with install instructions without
-    retrying. Permanent HTTP 4xx errors from Bedrock are wrapped in
-    ``ValueError`` while preserving HTTP status metadata so they are not
-    retried.
-
+    """
     Parameters
     ----------
     name : str, default "amazon.titan-embed-text-v1"
@@ -261,10 +223,8 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         service. If not specified, "lancedb-embeddings" name will be used.
     batch_size : int, optional
         Maximum number of texts sent in one request for Cohere models. Bedrock
-        accepts at most 96 texts per request, which is also the default. Must be
-        ``None`` or a positive integer; invalid runtime values raise
-        ``ValueError`` immediately without retrying. Ignored for Titan models,
-        which send one text per request.
+        accepts at most 96 texts per request, which is also the default. Ignored
+        for Titan models, which send one text per request.
     max_concurrency : int, default 1
         Maximum number of Bedrock requests in flight at once.
 
@@ -409,7 +369,11 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         failed = threading.Event()
         if self.name.split(".")[0] == "cohere":
             kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
-            batch_size = _bounded_batch_size(self.batch_size, _COHERE_MAX_TEXTS)
+            batch_size = (
+                _COHERE_MAX_TEXTS
+                if self.batch_size is None
+                else min(self.batch_size, _COHERE_MAX_TEXTS)
+            )
             return self._embed_batches(
                 values,
                 batch_size,
@@ -429,13 +393,7 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     ) -> object:
         try:
             return self._invoke_model(body, max_retries=max_retries, stop=stop)
-        except (
-            RetryStopped,
-            ImportError,
-            MissingEmbeddingConfigError,
-            _InvalidEmbeddingConfigError,
-            UntrustedEmbeddingConfigError,
-        ):
+        except RetryStopped:
             raise
         except Exception as e:
             help_txt = """
@@ -445,11 +403,7 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
                     You can set up aws credentials using `aws configure` command and
                     verify by running `aws sts get-caller-identity` in your terminal.
                 """
-            raise _BedrockClientError(
-                f"Error raised by boto3 client: {e}. \n {help_txt}",
-                status_code=_get_http_status(e),
-                response=getattr(e, "response", None),
-            ) from e
+            raise ValueError(f"Error raised by boto3 client: {e}. \n {help_txt}")
 
     def _generate_cohere_embeddings(
         self,

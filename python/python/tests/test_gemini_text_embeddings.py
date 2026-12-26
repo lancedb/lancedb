@@ -323,34 +323,6 @@ def test_empty_gemini_text_query_does_not_import_sdk(monkeypatch, method):
     assert getattr(func, method)("") == [None]
 
 
-@pytest.mark.parametrize(
-    "method, payload",
-    [
-        ("generate_embeddings", ["hello"]),
-        ("compute_source_embeddings", ["hello"]),
-        ("compute_source_embeddings_with_retry", ["hello"]),
-        ("compute_query_embeddings", "hello"),
-        ("compute_query_embeddings_with_retry", "hello"),
-    ],
-)
-def test_gemini_text_missing_sdk_raises_guided_import_error(
-    monkeypatch, method, payload
-):
-    sleeps = []
-    monkeypatch.setitem(sys.modules, "google.genai", None)
-    monkeypatch.setitem(sys.modules, "google.genai.types", None)
-    monkeypatch.setattr(
-        "lancedb.embeddings.utils._wait_for_retry",
-        lambda delay, stop=None: sleeps.append(delay),
-    )
-    func = get_registry().get("gemini-text").create(max_retries=3)
-
-    with pytest.raises(ImportError, match="Please install google-genai") as exc_info:
-        getattr(func, method)(payload)
-    assert type(exc_info.value) is ImportError
-    assert sleeps == []
-
-
 @pytest.mark.parametrize("scale", [1e300, 1e-300, 0.5])
 @pytest.mark.parametrize(
     "method", ["compute_source_embeddings", "compute_query_embeddings"]

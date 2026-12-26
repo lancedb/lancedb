@@ -10,7 +10,7 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use serde_json::{Value, json};
 
-use super::EmbeddingFunction;
+use super::{EmbeddingFunction, embed_present_texts};
 use crate::{Error, Result};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -86,7 +86,7 @@ impl FromStr for BedrockEmbeddingModel {
 /// Computes source and query embeddings with Amazon Bedrock.
 ///
 /// Cohere models get up to 96 texts per request, the most that Bedrock accepts. Titan models
-/// accept only one text per request.
+/// accept only one text per request. Source rows with a null text aren't sent and get a null vector.
 pub struct BedrockEmbeddingFunction {
     model: BedrockEmbeddingModel,
     client: BedrockClient,
@@ -124,18 +124,20 @@ impl EmbeddingFunction for BedrockEmbeddingFunction {
     }
 
     fn compute_source_embeddings(&self, source: ArrayRef) -> Result<ArrayRef> {
-        let len = source.len();
-        let n_dims = self.model.ndims();
-        let inner = self.compute_inner(source, EmbeddingInput::Document)?;
+        embed_present_texts(self, source, false, |source| {
+            let len = source.len();
+            let n_dims = self.model.ndims();
+            let inner = self.compute_inner(source, EmbeddingInput::Document)?;
 
-        let fsl = DataType::new_fixed_size_list(DataType::Float32, n_dims as i32, false);
+            let fsl = DataType::new_fixed_size_list(DataType::Float32, n_dims as i32, false);
 
-        let array_data = ArrayData::builder(fsl)
-            .len(len)
-            .add_child_data(inner.into_data())
-            .build()?;
+            let array_data = ArrayData::builder(fsl)
+                .len(len)
+                .add_child_data(inner.into_data())
+                .build()?;
 
-        Ok(Arc::new(FixedSizeListArray::from(array_data)))
+            Ok(Arc::new(FixedSizeListArray::from(array_data)))
+        })
     }
 
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
@@ -341,6 +343,8 @@ fn json_array_to_f32(value: &Value, field: &str) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::embeddings::first_values;
+    use arrow_array::StringArray;
 
     #[test]
     fn cohere_document_request_uses_search_document() {
@@ -593,7 +597,7 @@ mod tests {
     }
 
     fn numbered_texts(count: usize) -> ArrayRef {
-        Arc::new(arrow_array::StringArray::from_iter_values(
+        Arc::new(StringArray::from_iter_values(
             (0..count).map(|row| row.to_string()),
         ))
     }
@@ -643,5 +647,33 @@ mod tests {
             ]
         );
         assert_rows_in_order(&vectors, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn null_texts_are_not_sent_and_get_null_vectors() {
+        for model in [
+            BedrockEmbeddingModel::TitanEmbedding,
+            BedrockEmbeddingModel::CohereLarge,
+        ] {
+            let (client, _) = fake_bedrock();
+            let function = BedrockEmbeddingFunction::with_model(client, model);
+            let source = Arc::new(StringArray::from(vec![Some("1"), None, Some("3")]));
+            let output = function.compute_source_embeddings(source.clone()).unwrap();
+            assert_eq!(output.data_type(), function.dest_type().unwrap().as_ref());
+            assert_eq!(first_values(&output), [Some(1.0), None, Some(3.0)]);
+
+            let err = function.compute_query_embeddings(source).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_request_is_sent_if_all_texts_are_null() {
+        let (client, requests) = fake_bedrock();
+        let output = BedrockEmbeddingFunction::new(client)
+            .compute_source_embeddings(Arc::new(StringArray::new_null(2)))
+            .unwrap();
+        assert_eq!(first_values(&output), [None, None]);
+        assert!(requests.lock().unwrap().is_empty());
     }
 }
