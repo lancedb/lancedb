@@ -3693,6 +3693,52 @@ def test_model_copy_update_written_to_metadata(monkeypatch):
     assert base.safe_model_dump() == {"dim": 4, "options": {"tag": "v1"}}
 
 
+def test_assigned_settings_are_used_by_the_table(monkeypatch, mem_db):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", registry._variables.copy())
+    monkeypatch.setattr(
+        registry, "_secret_variables", registry._secret_variables.copy()
+    )
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("assigned-settings")
+    class AssignedSettings(TextEmbeddingFunction):
+        dim: int = 2
+        scale: float = 1.0
+        api_key: Optional[str] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["api_key"]
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[len(text) * self.scale] * self.dim for text in texts]
+
+    registry.set_var("assigned_key", "secret-one")
+    registry.set_var("assigned_scale", "10", secret=False)
+    func = AssignedSettings.create(scale=5.0)
+    func.dim = 3
+    func.scale = "$var:assigned_scale"
+    func.api_key = "$var:assigned_key"
+    assert (func.dim, float(func.scale), func.api_key) == (3, 10.0, "secret-one")
+    func.api_key = "sk-secret-two"
+    saved = {"dim": 3, "scale": "$var:assigned_scale", "api_key": "$var:assigned_key"}
+    assert func.safe_model_dump() == saved
+
+    func.scale = 10.0
+
+    class Doc(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = mem_db.create_table("docs", schema=Doc)
+    table.add([{"text": "abc"}])
+    assert table.to_arrow()["vector"].to_pylist() == [[30.0, 30.0, 30.0]]
+
+
 def test_model_copy_keeps_credentials_out_of_metadata(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_variables", registry._variables.copy())
