@@ -35,7 +35,13 @@ from lancedb.namespace import (
     _normalize_count_table_rows_response,
     _query_to_namespace_request,
 )
-from lancedb.query import ColumnOrdering, FullTextSearchQuery, Query
+from lancedb.query import (
+    AsyncVectorQuery,
+    ColumnOrdering,
+    FullTextSearchQuery,
+    LanceVectorQueryBuilder,
+    Query,
+)
 from lancedb.table import AsyncTable, LanceTable
 
 
@@ -5237,6 +5243,59 @@ def test_hybrid_checkout_between_legs_keeps_one_snapshot(tmp_path):
     )
     assert {(r.branch, r.version) for r in requests} == {("exp", exp.version)}
     assert set(result["id"].to_pylist()) == {10, 99}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+async def test_hybrid_output_schema_keeps_one_snapshot(tmp_path, monkeypatch, sync_api):
+    """A checkout between hybrid legs must not mix schemas in output_schema().
+
+    The handle is checked out to main, which has one more column, before
+    the vector leg is planned. Both legs must still plan on the captured
+    exp snapshot, as to_arrow() reads it.
+    """
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 10, "vector": [0.0, 0.0], "text": "hello base"}]
+    )
+    source.create_index("text", config=FTS())
+    exp = source.branches.create("exp", from_version=source.version)
+    source.add_columns({"extra": "id * 2"})
+    source.tags.create("main_selected", source.version)
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    options = {"namespace_client_pushdown_operations": ["QueryTable"]}
+    if sync_api:
+        db = LanceNamespaceDBConnection(ns, **options)
+        table = db.open_table("t", branch="exp", version=exp.version)
+        query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
+        expected = query.to_arrow().schema
+        plan_vector_leg = LanceVectorQueryBuilder.output_schema
+
+        def checkout_then_plan(leg):
+            table.checkout("main_selected")
+            return plan_vector_leg(leg)
+
+        monkeypatch.setattr(
+            LanceVectorQueryBuilder, "output_schema", checkout_then_plan
+        )
+        schema = query.output_schema()
+    else:
+        db = lancedb.AsyncLanceNamespaceDBConnection(ns, **options)
+        table = await db.open_table("t", branch="exp", version=exp.version)
+        query = table.query().nearest_to([0.0, 0.0]).nearest_to_text("hello")
+        expected = (await query.to_arrow()).schema
+        plan_async_vector_leg = AsyncVectorQuery.output_schema
+
+        async def checkout_then_plan_async(leg):
+            await table.checkout("main_selected")
+            return await plan_async_vector_leg(leg)
+
+        monkeypatch.setattr(AsyncVectorQuery, "output_schema", checkout_then_plan_async)
+        schema = await query.output_schema()
+
+    assert "extra" not in expected.names
+    assert schema.equals(expected)
 
 
 @pytest.mark.asyncio

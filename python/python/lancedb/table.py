@@ -13774,6 +13774,9 @@ class AsyncTable:
 
     async def _output_schema(self, query: Query) -> pa.Schema:
         async_query = self._sync_query_to_async(query)
+        async_query._inner = await self._pin_query_to_carried_snapshot(
+            query, async_query._inner
+        )
         return await async_query.output_schema()
 
     async def _do_merge(
