@@ -197,7 +197,8 @@ If the table isn't a LanceDB Embedded table, or the window starts above
 `table.take_offsets(list(range(start, start + length)), preserve_order=True)`.
 Keep both the segment check and the row count check: `take_offsets` leaves out
 missing rows without an error, and returns rows in no particular order unless you
-set `preserve_order=True`.
+set `preserve_order=True`. On an RTE table, append `.use_rte(False)` so that the
+take reads the base table, which is what the offsets count.
 
 To train on many shuffled windows of the same length, use
 [windows in a permutation](/training/permutation#windows). It finds the windows

@@ -140,7 +140,12 @@ def create_large_table(db, name):
 
 def read_take(table, start, length, columns):
     offsets = list(range(start, start + length))
-    rows = table.take_offsets(offsets, preserve_order=True).select(columns).to_arrow()
+    rows = (
+        table.take_offsets(offsets, preserve_order=True)
+        .use_rte(False)
+        .select(columns)
+        .to_arrow()
+    )
     if rows.num_rows != length:
         raise ValueError(f"expected {length} rows, got {rows.num_rows}")
     return rows
@@ -312,7 +317,7 @@ class CountingProxy:
         self.server = Server(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         options.update(
-            aws_endpoint_url_s3=f"http://{endpoint.netloc}",
+            aws_endpoint_url_s3=f"http://{endpoint.netloc}{endpoint.path.rstrip('/')}",
             allow_http="true",
             proxy_url=f"http://127.0.0.1:{self.server.server_port}",
         )
@@ -601,6 +606,8 @@ def parse_args():
     args = parser.parse_args()
     if args.evict_page_cache and not hasattr(os, "posix_fadvise"):
         parser.error("--evict-page-cache needs os.posix_fadvise, which is missing here")
+    if args.evict_page_cache and "://" in args.uri:
+        parser.error("--evict-page-cache needs --uri to be a plain local path")
     return args
 
 
