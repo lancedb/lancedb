@@ -1268,6 +1268,70 @@ def test_object_column_cells_keep_numpy_time_unit_multipliers(
     assert result.values.cast(pa.int64()).to_pylist() == [0, 6]
 
 
+@pytest.mark.parametrize("operation", ["infer", "create", "add", "merge", "iterator"])
+@pytest.mark.parametrize("nat_first", [False, True])
+def test_rows_store_pandas_nat_as_null(mem_db: DBConnection, operation, nat_first):
+    pd = pytest.importorskip("pandas")
+    day, stamp = date(2020, 1, 2), datetime(2020, 1, 2, 3)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("day", pa.date32()),
+            pa.field("at", pa.timestamp("us")),
+            pa.field("span", pa.duration("us")),
+            pa.field("days", pa.list_(pa.date32())),
+            pa.field("nested", pa.struct([pa.field("day", pa.date32())])),
+        ]
+    )
+
+    def row(id, day, at, span):
+        return {
+            "id": id,
+            "day": day,
+            "at": at,
+            "span": span,
+            "days": [day],
+            "nested": {"day": day},
+        }
+
+    rows = [
+        row(0, day, stamp, timedelta(seconds=5)),
+        row(1, pd.NaT, pd.NaT, pd.NaT),
+    ]
+    expected = [rows[0], row(1, None, None, None)]
+    if nat_first:
+        rows.reverse()
+    if operation == "infer":
+        table = mem_db.create_table("nat", rows)
+    elif operation == "create":
+        table = mem_db.create_table("nat", rows, schema=schema)
+    else:
+        table = mem_db.create_table("nat", schema=schema)
+        if operation == "merge":
+            table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+        else:
+            table.add(iter([rows]) if operation == "iterator" else rows)
+    assert sorted(table.to_arrow().to_pylist(), key=lambda r: r["id"]) == expected
+
+
+def test_models_store_pandas_nat_as_null(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+
+    class Event(LanceModel):
+        at: Optional[datetime] = None
+
+    rows = [Event(at=datetime(2020, 1, 2)), Event(at=pd.NaT)]
+    table = mem_db.create_table("nat", rows)
+    table.add(rows)
+    assert table.to_arrow()["at"].to_pylist() == [datetime(2020, 1, 2), None] * 2
+
+
+def test_rows_with_nat_still_report_other_errors(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    with pytest.raises(pa.ArrowInvalid, match="Could not convert 'b'"):
+        mem_db.create_table("bad", [{"at": pd.NaT, "n": 1}, {"at": None, "n": "b"}])
+
+
 def test_rows_with_numpy_time_unit_multipliers_overflow(mem_db: DBConnection):
     stamp = np.array([2**62], dtype="datetime64[3ms]")[0]
     with pytest.raises(OverflowError, match="Column 'at'"):

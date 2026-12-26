@@ -85,6 +85,7 @@ from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
+    _convert_rows,
     _empty_table_for_schema,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
@@ -1453,6 +1454,7 @@ def _models_to_arrow(
     model_schema = models[0].__class__.to_arrow_schema()
     # Arrow matches keys to the field names used by _pydantic_model_to_fields.
     rows = [model_to_dict(model, by_alias=False) for model in models]
+    rows = _rows_without_unit_multipliers(rows, model_schema)
     if serialize_json:
         rows = _serialize_json_values(rows, schema or model_schema)
 
@@ -1826,12 +1828,7 @@ def _rows_to_reader(
             return pa.Table.from_pylist(data)
         return pa.Table.from_pandas(data, preserve_index=False)
 
-    table = convert(data)
-    # The converted types tell which columns may hold NumPy times.
-    rows = _rows_without_unit_multipliers(data, table.schema)
-    if rows is not data:
-        data = rows
-        table = convert(data)
+    table = _convert_rows(data, convert)
     if _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         metadata = {
             k: v for k, v in (table.schema.metadata or {}).items() if k != b"pandas"
