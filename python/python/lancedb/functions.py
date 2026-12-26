@@ -3558,7 +3558,8 @@ def _class_source(cls: type) -> str:
             module = ast.parse("".join(lines))
         except SyntaxError:
             continue
-        for node in module.body:
+        # The class can be in a branch of an `if` or `try` statement.
+        for node in ast.walk(module):
             if (
                 isinstance(node, ast.ClassDef)
                 and node.name == cls.__name__
