@@ -2976,6 +2976,8 @@ def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, An
 
 def _has_typed_fields(cls: Any) -> bool:
     """Whether Pydantic reads the annotations of `cls` in a field of a model."""
+    if inspect.isfunction(cls):
+        return True  # it may serialize the field, and then gives the type of that
     return inspect.isclass(cls) and (
         dataclasses.is_dataclass(cls)
         or hasattr(cls, "__total__")  # a typed dict
@@ -2983,9 +2985,34 @@ def _has_typed_fields(cls: Any) -> bool:
     )
 
 
+def _field_annotations(
+    cls: Any, definition: Union[ast.FunctionDef, ast.ClassDef]
+) -> list[ast.expr]:
+    """The annotations of fields, and of what computed fields and serializers return."""
+    if isinstance(definition, ast.FunctionDef):
+        return [definition.returns] if definition.returns else []
+    decorators = vars(cls).get("__pydantic_decorators__")
+    computed: set[str] = set()
+    if decorators is not None:
+        computed.update(decorators.computed_fields)
+        computed.update(decorators.field_serializers)
+        computed.update(decorators.model_serializers)
+    annotations = []
+    for statement in definition.body:
+        if isinstance(statement, ast.AnnAssign):
+            annotations.append(statement.annotation)
+        elif (
+            isinstance(statement, ast.FunctionDef)
+            and statement.returns
+            and _class_attribute(statement.name, definition) in computed
+        ):
+            annotations.append(statement.returns)
+    return annotations
+
+
 def _field_type_references(
-    cls: type,
-    definition: ast.ClassDef,
+    cls: Any,
+    definition: Union[ast.FunctionDef, ast.ClassDef],
     namespace: Mapping[str, Any],
     *,
     in_model: bool = False,
@@ -3054,9 +3081,8 @@ def _field_type_references(
         elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
             visit_value(node)
 
-    for statement in definition.body:
-        if isinstance(statement, ast.AnnAssign):
-            visit_type(statement.annotation)
+    for annotation in _field_annotations(cls, definition):
+        visit_type(annotation)
     found &= namespace.keys()
     if pydantic:
         return found
@@ -3072,11 +3098,10 @@ def _field_type_references(
     }
 
 
-def _class_attribute(target: ast.expr, definition: ast.ClassDef) -> str | None:
-    """The name that the class has for `target`. Python renames private ones."""
-    name = target.id if isinstance(target, ast.Name) else None
+def _class_attribute(name: str, definition: ast.ClassDef) -> str:
+    """The attribute that `name` is in the class. Python renames private ones."""
     owner = definition.name.lstrip("_")
-    if name and owner and name.startswith("__") and not name.endswith("__"):
+    if owner and name.startswith("__") and not name.endswith("__"):
         return f"_{owner}{name}"
     return name
 
@@ -3118,7 +3143,11 @@ def _restore_field_markers(
         else:
             continue
         # In a script that postpones annotations too, some of these are fields.
-        if _class_attribute(statement.target, definition) in fields:
+        target = statement.target
+        if (
+            isinstance(target, ast.Name)
+            and _class_attribute(target.id, definition) in fields
+        ):
             continue
         if owner is not None and owner is not module:
             while namespace.get(name, marker) is not marker:
@@ -4003,7 +4032,12 @@ class _SourcePackager:
             for submodule in sorted(_loaded_submodules(definition, name, value)):
                 self._support_module(submodule)
 
-    def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
+    def _bind_field_type(
+        self,
+        name: str,
+        value: Any,
+        definition: Union[ast.FunctionDef, ast.ClassDef],
+    ) -> None:
         """Bind a name from a field annotation, or leave it out if it cannot be
         packaged: the class may not need it."""
         state = {key: copy.copy(value) for key, value in vars(self).items()}

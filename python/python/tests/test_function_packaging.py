@@ -3745,6 +3745,88 @@ def test_main_class_fields_do_not_capture_strings(tmp_path):
         assert result.stdout.strip() == expected
 
 
+def test_main_models_keep_the_names_serializers_return(tmp_path):
+    """Pydantic also reads what computed fields and serializers return."""
+    script = tmp_path / "serializers.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from datetime import date
+            from decimal import Decimal
+            from fractions import Fraction
+            from typing import Annotated, Any, Optional
+            from uuid import UUID
+
+            from lancedb import function
+            from pydantic import BaseModel, PlainSerializer, computed_field
+            from pydantic import field_serializer, model_serializer
+
+            Secret = "not captured"
+
+
+            class Total(BaseModel):
+                value: int
+
+                @model_serializer
+                def dump(self) -> dict[str, Any]:
+                    return {"total": self.value}
+
+
+            def double(value: int) -> Optional[Decimal]:
+                return Decimal(value * 2)
+
+
+            class Item(BaseModel):
+                day: int
+                price: Annotated[int, PlainSerializer(double)]
+
+                @computed_field
+                @property
+                def total(self) -> "Total":
+                    return Total(value=self.price)
+
+                @field_serializer("day")
+                def __as_date(self, day) -> date | tuple[UUID, ...]:
+                    return date(2024, 1, day)
+
+                def plain(self) -> Fraction:
+                    return "Secret"
+
+
+            @function
+            def dumped(value: int) -> str:
+                return Item(day=value, price=value).model_dump_json()
+
+
+            print(dumped(7))
+            content = dumped.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert json.loads(expected) == {
+        "day": "2024-01-07",
+        "price": "14",
+        "total": {"total": 7},
+    }
+    assert "not captured" not in source
+    assert "import Fraction" not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(dumped(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
     """Pydantic also resolves the annotations of the dataclasses, typed dicts and named
     tuples in a model, and of the types in those."""
