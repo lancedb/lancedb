@@ -185,8 +185,13 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const { maxLength, addSpecialTokens, ...options } =
       this.#tokenizerOptions ?? {};
     const inputs = await tokenizer(data, {
+      // Without truncation, Transformers.js can't pad a batch that has a text
+      // longer than `max_length`.
       // biome-ignore lint/style/useNamingConvention: Transformers.js option name
-      max_length: maxLength,
+      max_length:
+        options.truncation === false && options.padding === true
+          ? undefined
+          : maxLength,
       // biome-ignore lint/style/useNamingConvention: Transformers.js option name
       add_special_tokens: addSpecialTokens,
       ...options,

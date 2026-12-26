@@ -202,6 +202,22 @@ async function main() {
           expected,
         );
       }
+
+      const untruncated = new TransformersEmbeddingFunction({
+        tokenizerOptions: {
+          maxLength: 1,
+          addSpecialTokens: false,
+          truncation: false,
+        },
+      });
+      await untruncated.init();
+      assert.deepEqual(
+        await untruncated.computeSourceEmbeddings(["long longer", "short"]),
+        [
+          [4, 8],
+          [1, 5],
+        ],
+      );
       return;
     }
     case "smaller-ndims": {
