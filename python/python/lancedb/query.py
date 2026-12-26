@@ -1746,6 +1746,23 @@ def _finish_plain_scan_pandas(
         if flatten is not None:
             tbl = flatten_columns(tbl, flatten)
         return tbl.to_pandas(**kwargs)
+    return _scan_to_pandas(
+        scanner,
+        blob_mode=blob_mode,
+        strip_auto_row_id=strip_auto_row_id,
+        flatten=flatten,
+        **kwargs,
+    )
+
+
+def _scan_to_pandas(
+    scanner: _LanceScanner,
+    *,
+    blob_mode: BlobMode,
+    strip_auto_row_id: bool,
+    flatten: Optional[Union[int, bool]],
+    **kwargs,
+) -> pd.DataFrame:
     if flatten is not None:
         tbl = flatten_columns(_scanner_to_table(scanner), flatten)
         if strip_auto_row_id and "_rowid" in tbl.column_names:
@@ -1792,23 +1809,22 @@ async def _finish_plain_scan_pandas_async(
     flatten: Optional[Union[int, bool]],
     **kwargs,
 ) -> pd.DataFrame:
-    if blob_sources:
-        tbl = _scanner_to_table(scanner)
-        tbl = await replace_blob_columns_with_bytes(tbl, blob_sources, fetch_blobs)
-        if strip_auto_row_id and "_rowid" in tbl.column_names:
-            tbl = tbl.drop_columns(["_rowid"])
-        if flatten is not None:
-            tbl = flatten_columns(tbl, flatten)
-        return tbl.to_pandas(**kwargs)
+    if not blob_sources:
+        return await asyncio.to_thread(
+            _scan_to_pandas,
+            scanner,
+            blob_mode=blob_mode,
+            strip_auto_row_id=strip_auto_row_id,
+            flatten=flatten,
+            **kwargs,
+        )
+    tbl = await asyncio.to_thread(_scanner_to_table, scanner)
+    tbl = await replace_blob_columns_with_bytes(tbl, blob_sources, fetch_blobs)
+    if strip_auto_row_id and "_rowid" in tbl.column_names:
+        tbl = tbl.drop_columns(["_rowid"])
     if flatten is not None:
-        tbl = flatten_columns(_scanner_to_table(scanner), flatten)
-        if strip_auto_row_id and "_rowid" in tbl.column_names:
-            tbl = tbl.drop_columns(["_rowid"])
-        return tbl.to_pandas(**kwargs)
-    df = _scanner_to_pandas(scanner, blob_mode, **kwargs)
-    if strip_auto_row_id and "_rowid" in df.columns:
-        return df.drop(columns=["_rowid"])
-    return df
+        tbl = flatten_columns(tbl, flatten)
+    return tbl.to_pandas(**kwargs)
 
 
 def _is_real_number(val: Any) -> bool:
@@ -8437,6 +8453,10 @@ class AsyncQueryBase(object):
         expect a large number of results, you may want to use
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
         pandas separately.
+
+        On LanceDB Embedded tables with blob columns, the read may run on a worker
+        thread. Functions such as ``types_mapper`` can then run there too, and
+        cancelling the call does not stop a read that has started.
 
         Examples
         --------
