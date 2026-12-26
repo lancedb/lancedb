@@ -3216,32 +3216,133 @@ def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
     return field
 
 
+def _is_valid_pk_position(position: bytes) -> bool:
+    digits = position[1:] if position.startswith(b"+") else position
+    if not digits.isdigit():
+        return False
+    trimmed = digits.lstrip(b"0") or b"0"
+    return len(trimmed) <= 10 and int(trimmed) < 2**32
+
+
 def _is_primary_key(field: pa.Field) -> bool:
     # Lance ignores other values, so such a field is not part of the key.
     metadata = field.metadata or {}
     flag, position = (metadata.get(key, b"") for key in _PRIMARY_KEY_METADATA_KEYS)
     return flag.lower() in (b"1", b"true", b"on", b"yes", b"y") or (
-        position.isdigit() and len(position) <= 10 and int(position) < 2**32
+        _is_valid_pk_position(position)
     )
+
+
+def _contains_primary_key(field: pa.Field) -> bool:
+    if pa.types.is_struct(field.type):
+        return any(_contains_primary_key(child) for child in field.type)
+    return _is_primary_key(field)
+
+
+def _require_primary_key_field(
+    field: pa.Field, target: pa.Field
+) -> tuple[pa.Field, bool, bool]:
+    if target.nullable:
+        return field, False, _contains_primary_key(target)
+    if pa.types.is_struct(target.type):
+        if not pa.types.is_struct(field.type):
+            return field, False, _contains_primary_key(target)
+        target_children = list(target.type)
+        target_by_name = {
+            child.name: (idx, child)
+            for idx, child in reversed(list(enumerate(target_children)))
+        }
+        field_names = {child.name for child in field.type}
+        missing_key = any(
+            (child.name not in field_names or idx != target_by_name[child.name][0])
+            and _contains_primary_key(child)
+            for idx, child in enumerate(target_children)
+        )
+        children = []
+        has_key = False
+        for child in field.type:
+            target_entry = target_by_name.get(child.name)
+            if target_entry is not None:
+                child, child_has_key, child_missing = _require_primary_key_field(
+                    child, target_entry[1]
+                )
+                has_key = has_key or child_has_key
+                missing_key = missing_key or child_missing
+            children.append(child)
+        if missing_key or not has_key:
+            return field, False, missing_key
+        return field.with_type(pa.struct(children)).with_nullable(False), True, False
+    if _is_primary_key(target):
+        return field.with_nullable(False), True, False
+    return field, False, False
+
+
+def _with_struct_type(array: pa.Array, target_type: pa.DataType) -> pa.Array:
+    if array.type.equals(target_type):
+        return array
+    children = [
+        _with_struct_type(array.field(i), child.type)
+        for i, child in enumerate(target_type)
+    ]
+    mask = array.is_null() if array.null_count else None
+    return pa.StructArray.from_arrays(children, fields=list(target_type), mask=mask)
 
 
 def _require_primary_key(
     reader: pa.RecordBatchReader, target_schema: pa.Schema
 ) -> pa.RecordBatchReader:
-    """Make primary key columns non-nullable where the schema of a new table does.
+    """Make primary key columns and struct ancestors non-nullable when the schema does.
 
     Casting to that schema copies its primary key markers but keeps the source's
-    nullability, and Lance rejects a nullable primary key. Null keys still fail
-    when the batches are written.
+    nullability, and Lance rejects a nullable primary key or ancestor. Null keys
+    or ancestor structs still fail when the batches are written.
     """
-    keys = {f.name for f in target_schema if not f.nullable and _is_primary_key(f)}
-    schema = pa.schema(
-        [f.with_nullable(False) if f.name in keys else f for f in reader.schema],
-        metadata=reader.schema.metadata,
+    target_fields = list(target_schema)
+    target_by_name = {
+        field.name: (idx, field)
+        for idx, field in reversed(list(enumerate(target_fields)))
+    }
+    reader_names = {field.name for field in reader.schema}
+    results = [
+        _require_primary_key_field(field, target_by_name[field.name][1])
+        if field.name in target_by_name
+        else (field, False, False)
+        for field in reader.schema
+    ]
+    missing_top = any(
+        (
+            target_field.name not in reader_names
+            or idx != target_by_name[target_field.name][0]
+        )
+        and _contains_primary_key(target_field)
+        for idx, target_field in enumerate(target_fields)
     )
+    if missing_top or any(missing for _, _, missing in results):
+        # Fall back to top-level-only promotion so partial nested key inputs keep
+        # the existing rejection behavior instead of silently dropping key parts.
+        fields = [
+            field.with_nullable(False)
+            if field.name in target_by_name
+            and not target_by_name[field.name][1].nullable
+            and _is_primary_key(target_by_name[field.name][1])
+            else field
+            for field in reader.schema
+        ]
+    else:
+        fields = [updated for updated, _, _ in results]
+    schema = pa.schema(fields, metadata=reader.schema.metadata)
     if schema.equals(reader.schema):
         return reader
-    batches = (pa.RecordBatch.from_arrays(b.columns, schema=schema) for b in reader)
+    batches = (
+        pa.RecordBatch.from_arrays(
+            [
+                _with_struct_type(column, field.type)
+                for column, field in zip(batch.columns, schema)
+            ],
+            schema=schema,
+        )
+        for batch in reader
+    )
     return pa.RecordBatchReader.from_batches(schema, batches)
 
 
