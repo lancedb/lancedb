@@ -186,6 +186,23 @@ binding:
 - A 1-D NumPy or Arrow array becomes a single fixed-size-list value -- use
   this form for a vector argument, as shown above.
 
+Masked elements in a NumPy vector bind as SQL nulls, including when the
+vector is nested in a list or struct. For example, if
+`v = np.ma.array([1, 99], mask=[False, True])`, then
+`parameters={"record": {"values": v}}` binds `record.values` as
+`[1, NULL]`. Earlier versions could send `99` for the masked element.
+Pass `v.data` explicitly only if you intend to send the underlying values.
+
+If every element of a nested vector is masked, Arrow may infer a list of
+nulls without a numeric element type. Supply a typed value such as
+`pa.scalar([None, None], type=pa.list_(pa.float32()))` for that list
+parameter, or pass a one-row Arrow table with the desired nested schema.
+
+The same rules apply to `PREWARM` filter parameters in `prewarm_data`,
+`prewarm_data_async`, and `explain_prewarm_data`. If a filter depends on
+a specific replacement value, pass `v.filled(value)` when previewing and
+running the job so both use the same values.
+
 <Note>
 `parameters` is a LanceDB-specific mechanism, separate from the Flight SQL
 protocol's `PREPARE`/bind step, which a deployment does not implement; see
