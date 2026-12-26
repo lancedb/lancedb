@@ -570,3 +570,119 @@ async def test_overwrite_map_iterator_allows_lossless_cast_past_lookahead(
     assert actual_schema.field("value").type == pa.map_(pa.int64(), pa.float32())
     rows_by_id = {row["id"]: row["value"] for row in actual_rows}
     assert rows_by_id[10] == [(8, 1.5)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("map_kind", "key_field", "item_field", "non_empty", "expected_non_empty"),
+    [
+        (
+            "string_json",
+            pa.field(
+                "key", pa.string(), nullable=False, metadata={b"custom_key": b"1"}
+            ),
+            _json_field("value"),
+            {"b": {"y": 2}},
+            [("b", {"y": 2})],
+        ),
+        (
+            "string_string",
+            pa.field(
+                "key", pa.string(), nullable=False, metadata={b"custom_key": b"1"}
+            ),
+            pa.field("value", pa.string()),
+            {"b": "val"},
+            [("b", "val")],
+        ),
+        (
+            "int64_string",
+            pa.field("key", pa.int64(), nullable=False, metadata={b"custom_key": b"1"}),
+            pa.field("value", pa.string()),
+            {8: "val"},
+            [(8, "val")],
+        ),
+    ],
+    ids=["string_json", "string_string", "int64_string"],
+)
+@pytest.mark.parametrize(
+    "input_kind",
+    ["rows", "empty_then_non_empty", "null_then_non_empty"],
+)
+async def test_overwrite_preserves_map_key_field_metadata(
+    write_overwrite,
+    map_kind,
+    key_field,
+    item_field,
+    non_empty,
+    expected_non_empty,
+    input_kind,
+):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(key_field, item_field)),
+        ]
+    )
+    if input_kind == "rows":
+        data = [{"id": 2, "m": non_empty}]
+        expected_rows = [{"id": 2, "m": expected_non_empty}]
+    elif input_kind == "empty_then_non_empty":
+        data = iter([[{"id": 1, "m": {}}], [{"id": 2, "m": non_empty}]])
+        expected_rows = [
+            {"id": 1, "m": []},
+            {"id": 2, "m": expected_non_empty},
+        ]
+    else:
+        data = iter([[{"id": 1, "m": None}], [{"id": 2, "m": non_empty}]])
+        expected_rows = [
+            {"id": 1, "m": None},
+            {"id": 2, "m": expected_non_empty},
+        ]
+
+    actual_schema, actual_rows = await write_overwrite(schema, data)
+
+    actual_type = actual_schema.field("m").type
+    assert pa.types.is_map(actual_type)
+    assert actual_type.key_field.equals(key_field, check_metadata=True)
+    if map_kind == "string_json":
+        assert (actual_type.item_field.metadata or {}).get(
+            b"ARROW:extension:name"
+        ) == b"lance.json"
+    else:
+        assert actual_type.item_field.type == item_field.type
+    assert sorted(actual_rows, key=lambda row: row["id"]) == expected_rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_kind", ["rows", "iterator"])
+async def test_overwrite_map_json_key_allows_binary_replacement(
+    write_overwrite, input_kind
+):
+    json_key = pa.field(
+        "key",
+        pa.string(),
+        nullable=False,
+        metadata={"ARROW:extension:name": "arrow.json"},
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(json_key, pa.field("value", pa.string()))),
+        ]
+    )
+    if input_kind == "iterator":
+        data = iter([[{"id": 1, "m": {}}], [{"id": 2, "m": [(b"\xff", "v")]}]])
+        expected_rows = [
+            {"id": 1, "m": []},
+            {"id": 2, "m": [(b"\xff", "v")]},
+        ]
+    else:
+        data = [{"id": 2, "m": [(b"\xff", "v")]}]
+        expected_rows = [{"id": 2, "m": [(b"\xff", "v")]}]
+
+    actual_schema, actual_rows = await write_overwrite(schema, data)
+
+    actual_type = actual_schema.field("m").type
+    assert actual_type == pa.map_(pa.large_binary(), pa.string())
+    assert actual_type.key_field.metadata is None
+    assert sorted(actual_rows, key=lambda row: row["id"]) == expected_rows
