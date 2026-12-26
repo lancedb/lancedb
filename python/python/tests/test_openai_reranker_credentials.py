@@ -83,3 +83,22 @@ def test_openai_reranker_falls_back_when_explicit_key_is_blank(
     monkeypatch.setenv("OPENAI_API_KEY", "environment-test-key")
 
     assert OpenaiReranker(api_key=blank_key)._client.api_key == "environment-test-key"
+
+
+@pytest.mark.parametrize(
+    ("explicit_key", "env_key", "expected_key"),
+    [
+        (" explicit-key\n", None, "explicit-key"),
+        (None, " env-key\n", "env-key"),
+        ("  \t ", "\tenv-key\r\n", "env-key"),
+    ],
+)
+def test_openai_reranker_strips_whitespace_around_api_key(
+    monkeypatch, stub_openai, explicit_key, env_key, expected_key
+):
+    if env_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", env_key)
+
+    assert OpenaiReranker(api_key=explicit_key)._client.api_key == expected_key

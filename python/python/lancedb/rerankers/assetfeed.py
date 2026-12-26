@@ -178,13 +178,7 @@ class AssetFeedReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance" and "_distance" in vector_results.column_names:
-            vector_results = vector_results.drop_columns(["_distance"])
-        return vector_results
+        return self._drop_search_score(self._rerank(vector_results, query), "_distance")
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance" and "_score" in fts_results.column_names:
-            fts_results = fts_results.drop_columns(["_score"])
-        return fts_results
+        return self._drop_search_score(self._rerank(fts_results, query), "_score")

@@ -30,13 +30,15 @@ class JinaReranker(Reranker):
         The number of results to return. Must be a positive, non-boolean
         integer or None. If None, will return all results.
     api_key : str, default None
-        The api key to access Jina API. If you pass None or a blank string, the
-        JINA_API_KEY environment variable is used.
+        The api key to access Jina API. Surrounding whitespace is stripped. If
+        you pass None or a blank string, the JINA_API_KEY environment variable
+        is used.
 
     Raises
     ------
     ValueError
-        If top_n is invalid or the API key is missing or blank.
+        If top_n is invalid, api_key is neither a string nor None, or the API
+        key is missing or blank.
     requests.HTTPError
         If the Jina API returns an unsuccessful HTTP response.
     requests.Timeout
@@ -75,8 +77,14 @@ class JinaReranker(Reranker):
     def _client(self):
         import requests
 
+        if self.api_key is not None and not isinstance(self.api_key, str):
+            raise ValueError("api_key must be a string or None")
+
         candidates = (self.api_key, os.environ.get("JINA_API_KEY"))
-        api_key = next((key.strip() for key in candidates if key and key.strip()), None)
+        api_key = next(
+            (key.strip() for key in candidates if isinstance(key, str) and key.strip()),
+            None,
+        )
         if api_key is None:
             raise ValueError(
                 "JINA_API_KEY not set. Either set it in your environment or "

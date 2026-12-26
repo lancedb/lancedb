@@ -404,6 +404,25 @@ def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score)
     assert positions == {0: [0], 1: [1], 2: None, 3: [1]}
     assert result.schema.field("_doc_index").nullable
 
+    # When the FTS side returns zero hits and vector search returns hits,
+    # `_doc_index` must still be preserved as a nullable list<uint32> column.
+    zero_fts = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text(MatchQuery("zzz_missing", "docs", document_granularity=granularity))
+        .distance_range(upper_bound=5.0)
+        .rerank(reranker(return_score=return_score))
+        .limit(10)
+        .to_arrow()
+    )
+    assert sorted(zero_fts["id"].to_pylist()) == [0, 1, 2]
+    assert "_doc_index" in zero_fts.column_names
+    doc_index_field = zero_fts.schema.field("_doc_index")
+    assert doc_index_field.nullable
+    assert pa.types.is_list(doc_index_field.type)
+    assert doc_index_field.type.value_type == pa.uint32()
+    assert zero_fts["_doc_index"].to_pylist() == [None, None, None]
+
 
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):

@@ -88,6 +88,28 @@ def test_cohere_blank_explicit_api_key_falls_back_to_env(monkeypatch, mock_coher
     assert mock_cohere.created_keys == ["env-test-key"]
 
 
+@pytest.mark.parametrize(
+    ("explicit_key", "env_key", "expected_key"),
+    [
+        (" explicit-key\n", None, "explicit-key"),
+        (None, " env-key\n", "env-key"),
+        ("  \t ", "\tenv-key\r\n", "env-key"),
+    ],
+)
+def test_cohere_strips_whitespace_around_api_key(
+    monkeypatch, mock_cohere, explicit_key, env_key, expected_key
+):
+    if env_key is None:
+        monkeypatch.delenv("COHERE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("COHERE_API_KEY", env_key)
+
+    CohereReranker(api_key=explicit_key).rerank_vector(
+        "query", pa.table({"text": ["first", "second"]})
+    )
+    assert mock_cohere.created_keys == [expected_key]
+
+
 class _Count(IntEnum):
     NEG = -1
     ZERO = 0
@@ -157,7 +179,9 @@ def test_cohere_rejects_invalid_relevance_scores(
     "method_name", ["rerank_vector", "rerank_fts", "rerank_hybrid"]
 )
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-@pytest.mark.parametrize("score", [0, 1, 0.5, -0.5, 3.4028234663852886e38])
+@pytest.mark.parametrize(
+    "score", [0, 1, 0.5, -0.5, 10**20, -(10**20), 3.4028234663852886e38]
+)
 def test_cohere_preserves_valid_relevance_scores(
     mock_cohere, method_name, return_score, score
 ):

@@ -58,12 +58,16 @@ class Reranker(ABC):
         Parameters
         ----------
         return_score : str, default "relevance"
-            opntions are "relevance" or "all"
+            Options are "relevance" or "all".
             The type of score to return. If "relevance", will return only the relevance
             score. If "all", will return all scores from the vector and FTS search along
             with the relevance score. For a vector-only search, "relevance" removes
             ``_distance`` and keeps a table column named ``_score``. For a text-only
-            search it is the other way around.
+            search it is the other way around. In hybrid reranking, duplicate
+            ``_rowid`` values keep the first occurrence on each side (matching
+            ``"relevance"`` mode), opposite-side ``_score`` and ``_distance`` columns
+            are cleared to nulls even when the other side omits them, and duplicate
+            ``_score`` or ``_distance`` columns are collapsed to the last occurrence.
 
         """
         if return_score not in ["relevance", "all"]:
@@ -274,6 +278,15 @@ class Reranker(ABC):
         return combined
 
     @staticmethod
+    def _collapse_score_column(table: pa.Table, name: str) -> pa.Table:
+        """Keep only the last occurrence of a duplicate score column."""
+        indices = table.schema.get_all_field_indices(name)
+        if len(indices) <= 1:
+            return table
+        drop = set(indices[:-1])
+        return table.select([i for i in range(table.num_columns) if i not in drop])
+
+    @staticmethod
     def _clear_opposite_scores(
         vector_results: pa.Table, fts_results: pa.Table
     ) -> tuple[pa.Table, pa.Table]:
@@ -281,13 +294,23 @@ class Reranker(ABC):
 
         A table can have its own `_score` or `_distance` column of any type. The
         vector results then carry it as `_score`, and the FTS results as `_distance`.
+        Duplicate `_score` or `_distance` columns are collapsed to the last
+        occurrence so Arrow schema unification and column lookups stay unambiguous.
         """
+        vector_results = Reranker._collapse_score_column(vector_results, "_distance")
+        vector_results = Reranker._collapse_score_column(vector_results, "_score")
+        fts_results = Reranker._collapse_score_column(fts_results, "_score")
+        fts_results = Reranker._collapse_score_column(fts_results, "_distance")
 
         def clear(table: pa.Table, other: pa.Table, name: str) -> pa.Table:
-            if name not in table.column_names or name not in other.column_names:
+            idx = table.schema.get_field_index(name)
+            if idx < 0:
                 return table
-            nulls = pa.nulls(len(table), type=other.schema.field(name).type)
-            return table.set_column(table.column_names.index(name), name, nulls)
+            other_idx = other.schema.get_field_index(name)
+            target_type = (
+                other.schema.field(other_idx).type if other_idx >= 0 else pa.float32()
+            )
+            return table.set_column(idx, name, pa.nulls(len(table), type=target_type))
 
         return (
             clear(vector_results, fts_results, "_score"),
@@ -535,15 +558,18 @@ class Reranker(ABC):
         if combined["_rowid"].null_count:
             raise ValueError("'_rowid' must not contain nulls for deduplication")
         row_ids = combined["_rowid"].to_pylist()
-        vector_indices = {
-            row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
-        }
-        # Keep the first-seen ID order. A row with several matching list elements
-        # occurs more than once in the FTS results: keep the best, which is first.
-        # For shared IDs the payload comes from vector search and the score from FTS.
-        score_indices = {row_id: i for i, row_id in enumerate(row_ids)}
-        for i in reversed(range(len(vector_results), len(row_ids))):
-            score_indices[row_ids[i]] = i
+        vector_indices = {}
+        for i in range(len(vector_results)):
+            vector_indices.setdefault(row_ids[i], i)
+        # Keep the first-seen ID order. A row with several matching vectors or
+        # list elements can appear more than once on either side: keep the first
+        # (best) match on each side. For shared IDs the payload and `_distance`
+        # come from vector search and `_score` comes from FTS.
+        score_indices = dict(vector_indices)
+        fts_indices = {}
+        for i in range(len(vector_results), len(row_ids)):
+            fts_indices.setdefault(row_ids[i], i)
+        score_indices.update(fts_indices)
         rows_by_id = {
             row_id: vector_indices.get(row_id, i) for row_id, i in score_indices.items()
         }
@@ -556,9 +582,8 @@ class Reranker(ABC):
             )
             result = self._take_rows(combined, keys["row"])
             score_rows = keys["score_row"]
-        score_idx = combined.schema.get_field_index("_score")
-        if score_idx >= 0:
-            scores = combined["_score"].take(score_rows)
+        for score_idx in combined.schema.get_all_field_indices("_score"):
+            scores = combined.column(score_idx).take(score_rows)
             result = result.set_column(
                 score_idx, combined.schema.field(score_idx), scores
             )
@@ -567,11 +592,16 @@ class Reranker(ABC):
         return result
 
     def _keep_relevance_score(self, combined_results: pa.Table):
-        if self.score == "relevance":
-            if "_score" in combined_results.column_names:
-                combined_results = combined_results.drop_columns(["_score"])
-            if "_distance" in combined_results.column_names:
-                combined_results = combined_results.drop_columns(["_distance"])
+        if self.score == "relevance" and any(
+            name in ("_score", "_distance") for name in combined_results.column_names
+        ):
+            combined_results = combined_results.select(
+                [
+                    i
+                    for i, name in enumerate(combined_results.column_names)
+                    if name not in ("_score", "_distance")
+                ]
+            )
         return combined_results
 
     def _drop_search_score(self, results: pa.Table, column: str) -> pa.Table:

@@ -76,9 +76,11 @@ def test_voyageai_rejects_missing_and_blank_api_keys(
         ("explicit-key", "env-key", "explicit-key"),
         ("explicit-key", None, "explicit-key"),
         ("explicit-key", "   ", "explicit-key"),
+        (" explicit-key\n", None, "explicit-key"),
         (None, "env-key", "env-key"),
+        (None, " env-key\n", "env-key"),
         ("", "env-key", "env-key"),
-        ("  \t ", "env-key", "env-key"),
+        ("  \t ", "\tenv-key\r\n", "env-key"),
     ],
 )
 def test_voyageai_api_key_precedence_and_blank_fallback(

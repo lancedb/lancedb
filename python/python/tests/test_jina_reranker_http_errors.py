@@ -96,6 +96,23 @@ def test_jina_reranker_rejects_missing_or_blank_api_key(monkeypatch, api_key, en
         JinaReranker(api_key=api_key)._client
 
 
+@pytest.mark.parametrize("env_key", [None, "env-secret"])
+@pytest.mark.parametrize("bad_key", [123, True, False, ["secret"]])
+def test_jina_reranker_handles_non_string_api_key(monkeypatch, env_key, bad_key):
+    if env_key is None:
+        monkeypatch.delenv("JINA_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("JINA_API_KEY", env_key)
+    session_ctor = Mock(side_effect=AssertionError("should not create HTTP session"))
+    monkeypatch.setattr(requests, "Session", session_ctor)
+    candidates = pa.table({"text": ["a document"], "_distance": [0.1]})
+
+    with pytest.raises(ValueError, match="api_key must be a string or None"):
+        JinaReranker(api_key=bad_key).rerank_vector("query", candidates)
+
+    session_ctor.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "api_key, env_key, expected",
     [

@@ -35,7 +35,8 @@ class VoyageAIReranker(Reranker):
     return_score : str, default "relevance"
         options are "relevance" or "all".
     api_key : str, default None
-        The API key to use. If None, will use the VOYAGE_API_KEY environment variable.
+        The API key to use. Surrounding whitespace is stripped; if None or
+        blank, uses the VOYAGE_API_KEY environment variable.
     truncation : Optional[bool], default True
         Whether to truncate inputs that exceed the model's context length; passed
         to VoyageAI's rerank call.
@@ -74,7 +75,7 @@ class VoyageAIReranker(Reranker):
         voyageai = attempt_import_or_raise("voyageai")
         api_key = next(
             (
-                key
+                key.strip()
                 for key in (self.api_key, os.environ.get("VOYAGE_API_KEY"))
                 if isinstance(key, str) and key.strip()
             ),

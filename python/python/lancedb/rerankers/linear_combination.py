@@ -32,7 +32,11 @@ class LinearCombinationReranker(Reranker):
     take precedence. Each side uses only its own score column (`_distance` for
     vector results and `_score` for FTS results) and ignores opposite-side
     score columns, filling missing opposite-side entries with the configured
-    `fill` penalty or nulls when `return_score="all"`.
+    `fill` penalty or nulls when `return_score="all"`. Duplicate `_distance`
+    or `_score` columns in an input table are collapsed to the last
+    occurrence. When one side is empty, non-score columns present only on the
+    empty side (such as `_doc_index` from `LIST_ELEMENT` FTS schemas) are
+    preserved as nullable null columns.
 
     Parameters
     ----------
@@ -136,11 +140,26 @@ class LinearCombinationReranker(Reranker):
 
     @staticmethod
     def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
+        table = Reranker._collapse_score_column(table, col_name)
         col_index = table.schema.get_field_index(col_name)
         nulls = pa.nulls(len(table), type=pa.float32())
         if col_index >= 0:
             return table.set_column(col_index, col_name, nulls)
         return table.append_column(col_name, nulls)
+
+    @staticmethod
+    def _append_missing_columns(table: pa.Table, other: pa.Table) -> pa.Table:
+        excluded = {"_distance", "_score", "_relevance_score"}
+        existing = set(table.column_names)
+        for field in other.schema:
+            if field.name in existing or field.name in excluded:
+                continue
+            table = table.append_column(
+                field.with_nullable(True),
+                pa.nulls(len(table), type=field.type),
+            )
+            existing.add(field.name)
+        return table
 
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
@@ -150,7 +169,10 @@ class LinearCombinationReranker(Reranker):
         # result set is missing its vector distance or FTS score.
         missing_fts_score = 1 - fill
         if len(vector_results) == 0:
+            fts_results = self._collapse_score_column(fts_results, "_score")
+            fts_results = self._collapse_score_column(fts_results, "_distance")
             fts_results = self._dedup_single_side(fts_results)
+            fts_results = self._append_missing_columns(fts_results, vector_results)
             missing_vector_score = self._invert_score(fill)
             fts_scores = (
                 fts_results["_score"].to_pylist()
@@ -177,10 +199,13 @@ class LinearCombinationReranker(Reranker):
             return results
 
         if len(fts_results) == 0:
+            vector_results = self._collapse_score_column(vector_results, "_distance")
+            vector_results = self._collapse_score_column(vector_results, "_score")
             vector_results = self._dedup_single_side(
                 vector_results,
                 by_query_index=self._has_batch_query_index(vector_results, fts_results),
             )
+            vector_results = self._append_missing_columns(vector_results, fts_results)
             vector_distances = (
                 vector_results["_distance"].to_pylist()
                 if "_distance" in vector_results.column_names
@@ -211,6 +236,11 @@ class LinearCombinationReranker(Reranker):
         # A null ID would merge unrelated hits under the same None key.
         if vector_results["_rowid"].null_count or fts_results["_rowid"].null_count:
             raise ValueError("'_rowid' must not contain nulls for linear combination")
+
+        vector_results = self._collapse_score_column(vector_results, "_distance")
+        vector_results = self._collapse_score_column(vector_results, "_score")
+        fts_results = self._collapse_score_column(fts_results, "_score")
+        fts_results = self._collapse_score_column(fts_results, "_distance")
 
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.

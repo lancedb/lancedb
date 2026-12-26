@@ -34,8 +34,8 @@ class CohereReranker(Reranker):
     return_score : str, default "relevance"
         Options are "relevance" or "all".
     api_key : str, default None
-        The API key to use. If None, will use the COHERE_API_KEY environment
-        variable.
+        The API key to use. Surrounding whitespace is stripped; if None or
+        blank, uses the COHERE_API_KEY environment variable.
     """
 
     def __init__(
@@ -76,7 +76,7 @@ class CohereReranker(Reranker):
             )
         api_key = next(
             (
-                k
+                k.strip()
                 for k in (self.api_key, os.environ.get("COHERE_API_KEY"))
                 if isinstance(k, str) and k.strip()
             ),
@@ -115,7 +115,7 @@ class CohereReranker(Reranker):
         result_set = self._take_rows(result_set, list(indices))
         # add the scores
         result_set = self._set_relevance_scores(
-            result_set, pa.array(scores, type=pa.float32())
+            result_set, pa.array([float(score) for score in scores], type=pa.float32())
         )
         result_set = self._sort_by_relevance_score(result_set)
 
