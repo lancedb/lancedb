@@ -96,10 +96,15 @@ pushdown is enabled, this filter requires the client to have access to the
 table storage.
 
 An unquoted column in the subquery matches the exact spelling in the tables of its
-own `FROM` first, then the lower-case spelling. An unquoted table name matches the
-lower-case spelling first, then the exact one. Use backticks for mixed-case names
-from `WITH`, a derived table or the outer table: a name in backticks matches only
-its exact spelling.
+own `FROM` first, then the lower-case spelling. If two columns differ only by case,
+write the name of the one you want exactly. An unquoted table name matches the
+lower-case spelling first, then the exact one. A name in backticks matches only its
+exact spelling.
+
+If a `SELECT` reads from a derived table or a name from `WITH`, its columns without a
+table name match only the lower-case spelling, including columns of ordinary tables
+in the same `FROM`. Use backticks for mixed-case names there, and for mixed-case
+columns of the outer table.
 
 Use a positive `IN (SELECT ...)` predicate on its own or join it to other
 conditions with `AND`. `OR` is allowed in a separate condition, such as

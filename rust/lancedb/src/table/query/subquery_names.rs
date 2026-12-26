@@ -16,8 +16,8 @@ use std::{
 
 use arrow_schema::{DataType, FieldRef, SchemaRef};
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
-    VisitMut, VisitorMut, visit_relations,
+    Expr, Ident, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement,
+    TableFactor, VisitMut, VisitorMut, visit_relations,
 };
 
 /// The name DataFusion looks up for `ident`.
@@ -59,42 +59,59 @@ pub(super) fn bind_columns(statement: &mut Statement, tables: &HashMap<String, S
     let _ = statement.visit(&mut Selects { tables });
 }
 
+/// Name and schema of a table in `FROM`. The schema is `None` if unknown.
+type Relation = (String, Option<SchemaRef>);
+
 struct Selects<'a> {
     tables: &'a HashMap<String, SchemaRef>,
 }
 
 impl Selects<'_> {
+    fn relation(&self, factor: &TableFactor) -> Relation {
+        let TableFactor::Table { name, alias, .. } = factor else {
+            return (String::new(), None);
+        };
+        let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+            return (String::new(), None);
+        };
+        let table = normalized(ident);
+        let schema = self.tables.get(&table).cloned();
+        match alias {
+            Some(alias) if !alias.columns.is_empty() => (normalized(&alias.name), None),
+            Some(alias) => (normalized(&alias.name), schema),
+            None => (table, schema),
+        }
+    }
+
     fn names(&self, select: &Select) -> Names {
-        let relations = select
-            .from
-            .iter()
-            .flat_map(|from| {
-                std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
-            })
-            .map(|factor| {
-                let TableFactor::Table { name, alias, .. } = factor else {
-                    return (String::new(), None);
-                };
-                let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
-                    return (String::new(), None);
-                };
-                let table = normalized(ident);
-                match alias {
-                    Some(alias) if !alias.columns.is_empty() => (normalized(&alias.name), None),
-                    Some(alias) => (normalized(&alias.name), self.tables.get(&table).cloned()),
-                    None => {
-                        let schema = self.tables.get(&table).cloned();
-                        (table, schema)
-                    }
-                }
-            })
-            .collect();
+        let mut relations = Vec::new();
+        for from in &select.from {
+            let mut joined = vec![self.relation(&from.relation)];
+            for join in &from.joins {
+                joined.push(self.relation(&join.relation));
+                drop_hidden(&mut joined, &join.join_operator);
+            }
+            relations.append(&mut joined);
+        }
         Names {
             relations,
             outputs: HashSet::new(),
             lambda_params: Vec::new(),
             depth: 0,
         }
+    }
+}
+
+/// A semi or anti join returns the columns of one side only. The other side is
+/// visible in its own `ON` and nowhere else.
+fn drop_hidden(joined: &mut Vec<Relation>, operator: &JoinOperator) {
+    let right = joined.len() - 1;
+    match operator {
+        JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => joined.truncate(right),
+        JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => {
+            joined.drain(..right);
+        }
+        _ => {}
     }
 }
 
@@ -137,13 +154,13 @@ impl VisitorMut for Selects<'_> {
         }
         let _ = select.selection.visit(&mut names);
         // `ON` sees only the relations joined so far.
-        let relations = names.relations.clone();
-        let mut rest = relations.iter().cloned();
+        let relations = std::mem::take(&mut names.relations);
         for from in &mut select.from {
-            names.relations = rest.next().into_iter().collect();
+            names.relations = vec![self.relation(&from.relation)];
             for join in &mut from.joins {
-                names.relations.extend(rest.next());
+                names.relations.push(self.relation(&join.relation));
                 let _ = join.join_operator.visit(&mut names);
+                drop_hidden(&mut names.relations, &join.join_operator);
             }
         }
         names.relations = relations;
@@ -163,8 +180,7 @@ impl VisitorMut for Selects<'_> {
 
 /// Binds the names of one `SELECT`, without those of its nested queries.
 struct Names {
-    /// Name and schema of each relation. The schema is `None` if unknown.
-    relations: Vec<(String, Option<SchemaRef>)>,
+    relations: Vec<Relation>,
     /// Output columns that win over the columns of the tables.
     outputs: HashSet<String>,
     /// Parameters of the lambdas around the current expression. They win over

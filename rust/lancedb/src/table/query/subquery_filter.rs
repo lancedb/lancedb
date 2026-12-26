@@ -1068,6 +1068,32 @@ mod tests {
                  JOIN Vip ON a.userid = Vip.UserId",
                 vec![3],
             ),
+            // A semi or anti join hides one side after its own `ON`.
+            (
+                "SELECT a.userid FROM low AS a LEFT SEMI JOIN Vip AS b ON a.userid = b.UserId \
+                 WHERE Active = true",
+                vec![3],
+            ),
+            (
+                "SELECT a.userid FROM low AS a LEFT ANTI JOIN Vip AS b \
+                 ON a.userid = b.UserId AND Active = true WHERE Active = true",
+                vec![3],
+            ),
+            (
+                "SELECT b.userid FROM Vip AS a JOIN other AS c ON a.UserId = c.id \
+                 RIGHT SEMI JOIN low AS b ON a.UserId = b.userid WHERE Active = true",
+                vec![3],
+            ),
+            (
+                "SELECT b.userid FROM Vip AS a RIGHT ANTI JOIN low AS b \
+                 ON a.UserId = b.userid AND Active = true WHERE Active = true",
+                vec![3],
+            ),
+            (
+                "SELECT a.userid FROM low AS a LEFT SEMI JOIN Vip AS b ON a.userid = b.UserId \
+                 JOIN other AS c ON a.userid = c.id AND Active = true",
+                vec![3],
+            ),
             // A lambda parameter wins over a column.
             (
                 "SELECT UserId FROM Vip \
