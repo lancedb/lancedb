@@ -265,8 +265,10 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
     # reported at once. Principals fetch credentials over the network, so their
     # setup stays in the retry loop.
     def compute_query_embeddings_with_retry(
-        self, query: str, *args, **kwargs
+        self, *args, **kwargs
     ) -> List[Union[List[float], None]]:
+        # A subclass may take the query in another way, so pass the call on as it is.
+        query = args[0] if args else kwargs.get("query")
         if (
             self.auth_type in _LOCAL_AUTH_TYPES
             and not self._overrides(
@@ -276,6 +278,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
                 "generate_embeddings",
                 "sanitize_input",
             )
+            and query is not None
             # Looking at the texts would use up an iterator.
             and not isinstance(query, Iterator)
             # Empty texts are not sent, so they need no settings.
@@ -284,7 +287,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             attempt_import_or_raise("oci")
             self._resolve_compartment_id()
             _ = self._client
-        return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
+        return super().compute_query_embeddings_with_retry(*args, **kwargs)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs

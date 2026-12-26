@@ -513,6 +513,8 @@ def test_oci_genai_query_checks_settings_once(mock_sleep, fake_oci, query, monke
     func = OCIGenAIEmbeddings()
     with pytest.raises(ValueError, match="compartment"):
         func.compute_query_embeddings_with_retry(query)
+    with pytest.raises(ValueError, match="compartment"):
+        func.compute_query_embeddings_with_retry(query=query)
     mock_sleep.assert_not_called()
     assert func.compute_query_embeddings_with_retry("") == [None]
 
@@ -539,6 +541,24 @@ def test_oci_genai_source_retry_override_leaves_queries_alone(fake_oci):
     func = CustomRetry(compartment_id="compartment", output_dimensions=DIMS)
     result = func.compute_query_embeddings_with_retry("hello")
     assert result == [[5.0] + [0.0] * (DIMS - 1)]
+
+
+def test_oci_genai_query_retry_keeps_call_arguments(fake_oci):
+    class DefaultQuery(OCIGenAIEmbeddings):
+        def compute_query_embeddings(self, query="default"):
+            return [query]
+
+    class KeywordQuery(OCIGenAIEmbeddings):
+        def compute_query_embeddings(self, *, query):
+            return [query]
+
+    default = DefaultQuery.create(max_retries=0)
+    assert default.compute_query_embeddings_with_retry() == ["default"]
+    keyword = KeywordQuery.create(max_retries=0)
+    assert keyword.compute_query_embeddings_with_retry(query="hello") == ["hello"]
+
+    func = OCIGenAIEmbeddings.create(compartment_id=COMPARTMENT, max_retries=0)
+    assert func.compute_query_embeddings_with_retry(query="hello")[0] is not None
 
 
 @patch("lancedb.embeddings.utils._wait_for_retry")
