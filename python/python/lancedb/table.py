@@ -2931,13 +2931,6 @@ def _cast_to_target_schema(
         )
         reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
 
-    json_string_views = [
-        (index, field)
-        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
-        if pa.types.is_string_view(source.type)
-        and pa.types.is_string(field.type)
-        and _field_extension_name(field) == "arrow.json"
-    ]
     widened_decimals = [
         (index, field.with_type(widened_type))
         for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
@@ -2962,9 +2955,6 @@ def _cast_to_target_schema(
             column = _null_children_of_null_structs(batch.column(index), target_type)
             field = batch.schema.field(index).with_type(column.type)
             batch = batch.set_column(index, field, column)
-        for index, field in json_string_views:
-            column = _cast_json_string_view(batch.column(index))
-            batch = batch.set_column(index, field, column)
         for index, field in widened_decimals:
             # Take, so the cast does not check list values outside a slice.
             rows = np.arange(batch.num_rows, dtype=np.int64)
@@ -2985,7 +2975,11 @@ def _cast_to_target_schema(
         for batch in reader:
             try:
                 cast_batches = cast(batch)
-            except pa.ArrowInvalid:
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
+                replaced = _replace_views(batch, reordered_schema)
+                if replaced is batch and isinstance(error, pa.ArrowNotImplementedError):
+                    raise
+                batch = replaced
                 cast_batches = None
             if cast_batches is None:
                 # A value that no row uses can fail too, such as one outside a slice.
@@ -3010,6 +3004,61 @@ def _drop_unused_values(batch: pa.RecordBatch) -> pa.RecordBatch:
                 continue  # PyArrow can't copy every type, such as lists of views
             batch = batch.set_column(index, field, column)
     return batch
+
+
+def _replace_views(batch: pa.RecordBatch, target_schema: pa.Schema) -> pa.RecordBatch:
+    """Copy the string and binary views that must be cast to another type.
+
+    PyArrow 16 and 17 can't cast views, and newer versions can't cast them to every
+    type. All of them can cast the large types that replace the views here. Returns
+    ``batch`` itself if it has no such view, or one that can't be read.
+    """
+    replaced = batch
+    for index, (field, target) in enumerate(zip(batch.schema, target_schema)):
+        if _contains_view(field.type) and not _contains_view(target.type):
+            try:
+                column = _without_views(batch.column(index))
+            except (UnicodeDecodeError, pa.ArrowException):
+                return batch
+            replaced = replaced.set_column(index, field.with_type(column.type), column)
+    return replaced
+
+
+def _contains_view(data_type: pa.DataType) -> bool:
+    if pa.types.is_dictionary(data_type):
+        data_type = data_type.value_type
+    return (
+        pa.types.is_string_view(data_type)
+        or pa.types.is_binary_view(data_type)
+        or any(
+            _contains_view(data_type.field(i).type) for i in range(data_type.num_fields)
+        )
+    )
+
+
+def _without_views(array: pa.Array) -> pa.Array:
+    data_type = array.type
+    if not _contains_view(data_type):
+        return array
+    if pa.types.is_string_view(data_type):
+        return pa.array(array.to_pylist(), pa.large_string())
+    if pa.types.is_binary_view(data_type):
+        return pa.array(array.to_pylist(), pa.large_binary())
+    if pa.types.is_dictionary(data_type):
+        return pa.DictionaryArray.from_arrays(
+            array.indices, _without_views(array.dictionary), ordered=data_type.ordered
+        )
+    if pa.types.is_struct(data_type):
+        children = [_without_views(array.field(i)) for i in range(len(data_type))]
+        fields = [f.with_type(c.type) for f, c in zip(data_type, children)]
+        # PyArrow 16 rejects map entries with a mask, even if nothing is null.
+        mask = array.is_null() if array.null_count else None
+        return pa.StructArray.from_arrays(children, fields=fields, mask=mask)
+    if _is_list_like(data_type) or pa.types.is_map(data_type):
+        # Copy the array first, to leave out the values of rows outside a slice.
+        array = pa.concat_arrays([array])
+        return _with_list_values(array, _without_views(array.values))
+    return array
 
 
 def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.Array:
@@ -3792,14 +3841,6 @@ def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
     if pa.types.is_large_string(input_type):
         return pa.large_string()
     return None
-
-
-def _cast_json_string_view(column: pa.Array) -> pa.Array:
-    try:
-        return column.cast(pa.string())
-    except pa.ArrowNotImplementedError:
-        # PyArrow 16 exposes StringView without a StringView-to-Utf8 cast.
-        return pa.array(column.to_pylist(), type=pa.string())
 
 
 def _align_field(

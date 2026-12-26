@@ -9228,6 +9228,125 @@ def test_json_write_with_legacy_string_view(tmp_db: DBConnection, operation):
     assert sorted(row["id"] for row in matches) == [1, 2]
 
 
+@pytest.mark.parametrize("operation", ["create", "add", "merge_insert"])
+@pytest.mark.parametrize("rows", [slice(None), slice(1, 3), slice(0, 0)], ids=str)
+def test_write_string_and_binary_views(tmp_db: DBConnection, operation, rows):
+    # PyArrow 16 and 17 can't cast views, and no version can take them.
+    text, raw = pa.string_view(), pa.binary_view()
+    long = "longer than the 12 bytes a view holds inline"
+    columns = {
+        "text": (text, pa.string(), [long, None, "", "b"]),
+        "large_text": (text, pa.large_string(), [long, None, "", "b"]),
+        "raw": (raw, pa.binary(), [b"\xff" * 20, None, b"", b"b"]),
+        "large_raw": (raw, pa.large_binary(), [b"\xff" * 20, None, b"", b"b"]),
+        "nulls": (text, pa.string(), [None] * 4),
+        "time": (
+            text,
+            pa.timestamp("us"),
+            ["2024-01-01T00:00:00", None, "2024-01-02T00:00:00", None],
+        ),
+        "category": (
+            pa.dictionary(pa.int32(), text),
+            pa.string(),
+            pa.DictionaryArray.from_arrays(
+                pa.array([1, None, 0, 1], pa.int32()), pa.array(["a", long], text)
+            ),
+        ),
+        "list": (
+            pa.list_(text),
+            pa.list_(pa.string()),
+            [[long], ["a", None], None, []],
+        ),
+        "struct": (
+            pa.struct([("n", pa.int64()), ("j", text), ("raw", pa.large_list(raw))]),
+            pa.struct(
+                [
+                    ("n", pa.decimal128(10, 2)),
+                    ("j", pa.string()),
+                    ("raw", pa.large_list(pa.binary())),
+                ]
+            ),
+            [
+                {"n": 1, "j": long, "raw": [b"a"]},
+                {"n": 2, "j": None, "raw": [b"b", None]},
+                None,
+                {"n": 3, "j": "c", "raw": None},
+            ],
+        ),
+        "map": (
+            pa.map_(text, text),
+            pa.map_(pa.string(), pa.string()),
+            [[("k", long)], [("a", None), ("b", "c")], None, []],
+        ),
+    }
+    schema = pa.schema(
+        [("id", pa.int64())]
+        + [(name, target) for name, (_, target, _) in columns.items()]
+    )
+    arrays = {
+        name: values if isinstance(values, pa.Array) else pa.array(values, source)
+        for name, (source, _, values) in columns.items()
+    }
+    data = pa.table({"id": [1, 2, 3, 4], **arrays})[rows]
+    expected = data.to_pylist()
+    for row in expected:
+        row["time"] = row["time"] and datetime.fromisoformat(row["time"])
+
+    if operation == "create":
+        table = tmp_db.create_table("t", data, schema=schema)
+    else:
+        table = tmp_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(data.to_reader(max_chunksize=1), on_bad_vectors="drop")
+        else:
+            merge = table.merge_insert("id").when_matched_update_all()
+            merge.when_not_matched_insert_all().execute(data)
+
+    assert table.schema.equals(schema)
+    assert table.to_arrow().sort_by("id").to_pylist() == expected
+
+
+@pytest.mark.parametrize("raw", [None, b"\xff\xfe"], ids=["no-view", "invalid-view"])
+def test_unsupported_cast_raises_the_first_error(tmp_db: DBConnection, raw):
+    data = pa.table({"value": pa.array([1], pa.int64())})
+    schema = pa.schema([("value", pa.struct([("n", pa.int64())]))])
+    if raw is not None:
+        text = pa.array([raw], pa.binary_view()).view(pa.string_view())
+        data = data.append_column("text", text)
+        schema = schema.append(pa.field("text", pa.string()))
+
+    # There is no view to replace, so the batch must not be copied for a retry.
+    with patch.object(table_module, "_drop_unused_values") as retry:
+        with pytest.raises(RuntimeError, match="ArrowNotImplementedError"):
+            tmp_db.create_table("t", data, schema=schema)
+    retry.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["create", "add", "merge_insert"])
+def test_embed_string_view_column(tmp_db: DBConnection, operation):
+    func = MockTextEmbeddingFunction.create()
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    schema = pa.schema(
+        [("text", pa.string()), ("vector", pa.list_(pa.float32(), func.ndims()))]
+    )
+    data = pa.table({"text": pa.array(["hello world", "b"], pa.string_view())})
+    created = data if operation == "create" else None
+    table = tmp_db.create_table(
+        "t", created, schema=schema, embedding_functions=[config]
+    )
+    if operation == "add":
+        table.add(data)
+    elif operation == "merge_insert":
+        table.merge_insert("text").when_not_matched_insert_all().execute(data)
+
+    rows = {row["text"]: row["vector"] for row in table.to_arrow().to_pylist()}
+    assert rows.keys() == {"hello world", "b"}
+    expected = func.generate_embeddings(["hello world"])[0]
+    np.testing.assert_allclose(rows["hello world"], expected, rtol=1e-5)
+
+
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 @pytest.mark.asyncio
 async def test_merge_insert_encodes_json(mem_db_async: AsyncConnection):
