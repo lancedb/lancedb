@@ -355,6 +355,11 @@ fn ordered_embedding_values(
                 ),
             });
         }
+        if !embedding.iter().all(|v| v.is_finite()) {
+            return Err(Error::Runtime {
+                message: format!("OpenAI embedding at index {index} contains non-finite values"),
+            });
+        }
         *slot = Some(embedding.as_slice());
     }
 
@@ -429,6 +434,18 @@ mod tests {
         assert!(
             matches!(err, Error::Runtime { message } if message.contains("index 0 has width 1") && message.contains("expected 2"))
         );
+    }
+
+    #[test]
+    fn response_embeddings_reject_non_finite_values() {
+        for bad_value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let response = [response_embedding(0, &[10.0, bad_value])];
+            let err = ordered_embedding_values(&response, 1, 2).unwrap_err();
+            assert!(
+                matches!(err, Error::Runtime { message } if message.contains("non-finite")),
+                "{bad_value}"
+            );
+        }
     }
 
     #[test]
