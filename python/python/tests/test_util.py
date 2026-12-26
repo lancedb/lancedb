@@ -16,6 +16,7 @@ from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 from lancedb.index import FTS
+from lancedb.scannable import _table_from_batches
 from lancedb.table import (
     _append_vector_columns,
     _cast_to_target_schema,
@@ -1840,6 +1841,94 @@ def test_append_reordered_arrow_columns(mem_db, container):
         {"left": 1, "right": 2},
         {"left": 3, "right": 4},
     ]
+
+
+@pytest.mark.parametrize("container", [list, tuple, iter, "rows"])
+@pytest.mark.parametrize("null_first", [False, True])
+@pytest.mark.parametrize("reordered", [False, True])
+def test_append_batch_with_only_none_in_a_column(
+    mem_db, container, null_first, reordered
+):
+    rows = [
+        {"id": 1, "text": "a", "point": {"x": 1, "tags": ["t"]}},
+        {"id": 2, "text": None, "point": {"x": None, "tags": []}},
+    ]
+    full, empty = (pa.RecordBatch.from_pylist([row]) for row in rows)
+    schema = full.schema
+    assert pa.types.is_null(empty.schema.field("text").type)
+    if reordered:
+        empty = empty.select(["point", "text", "id"])
+    batches = [empty, full] if null_first else [full, empty]
+
+    def data():
+        if container == "rows":
+            return iter([batch.to_pylist() for batch in batches])
+        return container(batches)
+
+    table = mem_db.create_table("nulls", schema=schema)
+    table.add(data())
+    created = mem_db.create_table("created", data(), schema=schema)
+
+    assert table.schema == schema
+    for result in (table, created):
+        found = result.to_arrow().to_pylist()
+        assert sorted(found, key=lambda row: row["id"]) == rows
+
+
+@pytest.mark.parametrize("container", [list, iter])
+@pytest.mark.parametrize("reordered", [False, True])
+def test_append_batch_with_nested_none_and_required_items(mem_db, container, reordered):
+    tags = pa.list_(pa.field("element", pa.int64(), nullable=False))
+    # PyArrow 16 and 17 have no uuid type.
+    key_type = pa.uuid() if hasattr(pa, "uuid") else pa.binary(16)
+    info = pa.struct([pa.field("key", key_type), pa.field("label", pa.string())])
+    schema = pa.schema([("id", pa.int64()), ("tags", tags), ("info", info)])
+    key = pa.array([b"0123456789abcdef"], key_type)
+    info_values = pa.StructArray.from_arrays([key, pa.array(["a"])], fields=list(info))
+    first = pa.record_batch([[1], pa.array([[1]], tags), info_values], schema=schema)
+    second = pa.RecordBatch.from_pylist(
+        [{"id": 2, "tags": [], "info": {"key": None, "label": "b"}}]
+    )
+    if reordered:
+        second = second.select(["info", "tags", "id"])
+    table = mem_db.create_table("nested_nulls", schema=schema)
+
+    table.add(container([first, second]))
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        *first.to_pylist(),
+        {"id": 2, "tags": [], "info": {"key": None, "label": "b"}},
+    ]
+
+
+@pytest.mark.parametrize("container", [list, iter])
+@pytest.mark.parametrize("null_first", [False, True])
+def test_append_rejects_none_for_a_required_column_in_reordered_batch(
+    mem_db, container, null_first
+):
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("n", pa.int64(), False)])
+    first = pa.record_batch([[1], [1]], schema=schema)
+    second = pa.record_batch({"n": pa.nulls(1), "id": [2]})
+    table = mem_db.create_table("required", schema=schema)
+
+    batches = [second, first] if null_first else [first, second]
+    with pytest.raises(
+        (ValueError, RuntimeError), match="non-nullable|contained null values"
+    ):
+        table.add(container(batches))
+
+    assert table.count_rows() == 0
+
+
+def test_reordered_batches_keep_the_order_of_map_keys():
+    def batch(names, keys_sorted):
+        map_type = pa.map_(pa.string(), pa.int64(), keys_sorted=keys_sorted)
+        columns = {"id": pa.array([1]), "m": pa.array([[("b", 1)]], map_type)}
+        return pa.record_batch([columns[name] for name in names], names=names)
+
+    batches = [batch(["id", "m"], True), batch(["m", "id"], False)]
+    with pytest.raises(ValueError, match="different field types"):
+        _table_from_batches(batches, None)
 
 
 def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
