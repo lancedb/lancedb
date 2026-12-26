@@ -73,6 +73,12 @@ export function getRegistry(): EmbeddingFunctionRegistry {
 /**
  * Create a schema with embedding functions.
  *
+ * When a source field has no matching `vectorField()`, `createTable` adds the
+ * missing `vector` field if there are rows and the embedding function or a
+ * supplied vector provides its width. Empty tables have only the declared
+ * fields. Declare the vector field with `vectorField()` or add the column before
+ * writing rows that need embeddings.
+ *
  * @param fields
  * @returns Schema
  * @example

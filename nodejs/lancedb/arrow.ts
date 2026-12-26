@@ -3483,18 +3483,15 @@ function isVariableListType(type: DataType | undefined): boolean {
   return type !== undefined && (isList(type) || isLargeList(type));
 }
 
-/** Return the first positive element length in a list vector, if any. */
-function firstListLength(column: Vector): number | undefined {
-  for (let i = 0; i < column.length; i++) {
-    if (column.isValid(i)) {
-      const value: unknown = column.get(i);
-      const length =
-        typeof value === "object" && value !== null
-          ? (value as { length?: unknown }).length
-          : undefined;
-      if (typeof length === "number" && length > 0) {
-        return length;
-      }
+/** Return the first positive element length, if any. @internal */
+export function firstListLength(values: Iterable<unknown>): number | undefined {
+  for (const value of values) {
+    const length =
+      typeof value === "object" && value !== null
+        ? (value as { length?: unknown }).length
+        : undefined;
+    if (typeof length === "number" && Number.isInteger(length) && length > 0) {
+      return length;
     }
   }
   return undefined;
@@ -3625,7 +3622,12 @@ async function applyEmbeddingsFromMetadata(
       );
       embedding = resolved.get(vectorColumn)!.function;
     }
-    const schemaType = schema.fields.find((f) => f.name === vectorColumn)!.type;
+    const schemaType = schema.fields.find((f) => f.name === vectorColumn)?.type;
+    if (schemaType === undefined) {
+      throw new TypeError(
+        `Embedding vector column '${vectorColumn}' is missing from the schema. Declare it with vectorField() in LanceSchema or add it with addColumns().`,
+      );
+    }
     const { vectors, vectorType } = await embedMissingRows(
       source,
       existingColumn,
@@ -4359,13 +4361,14 @@ export async function fromTableToBuffer(
   table: ArrowTable,
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
+  embeddingCache?: TableEmbeddingFunctionCache,
 ): Promise<Buffer> {
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
   const sanitized = sanitizeTable(table);
   return serializeTableToBuffer(
-    await applyEmbeddings(sanitized, embeddings, schema),
+    await applyEmbeddings(sanitized, embeddings, schema, { embeddingCache }),
   );
 }
 
