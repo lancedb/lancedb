@@ -13,6 +13,7 @@ import lancedb
 from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 from lancedb.permutation import Permutation, Transforms
 from lancedb.query_result import QueryMetadata, QueryPage
+from lancedb.util import to_polars_arrow
 
 pl = pytest.importorskip("polars")
 
@@ -44,6 +45,24 @@ COLUMNS = {
         pa.field("v", pa.struct([pa.field("m", pa.map_(pa.string(), pa.float16()))])),
         [{"m": [{"key": "a", "value": np.float16(1.5)}]}, {"m": None}],
         pl.Struct({"m": pl.List(pl.Struct({"key": pl.String, "value": pl.Float32}))}),
+    ),
+    "dictionary": (
+        pa.field("v", pa.dictionary(pa.int8(), pa.int64())),
+        [5, None],
+        pl.Int64,
+    ),
+    "nested dictionary": (
+        pa.field(
+            "v",
+            pa.struct(
+                [
+                    pa.field("b", pa.dictionary(pa.int8(), pa.binary())),
+                    pa.field("s", pa.dictionary(pa.int8(), pa.string())),
+                ]
+            ),
+        ),
+        [{"b": b"a", "s": "x"}, {"b": None, "s": "y"}],
+        pl.Struct({"b": pl.Binary, "s": pl.Categorical}),
     ),
     "float16": (
         pa.field("v", pa.float16()),
@@ -110,10 +129,66 @@ def test_table_to_polars_reads_extension_types(extension_table):
     assert lazy.filter(pl.col("id") > 1).select("id").collect()["id"].to_list() == [2]
 
     # Polars reads a limited scan with head() instead of to_table().
-    scan = pl.scan_pyarrow_dataset(_PolarsDatasetAdapter(table))
+    dataset = _PolarsDatasetAdapter(table)
+    scan = pl.scan_pyarrow_dataset(dataset)
     for limited in [lazy.head(1).collect(), scan.head(1).collect()]:
         assert limited.shape == (1, 2)
         assert limited["v"].dtype == dtype
+
+    # Polars 1.40 and later read both kinds of scan with to_batches().
+    batches = list(dataset.to_batches())
+    assert all(batch.schema == dataset.schema for batch in batches)
+    _check(pl.from_arrow(batches), values, dtype)
+
+
+@pytest.mark.parametrize(
+    "value_type",
+    [
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pa.binary(),
+        pa.binary_view(),
+        pa.int64(),
+    ],
+)
+def test_dictionaries_keep_their_values_and_nulls(value_type):
+    """Null values in a dictionary stay null, and views can be read, at any depth."""
+    first, second = (1, 2) if pa.types.is_integer(value_type) else ("a", "b")
+    if "binary" in str(value_type):
+        first, second = b"a", b"b"
+    dictionary = pa.array([first, None, second], value_type)
+    column = pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 2]), dictionary)
+    entries = pa.StructArray.from_arrays([pa.array(["k"] * 4), column], ["key", "x"])
+    tensor = pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(column.type, [1]),
+        pa.FixedSizeListArray.from_arrays(column, 1),
+    )
+    data = pa.table(
+        {
+            "v": column,
+            "struct": pa.StructArray.from_arrays([column], ["x"]),
+            "list": pa.ListArray.from_arrays(pa.array([0, 1, 1, 3, 4]), column),
+            "fixed": pa.FixedSizeListArray.from_arrays(entries, 1),
+            "tensor": tensor,
+            "tensors": pa.StructArray.from_arrays([tensor], ["x"]),
+        }
+    )
+    expected = [first, None, None, second]
+    for table, values in [(data, expected), (data.slice(1), expected[1:])]:
+        frame = Transforms.arrow2polars(table.combine_chunks().to_batches()[0])
+        assert frame["v"].to_list() == values
+        assert [row["x"] for row in frame["struct"].to_list()] == values
+        assert [row[0]["x"] for row in frame["fixed"].to_list()] == values
+        assert frame["tensor"].to_list() == [[value] for value in values]
+        assert [row["x"] for row in frame["tensors"].to_list()] == [[v] for v in values]
+        lists = [[first], [], [None, None], [second]]
+        assert frame["list"].to_list() == lists[4 - len(values) :]
+        is_text = isinstance(first, str)
+        assert (frame["v"].dtype == pl.Categorical) == is_text
+
+    empty = to_polars_arrow(pa.Table.from_batches([], schema=data.schema))
+    assert empty.schema == to_polars_arrow(data).schema
 
 
 def test_permutation_polars_format_reads_extension_types(extension_table):

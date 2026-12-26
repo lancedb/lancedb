@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use lance::dataset::ROW_ID;
 
 use crate::error::{Error, Result};
+use crate::index::scalar::FtsQuery;
 
 pub mod cohere;
 pub mod linear_combination;
@@ -50,6 +51,34 @@ impl std::fmt::Display for ReturnScore {
             Self::Relevance => write!(f, "relevance"),
             Self::All => write!(f, "all"),
         }
+    }
+}
+
+/// The text of a full-text query, as rerankers receive it.
+///
+/// [`FtsQuery::query`] is empty for a Boolean query. This joins the text of its
+/// MUST clauses, then of its SHOULD clauses, with spaces. MUST_NOT clauses
+/// describe what to exclude and are left out.
+#[doc(hidden)]
+pub fn fts_query_reranker_text(query: &FtsQuery) -> String {
+    match query {
+        FtsQuery::Match(q) => q.terms.clone(),
+        FtsQuery::Phrase(q) => format!("\"{}\"", q.terms),
+        FtsQuery::Boost(q) => fts_query_reranker_text(&q.positive),
+        FtsQuery::MultiMatch(q) => q
+            .match_queries
+            .first()
+            .map(|m| m.terms.clone())
+            .unwrap_or_default(),
+        FtsQuery::CombinedFields(q) => q.terms().to_string(),
+        FtsQuery::Boolean(q) => q
+            .must
+            .iter()
+            .chain(q.should.iter())
+            .map(fts_query_reranker_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
@@ -160,8 +189,9 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
 
     /// Rerank full-text search results, including empty results.
     ///
-    /// The query builder passes the full-text query string. The result must
-    /// match the fields from [`Self::output_schema`].
+    /// The query builder passes the full-text query string. For a Boolean query
+    /// that is the text of its MUST clauses, then of its SHOULD clauses. The
+    /// result must match the fields from [`Self::output_schema`].
     async fn rerank_fts(&self, _query: &str, _fts_results: RecordBatch) -> Result<RecordBatch> {
         Err(Error::NotSupported {
             message: format!("{:?} does not implement FTS-only reranking", self),
@@ -360,6 +390,10 @@ mod tests {
     use arrow_schema::Schema;
 
     use super::*;
+    use crate::index::scalar::{
+        BooleanQuery, BoostQuery, CombinedFieldsQuery, MatchQuery, MultiMatchQuery, Occur,
+        PhraseQuery,
+    };
     use crate::rerankers::rrf::RRFReranker;
 
     #[test]
@@ -469,5 +503,82 @@ mod tests {
         let empty = RecordBatch::new_empty(nullable_schema);
         let merged = reranker.merge_results(empty.clone(), empty).unwrap();
         assert_eq!(merged.num_rows(), 0);
+    }
+
+    #[test]
+    fn test_fts_query_reranker_text_variants() {
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::Match(MatchQuery::new("hello world".to_string()))),
+            "hello world"
+        );
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::Phrase(PhraseQuery::new(
+                "exact phrase".to_string()
+            ))),
+            "\"exact phrase\""
+        );
+
+        let boost = FtsQuery::Boost(BoostQuery::new(
+            MatchQuery::new("positive terms".to_string()).into(),
+            MatchQuery::new("negative terms".to_string()).into(),
+            Some(0.5),
+        ));
+        assert_eq!(fts_query_reranker_text(&boost), "positive terms");
+
+        let multi_match =
+            MultiMatchQuery::try_new("multi terms".to_string(), vec!["text".into()]).unwrap();
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::MultiMatch(multi_match)),
+            "multi terms"
+        );
+
+        let mut empty_mm = MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap();
+        empty_mm.match_queries.clear();
+        assert_eq!(fts_query_reranker_text(&FtsQuery::MultiMatch(empty_mm)), "");
+
+        let combined = CombinedFieldsQuery::try_new(
+            "combined terms".to_string(),
+            vec!["title".into(), "body".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            fts_query_reranker_text(&FtsQuery::CombinedFields(combined)),
+            "combined terms"
+        );
+
+        let nested_boolean = FtsQuery::Boolean(BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                PhraseQuery::new("should phrase".to_string()).into(),
+            ),
+            (Occur::Must, MatchQuery::new("must one".to_string()).into()),
+            (
+                Occur::MustNot,
+                MatchQuery::new("excluded".to_string()).into(),
+            ),
+            (Occur::Must, MatchQuery::new(String::new()).into()),
+            (
+                Occur::Should,
+                BooleanQuery::new(vec![
+                    (
+                        Occur::Must,
+                        MatchQuery::new("nested must".to_string()).into(),
+                    ),
+                    (
+                        Occur::Should,
+                        MatchQuery::new("nested should".to_string()).into(),
+                    ),
+                    (
+                        Occur::MustNot,
+                        MatchQuery::new("nested excluded".to_string()).into(),
+                    ),
+                ])
+                .into(),
+            ),
+        ]));
+        assert_eq!(
+            fts_query_reranker_text(&nested_boolean),
+            "must one \"should phrase\" nested must nested should"
+        );
     }
 }

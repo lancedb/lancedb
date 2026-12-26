@@ -98,6 +98,31 @@ describe("Embedded update with Arrow values", () => {
     },
   );
 
+  it("round trips Uint64 values above the Int64 maximum", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32()),
+      new Field("hash", new Uint64()),
+    ]);
+    const hashes = [1n << 63n, (1n << 64n) - 1n];
+    const rows = hashes.map((hash, id) => ({ id, hash }));
+    const hashTable = await db.createTable(
+      "hashes",
+      [...rows, { id: 9, hash: 0n }],
+      { schema },
+    );
+
+    for (const id of [0, 1]) {
+      const [source] = await hashTable.query().where(`id = ${id}`).toArray();
+      await hashTable.update({
+        where: "id = 9",
+        values: { hash: source.hash },
+      });
+      const [target] = await hashTable.query().where("id = 9").toArray();
+      expect(target.hash).toBe(hashes[id]);
+    }
+  });
+
   it("continues to accept ordinary arrays typed as IntoSql[]", async () => {
     const vector: IntoSql[] = [0.75, -0.5];
     await table.update({ where: "id = 1", values: { vector } });
@@ -112,10 +137,15 @@ describe("Embedded update with Arrow values", () => {
     const min = -(1n << 63n);
     const max = (1n << 63n) - 1n;
 
-    for (const big of [min - 1n, max + 1n]) {
+    for (const [big, error] of [
+      [min - 1n, "must fit in a 64-bit integer"],
+      [1n << 64n, "must fit in a 64-bit integer"],
+      // Fits in a Uint64, but not in this Int64 column.
+      [max + 1n, "Can't cast value 9223372036854775808 to type Int64"],
+    ] as const) {
       await expect(
         table.update({ where, values: { vector: [0.75, -0.5], big } }),
-      ).rejects.toThrow("must fit in a signed 64-bit integer");
+      ).rejects.toThrow(error);
     }
     for (const coordinate of [NaN, Infinity, -Infinity]) {
       await expect(

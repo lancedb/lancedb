@@ -8,12 +8,18 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Fields};
 use datafusion_catalog::TableProvider;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{Column, TableReference};
 use datafusion_execution::runtime_env::RuntimeEnv;
+use datafusion_expr::Expr;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
+use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
+use lance_datafusion::planner::Planner;
 use serde::{Deserialize, Serialize};
 
 use crate::data::scannable::{IntoScannable, Scannable, scannable_with_partial_embeddings};
@@ -28,12 +34,15 @@ pub const DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn apply_merge_bad_vector_handling(
     plan: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    table_schema: Option<&arrow_schema::Schema>,
     handling: Option<BadVectorValueHandling>,
 ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
     match handling {
-        Some(handling) => {
-            super::datafusion::bad_vector_values::handle_bad_vector_values(plan, handling)
-        }
+        Some(handling) => super::datafusion::bad_vector_values::handle_bad_vector_values_for_table(
+            plan,
+            table_schema,
+            handling,
+        ),
         None => Ok(plan),
     }
 }
@@ -63,8 +72,14 @@ impl MergeCastProvider {
         let empty = Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
             source_schema,
         ));
-        let output_schema =
-            super::datafusion::cast::cast_to_table_schema_for_merge(empty, &table_schema)?.schema();
+        let cast_plan =
+            super::datafusion::cast::cast_to_table_schema_for_merge(empty, &table_schema)?;
+        let handled_plan = apply_merge_bad_vector_handling(
+            cast_plan,
+            Some(table_schema.as_ref()),
+            on_bad_vector_values,
+        )?;
+        let output_schema = handled_plan.schema();
         Ok(Self {
             inner,
             table_schema,
@@ -95,13 +110,17 @@ impl TableProvider for MergeCastProvider {
         let plan =
             super::datafusion::cast::cast_to_table_schema_for_merge(plan, &self.table_schema)
                 .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-        let plan = apply_merge_bad_vector_handling(plan, self.on_bad_vector_values)
-            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        let plan = apply_merge_bad_vector_handling(
+            plan,
+            Some(self.table_schema.as_ref()),
+            self.on_bad_vector_values,
+        )
+        .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         super::datafusion::scannable_exec::apply_projection(plan, projection)
     }
 }
 
-fn wrap_prepared_source_with_cast(
+async fn wrap_prepared_source_with_cast(
     prepared: PreparedMergeSource,
     table_schema: arrow_schema::SchemaRef,
     on_bad_vector_values: Option<BadVectorValueHandling>,
@@ -111,18 +130,43 @@ fn wrap_prepared_source_with_cast(
             MergeCastProvider::try_new(provider, table_schema, on_bad_vector_values)?,
         ))),
         PreparedMergeSource::Batches(batches) => {
-            let provider = Arc::new(super::datafusion::scannable_exec::ScannableProvider::new(
-                Box::new(batches),
-            ));
-            Ok(PreparedMergeSource::Provider(Arc::new(
-                MergeCastProvider::try_new(provider, table_schema, on_bad_vector_values)?,
-            )))
+            if batches.iter().all(|b| b.num_rows() == 0) {
+                let provider = Arc::new(super::datafusion::scannable_exec::ScannableProvider::new(
+                    Box::new(batches),
+                ));
+                return Ok(PreparedMergeSource::Provider(Arc::new(
+                    MergeCastProvider::try_new(provider, table_schema, on_bad_vector_values)?,
+                )));
+            }
+            if let Some(first) = batches.first() {
+                validate_merge_source_fields(first.schema().fields(), table_schema.fields(), "")?;
+            }
+            let plan: Arc<dyn datafusion_physical_plan::ExecutionPlan> = Arc::new(
+                super::datafusion::scannable_exec::ScannableExec::new(Box::new(batches), None),
+            );
+            let plan =
+                super::datafusion::cast::cast_to_table_schema_for_merge(plan, &table_schema)?;
+            let plan = apply_merge_bad_vector_handling(
+                plan,
+                Some(table_schema.as_ref()),
+                on_bad_vector_values,
+            )?;
+            let preprocessed = datafusion_physical_plan::collect(
+                plan,
+                Arc::new(datafusion_execution::TaskContext::default()),
+            )
+            .await?;
+            Ok(PreparedMergeSource::Batches(preprocessed))
         }
         PreparedMergeSource::Stream(stream) => {
             let plan = Arc::new(lance_datafusion::exec::OneShotExec::new(stream));
             let plan =
                 super::datafusion::cast::cast_to_table_schema_for_merge(plan, &table_schema)?;
-            let plan = apply_merge_bad_vector_handling(plan, on_bad_vector_values)?;
+            let plan = apply_merge_bad_vector_handling(
+                plan,
+                Some(table_schema.as_ref()),
+                on_bad_vector_values,
+            )?;
             Ok(PreparedMergeSource::Stream(
                 datafusion_physical_plan::execute_stream(
                     plan,
@@ -386,6 +430,8 @@ impl MergeInsertBuilder {
     }
 
     /// Similar to [`Self::when_not_matched_by_source_delete`] but accepts a DataFusion logical expression directly.
+    ///
+    /// Timestamp literals are compared as in [`QueryBase::only_if_expr`](crate::query::QueryBase::only_if_expr).
     pub fn when_not_matched_by_source_delete_expr(
         &mut self,
         filter: datafusion_expr::Expr,
@@ -699,11 +745,32 @@ fn validate_merge_source_type(
     }
 }
 
+/// Resolve and optimize a delete condition, as `WhenNotMatchedBySource::delete_if`
+/// does for SQL. Merge insert itself only runs DataFusion's simplifier, which
+/// cuts a timestamp literal to the column's unit.
+fn resolve_delete_expr(expr: &Expr, schema: &LanceSchema) -> Result<Expr> {
+    // The planner's schema has no table names. Lance adds `target` back.
+    let unqualified = expr.clone().transform(|node| match node {
+        Expr::Column(column) if column.relation == Some(TableReference::bare("target")) => Ok(
+            Transformed::yes(Expr::Column(Column::new_unqualified(column.name))),
+        ),
+        node => Ok(Transformed::no(node)),
+    })?;
+    let resolved = crate::expr::resolve_filter_expr(&unqualified.data, schema)?;
+    // Unlike the SQL form, an expression can also read the row id and address.
+    let mut fields = arrow_schema::Schema::from(schema).fields().to_vec();
+    fields.extend([&ROW_ID_FIELD, &ROW_ADDR_FIELD].map(|field| Arc::new((**field).clone())));
+    let planner = Planner::new(Arc::new(arrow_schema::Schema::new(fields)));
+    // Leave a condition the planner rejects, such as one on `source`, to Lance.
+    Ok(planner.optimize_expr(resolved.clone()).unwrap_or(resolved))
+}
+
 /// Internal implementation of the merge insert logic
 ///
 /// This logic was moved from NativeTable::merge_insert to keep table.rs clean.
 pub(crate) async fn execute_merge_insert(
     table: &NativeTable,
+    dataset: Arc<lance::Dataset>,
     mut params: MergeInsertBuilder,
     new_data: Box<dyn Scannable>,
 ) -> Result<MergeResult> {
@@ -722,7 +789,7 @@ pub(crate) async fn execute_merge_insert(
         params.embedding_registry.as_ref(),
     )?;
     let on_bad_vector_values = params.on_bad_vector_values;
-    match lsm::lsm_dispatch_decision(table, &params).await? {
+    match lsm::lsm_dispatch_decision(&dataset, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
             // Apply safe schema casts, partial embeddings, and NaN vector checks
             // before LSM validation.
@@ -731,13 +798,22 @@ pub(crate) async fn execute_merge_insert(
             );
             let exec_plan =
                 super::datafusion::cast::cast_to_table_schema_for_merge(exec_plan, &schema)?;
-            let exec_plan = apply_merge_bad_vector_handling(exec_plan, on_bad_vector_values)?;
+            let exec_plan = apply_merge_bad_vector_handling(
+                exec_plan,
+                Some(schema.as_ref()),
+                on_bad_vector_values,
+            )?;
             let source = datafusion_physical_plan::execute_stream(
                 exec_plan,
                 Arc::new(datafusion_execution::TaskContext::default()),
             )?;
-            let future =
-                lsm::execute_lsm_merge_insert(table, plan, params.validate_single_shard, source);
+            let future = lsm::execute_lsm_merge_insert(
+                table,
+                &dataset,
+                plan,
+                params.validate_single_shard,
+                source,
+            );
             return match params.timeout {
                 Some(timeout) => match tokio::time::timeout(timeout, future).await {
                     Ok(result) => result,
@@ -760,9 +836,14 @@ pub(crate) async fn execute_merge_insert(
         prepare_merge_source(new_data, params.effective_source_collect_threshold_bytes()),
     )
     .await?;
-    let prepared = wrap_prepared_source_with_cast(prepared, schema.clone(), on_bad_vector_values)?;
+    let prepared =
+        wrap_prepared_source_with_cast(prepared, schema.clone(), on_bad_vector_values).await?;
 
-    let dataset = table.dataset.get().await?;
+    let expected_branch = dataset.manifest().branch.clone();
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?;
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -788,9 +869,9 @@ pub(crate) async fn execute_merge_insert(
             Some(MergeFilter::Sql(filter)) => {
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
-            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
-                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
-            ),
+            Some(MergeFilter::Expr(expr)) => {
+                WhenNotMatchedBySource::DeleteIf(resolve_delete_expr(&expr, dataset.schema())?)
+            }
             None => WhenNotMatchedBySource::Delete,
         };
         builder.when_not_matched_by_source(behavior);
@@ -858,7 +939,8 @@ mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
         FixedSizeListArray, Int32Array, Int64Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, UInt32Array, UInt64Array, record_batch,
+        RecordBatchReader, StringArray, TimestampSecondArray, UInt32Array, UInt64Array,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::MemoryConsumer;
@@ -1617,6 +1699,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_insert_delete_expr_on_timestamps() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+
+        let batch = |ids: Vec<i32>, seconds: Vec<i64>| {
+            let columns: [(&str, arrow_array::ArrayRef); 2] = [
+                ("id", Arc::new(Int32Array::from(ids))),
+                ("ts", Arc::new(TimestampSecondArray::from(seconds))),
+            ];
+            RecordBatch::try_from_iter(columns).unwrap()
+        };
+        let conn = connect("memory://").execute().await.unwrap();
+        for (name, column) in [("plain", "ts"), ("qualified", "target.ts")] {
+            let target = batch(vec![1, 2, 3], vec![9, 10, 11]);
+            let table = conn.create_table(name, target).execute().await.unwrap();
+            let value = lit(ScalarValue::TimestampMillisecond(Some(10_500), None));
+            for (filter, deleted) in [
+                (col(column).eq(value.clone()), 0),
+                // The row id is not in the schema of the table.
+                (
+                    col(column)
+                        .eq(value.clone())
+                        .and(col("_rowid").gt_eq(lit(0_u64))),
+                    0,
+                ),
+                (col(column).lt(value), 2),
+            ] {
+                let mut merge = table.merge_insert(&["id"]);
+                merge.when_not_matched_by_source_delete_expr(filter);
+                let result = merge.execute(batch(vec![0], vec![0])).await.unwrap();
+                assert_eq!(result.num_deleted_rows, deleted, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_merge_insert_fixed_size_list_above_u32_child_count() {
         // Arrow's FixedSizeList take kernel uses u32 child indices. Previously,
         // delete-by-source materialized the target payload in a full outer join,
@@ -2150,6 +2268,7 @@ mod tests {
             table_schema.clone(),
             Some(crate::table::BadVectorValueHandling::Error),
         )
+        .await
         .unwrap();
         let super::PreparedMergeSource::Stream(stream) = prepared else {
             panic!("expected PreparedMergeSource::Stream");
@@ -2173,6 +2292,7 @@ mod tests {
             table_schema,
             Some(crate::table::BadVectorValueHandling::Error),
         )
+        .await
         .unwrap();
         let super::PreparedMergeSource::Provider(empty_provider) = empty_prepared else {
             panic!("expected PreparedMergeSource::Provider");
@@ -5190,6 +5310,317 @@ mod lsm_tests {
             ann_nodes[0].query().refine_factor,
             published_distance,
             expected_distance,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_rejects_empty_struct_and_preserves_stored_children() {
+        use arrow_array::{ArrayRef, StructArray};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let info = StructArray::from(vec![
+            (
+                Arc::new(Field::new("a", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![10])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("b", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![20])) as ArrayRef,
+            ),
+        ]);
+        let initial = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("info", Arc::new(info) as ArrayRef),
+        ])
+        .unwrap();
+        let source = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            (
+                "info",
+                Arc::new(StructArray::new_empty_fields(1, None)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        for mode in ["provider", "reader", "spill"] {
+            let table = conn
+                .create_table(format!("empty_struct_{mode}"), initial.clone())
+                .execute()
+                .await
+                .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all(None);
+            if mode == "spill" {
+                merge.source_collect_threshold_bytes(0);
+            }
+            let result = if mode == "provider" {
+                merge.execute(vec![source.clone()]).await
+            } else {
+                let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                    vec![Ok(source.clone())],
+                    source.schema(),
+                ));
+                merge.execute(reader).await
+            };
+            assert!(
+                matches!(result, Err(Error::InvalidInput { .. })),
+                "mode={mode}: expected InvalidInput, got {result:?}"
+            );
+            let rows: Vec<RecordBatch> = table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(rows, vec![initial.clone()], "mode={mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_json_sibling_rejects_lossy_float_narrowing() {
+        use arrow_array::{Array, ArrayRef, Float32Array, Float64Array, ListArray, StructArray};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let doc_field = Arc::new(lance_arrow::json::json_field("doc", true));
+        let target_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(
+                vec![
+                    doc_field.clone(),
+                    Arc::new(Field::new("value", DataType::Float32, true)),
+                ]
+                .into(),
+            ),
+            true,
+        ));
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("items", DataType::List(target_item.clone()), true),
+        ]));
+        let table = conn
+            .create_empty_table("json_sibling", target_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let bad_struct = StructArray::from(vec![
+            (
+                Arc::new(Field::new("doc", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Float64, true)),
+                Arc::new(Float64Array::from(vec![1.00000001])) as ArrayRef,
+            ),
+        ]);
+        let bad_list = ListArray::new(
+            Arc::new(Field::new("item", bad_struct.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::new(vec![0_i32, 1].into()),
+            Arc::new(bad_struct),
+            None,
+        );
+        let bad_batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("items", Arc::new(bad_list) as ArrayRef),
+        ])
+        .unwrap();
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        let err = merge.execute(vec![bad_batch]).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+
+        let ok_struct = StructArray::from(vec![
+            (
+                Arc::new(Field::new("doc", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Float32, true)),
+                Arc::new(Float32Array::from(vec![2.5])) as ArrayRef,
+            ),
+        ]);
+        let ok_list = ListArray::new(
+            Arc::new(Field::new("item", ok_struct.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::new(vec![0_i32, 1].into()),
+            Arc::new(ok_struct),
+            None,
+        );
+        let ok_batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("items", Arc::new(ok_list) as ArrayRef),
+        ])
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        let res = merge.execute(vec![ok_batch]).await.unwrap();
+        assert_eq!(res.num_inserted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_null_policy_uses_table_nullability() {
+        use crate::table::{BadVectorValueHandling, RTEWriteSpec};
+        use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array};
+
+        for mode in ["provider", "reader", "spill", "rte"] {
+            for target_nullable in [true, false] {
+                let values = FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    2,
+                    Arc::new(Float32Array::from(vec![1.0, f32::NAN, 2.0, 3.0])),
+                    None,
+                )
+                .unwrap();
+                let schema = |nullable| {
+                    Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Int64, false),
+                        Field::new("vec", values.data_type().clone(), nullable),
+                    ]))
+                };
+                let conn = connect("memory://").execute().await.unwrap();
+                let table = conn
+                    .create_empty_table("null_policy", schema(target_nullable))
+                    .execute()
+                    .await
+                    .unwrap();
+                if mode == "rte" {
+                    table.set_unenforced_primary_key(["id"]).await.unwrap();
+                    table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+                }
+                let input = RecordBatch::try_new(
+                    schema(false),
+                    vec![
+                        Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                        Arc::new(values) as ArrayRef,
+                    ],
+                )
+                .unwrap();
+                let mut merge = table.merge_insert(&["id"]);
+                merge
+                    .when_matched_update_all(None)
+                    .when_not_matched_insert_all()
+                    .on_bad_vector_values(BadVectorValueHandling::Null);
+                if mode == "spill" {
+                    merge.source_collect_threshold_bytes(0);
+                }
+                let result = if mode == "reader" || mode == "spill" {
+                    let reader: Box<dyn RecordBatchReader + Send> = Box::new(
+                        RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
+                    );
+                    merge.execute(reader).await
+                } else {
+                    merge.execute(vec![input]).await
+                };
+                if target_nullable {
+                    assert!(result.is_ok(), "mode={mode}: {result:?}");
+                    let batches: Vec<RecordBatch> = table
+                        .query()
+                        .execute()
+                        .await
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    let nulls: usize = batches
+                        .iter()
+                        .map(|b| b.column_by_name("vec").unwrap().null_count())
+                        .sum();
+                    assert_eq!(nulls, 1, "mode={mode}");
+                } else {
+                    assert!(result.is_err(), "mode={mode}: expected error");
+                }
+                if mode == "rte" {
+                    table.close_rte_writers().await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_collected_batches_keeps_small_source_build_memory() {
+        use arrow_array::ArrayRef;
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let size = 100_000_i64;
+        let data = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..size)) as ArrayRef,
+            ),
+            (
+                "value",
+                Arc::new(Int64Array::from_iter_values(0..size)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = conn
+            .create_table("big_direct", data.clone())
+            .execute()
+            .await
+            .unwrap();
+        let table2 = conn
+            .create_table("big_merge", data)
+            .execute()
+            .await
+            .unwrap();
+
+        let recording_direct = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            64 * 1024 * 1024,
+        ))));
+        let pool_direct: Arc<dyn MemoryPool> = recording_direct.clone();
+        let runtime_direct = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool_direct)
+            .build_arc()
+            .unwrap();
+        let dataset = table.dataset().unwrap().get().await.unwrap();
+        let input_row = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
+            ("value", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
+        ])
+        .unwrap();
+        let mut direct_builder =
+            lance::dataset::MergeInsertBuilder::try_new(dataset, vec!["id".into()]).unwrap();
+        direct_builder
+            .when_matched(lance::dataset::WhenMatched::UpdateAll)
+            .when_not_matched(lance::dataset::WhenNotMatched::InsertAll)
+            .use_index(false)
+            .with_runtime_env(runtime_direct);
+        direct_builder
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![input_row.clone()])
+            .await
+            .unwrap();
+        let baseline_peak = recording_direct.peak_reserved();
+
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            64 * 1024 * 1024,
+        ))));
+        let pool: Arc<dyn MemoryPool> = recording.clone();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()
+            .unwrap();
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(input_row.clone())],
+            input_row.schema(),
+        ));
+        let mut merge = table2.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_index(false)
+            .runtime_env(runtime)
+            .source_collect_threshold_bytes(64 * 1024 * 1024);
+        merge.execute(reader).await.unwrap();
+        let current_peak = recording.peak_reserved();
+        assert!(
+            current_peak <= baseline_peak * 4 + 4096,
+            "one-row merge peak grew from {baseline_peak} to {current_peak} bytes"
         );
     }
 }

@@ -307,7 +307,9 @@ def _query_to_namespace_request(
             full_text_query_request = QueryTableRequestFullTextQuery(
                 structured_query=StructuredFtsQuery.from_dict({"query": payload})
             )
-        elif getattr(fts_query, "operator", None) is not None:
+        elif fts_query.operator is not None or _is_single_quoted_phrase(
+            fts_query.query
+        ):
             columns = fts_query.columns or []
             text = fts_query.query
             if _is_single_quoted_phrase(text):
@@ -337,8 +339,10 @@ def _query_to_namespace_request(
                 )
             )
 
+    # A namespace may filter after the search if this is missing, but the default
+    # here is to filter before it.
     prefilter = None
-    if query.postfilter is not None:
+    if query.filter is not None or query.postfilter is not None:
         prefilter = not query.postfilter
 
     if query.limit is not None:
@@ -1479,7 +1483,7 @@ class LanceNamespaceDBConnection(DBConnection):
         try:
             self._namespace_client.table_exists(request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     @override
@@ -2273,7 +2277,7 @@ class AsyncLanceNamespaceDBConnection:
         try:
             await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     def list_tables(

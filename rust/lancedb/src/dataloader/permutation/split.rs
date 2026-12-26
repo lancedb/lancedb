@@ -707,7 +707,7 @@ impl Splitter {
 /// The default implementation assigns all rows to a single split.
 #[derive(Debug, Clone)]
 pub enum SplitSizes {
-    /// Percentage splits (must sum to <= 1.0)
+    /// Percentage splits (must sum to <= 1.0, allowing for f64 rounding)
     ///
     /// The number of rows in each split starts at the nearest integer to the percentage
     /// multiplied by the total number of rows. If rounding needs to be reconciled with the
@@ -759,7 +759,10 @@ impl SplitSizes {
                             message: "Split percentages must be between 0.0 and 1.0".to_string(),
                         });
                     }
-                    if percentage * (num_rows as f64) < 1.0 {
+                    // A one-row ratio such as 1/49 can multiply back to just below 1.0, so
+                    // treat a ratio that round-trips as exact, like `percentages_to_counts`.
+                    let num_rows_f64 = num_rows as f64;
+                    if percentage * num_rows_f64 < 1.0 && *percentage != 1.0 / num_rows_f64 {
                         return Err(Error::InvalidInput {
                             message: format!(
                                 "One of the splits has {}% of {} rows which rounds to 0 rows",
@@ -769,7 +772,10 @@ impl SplitSizes {
                         });
                     }
                 }
-                if percentages.iter().sum::<f64>() > 1.0 {
+                // Ratios that sum to 1.0 on paper can add up to slightly more in f64, depending
+                // on their order. Only allow for that error, which grows with the ratio count.
+                let max_sum = 1.0 + percentages.len() as f64 * f64::EPSILON;
+                if percentages.iter().sum::<f64>() > max_sum {
                     return Err(Error::InvalidInput {
                         message: "Split percentages must sum to 1.0 or less".to_string(),
                     });
@@ -1125,6 +1131,59 @@ mod tests {
 
         // Percentage rounds to 0 rows
         let sizes = SplitSizes::Percentages(vec![0.001]);
+        assert!(sizes.validate(100).is_err());
+    }
+
+    #[test]
+    fn test_split_sizes_percentages_validation_sum_rounding() {
+        // These sum to 1.0 on paper but to 1.0000000000000002 in f64.
+        for (percentages, expected) in [
+            (vec![0.4, 0.2, 0.3, 0.1], vec![40, 20, 30, 10]),
+            (vec![0.65, 0.2, 0.05, 0.1], vec![65, 20, 5, 10]),
+            (vec![0.33, 0.56, 0.11], vec![33, 56, 11]),
+        ] {
+            assert!(percentages.iter().sum::<f64>() > 1.0);
+            let sizes = SplitSizes::Percentages(percentages);
+            sizes.validate(100).unwrap();
+            assert_eq!(sizes.to_counts(100), expected);
+
+            // Every strategy that takes ratios accepts them.
+            for strategy in [
+                SplitStrategy::Sequential {
+                    sizes: sizes.clone(),
+                },
+                SplitStrategy::Random {
+                    seed: Some(42),
+                    sizes: sizes.clone(),
+                    clump_size: None,
+                },
+                SplitStrategy::Bootstrap {
+                    num_samples: 100,
+                    sizes: sizes.clone(),
+                    seed: Some(42),
+                },
+            ] {
+                strategy.validate(100).unwrap();
+            }
+        }
+
+        // Sums that are really over 1.0 are still rejected.
+        for percentages in [vec![0.6, 0.401], vec![0.5, 0.5 + 1e-9]] {
+            assert!(SplitSizes::Percentages(percentages).validate(100).is_err());
+        }
+    }
+
+    #[test]
+    fn test_split_sizes_percentages_validation_one_row_rounding() {
+        // 1/49 is exactly one row of 49, but 1/49 * 49 is just below 1.0 in f64.
+        let one_row = 1.0 / 49.0;
+        assert!(one_row * 49.0 < 1.0);
+        let sizes = SplitSizes::Percentages(vec![one_row; 49]);
+        sizes.validate(49).unwrap();
+        assert_eq!(sizes.to_counts(49), vec![1; 49]);
+
+        // A ratio that is really less than one row is still rejected.
+        let sizes = SplitSizes::Percentages(vec![0.0099, 0.5]);
         assert!(sizes.validate(100).is_err());
     }
 

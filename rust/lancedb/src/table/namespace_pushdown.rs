@@ -12,7 +12,6 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::index::DatasetIndexExt;
-use lance_index::IndexType;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
 use lance_namespace::LanceNamespace;
@@ -35,7 +34,7 @@ use super::{
 };
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::data::scannable::{Scannable, scannable_with_partial_embeddings};
-use crate::index::{Index, IndexBuilder, vector::IvfPqIndexBuilder};
+use crate::index::{Index, IndexBuilder};
 use crate::utils::resolve_lance_fts_field_path;
 use crate::{Error, Result};
 
@@ -282,7 +281,11 @@ impl NativeTable {
         )?;
         let plan = Arc::new(ScannableExec::new(data, None));
         let plan = cast_to_table_schema_for_merge(plan, &schema)?;
-        let plan = apply_merge_bad_vector_handling(plan, params.on_bad_vector_values)?;
+        let plan = apply_merge_bad_vector_handling(
+            plan,
+            Some(schema.as_ref()),
+            params.on_bad_vector_values,
+        )?;
         let stream = execute_stream(plan, Arc::new(TaskContext::default()))?;
         let response = client
             .merge_insert_into_table(request, write_ipc(stream).await?)
@@ -337,14 +340,11 @@ impl NativeTable {
             ));
         }
         let index = match &opts.index {
-            Index::Auto
-                if Self::get_index_type_for_field(&field, &opts.index)? == IndexType::Vector =>
-            {
-                &Index::IvfPq(IvfPqIndexBuilder::default())
-            }
+            Index::Auto => &Self::resolve_auto_index(&field)?,
             index => index,
         };
         let mut request = match index {
+            // `Auto` never gets here, but the compiler cannot tell.
             Index::Auto | Index::BTree(_) => CreateTableIndexRequest::new(column, "BTREE".into()),
             Index::Bitmap(_) => CreateTableIndexRequest::new(column, "BITMAP".into()),
             Index::LabelList(_) => CreateTableIndexRequest::new(column, "LABEL_LIST".into()),
