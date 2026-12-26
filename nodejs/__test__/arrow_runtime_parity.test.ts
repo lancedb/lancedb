@@ -1550,6 +1550,101 @@ describe.each([...LEGACY, ...FIXED_STRIDE])(
   },
 );
 
+describe.each(["15", "16", "17", "18", "19", "20", "21"])(
+  "fractional timestamp writes with Arrow %s",
+  (major) => {
+    it("preserves signed fractional timestamps and Arrow validation", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      const type = new arrow.TimestampMicrosecond();
+      const ticks = [-1_000_500n, 1_700_000_001_234_567n];
+      const data = new BigInt64Array(ticks);
+      const input = new arrow.Table({
+        at: arrow.makeVector(
+          arrow.makeData({
+            type,
+            length: data.length,
+            data: data as unknown as ArrowNs.TimestampMicrosecond["TArray"],
+          }),
+        ),
+      });
+      const output = sdk.makeArrowTable(input.toArray(), {
+        schema: input.schema,
+      });
+      const at = output.getChild("at")!;
+      expect(at.type.toString()).toBe(type.toString());
+      const values = at.data[0].values;
+      expect([
+        ...new BigInt64Array(values.buffer, values.byteOffset, at.length),
+      ]).toEqual(ticks);
+
+      for (const [type, value, truncated, floored] of [
+        [new arrow.TimestampSecond(), -1500.5, -1n, -2n],
+        [new arrow.TimestampMillisecond(), -1.5, -1n, -2n],
+        [new arrow.TimestampMicrosecond(), -1.0005, -1000n, -1001n],
+      ] as const) {
+        const schema = new arrow.Schema([new arrow.Field("at", type, true)]);
+        const write = () => sdk.makeArrowTable([{ at: value }], { schema });
+        if (Number(major) >= 17) {
+          expect(write).toThrow(RangeError);
+        } else {
+          const at = write().getChild("at")!;
+          expect(at.type.toString()).toBe(type.toString());
+          const values = at.data[0].values;
+          const data = new DataView(values.buffer, values.byteOffset);
+          expect(data.getBigInt64(0, true)).toBe(
+            major === "15" ? truncated : floored,
+          );
+        }
+      }
+    });
+
+    it("preserves fractional nanoseconds inside lists, structs, and maps", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      const type = new arrow.TimestampNanosecond("UTC");
+      const field = new arrow.Field("at", type, true);
+      const map = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct<{
+            key: ArrowNs.Utf8;
+            value: ArrowNs.TimestampNanosecond;
+          }>([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", type, true),
+          ]),
+          false,
+        ),
+        false,
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("list", new arrow.List(field), true),
+        new arrow.Field("struct", new arrow.Struct([field]), true),
+        new arrow.Field("map", map, true),
+      ]);
+      const ms = 1_700_000_001_234.5;
+      const table = sdk.makeArrowTable(
+        [ms, -ms].map((at) => ({
+          list: [at],
+          struct: { at },
+          map: new Map([["key", at]]),
+        })),
+        { schema },
+      );
+      const [list, struct, entries] = table.batches[0].data.children;
+      for (const leaf of [
+        list.children[0],
+        struct.children[0],
+        entries.children[0].children[1],
+      ]) {
+        expect(leaf.type.toString()).toBe(type.toString());
+        const data = new DataView(leaf.values.buffer, leaf.values.byteOffset);
+        expect(data.getBigInt64(0, true)).toBe(1_700_000_001_234_500_000n);
+        expect(data.getBigInt64(8, true)).toBe(-1_700_000_001_234_500_000n);
+      }
+    });
+  },
+);
+
 it.each(["15", "16", "17", "21"])(
   "treats decimal timestamp object keys like Arrow %s",
   (major) => {
