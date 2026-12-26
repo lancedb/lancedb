@@ -216,7 +216,12 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
         if {type(v) for v in np.asarray(value).flat}.issubset(_PLAIN_TYPES):
             return value
         elements = list(np.asarray(value).flat)
-        items = [_value_without_unit_multiplier(v, name) for v in elements]
+        # A masked cell is written as null, so its value is left as it is.
+        masked = np.ma.getmaskarray(value).flat
+        items = [
+            v if m else _value_without_unit_multiplier(v, name)
+            for v, m in zip(elements, masked)
+        ]
         if all(new is old for new, old in zip(items, elements)):
             return value
         array = np.empty(value.shape, dtype=object)
