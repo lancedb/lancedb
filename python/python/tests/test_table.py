@@ -5567,6 +5567,69 @@ def test_create_float16_vectors_uses_supported_nan_kernel(
     assert scanned_types == [expected_type, expected_type]
 
 
+@pytest.mark.parametrize("force_legacy", [False, True], ids=["installed", "fallback"])
+@pytest.mark.parametrize(
+    "input_type",
+    [pa.list_(pa.float16(), 2), pa.list_(pa.float16()), pa.large_list(pa.float16())],
+    ids=["fixed_size_list", "list", "large_list"],
+)
+def test_fill_float16_vectors_without_half_float_kernels(
+    mem_db: DBConnection, monkeypatch, input_type, force_legacy
+):
+    if force_legacy:
+        if_else, is_nan = table_module.pc.if_else, table_module.pc.is_nan
+
+        def without_half_floats(kernel, column):
+            # PyArrow added these half-float kernels in 21.
+            def call(*args):
+                if pa.types.is_float16(args[column].type):
+                    raise pa.ArrowNotImplementedError("no half-float kernel")
+                return kernel(*args)
+
+            return call
+
+        monkeypatch.setattr(table_module, "_float16_is_nan_supported", lambda: False)
+        monkeypatch.setattr(table_module.pc, "is_nan", without_half_floats(is_nan, 0))
+        monkeypatch.setattr(table_module.pc, "if_else", without_half_floats(if_else, 2))
+
+    def half(*values):
+        # PyArrow 16 builds half floats from NumPy values only.
+        return [None if value is None else np.float16(value) for value in values]
+
+    vectors = [
+        half(1, np.nan),
+        half(None, -0.0),
+        None,
+        # The largest, smallest normal and smallest subnormal half floats.
+        half(65504, 2**-14),
+        half(np.inf, 2**-24),
+    ]
+    expected = [[1.0, 1 / 3], [1 / 3, -0.0], None, [65504.0, 2**-14], [np.inf, 2**-24]]
+    if not pa.types.is_fixed_size_list(input_type):
+        vectors += [half(4), half(5, 6, 7)]
+        expected += [[4.0, 1 / 3], [5.0, 6.0]]
+    schema = pa.schema([pa.field("vector", pa.list_(pa.float16(), 2))])
+
+    table = mem_db.create_table(
+        "fp16_fill",
+        pa.table({"vector": pa.array(vectors, type=input_type)}),
+        schema=schema,
+        on_bad_vectors="fill",
+        fill_value=1 / 3,
+    )
+
+    actual = table.to_arrow()["vector"].combine_chunks()
+    assert actual.type == schema.field("vector").type
+    assert actual.is_null().to_pylist() == [row is None for row in expected]
+    # Compare the bits so that rounding and the sign of zero count.
+    np.testing.assert_array_equal(
+        actual.flatten().to_numpy(zero_copy_only=False).view(np.uint16),
+        np.array([row for row in expected if row], dtype=np.float16)
+        .ravel()
+        .view(np.uint16),
+    )
+
+
 def test_add_with_nans(mem_db: DBConnection):
     schema = pa.schema(
         [
