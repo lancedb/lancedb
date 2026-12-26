@@ -2562,6 +2562,12 @@ def _fill_workers_transform(batch: pa.RecordBatch) -> list[dict]:
     return [{"id": row_id} for row_id in ids]
 
 
+def _skip_one_row_per_split_transform(batch: pa.RecordBatch) -> list[dict]:
+    if any(row_id % 10 == 5 for row_id in batch.column("id").to_pylist()):
+        raise BadRowError("bad row")
+    return batch.to_pylist()
+
+
 def _sequential_split_members(table) -> list[list[int]]:
     """Return each split's ids in yield order for shuffle=False.
 
@@ -2699,6 +2705,42 @@ def test_on_transform_error_fill_counts_across_workers(lance_table):
     assert len(ids) == NUM_ROWS
     assert ids.count(-1) == 2
     assert ds.rows_filled == 2
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_statistics_count_every_thread_worker_and_iteration(lance_table, num_workers):
+    baseline = StreamingDataset(
+        lance_table, num_splits=1, read_batch_size=2, io_queue_depth=1, shuffle=False
+    )
+    list(baseline)
+
+    ds = StreamingDataset(
+        lance_table,
+        num_splits=NUM_SPLITS,
+        read_batch_size=2,
+        shuffle=False,
+        transform=_skip_one_row_per_split_transform,
+        on_transform_error="skip",
+    )
+    start = ds.state_dict()
+    loader = StreamingDataLoader(
+        ds,
+        batch_size=6,
+        num_workers=num_workers,
+        multiprocessing_context="spawn" if num_workers else None,
+    )
+    fetch_time = transform_time = 0
+    for iteration in (1, 2):
+        ds.load_state_dict(start)
+        rows = sum(len(batch["id"]) for batch in loader)
+        assert rows == NUM_ROWS - NUM_SPLITS
+        # Only consumed_rows starts again with each iteration.
+        assert ds.consumed_rows == rows
+        assert ds.rows_skipped == NUM_SPLITS * iteration
+        assert ds.bytes_loaded == baseline.bytes_loaded * iteration
+        assert ds.fetch_time > fetch_time
+        assert ds.transform_time > transform_time
+        fetch_time, transform_time = ds.fetch_time, ds.transform_time
 
 
 def test_on_transform_error_skip_drops_bad_rows(lance_table):
