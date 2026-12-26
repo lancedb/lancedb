@@ -792,10 +792,55 @@ def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
     return data_type
 
 
+def _nanosecond_time_fields(value, path=()):
+    """Field paths requiring nanoseconds across the structs in a Python list."""
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        if value.is_valid:
+            yield from _nanosecond_time_fields(value.value, path)
+    elif isinstance(value, pa.Time64Scalar) and value.type.unit == "ns":
+        yield path
+    elif (
+        isinstance(value, dict) or isinstance(value, pa.StructScalar) and value.is_valid
+    ):
+        for key in value.keys():
+            yield from _nanosecond_time_fields(value[key], (*path, key))
+
+
+def _struct_element_to_sql(value, ns_fields, path=()) -> str:
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _struct_element_to_sql(
+            value.value if value.is_valid else None, ns_fields, path
+        )
+    if isinstance(value, pa.StructScalar) and value.is_valid:
+        value = value.cast(_as_python_field_types(value.type))
+        value = {key: value[key] for key in value.keys()}
+    if isinstance(value, dict):
+        return _struct_to_sql(
+            value, lambda k, v: _struct_element_to_sql(v, ns_fields, (*path, k))
+        )
+    if path in ns_fields:
+        return _array_element_to_sql(value)
+    return _nested_value_to_sql(value)
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [_array_element_to_sql(v) for v in value]
+    # make_array needs one time unit per field. Widen only the fields that
+    # need nanoseconds: filters require the other fields to keep their units.
+    ns_fields = {
+        path
+        for v in value
+        if isinstance(
+            v, (dict, pa.StructScalar, pa.DictionaryScalar, pa.RunEndEncodedScalar)
+        )
+        for path in _nanosecond_time_fields(v)
+        if path
+    }
+    if ns_fields:
+        elements = [_struct_element_to_sql(v, ns_fields) for v in value]
+    else:
+        elements = [_array_element_to_sql(v) for v in value]
     numbers = [e for e in elements if e != "NULL"]
     if (
         numbers
@@ -838,6 +883,10 @@ def _(value: Union[set, frozenset]):
 
 @value_to_sql.register(dict)
 def _(value: dict):
+    return _struct_to_sql(value, lambda k, v: _nested_value_to_sql(v))
+
+
+def _struct_to_sql(value: dict, render: Callable) -> str:
     # https://datafusion.apache.org/user-guide/sql/scalar_functions.html#named-struct
     # Render the field name through value_to_sql(str(...)) as well so that keys
     # containing characters meaningful in SQL (e.g. a single quote) are escaped
@@ -845,10 +894,7 @@ def _(value: dict):
     # a key like "it's".
     return (
         "named_struct("
-        + ", ".join(
-            f"{value_to_sql(str(k))}, {_nested_value_to_sql(v)}"
-            for k, v in value.items()
-        )
+        + ", ".join(f"{value_to_sql(str(k))}, {render(k, v)}" for k, v in value.items())
         + ")"
     )
 
@@ -913,10 +959,11 @@ def _(value: pa.ListScalar):
     if not value.is_valid:
         return value_to_sql(None)
     child_type = value.type.value_type
-    if _list_of_times(value.type) and len(value.values) > 0:
-        # The children share one declared unit, so keep it: elements of a Python
-        # list are widened to nanoseconds, and a list of another unit cannot be
-        # compared with the column.
+    if (pa.types.is_struct(child_type) or _list_of_times(value.type)) and len(
+        value.values
+    ) > 0:
+        # Arrow children already share a type. Preserve time units, including
+        # inside structs, so a filter can compare the list with its column.
         if pa.types.is_time(child_type):
             null = f"arrow_cast(NULL, '{_arrow_time_type_to_sql(child_type)}')"
         else:

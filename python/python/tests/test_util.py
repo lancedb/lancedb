@@ -738,6 +738,42 @@ def test_list_of_structs_with_microsecond_times_keeps_the_unit(
     assert table.to_arrow()["events"][0].as_py() == [arrow_struct.as_py(), python_value]
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_filter_list_struct_time_units(mem_db, unit):
+    dtype = pa.time32(unit) if unit in ("s", "ms") else pa.time64(unit)
+    event = pa.struct([("at", dtype), ("times", pa.list_(dtype))])
+    events = pa.array([[{"at": 1, "times": [2, None]}, None]], pa.list_(event))
+    table = mem_db.create_table("appointments", pa.table({"events": events}))
+    stored = table.to_arrow()["events"][0]
+    assert table.count_rows(f"events = {value_to_sql(stored)}") == 1
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_mixed_struct_times(mem_db, nested):
+    def event(at):
+        return {"details": {"at": at}} if nested else {"at": at}
+
+    dtype = pa.struct([("at", pa.time64("ns"))])
+    if nested:
+        dtype = pa.struct([("details", dtype)])
+    table = mem_db.create_table(
+        "appointments", pa.table({"events": pa.array([None], pa.list_(dtype))})
+    )
+    first = pa.scalar(event(123456789), dtype)
+    table.update(values={"events": [first, event(time(0, 0, 2)), None]})
+    assert table.to_arrow()["events"][0].equals(
+        pa.scalar([event(123456789), event(2000000000), None], pa.list_(dtype))
+    )
+
+
+def test_filter_mixed_struct_times_preserves_sibling_units(mem_db):
+    event = pa.struct([("start", pa.time64("us")), ("end", pa.time64("ns"))])
+    events = pa.array([[{"start": 1, "end": 42}]], pa.list_(event))
+    table = mem_db.create_table("appointments", pa.table({"events": events}))
+    values = list(table.to_arrow()["events"][0].values)
+    assert table.count_rows(f"events = {value_to_sql(values)}") == 1
+
+
 def test_update_list_mixing_dictionary_encoded_arrow_struct_and_python_dict(
     tmp_path,
 ):
