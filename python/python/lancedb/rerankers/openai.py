@@ -171,7 +171,7 @@ class OpenaiReranker(Reranker):
         )  # TODO: force version or handle versions < 1.0
         api_key = next(
             (
-                key
+                key.strip()
                 for key in (self.api_key, os.environ.get("OPENAI_API_KEY"))
                 if isinstance(key, str) and key.strip()
             ),
