@@ -6,8 +6,12 @@ import { type IncomingHttpHeaders, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { type Connection, type FunctionProfileKind, connect } from "../lancedb";
-import { decodeFunctionProfile } from "../lancedb/profiling";
+import {
+  decodeFunctionProfile,
+  validateProfileOptions,
+} from "../lancedb/profiling";
 
 type Response = { body: unknown; status?: number };
 
@@ -392,5 +396,41 @@ describe("Function worker profiles", () => {
     expect(falsy.completedAtMillis).toBe(0);
     expect(falsy.error).toBe("");
     expect(falsy.artifactId).toBe("");
+  });
+
+  it("rejects non-plain objects in validateProfileOptions", () => {
+    expect(() =>
+      validateProfileOptions(Object.create(null), ["durationSeconds"]),
+    ).not.toThrow();
+    expect(() =>
+      validateProfileOptions(runInNewContext("({ durationSeconds: 2 })"), [
+        "durationSeconds",
+      ]),
+    ).not.toThrow();
+
+    for (const invalid of [
+      undefined,
+      null,
+      1,
+      true,
+      "options",
+      [],
+      new Date(),
+      new Map(),
+      new Set(),
+      /pattern/,
+      new Error("err"),
+      Promise.resolve(),
+      new Uint8Array(4),
+      Object("abc"),
+      Object(1),
+      Object.create({ durationSeconds: 2 }),
+    ]) {
+      expect(() =>
+        validateProfileOptions(invalid as unknown as object, [
+          "durationSeconds",
+        ]),
+      ).toThrow(new TypeError("profiling expects an options object"));
+    }
   });
 });

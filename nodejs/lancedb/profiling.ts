@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isPlainRecord } from "./schema";
+
 /** Evidence collected from one Function worker's Python execution session. */
 export type FunctionProfileKind = "cpu" | "gpu" | "memory";
 
@@ -73,11 +75,7 @@ export function decodeFunctionProfile(value: string): FunctionProfile {
 }
 
 export function validateProfileOptions(options: object, names: string[]): void {
-  if (
-    typeof options !== "object" ||
-    options === null ||
-    Array.isArray(options)
-  ) {
+  if (!isPlainRecord(options)) {
     throw new TypeError("profiling expects an options object");
   }
   for (const key of Object.keys(options)) {
