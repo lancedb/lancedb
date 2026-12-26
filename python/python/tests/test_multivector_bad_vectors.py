@@ -403,3 +403,65 @@ def test_overwrite_inherited_embedding_multivector(inherited_multivector_table):
         result = table.to_arrow()
         assert result.schema.field("vector").type == vector_type
         assert dict(zip(*result.to_pydict().values())) == rows_after, policy
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_multivector_fixed_size_outer_list_target_schema(operation):
+    """Fixed-size outer lists are normalized and checked against the target schema."""
+    child = pa.list_(pa.float32(), 2)
+    target_type = pa.list_(child)
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("vector", target_type)])
+    data = pa.table(
+        {
+            "id": pa.array([0, 1, 2], pa.int64()),
+            "vector": pa.array(
+                [[[float("nan"), 1.0]], None, [[2.0, 2.0]]],
+                type=pa.list_(child, 1),
+            ),
+        }
+    )
+
+    with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
+        _write_with_schema(operation, schema, data)
+
+    expected = {
+        "drop": {1: None, 2: [[2.0, 2.0]]},
+        "fill": {0: [[9.0, 1.0]], 1: None, 2: [[2.0, 2.0]]},
+        "null": {0: None, 1: None, 2: [[2.0, 2.0]]},
+    }
+    for policy, rows in expected.items():
+        table = _write_with_schema(
+            operation, schema, data, on_bad_vectors=policy, fill_value=9.0
+        )
+        assert table.schema.field("vector").type == target_type
+        assert _rows(table) == rows, policy
+
+    sliced = pa.table(
+        {
+            "id": pa.array([99, 0, 1, 2], pa.int64()),
+            "vector": pa.array(
+                [[[float("nan"), 9.0]], [[float("nan"), 1.0]], None, [[2.0, 2.0]]],
+                type=pa.list_(child, 1),
+            ),
+        }
+    ).slice(1, 3)
+    assert sliced["vector"].chunks[0].offset == 1
+    sliced_table = _write_with_schema(
+        operation, schema, sliced, on_bad_vectors="fill", fill_value=9.0
+    )
+    assert _rows(sliced_table) == expected["fill"]
+
+    null_outer = pa.table(
+        {
+            "id": pa.array([0, 1, 2], pa.int64()),
+            "vector": pa.array([[None], None, [None]], type=pa.list_(pa.null(), 1)),
+        }
+    )
+    with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
+        _write_with_schema(operation, schema, null_outer)
+    dropped = _write_with_schema(operation, schema, null_outer, on_bad_vectors="drop")
+    assert _rows(dropped) == {1: None}
+    filled = _write_with_schema(
+        operation, schema, null_outer, on_bad_vectors="fill", fill_value=9.0
+    )
+    assert _rows(filled) == {0: [[9.0, 9.0]], 1: None, 2: [[9.0, 9.0]]}

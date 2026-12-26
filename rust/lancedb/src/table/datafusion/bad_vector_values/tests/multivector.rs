@@ -404,3 +404,35 @@ async fn test_add_multivector_null_uses_table_schema_nullability() {
         "expected non-nullable error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn test_fill_bad_multivectors_zero_width_null_inner_vector() {
+    use arrow_schema::Schema;
+
+    let ctx = Arc::new(TaskContext::default());
+    let vectors = FixedSizeListArray::try_new_with_length(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        0,
+        Arc::new(Float32Array::from(Vec::<f32>::new())),
+        Some(NullBuffer::from(vec![false])),
+        1,
+    )
+    .unwrap();
+    let mv = make_multivectors(vectors, vec![0i32, 1], None);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "mv",
+        mv.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(mv)]).unwrap();
+    let plan =
+        handle_bad_vector_values(input_plan(batch), BadVectorValueHandling::Fill(0.0)).unwrap();
+    let out = collect(plan, ctx).await.unwrap();
+    let out_mv = out[0].column(0).as_list::<i32>();
+    assert_eq!(out_mv.len(), 1);
+    assert_eq!(out_mv.offsets().as_ref(), &[0, 1]);
+    let inner = out_mv.values().as_fixed_size_list();
+    assert_eq!(inner.len(), 1);
+    assert_eq!(inner.value_length(), 0);
+    assert_eq!(inner.null_count(), 0);
+}

@@ -10104,7 +10104,7 @@ def _multivector_column(
 
 def _is_multivector_input(data_type: pa.DataType) -> bool:
     """A list of vectors. ``[None]`` arrives as list<null>: null vectors."""
-    return (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)) and (
+    return _is_list_like(data_type) and (
         _is_list_like(data_type.value_type) or pa.types.is_null(data_type.value_type)
     )
 
@@ -10158,7 +10158,10 @@ def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
             vector_type = _vector_output_type(
                 vector_field, {**vector_column, "multivector": False}
             )
-        if vector_type == vector_field.type:
+        if (
+            not pa.types.is_fixed_size_list(field.type)
+            and vector_type == vector_field.type
+        ):
             return field.type
         make_list = pa.large_list if pa.types.is_large_list(field.type) else pa.list_
         return make_list(vector_field.with_type(vector_type))
@@ -10378,6 +10381,8 @@ def _handle_bad_multivector_column(
     rows = data[vector_column_name]
     if not _is_multivector_input(rows.type):
         return data
+    if pa.types.is_fixed_size_list(rows.type):
+        rows = rows.cast(pa.list_(rows.type.value_field))
 
     # flatten() skips vectors under null rows and outside a slice.
     vectors = rows.flatten()

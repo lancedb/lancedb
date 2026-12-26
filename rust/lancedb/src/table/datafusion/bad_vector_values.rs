@@ -698,11 +698,12 @@ fn fill_fsl(
     } else {
         fsl.nulls().cloned()
     };
-    Ok(FixedSizeListArray::try_new(
+    Ok(FixedSizeListArray::try_new_with_length(
         child_field,
         fsl.value_length(),
         filled_values,
         nulls,
+        fsl.len(),
     )?)
 }
 
