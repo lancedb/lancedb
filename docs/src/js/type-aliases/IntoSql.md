@@ -16,5 +16,6 @@ type IntoSql:
   | ArrayBufferLike
   | Buffer
   | Uint8Array
-  | IntoSql[];
+  | IntoSql[]
+  | object;
 ```

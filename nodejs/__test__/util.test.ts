@@ -2,8 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { runInNewContext } from "node:vm";
-import type { Vector } from "apache-arrow";
-import { IntoSql, toSQL } from "../lancedb/util";
+import {
+  Field,
+  Int32,
+  List,
+  Struct,
+  TimestampMillisecond,
+  type Vector,
+} from "apache-arrow";
+import { IntoSql, containsExtendedDate, toSQL } from "../lancedb/util";
 import { arrowVersions } from "./arrow_versions";
 test.each([
   ["string", "'string'"],
@@ -80,6 +87,87 @@ test("toSQL rejects other typed arrays", () => {
 test("toSQL({}) throws on unsupported value type", () => {
   expect(() => toSQL({} as unknown as IntoSql)).toThrow(
     "Unsupported value type: object value: ([object Object])",
+  );
+  expect(() => toSQL(Object.create(null) as unknown as IntoSql)).toThrow(
+    "Unsupported value type: object value: ([object Object])",
+  );
+});
+
+test("toSQL serializes plain objects as named_struct", () => {
+  expect(toSQL({ a: 1, b: "it's", c: true, d: null })).toBe(
+    "named_struct('a', 1, 'b', 'it''s', 'c', TRUE, 'd', NULL)",
+  );
+  expect(toSQL({ "o'k": { nested: 2, undef: undefined } })).toBe(
+    "named_struct('o''k', named_struct('nested', 2, 'undef', NULL))",
+  );
+  expect(toSQL([{ x: 1 }, { x: 2 }])).toBe(
+    "make_array(named_struct('x', 1), named_struct('x', 2))",
+  );
+  expect(toSQL([{ k: "b", v: 2 }, { k: "c" }])).toBe(
+    "make_array(named_struct('k', 'b', 'v', 2), named_struct('k', 'c', 'v', NULL))",
+  );
+  expect(
+    toSQL([
+      { k: "b", v: 2 },
+      { v: 3, k: "c" },
+    ]),
+  ).toBe(
+    "make_array(named_struct('k', 'b', 'v', 2), named_struct('k', 'c', 'v', 3))",
+  );
+  expect(toSQL([{ k: "b", v: 2 }, null, { k: "c" }])).toBe(
+    "make_array(named_struct('k', 'b', 'v', 2), NULL, named_struct('k', 'c', 'v', NULL))",
+  );
+  expect(toSQL([{ a: { x: 1 } }, { a: { x: 1, y: 2 } }])).toBe(
+    "make_array(named_struct('a', named_struct('x', 1, 'y', NULL)), named_struct('a', named_struct('x', 1, 'y', 2)))",
+  );
+  expect(toSQL([[{ k: "a" }], [{ k: "b", v: 1 }]])).toBe(
+    "make_array(make_array(named_struct('k', 'a', 'v', NULL)), make_array(named_struct('k', 'b', 'v', 1)))",
+  );
+  expect(toSQL([{ a: [{ k: "x" }] }, { a: [{ k: "y", v: 2 }] }])).toBe(
+    "make_array(named_struct('a', make_array(named_struct('k', 'x', 'v', NULL))), named_struct('a', make_array(named_struct('k', 'y', 'v', 2))))",
+  );
+  const nullProto = Object.assign(Object.create(null), { x: 1 });
+  expect(toSQL(nullProto)).toBe("named_struct('x', 1)");
+  const otherRealm: IntoSql = runInNewContext("({ x: 1, y: 'a' })");
+  expect(toSQL(otherRealm)).toBe("named_struct('x', 1, 'y', 'a')");
+});
+
+test("toSQL passes child types into named_struct for extended dates", () => {
+  const extended = new Date("+010000-01-01T00:00:00.000Z");
+  const structType = new Struct([
+    new Field("id", new Int32(), true),
+    new Field("ts", new TimestampMillisecond("UTC"), true),
+  ]);
+  expect(containsExtendedDate({ id: 1, ts: extended })).toBe(true);
+  expect(
+    containsExtendedDate({ id: 1, ts: new Date("2024-01-01T00:00:00.000Z") }),
+  ).toBe(false);
+  expect(toSQL({ id: 1, ts: extended }, structType)).toBe(
+    `named_struct('id', 1, 'ts', arrow_cast(${extended.getTime()}, 'Timestamp(Millisecond, Some("UTC"))'))`,
+  );
+  const listOfStructType = new List(new Field("item", structType, true));
+  expect(
+    toSQL(
+      [
+        { id: 1, ts: extended },
+        { id: 2, ts: "2024-01-01T00:00:00.000Z" },
+      ],
+      listOfStructType,
+    ),
+  ).toBe(
+    `make_array(named_struct('id', 1, 'ts', arrow_cast(arrow_cast(${extended.getTime()}, 'Timestamp(Millisecond, Some("UTC"))'), 'Timestamp(Millisecond, Some("UTC"))')), named_struct('id', 2, 'ts', arrow_cast('2024-01-01T00:00:00.000Z', 'Timestamp(Millisecond, Some("UTC"))')))`,
+  );
+});
+
+test("toSQL rejects non-plain objects such as Map and class instances", () => {
+  class Box {
+    x = 1;
+  }
+  expect(() => toSQL(new Box() as unknown as IntoSql)).toThrow(
+    "Unsupported value type",
+  );
+  expect(() => toSQL(new Map([["x", 1]]) as unknown as IntoSql)).toThrow(
+    "Unsupported value type",
   );
 });
 test("toSQL() throws on unsupported value type", () => {

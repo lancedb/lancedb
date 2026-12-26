@@ -19,6 +19,7 @@ import {
   Schema,
   Struct,
   TimestampMicrosecond,
+  TimestampMillisecond,
   Uint64,
   Utf8,
 } from "../lancedb/arrow";
@@ -359,6 +360,236 @@ describe("Embedded update with Arrow values", () => {
         lists.update({ values: { id: 2, items: row.items } }),
       ).rejects.toThrow("Cannot update a column from an Arrow vector of");
       expect(await lists.version()).toBe(version);
+    });
+  });
+
+  describe("plain object struct values", () => {
+    it("updates struct columns with plain objects, nested structs, and lists of structs", async () => {
+      const db = await connect(tmpDir.name);
+      const itemStruct = new Struct([
+        new Field("k", new Utf8(), true),
+        new Field("v", new Int32(), true),
+      ]);
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "meta",
+          new Struct([
+            new Field("x", new Int32(), true),
+            new Field("y", new Utf8(), true),
+            new Field("d", new TimestampMillisecond("UTC"), true),
+            new Field(
+              "nested",
+              new Struct([new Field("q", new Float64(), true)]),
+              true,
+            ),
+            new Field(
+              "tags",
+              new List(new Field("item", new Utf8(), true)),
+              true,
+            ),
+          ]),
+          true,
+        ),
+        new Field("items", new List(new Field("item", itemStruct, true)), true),
+      ]);
+      const structTable = await db.createTable(
+        "structs",
+        [
+          {
+            id: 1,
+            meta: {
+              x: 1,
+              y: "a",
+              d: new Date(0),
+              nested: { q: 0 },
+              tags: ["init"],
+            },
+            items: [{ k: "a", v: 1 }],
+          },
+        ],
+        { schema },
+      );
+
+      await structTable.update({
+        where: "id = 1",
+        values: {
+          meta: {
+            y: "it's",
+            x: 9,
+            d: new Date("+010000-01-01T00:00:00.000Z"),
+            nested: { q: Number.NaN },
+            tags: ["z"],
+          },
+          items: [
+            { k: "b", v: 2 },
+            { k: "c", v: undefined },
+          ],
+        },
+      });
+
+      const [updated] = await structTable.query().where("id = 1").toArray();
+      const meta = updated.meta.toJSON();
+      expect(meta.x).toBe(9);
+      expect(meta.y).toBe("it's");
+      expect(meta.d).toBe(new Date("+010000-01-01T00:00:00.000Z").getTime());
+      expect(Number.isNaN(meta.nested.toJSON().q)).toBe(true);
+      expect(Array.from(meta.tags)).toEqual(["z"]);
+      expect(
+        Array.from(updated.items, (item: { toJSON(): unknown }) =>
+          item.toJSON(),
+        ),
+      ).toEqual([
+        { k: "b", v: 2 },
+        { k: "c", v: null },
+      ]);
+
+      // Omitted subfields become null, matching Python behavior.
+      await structTable.update({
+        where: "id = 1",
+        values: { meta: { x: 42 } },
+      });
+      const [partial] = await structTable.query().where("id = 1").toArray();
+      expect(partial.meta.toJSON()).toEqual({
+        x: 42,
+        y: null,
+        d: null,
+        nested: null,
+        tags: null,
+      });
+
+      // Lists of structs with omitted or reordered keys unify to a common struct type.
+      await structTable.update({
+        where: "id = 1",
+        values: {
+          items: [{ k: "b", v: 2 }, { k: "c" }, { v: 4, k: "d" }],
+        },
+      });
+      const [unified] = await structTable.query().where("id = 1").toArray();
+      expect(
+        Array.from(unified.items, (item: { toJSON(): unknown }) =>
+          item.toJSON(),
+        ),
+      ).toEqual([
+        { k: "b", v: 2 },
+        { k: "c", v: null },
+        { k: "d", v: 4 },
+      ]);
+
+      // Nested structs and nested lists of structs unify keys recursively.
+      const nestedStructSchema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "nestedStructs",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field(
+                  "a",
+                  new Struct([
+                    new Field("x", new Int32(), true),
+                    new Field("y", new Int32(), true),
+                  ]),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "nestedLists",
+          new List(
+            new Field(
+              "item",
+              new List(new Field("item", itemStruct, true)),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nestedTable = await db.createTable(
+        "nested_structs",
+        [
+          {
+            id: 1,
+            nestedStructs: [{ a: { x: 0, y: 0 } }],
+            nestedLists: [[{ k: "init", v: 0 }]],
+          },
+        ],
+        { schema: nestedStructSchema },
+      );
+
+      await nestedTable.update({
+        where: "id = 1",
+        values: {
+          nestedStructs: [{ a: { x: 1 } }, { a: { x: 1, y: 2 } }],
+          nestedLists: [[{ k: "a" }], [{ k: "b", v: 1 }]],
+        },
+      });
+
+      const [nestedUpdated] = await nestedTable
+        .query()
+        .where("id = 1")
+        .toArray();
+      expect(
+        Array.from(
+          nestedUpdated.nestedStructs,
+          (item: { toJSON(): { a: { toJSON(): unknown } } }) => ({
+            a: item.toJSON().a.toJSON(),
+          }),
+        ),
+      ).toEqual([{ a: { x: 1, y: null } }, { a: { x: 1, y: 2 } }]);
+      expect(
+        Array.from(
+          nestedUpdated.nestedLists,
+          (inner: Iterable<{ toJSON(): unknown }>) =>
+            Array.from(inner, (item) => item.toJSON()),
+        ),
+      ).toEqual([[{ k: "a", v: null }], [{ k: "b", v: 1 }]]);
+
+      const extendedTs = new Date("+010000-01-01T00:00:00.000Z");
+      const isoTs = "2024-01-01T00:00:00.000Z";
+      const temporalStructSchema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field(
+          "events",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field("ts", new TimestampMillisecond("UTC"), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const temporalTable = await db.createTable(
+        "update_struct_temporal_list",
+        [{ id: 1, events: [{ ts: new Date("2020-01-01T00:00:00.000Z") }] }],
+        { schema: temporalStructSchema },
+      );
+      await temporalTable.update({
+        where: "id = 1",
+        values: {
+          events: [{ ts: extendedTs }, { ts: isoTs }],
+        },
+      });
+      const [temporalUpdated] = await temporalTable
+        .query()
+        .where("id = 1")
+        .toArray();
+      expect(
+        Array.from(
+          temporalUpdated.events,
+          (item: { toJSON(): { ts: number } }) => item.toJSON().ts,
+        ),
+      ).toEqual([extendedTs.getTime(), new Date(isoTs).getTime()]);
     });
   });
 });
