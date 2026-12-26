@@ -40,136 +40,146 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
   let lancedb: Lancedb;
   let sdk: Sdk;
   let tmpDir: tmp.DirResult;
+  let db: Connection;
+
+  // Only apache-arrow 21 has record batch metadata and view types.
+  const itArrow21 = Number(major) >= 21 ? it : it.skip;
 
   beforeAll(() => {
     ({ arrow, lancedb, sdk } = loadLancedb(major));
   });
-  beforeEach(() => {
+  beforeEach(async () => {
     tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    db = await lancedb.connect(tmpDir.name);
   });
   afterEach(() => tmpDir.removeCallback());
 
-  const groups = [
-    ["red", "green", "blue"],
-    ["cat", "dog", "bird", "fish"],
-    ["x", "red", null],
-  ];
+  const utf8 = (words: (string | null)[]) =>
+    arrow.vectorFromArray(words, new arrow.Utf8());
+  const words = (count: number, prefix = "w") =>
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`);
+  const upTo = (count: number) => Array.from({ length: count }, (_, i) => i);
 
-  function schema(nested: boolean): ArrowNs.Schema {
-    const words = () =>
-      new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32());
-    const fields = [
-      new arrow.Field("id", new arrow.Int32(), true),
-      new arrow.Field("word", words(), true),
+  describe("query().toArrow() results", () => {
+    const groups = [
+      ["red", "green", "blue"],
+      ["cat", "dog", "bird", "fish"],
+      ["x", "red", null],
     ];
-    if (!nested) {
-      return new arrow.Schema(fields);
+
+    function schema(): ArrowNs.Schema {
+      const word = () =>
+        new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32());
+      const code = new arrow.Dictionary(new arrow.Int32(), new arrow.Int16());
+      const label = new arrow.Field("label", word(), true);
+      const item = new arrow.Field("item", word(), true);
+      return new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("word", word(), true),
+        new arrow.Field("code", code, true),
+        new arrow.Field("meta", new arrow.Struct([label]), true),
+        new arrow.Field("tags", new arrow.List(item), true),
+      ]);
     }
-    return new arrow.Schema([
-      ...fields,
-      new arrow.Field(
-        "code",
-        new arrow.Dictionary(new arrow.Int32(), new arrow.Int16()),
-        true,
-      ),
-      new arrow.Field(
-        "meta",
-        new arrow.Struct([new arrow.Field("label", words(), true)]),
-        true,
-      ),
-      new arrow.Field(
-        "tags",
-        new arrow.List(new arrow.Field("item", words(), true)),
-        true,
-      ),
-    ]);
-  }
 
-  function rows(group: number, nested: boolean) {
-    const words = groups[group];
-    return Array.from({ length: 12 }, (_, i) => {
-      const id = group * 100 + i;
-      const word = words[i % words.length];
-      if (!nested) {
-        return { id, word };
-      }
-      return {
-        id,
-        word,
-        code: word === null ? null : (group + 1) * 1000 + (i % words.length),
-        meta: { label: word === null ? null : `${word}-${group}` },
-        tags: word === null ? null : [word, `g${group}`],
-      };
+    function rows(group: number) {
+      return Array.from({ length: 12 }, (_, i) => {
+        const word = groups[group][i % groups[group].length];
+        return {
+          id: group * 100 + i,
+          word,
+          code: word === null ? null : (group + 1) * 1000 + (i % 4),
+          meta: { label: word === null ? null : `${word}-${group}` },
+          tags: word === null ? null : [word, `g${group}`],
+        };
+      });
+    }
+
+    async function read(table: Table) {
+      const all = await table.query().toArray();
+      return all
+        .map(({ id, word, code, meta, tags }) => ({
+          id,
+          word,
+          code,
+          meta: { label: meta.label },
+          tags: tags && [...tags],
+        }))
+        .sort((a, b) => a.id - b.id);
+    }
+
+    const expected = [0, 1, 2].flatMap(rows);
+
+    // Three appends with different words: the result has one batch, and one
+    // dictionary per column, for each fragment.
+    async function source(): Promise<ArrowNs.Table> {
+      const src = await db.createTable("src", rows(0), { schema: schema() });
+      await src.add(rows(1));
+      await src.add(rows(2));
+      const all = await src.query().toArrow();
+      expect(all.batches.length).toBeGreaterThan(1);
+      return all;
+    }
+
+    it("are stored by createTable", async () => {
+      const created = await db.createTable("created", await source());
+      expect(await read(created)).toEqual(expected);
+      const type = (await created.schema()).fields[1].type;
+      expect(arrow.DataType.isDictionary(type)).toBe(true);
     });
-  }
 
-  async function read(table: Table) {
-    const all = await table.query().toArray();
-    return all
-      .map((row) => ({
-        id: row.id,
-        word: row.word,
-        code: row.code,
-        label: row.meta?.label,
-        tags: row.tags ? [...row.tags] : row.tags,
-      }))
-      .sort((a, b) => a.id - b.id);
-  }
-
-  // Three appends with different words: the query result has one batch,
-  // and one dictionary, per fragment.
-  async function source(db: Connection, nested: boolean) {
-    const src = await db.createTable("src", rows(0, nested), {
-      schema: schema(nested),
+    it("are stored by add", async () => {
+      const all = await source();
+      const added = await db.createEmptyTable("added", all.schema);
+      await added.add(all);
+      expect(await read(added)).toEqual(expected);
     });
-    await src.add(rows(1, nested));
-    await src.add(rows(2, nested));
-    const all = await src.query().toArrow();
-    expect(all.batches.length).toBeGreaterThan(1);
-    return { all, expected: await read(src) };
-  }
 
-  it("createTable stores a toArrow() result", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const { all, expected } = await source(db, false);
-    expect(expected.map((r) => r.word)).toContain("bird");
-    const created = await db.createTable("created", all);
-    expect(await read(created)).toEqual(expected);
-    const type = (await created.schema()).fields[1].type;
-    expect(arrow.DataType.isDictionary(type)).toBe(true);
-  });
-
-  it("add stores a toArrow() result", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const { all, expected } = await source(db, false);
-    const added = await db.createEmptyTable("added", all.schema);
-    await added.add(all);
-    expect(await read(added)).toEqual(expected);
-  });
-
-  it("mergeInsert stores a toArrow() result", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const { all, expected } = await source(db, false);
-    const merged = await db.createTable("merged", rows(1, false).slice(0, 4), {
-      schema: schema(false),
+    it("are stored by mergeInsert", async () => {
+      const all = await source();
+      const merged = await db.createTable("merged", rows(1).slice(0, 4), {
+        schema: schema(),
+      });
+      await merged
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute(all);
+      expect(await read(merged)).toEqual(expected);
     });
-    await merged
-      .mergeInsert("id")
-      .whenMatchedUpdateAll()
-      .whenNotMatchedInsertAll()
-      .execute(all);
-    expect(await read(merged)).toEqual(expected);
+
+    it("are stored after slicing their batches", async () => {
+      const all = await source();
+      const sliced = new arrow.Table(all.batches.map((b) => b.slice(2)));
+      const ids = [...sliced.getChild("id")!];
+      const copy = await db.createTable("copy", sliced);
+      expect(await read(copy)).toEqual(
+        expected.filter((row) => ids.includes(row.id)),
+      );
+    });
+
+    it.each([
+      ["Utf8", 30, words(100)],
+      ["Bool", 2, upTo(32).map((i) => i % 2 === 0)],
+    ] as const)(
+      "are stored when equal %s dictionaries only fit the index type once",
+      async (kind, maxBatchLength, values) => {
+        const type = new arrow.Dictionary(new arrow[kind](), new arrow.Int8());
+        const src = await db.createTable(
+          "src",
+          values.map((v) => ({ v })),
+          { schema: new arrow.Schema([new arrow.Field("v", type, true)]) },
+        );
+        const all = await src.query().toArrow({ maxBatchLength });
+        expect(all.batches.length).toBeGreaterThan(1);
+        const copy = await db.createTable("copy", all);
+        const stored = (await copy.query().toArray()).map((row) => row.v);
+        expect(stored).toEqual(values);
+      },
+    );
   });
 
-  it("keeps nested and non-string dictionary values", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const { all, expected } = await source(db, true);
-    const created = await db.createTable("created", all);
-    expect(await read(created)).toEqual(expected);
-  });
-
-  it("stores concatenated tables with their own dictionaries", async () => {
-    const db = await lancedb.connect(tmpDir.name);
+  it("stores concatenated tables", async () => {
     const table = arrow
       .tableFromArrays({ s: ["a", "b"] })
       .concat(arrow.tableFromArrays({ s: ["c", "a", "d"] }));
@@ -179,817 +189,351 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
     expect(stored).toEqual(["a", "b", "c", "a", "d"]);
   });
 
-  it("writes equal dictionaries with a narrow index type once", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const type = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int8());
-    const words = Array.from({ length: 100 }, (_, i) => `w${i}`);
-    const src = await db.createTable(
-      "src",
-      words.map((w) => ({ w })),
-      { schema: new arrow.Schema([new arrow.Field("w", type, true)]) },
-    );
-    // One fragment, so every batch has a dictionary with the same values.
-    const all = await src.query().toArrow({ maxBatchLength: 30 });
-    expect(all.batches.length).toBeGreaterThan(1);
-    const copy = await db.createTable("copy", all);
-    expect((await copy.query().toArray()).map((row) => row.w)).toEqual(words);
-  });
-
-  it("does not copy tables whose batches share their dictionaries", () => {
-    const one = arrow.tableFromArrays({ s: ["a", "b"] });
-    const shared = new arrow.Table([one.batches[0], one.batches[0].slice(1)]);
-    const plain = arrow
-      .tableFromArrays({ n: new Int32Array([1]) })
-      .concat(arrow.tableFromArrays({ n: new Int32Array([2]) }));
-    expect(sdk.shareDictionaries(shared)).toBe(shared);
-    expect(sdk.shareDictionaries(plain)).toBe(plain);
-  });
-
-  it("rejects dictionaries that do not fit the index type together", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const type = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int8());
-    const schema = new arrow.Schema([new arrow.Field("w", type, true)]);
-    const words = (k: number) =>
-      Array.from({ length: 100 }, (_, i) => ({ w: `w${k}-${i}` }));
-    const src = await db.createTable("src", words(0), { schema });
-    await src.add(words(1));
-    const all = await src.query().toArrow();
-    await expect(db.createTable("copy", all)).rejects.toThrow(
-      "more than Int8 indices can address",
-    );
-  });
-
-  it("stores batches whose dictionaries are all empty", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const src = await db.createTable("src", [{ id: 1, word: null }], {
-      schema: schema(false),
-    });
-    await src.add([{ id: 2, word: null }]);
-    const all = await src.query().toArrow();
-    expect(all.batches.length).toBeGreaterThan(1);
-    const copy = await db.createTable("copy", all);
-    expect(await read(copy)).toEqual(await read(src));
-  });
-
-  it("stores sliced batches", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const { all } = await source(db, true);
-    const sliced = new arrow.Table(all.batches.map((batch) => batch.slice(2)));
-    const ids = [...sliced.getChild("id")!];
-    const copy = await db.createTable("copy", sliced);
-    const stored = await read(copy);
-    const src = await read(await db.openTable("src"));
-    expect(stored).toEqual(src.filter((row) => ids.includes(row.id)));
-    expect(stored.length).toBe(sliced.numRows);
-  });
-
-  // Distinct values fit Int8 (100), entries of both dictionaries do not (180).
-  it("stores an Int8 dictionary that a later batch extends", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const type = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int8());
-    const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`);
-    const table = new arrow.Table({
-      w: arrow.vectorFromArray(words(80), type),
-    }).concat(new arrow.Table({ w: arrow.vectorFromArray(words(100), type) }));
-    const copy = await db.createTable("copy", table);
-    const stored = (await copy.query().toArray()).map((row) => row.w);
-    expect(stored).toEqual([...words(80), ...words(100)]);
-  });
-
-  // Two columns share one dictionary id but have Int32 and Int8 indices.
-  function sharedDictionaryTable(perBatch: number) {
-    const utf8 = new arrow.Utf8();
-    const wide = new arrow.Dictionary(utf8, new arrow.Int32(), 77);
-    const narrow = new arrow.Dictionary(utf8, new arrow.Int8(), 77);
-    const schema = new arrow.Schema([
-      new arrow.Field("wide", wide, true),
-      new arrow.Field("narrow", narrow, true),
+  // The children of an empty batch built from vectors are `Vector`s.
+  it.each([
+    ["first", [[], ["a"], ["b"]]],
+    ["middle", [["a"], [], ["b"]]],
+    ["last", [["a"], ["b"], []]],
+  ])("stores tables whose %s batch is empty", async (_, batches) => {
+    const word = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32());
+    const meta = new arrow.Struct([
+      new arrow.Field("x", new arrow.Int32(), true),
     ]);
-    const batches = [0, 1, 2].map((k) => {
-      const words = Array.from({ length: perBatch }, (_, i) => `b${k}-${i}`);
-      const dictionary = arrow.vectorFromArray(words, utf8);
-      const column = (
-        type: ArrowNs.Dictionary,
-        indices: Int32Array | Int8Array,
-      ) =>
-        arrow.makeData({ type, length: perBatch, data: indices, dictionary });
-      const order = words.map((_, i) => perBatch - 1 - i);
-      const data = arrow.makeData({
-        type: new arrow.Struct(schema.fields),
-        length: perBatch,
-        nullCount: 0,
-        children: [
-          column(wide, Int32Array.from(order)),
-          column(narrow, Int8Array.from(order)),
-        ],
-      });
-      return new arrow.RecordBatch(schema, data);
-    });
-    return new arrow.Table(schema, batches);
-  }
-
-  it("checks a shared dictionary against its narrowest index type", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const fits = sharedDictionaryTable(40);
-    const copy = await db.createTable("fits", fits);
-    const stored = await copy.query().toArray();
-    expect(stored.map((row) => row.narrow)).toEqual([
-      ...fits.getChild("wide")!,
+    const [first, ...rest] = (batches as string[][]).map(
+      (list) =>
+        new arrow.Table({
+          word: arrow.vectorFromArray(list, word),
+          meta: arrow.vectorFromArray(
+            list.map(() => ({ x: 1 })),
+            meta,
+          ),
+        }),
+    );
+    const table = await db.createTable("t", first.concat(...rest));
+    const stored = await table.query().toArray();
+    expect(stored.map((row) => [row.word, row.meta.x])).toEqual([
+      ["a", 1],
+      ["b", 1],
     ]);
-    expect(stored.map((row) => row.wide)).toEqual([...fits.getChild("wide")!]);
-    await expect(
-      db.createTable("overflow", sharedDictionaryTable(50)),
-    ).rejects.toThrow("more than Int8 indices can address");
   });
 
   type Part = {
     values: ArrowNs.Vector;
-    indices: Int8Array | Int32Array | BigInt64Array;
-    length?: number;
-    nullBitmap?: Uint8Array;
-    nullCount?: number;
+    indices: (number | bigint)[];
+    /** Rows that are null, whatever their index is. */
+    nulls?: number[];
   };
 
-  // A table of one dictionary column "v", one batch per part.
+  // One batch per part.  Every column has the part's dictionary and indices.
   function dictionaryTable(
-    type: ArrowNs.Dictionary,
+    types: ArrowNs.Dictionary[],
     parts: Part[],
-    metadata?: Map<string, string>,
   ): ArrowNs.Table {
-    const schema = new arrow.Schema([new arrow.Field("v", type, true)]);
-    const RecordBatch = arrow.RecordBatch as unknown as new (
-      ...args: unknown[]
-    ) => ArrowNs.RecordBatch;
-    const batches = parts.map((part) => {
-      const length = part.length ?? part.indices.length;
-      const child = arrow.makeData({
-        type,
-        length,
-        nullCount: part.nullCount ?? 0,
-        nullBitmap: part.nullBitmap,
-        data: part.indices,
-        dictionary: part.values,
-      } as never) as ArrowNs.Data;
-      const data = arrow.makeData({
-        type: new arrow.Struct(schema.fields),
-        length,
-        nullCount: 0,
-        children: [child],
-      });
-      // apache-arrow 15 to 20 take no third argument.
-      return metadata === undefined
-        ? new RecordBatch(schema, data)
-        : new RecordBatch(schema, data, metadata);
+    const schema = new arrow.Schema(
+      types.map((type, i) => new arrow.Field(`c${i}`, type, true)),
+    );
+    const batches = parts.map(({ values, indices, nulls = [] }) => {
+      const length = indices.length;
+      const nullBitmap = new Uint8Array(Math.ceil(length / 8)).fill(255);
+      for (const row of nulls) {
+        nullBitmap[row >> 3] &= ~(1 << (row & 7));
+      }
+      const children = types.map((type) =>
+        arrow.makeData({
+          type,
+          length,
+          nullCount: nulls.length,
+          nullBitmap,
+          data: new type.indices.ArrayType(indices as never),
+          dictionary: values,
+        } as never),
+      );
+      const type = new arrow.Struct(schema.fields);
+      return new arrow.RecordBatch(
+        schema,
+        arrow.makeData({ type, length, nullCount: 0, children }),
+      );
     });
     return new arrow.Table(schema, batches);
   }
 
-  function int64Vector(type: ArrowNs.DataType, values: bigint[]) {
-    return arrow.makeVector(
-      arrow.makeData({
-        type,
-        length: values.length,
-        data: BigInt64Array.from(values),
-      } as never),
-    );
-  }
-
-  // The 64-bit values of column "v" as the IPC writer sees them, read from
-  // the buffers after round-tripping through Arrow IPC file format.  Lance
-  // cannot store dictionaries of timestamps, so these cases check the IPC
-  // output rather than createTable.
-  function writtenInt64(table: ArrowNs.Table): bigint[] {
-    const shared = sdk.shareDictionaries(table);
-    const bytes =
-      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-    const roundtrip = arrow.tableFromIPC(bytes);
-    return roundtrip.batches.flatMap((batch) => {
-      const data = batch.getChild("v")!.data[0];
-      // apache-arrow 15 and 16 hold 64-bit values as pairs of Int32, and IPC
-      // buffers may be padded past `data.length`.
-      const dictionary = data.dictionary!.data.flatMap(({ values, length }) => [
-        ...new BigInt64Array(values.buffer, values.byteOffset, length),
-      ]);
-      const indices = data.values as Int8Array | Int32Array;
-      return Array.from(
-        { length: data.length },
-        (_, i) => dictionary[indices[i]],
+  // The stored bytes of each row of a column.  Decoded values would hide, for
+  // example, a lost byte order mark.
+  function rawRows(table: ArrowNs.Table, column = 0): (number[] | null)[] {
+    return table.batches.flatMap((batch) => {
+      const data = batch.data.children[column];
+      const entries = data.dictionary!.data.flatMap((chunk) => {
+        const { values, valueOffsets, stride } = chunk;
+        const bytes = Buffer.from(
+          values.buffer,
+          values.byteOffset,
+          values.byteLength,
+        );
+        const start = (i: number) =>
+          valueOffsets
+            ? Number(valueOffsets[i])
+            : i * stride * values.BYTES_PER_ELEMENT;
+        return upTo(chunk.length).map((i) =>
+          chunk.getValid(i)
+            ? [...bytes.subarray(start(i), start(i + 1))]
+            : null,
+        );
+      });
+      return upTo(data.length).map((i) =>
+        data.getValid(i) ? entries[Number(data.values[i])] : null,
       );
     });
   }
 
-  it("keeps timestamps that differ below a millisecond apart", () => {
-    const ns = new arrow.TimestampNanosecond();
-    const values = [1767225600000000000n, 1767225600000000100n];
-    const table = dictionaryTable(
-      new arrow.Dictionary(ns, new arrow.Int32()),
-      values.map((value) => ({
-        values: int64Vector(ns, [value]),
-        indices: new Int32Array([0]),
-      })),
+  async function expectStored(table: ArrowNs.Table) {
+    const created = await db.createTable("t", table, { mode: "overwrite" });
+    const stored = await created.query().toArrow();
+    table.schema.fields.forEach((_, column) => {
+      expect(rawRows(stored, column)).toEqual(rawRows(table, column));
+    });
+  }
+
+  function utf8Dictionary(indices: ArrowNs.DataType = new arrow.Int32()) {
+    return new arrow.Dictionary(new arrow.Utf8(), indices as ArrowNs.Int32);
+  }
+
+  it("stores dictionaries that share chunks", async () => {
+    const chunks = ["a", "b", "c"].map((word) => utf8([word]).data[0]);
+    // One batch per list of chunks, with one row for each dictionary entry.
+    const table = (lists: number[][]) =>
+      dictionaryTable(
+        [utf8Dictionary()],
+        lists.map((list) => ({
+          values: new arrow.Vector(list.map((i) => chunks[i])),
+          indices: upTo(list.length),
+        })),
+      );
+    await expectStored(
+      table([
+        [0, 1],
+        [0, 2],
+      ]),
     );
-    expect(writtenInt64(table)).toEqual(values);
+    await expectStored(
+      table([
+        [0, 1],
+        [1, 2],
+      ]),
+    );
+    // The Arrow writers can extend a dictionary, so this needs no merge.
+    const growing = table([[0], [0, 1], [0, 1], [0, 1, 2]]);
+    expect(sdk.shareDictionaries(growing)).toBe(growing);
+    // Arrow JS 17 and later lose count of the chunks if one is shorter.
+    await expectStored(table([[0, 1], [0], [0, 1, 2]]));
   });
 
-  // 100 distinct epoch nanosecond values, 180 entries: Int8 needs the distinct
-  // values only, and `.get()` collapses them all to float milliseconds.
-  it("merges nanosecond timestamps by their stored value", () => {
-    const ns = new arrow.TimestampNanosecond();
-    const base = 1767225600000000000n;
-    const range = (n: number) =>
-      Array.from({ length: n }, (_, i) => base + BigInt(i));
-    const table = dictionaryTable(
-      new arrow.Dictionary(ns, new arrow.Int8()),
-      [80, 100].map((n) => ({
-        values: int64Vector(ns, range(n)),
-        indices: Int8Array.from(range(n), (_, i) => i),
-      })),
+  it("stores batches whose dictionaries are all empty", async () => {
+    const part = { indices: [0], nulls: [0] };
+    await expectStored(
+      dictionaryTable(
+        [utf8Dictionary()],
+        [
+          { values: utf8([]), ...part },
+          { values: utf8([]), ...part },
+        ],
+      ),
     );
-    expect(writtenInt64(table)).toEqual([...range(80), ...range(100)]);
   });
 
-  it("stores an all-null batch with an empty 64-bit index buffer", async () => {
-    const db = await lancedb.connect(tmpDir.name);
+  // `.get()` does not tell the two values of any of these apart.  Lance stores
+  // no timestamp or decimal dictionaries, so this checks the IPC file.
+  it.each(["byte order mark", "signed zero", "timestamp", "decimal"])(
+    "keeps values apart that differ in their bytes only: %s",
+    (name) => {
+      const fixed = (type: ArrowNs.DataType, data: unknown) =>
+        arrow.makeVector(arrow.makeData({ type, length: 1, data } as never));
+      const ns = new arrow.TimestampNanosecond();
+      const decimal = new arrow.Decimal(0, 38, 128);
+      const values = {
+        "byte order mark": () => [utf8(["a"]), utf8(["\uFEFFa"])],
+        "signed zero": () =>
+          [0, -0].map((v) => fixed(new arrow.Float64(), Float64Array.of(v))),
+        timestamp: () =>
+          [1767225600000000000n, 1767225600000000100n].map((v) =>
+            fixed(ns, BigInt64Array.of(v)),
+          ),
+        decimal: () =>
+          [0, 1].map((v) => fixed(decimal, Uint32Array.of(v, 0x20_0000, 0, 0))),
+      }[name]!();
+      const table = dictionaryTable(
+        [new arrow.Dictionary(values[0].type, new arrow.Int32())],
+        values.map((dictionary) => ({ values: dictionary, indices: [0] })),
+      );
+      const file = arrow.RecordBatchFileWriter.writeAll(
+        sdk.shareDictionaries(table),
+      ).toUint8Array(true);
+      const [first, second] = rawRows(arrow.tableFromIPC(file));
+      expect([first, second]).toEqual(rawRows(table));
+      expect(first).not.toEqual(second);
+    },
+  );
+
+  it.each(["LargeUtf8", "LargeBinary"] as const)(
+    "stores sliced %s dictionaries",
+    async (kind) => {
+      const type = new arrow[kind]();
+      const slice = (list: (string | null)[], end?: number) =>
+        arrow
+          .vectorFromArray(
+            list.map((word) =>
+              word === null || kind === "LargeUtf8" ? word : Buffer.from(word),
+            ),
+            type,
+          )
+          .slice(1, end);
+      const column = new arrow.Dictionary(type, new arrow.Int32());
+      await expectStored(
+        dictionaryTable(
+          [column],
+          [
+            { values: slice(["drop", "a", null, "b"]), indices: [0, 1, 2] },
+            { values: slice(["dropped", "c", "a"]), indices: [0, 1] },
+          ],
+        ),
+      );
+      const empty = { indices: [0], nulls: [0] };
+      const created = await db.createTable(
+        "empty",
+        dictionaryTable(
+          [column],
+          [
+            { values: slice(["drop", "a"], 1), ...empty },
+            { values: slice(["dropped", "b"], 1), ...empty },
+          ],
+        ),
+      );
+      expect(await created.countRows("c0 IS NULL")).toBe(2);
+    },
+  );
+
+  it("rejects a merged dictionary that does not fit the index type", async () => {
+    // Both columns have one dictionary id, so also one merged dictionary.
+    const type = new arrow.Utf8();
+    const shared = (last: number) =>
+      dictionaryTable(
+        [new arrow.Int32(), new arrow.Int8()].map(
+          (indices) => new arrow.Dictionary(type, indices, 77),
+        ),
+        [
+          { values: utf8(words(64, "a")), indices: upTo(64) },
+          { values: utf8(words(last, "b")), indices: upTo(last) },
+        ],
+      );
+    await expectStored(shared(64));
+    await expect(db.createTable("over", shared(65))).rejects.toThrow(
+      "Merged dictionary has 129 entries, more than Int8 indices can address",
+    );
+    // Every entry of a dictionary that adds a value counts.
+    const overlapping = dictionaryTable(
+      [utf8Dictionary(new arrow.Int8())],
+      [80, 100].map((n) => ({ values: utf8(words(n)), indices: upTo(n) })),
+    );
+    await expect(db.createTable("over", overlapping)).rejects.toThrow(
+      "Merged dictionary has 180 entries, more than Int8 indices can address",
+    );
+  });
+
+  it("rejects invalid indices of rows that are not null", async () => {
+    const table = (
+      indexType: ArrowNs.DataType,
+      indices: (number | bigint)[],
+      nulls?: number[],
+    ) =>
+      dictionaryTable(
+        [utf8Dictionary(indexType)],
+        [
+          {
+            values: utf8(["a"]),
+            indices: indices.map((i) => (typeof i === "bigint" ? 0n : 0)),
+          },
+          { values: utf8(["b"]), indices, nulls },
+        ],
+      );
+    const int32 = new arrow.Int32();
+    const int64 = new arrow.Int64();
+    for (const invalid of [
+      table(int32, [-1]),
+      table(int32, [1]),
+      table(int64, [-1n]),
+      table(int64, [1n << 60n]),
+      table(int32, [9, 0, -1], [0]).slice(2),
+    ]) {
+      expect(() => sdk.shareDictionaries(invalid)).toThrow(RangeError);
+      await expect(db.createTable("invalid", invalid)).rejects.toThrow(
+        "Invalid dictionary index",
+      );
+    }
+    // The index of a null row does not matter.
+    const nulls = table(int32, [7, 99, -1, 0], [0, 1, 2]);
+    await expectStored(
+      new arrow.Table(nulls.batches.map((batch) => batch.slice(1))),
+    );
+    const nulls64 = table(int64, [1n << 60n, 0n], [0]);
+    expect(rawRows(sdk.shareDictionaries(nulls64)).slice(2)).toEqual([
+      null,
+      [98],
+    ]);
+  });
+
+  it("merges ordered dictionaries only if that keeps their order", async () => {
     const type = new arrow.Dictionary(
       new arrow.Utf8(),
-      // The typings leave out 64-bit indices, which Arrow allows.
-      new arrow.Int64() as never,
+      new arrow.Int32(),
+      78,
+      true,
     );
-    const words = (list: string[]) =>
-      arrow.vectorFromArray(list, new arrow.Utf8());
-    const table = dictionaryTable(type, [
-      { values: words(["a", "b"]), indices: new BigInt64Array([1n, 0n]) },
-      {
-        values: words(["c"]),
-        indices: new BigInt64Array(0),
-        length: 5,
-        nullBitmap: new Uint8Array(1),
-        nullCount: 5,
-      },
-    ]);
-    const copy = await db.createTable("copy", table);
-    // Arrow JS cannot read a dictionary with 64-bit indices by row, so the
-    // indices are resolved here.
-    const result = await copy.query().toArrow();
-    const stored = result.batches.flatMap((batch) => {
-      const data = batch.getChild("v")!.data[0];
-      const words = [...data.dictionary!];
-      return Array.from({ length: data.length }, (_, i) =>
-        data.getValid(i) ? words[Number(data.values[i])] : null,
-      );
-    });
-    expect(stored).toEqual(["b", "a", null, null, null, null, null]);
-  });
-
-  it("leaves a dictionary alone when any column orders it", () => {
-    const utf8 = new arrow.Utf8();
-    const plain = new arrow.Dictionary(utf8, new arrow.Int32(), 78, false);
-    const ordered = new arrow.Dictionary(utf8, new arrow.Int32(), 78, true);
-    const schema = new arrow.Schema([
-      new arrow.Field("plain", plain, true),
-      new arrow.Field("ordered", ordered, true),
-    ]);
-    const batches = [["a", "b"], ["c"]].map((words) => {
-      const dictionary = arrow.vectorFromArray(words, utf8);
-      const column = (type: ArrowNs.Dictionary, dataType = type) =>
-        arrow.makeData({
-          type: dataType,
-          length: 1,
-          data: new Int32Array([0]),
-          dictionary,
-        });
-      const data = arrow.makeData({
-        type: new arrow.Struct(schema.fields),
-        length: 1,
-        nullCount: 0,
-        children: [column(plain), column(ordered, plain)],
-      });
-      return new arrow.RecordBatch(schema, data);
-    });
-    const table = new arrow.Table(schema, batches);
-    expect(sdk.shareDictionaries(table)).toBe(table);
-  });
-
-  it("does not treat a zero-chunk dictionary as shared with a populated one", () => {
-    const utf8 = new arrow.Utf8();
-    const type = new arrow.Dictionary(utf8, new arrow.Int32());
-    const emptyDict = Object.assign(Object.create(arrow.Vector.prototype), {
-      type: utf8,
-      data: [],
-      length: 0,
-      stride: 1,
-      numChildren: 0,
-      _offsets: [0],
-    }) as ArrowNs.Vector;
-    const populatedDict = arrow.vectorFromArray(["a", "b"], utf8);
-    const table = dictionaryTable(type, [
-      {
-        values: emptyDict,
-        indices: new Int32Array([0]),
-        length: 1,
-        nullBitmap: new Uint8Array([0]),
-        nullCount: 1,
-      },
-      { values: populatedDict, indices: new Int32Array([1]) },
-    ]);
-    const shared = sdk.shareDictionaries(table);
-    expect(shared).not.toBe(table);
-    expect(shared.batches[0].getChild("v")!.data[0].dictionary).toBe(
-      shared.batches[1].getChild("v")!.data[0].dictionary,
-    );
-  });
-
-  // Raw bytes of the merged dictionary and resolved rows after Arrow IPC file
-  // round-trip.  Reading strings via `.get()` runs TextDecoder without
-  // `ignoreBOM: true`, which hides stripped or collapsed leading UTF-8 BOMs.
-  function writtenDictionaryBytes(table: ArrowNs.Table): {
-    dictionary: (number[] | null)[];
-    values: (number[] | null)[];
-  } {
-    const shared = sdk.shareDictionaries(table);
-    const bytes =
-      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-    const roundtrip = arrow.tableFromIPC(bytes);
-    const firstDict = roundtrip.batches[0].getChild("v")!.data[0].dictionary!;
-    const dictionary: (number[] | null)[] = [];
-    for (const chunk of firstDict.data) {
-      const offsets = chunk.valueOffsets as Int32Array | BigInt64Array;
-      const raw = chunk.values as Uint8Array;
-      for (let i = 0; i < chunk.length; i++) {
-        if (!chunk.getValid(i)) {
-          dictionary.push(null);
-        } else {
-          const start = Number(offsets[i]);
-          const end = Number(offsets[i + 1]);
-          dictionary.push([...raw.subarray(start, end)]);
-        }
-      }
-    }
-    const values = roundtrip.batches.flatMap((batch) => {
-      const data = batch.getChild("v")!.data[0];
-      const indices = data.values as Int8Array | Int32Array;
-      return Array.from({ length: data.length }, (_, i) =>
-        data.getValid(i) ? dictionary[indices[i]] : null,
-      );
-    });
-    return { dictionary, values };
-  }
-
-  const bomA = [0xef, 0xbb, 0xbf, 0x61];
-  const plainA = [0x61];
-
-  it.each(["Utf8", "LargeUtf8"] as const)(
-    "keeps BOM-prefixed %s dictionary entries distinct in non-compacting merge",
-    (kind) => {
-      const valueType =
-        kind === "Utf8" ? new arrow.Utf8() : new arrow.LargeUtf8();
-      const type = new arrow.Dictionary(valueType, new arrow.Int32());
-      const table = dictionaryTable(type, [
-        {
-          values: arrow.vectorFromArray(["a"], valueType),
-          indices: new Int32Array([0]),
-        },
-        {
-          values: arrow.vectorFromArray(["\uFEFFa"], valueType),
-          indices: new Int32Array([0]),
-        },
-      ]);
-      const { dictionary, values } = writtenDictionaryBytes(table);
-      expect(dictionary).toEqual([plainA, bomA]);
-      expect(values).toEqual([plainA, bomA]);
-    },
-  );
-
-  it.each(["Utf8", "LargeUtf8"] as const)(
-    "preserves raw UTF-8 BOM bytes in %s Int8 compacting rebuild",
-    (kind) => {
-      const valueType =
-        kind === "Utf8" ? new arrow.Utf8() : new arrow.LargeUtf8();
-      const type = new arrow.Dictionary(valueType, new arrow.Int8());
-      const tail = (start: number, count: number) =>
-        Array.from({ length: count }, (_, i) => `w${start + i}`);
-      const batch0Words = ["a", "\uFEFFa", null, ...tail(3, 77)];
-      const batch1Words = ["\uFEFFa", "a", null, ...tail(3, 97)];
-      // 180 total entries exceed Int8 (max 127), 100 distinct entries fit.
-      const table = dictionaryTable(type, [
-        {
-          values: arrow.vectorFromArray(batch0Words, valueType),
-          indices: Int8Array.from(batch0Words, (_, i) => i),
-        },
-        {
-          values: arrow.vectorFromArray(batch1Words, valueType),
-          indices: Int8Array.from(batch1Words, (_, i) => i),
-        },
-      ]);
-      const { dictionary, values } = writtenDictionaryBytes(table);
-      expect(dictionary.length).toBe(100);
-      expect(dictionary[0]).toEqual(plainA);
-      expect(dictionary[1]).toEqual(bomA);
-      expect(dictionary[2]).toBeNull();
-      expect(values.length).toBe(180);
-      expect(values.slice(0, 3)).toEqual([plainA, bomA, null]);
-      expect(values.slice(80, 83)).toEqual([bomA, plainA, null]);
-      expect(values[179]).toEqual([...new TextEncoder().encode("w99")]);
-    },
-  );
-
-  // Only apache-arrow 21 and later have record batch metadata and view types.
-  const itArrow21 = Number(major) >= 21 ? it : it.skip;
-
-  it.each(["LargeUtf8", "LargeBinary"] as const)(
-    "normalizes sliced %s dictionary chunks in non-compacting merge",
-    (kind) => {
-      const valueType =
-        kind === "LargeUtf8" ? new arrow.LargeUtf8() : new arrow.LargeBinary();
-      const enc = new TextEncoder();
-      const asVal = (value: string | null) =>
-        value === null
-          ? null
-          : kind === "LargeUtf8"
-            ? value
-            : enc.encode(value);
-      const bytesOf = (value: string) => [...enc.encode(value)];
-      const dict0 = arrow
-        .vectorFromArray(
-          [asVal("drop"), asVal("alpha"), null, asVal("beta")],
-          valueType,
-        )
-        .slice(1);
-      const dict1 = arrow
-        .vectorFromArray(
-          [asVal("drop2"), asVal("gamma"), asVal("alpha")],
-          valueType,
-        )
-        .slice(1);
-      for (const dict of [dict0, dict1]) {
-        const chunk = dict.data[0];
-        expect(chunk.offset).toBe(1);
-        expect((chunk.valueOffsets as BigInt64Array)[0]).toBeGreaterThan(0n);
-      }
-      const table = dictionaryTable(
-        new arrow.Dictionary(valueType, new arrow.Int32()),
+    const table = (second: string) =>
+      dictionaryTable(
+        [type],
         [
-          { values: dict0, indices: new Int32Array([0, 1, 2]) },
-          { values: dict1, indices: new Int32Array([0, 1]) },
+          { values: utf8(["a", "b"]), indices: [0, 1] },
+          { values: utf8([second]), indices: [0] },
         ],
       );
-      const shared = sdk.shareDictionaries(table);
-      const bytes =
-        arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-      const sharedDict = shared.batches[0].getChild("v")!.data[0].dictionary!;
-      for (const chunk of sharedDict.data) {
-        expect(chunk.offset).toBe(0);
-        expect((chunk.valueOffsets as BigInt64Array)[0]).toBe(0n);
-      }
-      const roundtrip = arrow.tableFromIPC(bytes);
-      const firstDict = roundtrip.batches[0].getChild("v")!.data[0].dictionary!;
-      const dictionary: (number[] | null)[] = [];
-      for (const chunk of firstDict.data) {
-        const offsets = chunk.valueOffsets as BigInt64Array;
-        const raw = chunk.values as Uint8Array;
-        for (let i = 0; i < chunk.length; i++) {
-          if (!chunk.getValid(i)) {
-            dictionary.push(null);
-          } else {
-            dictionary.push([
-              ...raw.subarray(Number(offsets[i]), Number(offsets[i + 1])),
-            ]);
-          }
-        }
-      }
-      const expectedBytes = [
-        bytesOf("alpha"),
-        null,
-        bytesOf("beta"),
-        bytesOf("gamma"),
-        bytesOf("alpha"),
-      ];
-      expect(dictionary).toEqual(expectedBytes);
-      const rawValues = roundtrip.batches.flatMap((batch) => {
-        const data = batch.getChild("v")!.data[0];
-        const indices = data.values as Int32Array;
-        return Array.from({ length: data.length }, (_, i) =>
-          data.getValid(i) ? dictionary[indices[i]] : null,
-        );
-      });
-      expect(rawValues).toEqual(expectedBytes);
-      const decoded = [...roundtrip.getChild("v")!].map((value) =>
-        value === null
-          ? null
-          : kind === "LargeUtf8"
-            ? value
-            : [...(value as Uint8Array)],
-      );
-      expect(decoded).toEqual(
-        kind === "LargeUtf8"
-          ? ["alpha", null, "beta", "gamma", "alpha"]
-          : expectedBytes,
-      );
-    },
-  );
+    await expectStored(table("b"));
+    // Not supported: https://github.com/lancedb/lancedb/issues/7061.
+    const unmergeable = table("c");
+    expect(sdk.shareDictionaries(unmergeable)).toBe(unmergeable);
+  });
 
-  it.each(["LargeUtf8", "LargeBinary"] as const)(
-    "normalizes empty sliced %s dictionary chunks when no dictionary is kept",
-    (kind) => {
-      const valueType =
-        kind === "LargeUtf8" ? new arrow.LargeUtf8() : new arrow.LargeBinary();
-      const enc = new TextEncoder();
-      const asVal = (value: string) =>
-        kind === "LargeUtf8" ? value : enc.encode(value);
-      const dict0 = arrow
-        .vectorFromArray([asVal("drop"), asVal("x")], valueType)
-        .slice(1, 1);
-      const dict1 = arrow
-        .vectorFromArray([asVal("drop2"), asVal("y")], valueType)
-        .slice(1, 1);
-      for (const dict of [dict0, dict1]) {
-        expect(dict.length).toBe(0);
-        expect((dict.data[0].valueOffsets as BigInt64Array)[0]).toBeGreaterThan(
-          0n,
-        );
-      }
-      const table = dictionaryTable(
-        new arrow.Dictionary(valueType, new arrow.Int32()),
-        [
-          {
-            values: dict0,
-            indices: new Int32Array([0]),
-            length: 1,
-            nullBitmap: new Uint8Array([0]),
-            nullCount: 1,
-          },
-          {
-            values: dict1,
-            indices: new Int32Array([0]),
-            length: 1,
-            nullBitmap: new Uint8Array([0]),
-            nullCount: 1,
-          },
-        ],
-      );
-      const shared = sdk.shareDictionaries(table);
-      const bytes =
-        arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-      const sharedDict = shared.batches[0].getChild("v")!.data[0].dictionary!;
-      for (const chunk of sharedDict.data) {
-        expect(chunk.offset).toBe(0);
-        expect((chunk.valueOffsets as BigInt64Array)[0]).toBe(0n);
-      }
-      const roundtrip = arrow.tableFromIPC(bytes);
-      expect([...roundtrip.getChild("v")!]).toEqual([null, null]);
-    },
-  );
-
-  it.each(["Utf8", "Binary"] as const)(
-    "rejects merged %s dictionaries exceeding the 32-bit byte offset limit",
-    (kind) => {
-      const valueType = kind === "Utf8" ? new arrow.Utf8() : new arrow.Binary();
-      const enc = new TextEncoder();
-      const hugeChunk = (byte: number, span: number) =>
-        arrow.makeData({
-          type: valueType,
-          length: 1,
-          nullCount: 0,
-          valueOffsets: new Int32Array([0, span]),
-          data: new Uint8Array([byte]),
-        } as never) as ArrowNs.Data;
-      const fillerChunk = (count: number) =>
-        arrow.vectorFromArray(
-          Array.from({ length: count }, (_, i) => {
-            const word = `w${i}`;
-            return kind === "Utf8" ? word : enc.encode(word);
-          }),
-          valueType,
-        ).data[0];
-      // Total entries 80 + 100 = 180 > 127 (Int8) triggers compacting rebuild;
-      // distinct entries 2 + 99 = 101 <= 127 fits Int8 indices; total byte span
-      // exceeds 0x7fff_ffff without allocating 2+ GiB for source buffers.
-      const dict0 = new arrow.Vector([
-        hugeChunk(0x61, 0x4000_0000),
-        fillerChunk(79),
-      ]);
-      const dict1 = new arrow.Vector([
-        hugeChunk(0x62, 0x4000_0001),
-        fillerChunk(99),
-      ]);
-      const table = dictionaryTable(
-        new arrow.Dictionary(valueType, new arrow.Int8()),
-        [
-          {
-            values: dict0,
-            indices: Int8Array.from({ length: 80 }, (_, i) => i),
-          },
-          {
-            values: dict1,
-            indices: Int8Array.from({ length: 100 }, (_, i) => i),
-          },
-        ],
-      );
-      let caught: unknown;
-      try {
-        sdk.shareDictionaries(table);
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(RangeError);
-      expect((caught as Error).message).toMatch(/32-bit offset limit/);
-    },
-  );
-
-  it("rejects out-of-range dictionary indices on valid slots while keeping null placeholders", () => {
-    const utf8 = new arrow.Utf8();
-    const words = (list: string[]) => arrow.vectorFromArray(list, utf8);
-    const i32 = new arrow.Dictionary(utf8, new arrow.Int32());
-    for (const bad of [-1, 1]) {
-      const invalid = dictionaryTable(i32, [
-        { values: words(["a"]), indices: new Int32Array([0]) },
-        { values: words(["b"]), indices: new Int32Array([bad]) },
-      ]);
-      expect(() => sdk.shareDictionaries(invalid)).toThrow(RangeError);
-    }
-    const i64 = new arrow.Dictionary(utf8, new arrow.Int64() as never);
-    for (const bad of [-1n, 1n << 60n]) {
-      const invalid = dictionaryTable(i64, [
-        { values: words(["a"]), indices: new BigInt64Array([0n]) },
-        { values: words(["b"]), indices: new BigInt64Array([bad]) },
-      ]);
-      expect(() => sdk.shareDictionaries(invalid)).toThrow(RangeError);
-    }
-    const withNulls = dictionaryTable(i32, [
-      { values: words(["a"]), indices: new Int32Array([0]) },
-      {
-        values: words(["b"]),
-        indices: new Int32Array([99, -1, 0]),
-        nullBitmap: new Uint8Array([0b100]),
-        nullCount: 2,
-      },
-    ]);
-    const slicedOk = new arrow.Table(withNulls.schema, [
-      withNulls.batches[0],
-      withNulls.batches[1].slice(1, 3),
-    ]);
-    const shared = sdk.shareDictionaries(slicedOk);
-    const roundtrip = arrow.tableFromIPC(
-      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true),
+  itArrow21("stores dictionaries of view values", async () => {
+    const { Utf8View } = arrow as unknown as Record<
+      string,
+      new () => ArrowNs.DataType
+    >;
+    const view = new Utf8View();
+    // Longer than the 12 bytes a view holds itself, with the same prefix.
+    const values = ["aaaaaaaaaaaaa1", "aaaaaaaaaaaaa2"];
+    const table = dictionaryTable(
+      [new arrow.Dictionary(view, new arrow.Int32())],
+      values.map((word) => ({
+        values: arrow.vectorFromArray([word], view),
+        indices: [0],
+      })),
     );
-    expect([...roundtrip.getChild("v")!]).toEqual(["a", null, "b"]);
-
-    const badSliceSource = dictionaryTable(i32, [
-      { values: words(["a"]), indices: new Int32Array([0]) },
-      {
-        values: words(["b"]),
-        indices: new Int32Array([0, -1]),
-        nullBitmap: new Uint8Array([0b10]),
-        nullCount: 1,
-      },
-    ]);
-    const slicedBad = new arrow.Table(badSliceSource.schema, [
-      badSliceSource.batches[0],
-      badSliceSource.batches[1].slice(1, 2),
-    ]);
-    expect(() => sdk.shareDictionaries(slicedBad)).toThrow(RangeError);
+    const created = await db.createTable("t", table);
+    const stored = (await created.query().toArray()).map((row) => row.c0);
+    expect(stored).toEqual(values);
   });
 
   itArrow21("keeps record batch metadata", () => {
-    const words = (list: string[]) =>
-      arrow.vectorFromArray(list, new arrow.Utf8());
-    const metadata = new Map([["origin", "test"]]);
-    const table = dictionaryTable(
-      new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32()),
-      [
-        { values: words(["a"]), indices: new Int32Array([0]) },
-        { values: words(["b"]), indices: new Int32Array([0]) },
-      ],
-      metadata,
-    );
-    const { metadata: before } = table.batches[0] as { metadata?: unknown };
+    const table = arrow
+      .tableFromArrays({ s: ["a"] })
+      .concat(arrow.tableFromArrays({ s: ["b"] }));
+    const metadataOf = (batch: ArrowNs.RecordBatch) =>
+      (batch as unknown as { metadata: Map<string, string> }).metadata;
+    for (const batch of table.batches) {
+      metadataOf(batch).set("origin", "test");
+    }
     const shared = sdk.shareDictionaries(table);
     expect(shared).not.toBe(table);
     for (const batch of shared.batches) {
-      expect((batch as { metadata?: unknown }).metadata).toEqual(before);
+      expect(metadataOf(batch).get("origin")).toBe("test");
     }
-  });
-
-  const viewType = (name: "Utf8View" | "BinaryView"): ArrowNs.DataType => {
-    const ctor = (
-      arrow as unknown as Record<string, new () => ArrowNs.DataType>
-    )[name];
-    return new ctor();
-  };
-
-  itArrow21("keeps Utf8View dictionary values sharing a view prefix", () => {
-    const view = viewType("Utf8View");
-    const values = ["aaaaaaaaaaaaa1", "aaaaaaaaaaaaa2"];
-    const table = dictionaryTable(
-      new arrow.Dictionary(view, new arrow.Int32()),
-      values.map((word) => ({
-        values: arrow.vectorFromArray([word], view),
-        indices: new Int32Array([0]),
-      })),
-    );
-    const shared = sdk.shareDictionaries(table);
-    const bytes =
-      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-    const roundtrip = arrow.tableFromIPC(bytes);
-    expect([...roundtrip.getChild("v")!]).toEqual(values);
-  });
-
-  itArrow21("keeps BinaryView dictionary values sharing a view prefix", () => {
-    const view = viewType("BinaryView");
-    const enc = new TextEncoder();
-    const dec = new TextDecoder();
-    const values = ["aaaaaaaaaaaaa1", "aaaaaaaaaaaaa2"];
-    const table = dictionaryTable(
-      new arrow.Dictionary(view, new arrow.Int32()),
-      values.map((word) => ({
-        values: arrow.vectorFromArray([enc.encode(word)], view),
-        indices: new Int32Array([0]),
-      })),
-    );
-    const shared = sdk.shareDictionaries(table);
-    const bytes =
-      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-    const roundtrip = arrow.tableFromIPC(bytes);
-    expect(
-      [...roundtrip.getChild("v")!].map((value) =>
-        dec.decode(value as Uint8Array),
-      ),
-    ).toEqual(values);
-  });
-
-  itArrow21("handles Utf8View dictionaries with Int8 indices", () => {
-    const view = viewType("Utf8View");
-    const words = (batch: number, count: number) =>
-      Array.from(
-        { length: count },
-        (_, i) => `aaaaaaaaaaaa-${batch}-${String(i).padStart(3, "0")}`,
-      );
-    const build = (count: number) =>
-      dictionaryTable(
-        new arrow.Dictionary(view, new arrow.Int8()),
-        [0, 1].map((batch) => {
-          const list = words(batch, count);
-          return {
-            values: arrow.vectorFromArray(list, view),
-            indices: Int8Array.from(list, (_, i) => i),
-          };
-        }),
-      );
-
-    const fits = build(40);
-    const shared = sdk.shareDictionaries(fits);
-    const bytes =
-      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true);
-    const roundtrip = arrow.tableFromIPC(bytes);
-    expect([...roundtrip.getChild("v")!]).toEqual([
-      ...words(0, 40),
-      ...words(1, 40),
-    ]);
-
-    expect(() => sdk.shareDictionaries(build(80))).toThrow(
-      "more than Int8 indices can address",
-    );
-  });
-
-  it("writes concatenated vector-built tables with an empty batch", async () => {
-    const db = await lancedb.connect(tmpDir.name);
-    const dictType = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32());
-    const structType = new arrow.Struct([
-      new arrow.Field("x", new arrow.Int32(), true),
-    ]);
-    const make = (words: string[]) =>
-      new arrow.Table({
-        word: arrow.vectorFromArray(words, dictType),
-        meta: arrow.vectorFromArray(
-          words.map(() => ({ x: 1 })),
-          structType,
-        ),
-      });
-
-    const table = await db.createTable("t", make(["a"]).concat(make([])));
-    const out = await table.query().toArray();
-    expect(out.map((r) => ({ word: r.word, meta: { x: r.meta?.x } }))).toEqual([
-      { word: "a", meta: { x: 1 } },
-    ]);
-
-    const makeWithId = (words: string[], ids: number[]) =>
-      new arrow.Table({
-        id: arrow.vectorFromArray(ids, new arrow.Int32()),
-        word: arrow.vectorFromArray(words, dictType),
-      });
-
-    const table2 = await db.createTable(
-      "t2",
-      makeWithId(["a"], [1])
-        .concat(makeWithId([], []))
-        .concat(makeWithId(["b"], [2])),
-    );
-    const out2 = (await table2.query().toArray())
-      .map((r) => ({ id: r.id, word: r.word }))
-      .sort((a, b) => a.id - b.id);
-    expect(out2).toEqual([
-      { id: 1, word: "a" },
-      { id: 2, word: "b" },
-    ]);
   });
 });
