@@ -156,7 +156,7 @@ nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vec
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
-When you create a table from typed Arrow list batches without a schema and the first batches
+When you create a table from typed Arrow batches of float lists without a schema and the first batches
 hold only null or empty vectors, the `"drop"`, `"fill"` and `"null"` policies make Python look
 for a later vector to determine the dimension. Python reads at most eight batches and stops looking once the
 buffer reaches 4 MiB. The last batch can take the buffer over that limit.

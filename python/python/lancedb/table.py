@@ -2771,10 +2771,7 @@ def _sanitize_data(
     # This happens before the cast so we can fix vector columns with
     # incorrect lengths before they are cast to FSL.
     declared_schema = reader.schema
-    vector_columns = (
-        inherited_embeddings.names if inherited_embeddings is not None else ()
-    )
-    samples: dict[str, Tuple[int, pa.Array]] = {}
+    leading_dims: dict[str, int] = {}
     reader = _handle_bad_vectors(
         reader,
         on_bad_vectors=on_bad_vectors,
@@ -2782,7 +2779,7 @@ def _sanitize_data(
         target_schema=target_schema,
         metadata=metadata,
         overwrite_schema=overwrite_schema,
-        samples=samples,
+        leading_dims=leading_dims,
     )
     reader = _restore_declared_nullability(
         reader,
@@ -2798,7 +2795,12 @@ def _sanitize_data(
     )
 
     if target_schema is None:
-        inferred_schema, reader = _infer_target_schema(reader, vector_columns, samples)
+        vector_columns = (
+            inherited_embeddings.names if inherited_embeddings is not None else ()
+        )
+        inferred_schema, reader = _infer_target_schema(
+            reader, vector_columns, leading_dims
+        )
         if inherited_embeddings is not None and not inferred_schema.equals(
             reader.schema
         ):
@@ -11025,16 +11027,14 @@ class LanceTable(Table):
         LOOP.run(self._table.replace_field_metadata(field_name, new_metadata))
 
 
-def _leading_vector_samples(
+def _leading_vector_dims(
     reader: pa.RecordBatchReader,
     columns: List[dict],
     on_bad_vectors: OnBadVectorsType,
-    fill_value: float,
-) -> Tuple[dict[str, Tuple[int, pa.Array]], pa.RecordBatchReader]:
+) -> Tuple[dict[str, int], pa.RecordBatchReader]:
     """Find the widths of vector columns that start with placeholder batches.
 
-    Returns the width and the usable vectors of each such column. It buffers a
-    limited number of batches.
+    It buffers a limited number of batches.
     """
     # "error" keeps leading placeholders, so a width must not reject them.
     # With "drop", a row rejected by one vector column cannot set another's
@@ -11042,16 +11042,18 @@ def _leading_vector_samples(
     if on_bad_vectors == "error" or (on_bad_vectors == "drop" and len(columns) > 1):
         return {}, reader
     pending = {
-        col["name"]: col
+        col["name"]
         for col in columns
         if col["expected_dim"] is None
+        # One batch of integers cannot tell whether later ones fit in uint8.
+        and _is_floating_list_type(reader.schema.field(col["name"]).type)
         # "null" cannot replace placeholders in a non-nullable column.
         and (on_bad_vectors != "null" or reader.schema.field(col["name"]).nullable)
     }
     if not pending:
         return {}, reader
 
-    samples = {}
+    dims = {}
     buffered = deque()
     size = 0
     while (
@@ -11076,27 +11078,16 @@ def _leading_vector_samples(
                 or not pc.any(pc.equal(pc.list_value_length(values), dim)).as_py()
             ):
                 continue
-            column = pending.pop(name)
+            pending.remove(name)
             if len(buffered) > 1:
-                if on_bad_vectors == "fill" and pa.types.is_integer(
-                    values.type.value_type
-                ):
-                    # Infer the integer range from the values that will be stored.
-                    values = _handle_bad_vector_column(
-                        batch,
-                        name,
-                        on_bad_vectors,
-                        fill_value,
-                        preserve_parent_nulls=column["preserve_parent_nulls"],
-                    ).column(name)
-                samples[name] = (dim, values)
+                dims[name] = dim
 
     def replay():
         while buffered:
             yield buffered.popleft()
         yield from reader
 
-    return samples, pa.RecordBatchReader.from_batches(reader.schema, replay())
+    return dims, pa.RecordBatchReader.from_batches(reader.schema, replay())
 
 
 def _validate_on_bad_vectors(on_bad_vectors: Any) -> None:
@@ -11114,7 +11105,7 @@ def _handle_bad_vectors(
     target_schema: Optional[pa.Schema] = None,
     metadata: Optional[dict] = None,
     *,
-    samples: Optional[dict[str, Tuple[int, pa.Array]]] = None,
+    leading_dims: Optional[dict[str, int]] = None,
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     _validate_on_bad_vectors(on_bad_vectors)
@@ -11124,14 +11115,12 @@ def _handle_bad_vectors(
     if not vector_columns:
         return reader
 
-    if target_schema is None and samples is not None:
-        inferred, reader = _leading_vector_samples(
-            reader, vector_columns, on_bad_vectors, fill_value
-        )
-        samples.update(inferred)
+    if target_schema is None and leading_dims is not None:
+        dims, reader = _leading_vector_dims(reader, vector_columns, on_bad_vectors)
+        leading_dims.update(dims)
         for col in vector_columns:
-            if col["name"] in samples:
-                col["expected_dim"] = samples[col["name"]][0]
+            if col["name"] in dims:
+                col["expected_dim"] = dims[col["name"]]
 
     output_schema = _vector_output_schema(reader.schema, vector_columns, on_bad_vectors)
 
@@ -11709,7 +11698,7 @@ def _name_suggests_vector_column(field_name: str) -> bool:
 def _infer_target_schema(
     reader: pa.RecordBatchReader,
     embedding_columns: Sequence[str] = (),
-    samples: Optional[dict[str, Tuple[int, pa.Array]]] = None,
+    leading_dims: Optional[dict[str, int]] = None,
 ) -> Tuple[pa.Schema, pa.RecordBatchReader]:
     schema = reader.schema
     peeked = None
@@ -11732,11 +11721,9 @@ def _infer_target_schema(
                     schema, chain([peeked], reader)
                 )
             # Use the most common length of the list as the dimensions
-            values = peeked.column(i)
-            dim = _modal_list_size(values)
-            sample_dim, sample = (samples or {}).get(field.name, (None, None))
-            if dim is None:
-                dim = sample_dim
+            dim = _modal_list_size(peeked.column(i))
+            if dim is None and leading_dims:
+                dim = leading_dims.get(field.name)
 
             if dim is None or dim <= 0:
                 # Every list entry is null or empty (e.g. embeddings not
@@ -11749,14 +11736,12 @@ def _infer_target_schema(
             if pa.types.is_floating(field.type.value_type):
                 target_type = pa.list_(pa.float32(), dim)
             elif pa.types.is_integer(field.type.value_type):
+                values = peeked.column(i)
+
+                if isinstance(values, pa.ChunkedArray):
+                    values = values.combine_chunks()
+
                 flattened = values.flatten()
-                if sample is not None:
-                    # A filled first batch can hide negative or large values.
-                    # Ignore ragged vectors that the policy discards or replaces.
-                    valid = pc.equal(pc.list_value_length(sample), dim)
-                    flattened = pa.chunked_array(
-                        [flattened, pc.filter(sample, valid).flatten()]
-                    )
                 valid_count = pc.count(flattened, mode="only_valid").as_py()
 
                 if valid_count == 0:
@@ -11780,6 +11765,7 @@ def _infer_target_schema(
                 )
                 and pa.types.is_floating(field.type.value_type.value_type)
             ):
+                values = peeked.column(i)
                 if isinstance(values, pa.ChunkedArray):
                     values = values.combine_chunks()
                 inner_lengths = pc.list_value_length(values.flatten())

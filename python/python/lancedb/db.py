@@ -582,7 +582,7 @@ class DBConnection(EnforceOverrides):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null". When inferring a vector
-            width from typed list batches, "drop", "fill" and "null" also apply
+            width from typed float list batches, "drop", "fill" and "null" also apply
             to leading batches of null or empty vectors once a later batch has
             a vector. Inference looks ahead up to eight batches and stops after
             buffering 4 MiB or more. Supply a schema to use "error" with such
@@ -3698,7 +3698,7 @@ class AsyncConnection(object):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null". When inferring a vector
-            width from typed list batches, "drop", "fill" and "null" also apply
+            width from typed float list batches, "drop", "fill" and "null" also apply
             to leading batches of null or empty vectors once a later batch has
             a vector. Inference looks ahead up to eight batches and stops after
             buffering 4 MiB or more. Supply a schema to use "error" with such
