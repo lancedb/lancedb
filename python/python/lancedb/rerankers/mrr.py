@@ -137,7 +137,4 @@ class MRRReranker(Reranker):
         )
         combined = self._sort_by_relevance_score(combined)
 
-        if self.score == "relevance":
-            combined = self._keep_relevance_score(combined)
-
-        return combined
+        return self._drop_search_score(combined, "_distance")

@@ -379,6 +379,35 @@ pub fn with_field_name_replaced(schema: &Schema, target: &str, replacement: &str
     Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
+/// Scale scores between 0 and 1 when their range is not finite, and return their
+/// new minimum and maximum.
+///
+/// Distances between large vectors can overflow to infinity. Those scores are placed
+/// just outside the range of the finite ones, so they keep their order.
+fn bound_infinite_scores(scores: &Float32Array) -> (Float32Array, f32, f32) {
+    let bounds = |scores: &Float32Array, keep: fn(f32) -> bool| {
+        scores
+            .iter()
+            .flatten()
+            .filter(|score| keep(*score))
+            .map(|score| (score, score))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .unwrap_or_default()
+    };
+    let (low, high) = bounds(scores, f32::is_finite);
+    let (low, high) = (f64::from(low), f64::from(high));
+    let step = if high > low {
+        high - low
+    } else {
+        high.abs().max(1.0)
+    };
+    let (low, high) = (low - step, high + step);
+    let scores: Float32Array =
+        scores.unary(|score| ((f64::from(score).clamp(low, high) - low) / (high - low)) as f32);
+    let (min, max) = bounds(&scores, |score| !score.is_nan());
+    (scores, min, max)
+}
+
 /// Normalize the scores column to have values between 0 and 1, using 0 for ties.
 ///
 /// Expects the `column` argument to be type Float32 and will panic if it's not
@@ -421,17 +450,17 @@ pub fn normalize_scores_with_tie(
     }
     let mut scores: Float32Array = downcast_array(scores);
 
-    let max = max(&scores).unwrap_or(0.0);
-    let min = min(&scores).unwrap_or(0.0);
+    let mut max = max(&scores).unwrap_or(0.0);
+    let mut min = min(&scores).unwrap_or(0.0);
+    if !(max - min).is_finite() {
+        (scores, min, max) = bound_infinite_scores(&scores);
+    }
 
     // Scale nearly equal scores by their magnitude to avoid amplifying rounding
     // errors. The denominator must cover the full span when scores cross zero.
     let span = max - min;
     if max == min {
-        scores = scores
-            .iter()
-            .map(|score| score.map(|_| tie_value))
-            .collect();
+        scores = scores.unary(|score| score - min + tie_value);
     } else {
         let (denominator, offset) = if span < 10e-5 {
             let denominator = span.max(min.abs()).max(max.abs());
@@ -770,6 +799,37 @@ mod test {
             let result = normalize_scores_with_tie(batch, "score", None, 1.0).unwrap();
             let scores: Float32Array = downcast_array(result.column(0));
             assert_eq!(scores.iter().collect::<Vec<_>>(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_infinite_scores() {
+        const INF: f32 = f32::INFINITY;
+        const NAN: f32 = f32::NAN;
+        for (scores, tie_value, expected) in [
+            (vec![0.0, 0.25, 1.0, INF], 0.0, vec![0.0, 0.125, 0.5, 1.0]),
+            (vec![-INF, 0.0, 1.0], 0.0, vec![0.0, 0.5, 1.0]),
+            (vec![-INF, 1e20, INF], 0.0, vec![0.0, 0.5, 1.0]),
+            (vec![INF, INF], 0.0, vec![0.0, 0.0]),
+            (vec![-INF, -INF], 1.0, vec![1.0, 1.0]),
+            (vec![NAN, 0.0, INF], 0.0, vec![NAN, 0.0, 1.0]),
+            (vec![NAN, INF, INF], 0.0, vec![NAN, 0.0, 0.0]),
+            // The range of these finite scores overflows
+            (vec![-2.56e38, 0.0, 2.56e38], 0.0, vec![0.0, 0.5, 1.0]),
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "score",
+                Arc::new(Float32Array::from(scores.clone())) as ArrayRef,
+            )])
+            .unwrap();
+            let result = normalize_scores_with_tie(batch, "score", None, tie_value).unwrap();
+            let result: Float32Array = downcast_array(result.column(0));
+            for (actual, expected) in result.values().iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-6 || (actual.is_nan() && expected.is_nan()),
+                    "{scores:?} gave {result:?}"
+                );
+            }
         }
     }
 

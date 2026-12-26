@@ -71,9 +71,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     batch_size: Optional[int] = Field(default=256, gt=0, le=2048)
     deduplicate_source_texts: bool = False
     base_url: Optional[str] = None
-    default_headers: Optional[dict] = None
+    default_headers: Optional[dict] = Field(default=None, repr=False)
     organization: Optional[str] = None
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
 
     # Azure OpenAI client options
     use_azure: bool = False

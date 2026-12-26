@@ -680,3 +680,190 @@ def test_colpali_final_values(model_loading, value):
     )
     with pytest.raises(ValueError, match="ColPali.*non-finite"):
         provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)
+
+
+@pytest.fixture
+def fake_backends(mocker):
+    from contextlib import nullcontext
+    from functools import lru_cache
+
+    import numpy as np
+
+    widths = {"vidore/colpali-v1.3": 2, "vidore/colqwen2-v1.0": 3}
+    torch = SimpleNamespace(no_grad=nullcontext, nan_to_num=lambda x: x)
+    mocker.patch.object(colpali, "attempt_import_or_raise", return_value=torch)
+    cls = colpali.ColPaliEmbeddings
+    loads = []
+
+    def load(name, dtype, device, strategy, *args):
+        loads.append((name, dtype, device, strategy))
+        output = np.ones((1, 1, widths[name]))
+        model = mocker.Mock(device=device, return_value=output)
+        processor = mocker.Mock()
+        batch = {"attention_mask": [[1]]}
+        processor.process_queries.return_value.to.return_value = batch
+        processor.process_images.return_value.to.return_value = batch
+        return model, processor, strategy and mocker.Mock(name=strategy)
+
+    mocker.patch.object(cls, "_load_model", staticmethod(lru_cache(maxsize=1)(load)))
+    mocker.patch.object(cls, "_prepare_images", side_effect=lambda images: images)
+    mocker.patch.object(
+        cls, "_process_embeddings", side_effect=lambda x, *a, **kw: x.tolist()
+    )
+    return loads
+
+
+def _create_colpali(**kwargs):
+    kwargs = {"pooling_strategy": None, "max_retries": 0, **kwargs}
+    return colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", **kwargs
+    )
+
+
+def _restore(provider):
+    config = EmbeddingFunctionConfig(
+        function=provider, source_column="image", vector_column="vector"
+    )
+    registry = get_registry()
+    metadata = registry.get_table_metadata([config])
+    return registry.parse_functions(metadata)["vector"].function
+
+
+def test_colpali_in_place_change_reloads_backend_once(fake_backends):
+    provider = _create_colpali()
+    assert provider.ndims() == 2
+
+    provider.model_name = "vidore/colqwen2-v1.0"
+    provider.device = "cuda"
+    provider.dtype = "float16"
+    assert len(fake_backends) == 1
+
+    assert provider.ndims() == 3
+    assert provider.compute_query_embeddings("query") == [[[1, 1, 1]]]
+    assert provider.compute_source_embeddings(["image"]) == [[[1, 1, 1]]]
+    assert fake_backends[1:] == [("vidore/colqwen2-v1.0", "float16", "cuda", None)]
+
+    restored = _restore(provider)
+    assert restored._model is provider._model
+    assert restored.ndims() == 3
+
+
+def test_colpali_in_place_pooling_strategy(fake_backends):
+    provider = _create_colpali()
+    provider.pooling_strategy = "hierarchical"
+    provider.ndims()
+    assert provider._token_pooler is not None
+    assert _restore(provider).pooling_strategy == "hierarchical"
+
+
+@pytest.mark.filterwarnings("ignore:use_token_pooling is deprecated:DeprecationWarning")
+@pytest.mark.parametrize("masked_change", [{}, {"device": "cuda"}])
+def test_colpali_in_place_pooling_toggle(fake_backends, masked_change):
+    provider = _create_colpali(pooling_strategy="hierarchical")
+    provider.use_token_pooling = False
+    provider.ndims()
+    assert provider.pooling_strategy is None
+    assert provider._token_pooler is None
+    for name, value in masked_change.items():
+        setattr(provider, name, value)
+        provider.ndims()
+
+    provider.use_token_pooling = True
+    provider.ndims()
+    assert provider.pooling_strategy == "hierarchical"
+    assert provider._token_pooler is not None
+    assert _restore(provider).pooling_strategy == "hierarchical"
+
+
+def test_colpali_in_place_runtime_settings_keep_backend(fake_backends):
+    provider = _create_colpali()
+    model = provider._model
+    provider.batch_size = 4
+    provider.pool_factor = 3
+    provider.ndims()
+    assert provider._model is model
+    assert len(fake_backends) == 1
+    assert provider.safe_model_dump()["pool_factor"] == 3
+    with pytest.raises(ValueError, match="pool_factor"):
+        provider.pool_factor = 0
+    assert provider.pool_factor == 3
+
+
+def test_colpali_in_place_change_retries_failed_load(fake_backends):
+    provider = _create_colpali()
+    provider.model_name = "vidore/colpali-missing"
+    for _ in range(2):
+        with pytest.raises(KeyError):
+            provider.compute_query_embeddings("query")
+    provider.model_name = "vidore/colqwen2-v1.0"
+    assert provider.compute_query_embeddings("query") == [[[1, 1, 1]]]
+
+
+@pytest.mark.parametrize("kind", ["query", "source", "ndims"])
+def test_colpali_change_during_call_keeps_one_backend(fake_backends, kind):
+    provider = _create_colpali(batch_size=1)
+    old_model, old_processor = provider._model, provider._processor
+    process = (
+        old_processor.process_images
+        if kind == "source"
+        else old_processor.process_queries
+    )
+
+    def change_model(items):
+        process.side_effect = None
+        provider.model_name = "vidore/colqwen2-v1.0"
+        assert provider.compute_query_embeddings("query") == [[[1, 1, 1]]]
+        return process.return_value
+
+    process.side_effect = change_model
+    if kind == "query":
+        assert provider.generate_text_embeddings(["a", "b"]) == [[[1, 1]]] * 2
+    elif kind == "source":
+        assert provider.compute_source_embeddings(["a", "b"]) == [[[1, 1]]] * 2
+    else:
+        assert provider.ndims() == 2
+    assert old_model.call_count == (1 if kind == "ndims" else 2)
+    assert provider.ndims() == 3
+
+
+def test_colpali_concurrent_reload_loads_once(fake_backends):
+    provider = _create_colpali(batch_size=1, max_concurrency=4)
+    provider.model_name = "vidore/colqwen2-v1.0"
+    vectors = provider.compute_source_embeddings_with_retry(["image"] * 8)
+    assert vectors == [[[1, 1, 1]]] * 8
+    assert len(fake_backends) == 2
+
+
+def test_colpali_changed_provider_copies_and_pickles(mocker):
+    import copy
+    import pickle
+
+    cls = colpali.ColPaliEmbeddings
+    mocker.patch.object(colpali, "attempt_import_or_raise")
+    load = mocker.patch.object(
+        cls, "_load_model", side_effect=lambda name, dtype, device, *_: (device, "", "")
+    )
+    provider = _create_colpali()
+    provider.device = "cuda"
+    for clone in (
+        copy.copy(provider),
+        copy.deepcopy(provider),
+        provider.model_copy(deep=True),
+        provider.model_copy(update={"batch_size": 4}),
+        pickle.loads(pickle.dumps(provider)),
+    ):
+        load.reset_mock()
+        assert clone._loaded_snapshot()._model == "cuda"
+        load.assert_called_once()
+
+
+def test_colpali_used_provider_stays_equal(fake_backends):
+    provider, unused = _create_colpali(), _create_colpali()
+    provider.ndims()
+    assert provider == unused
+    assert provider == _restore(provider)
+
+    provider.device = "cuda"
+    provider.ndims()
+    assert provider != unused
+    assert provider == _restore(provider)

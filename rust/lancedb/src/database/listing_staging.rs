@@ -5567,6 +5567,55 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn test_connection_local_fsync_controls_direct_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+
+        let default_db = connect(path).execute().await.unwrap();
+        let default_target = dir.path().join("connection_fsync_default.lance");
+        std::fs::create_dir_all(&default_target).unwrap();
+        let _default_hook = test_hooks::arm_post_versions_rename_fsync_error(&default_target);
+        let default_table = default_db
+            .create_table("connection_fsync_default", int_batch(vec![1, 2]))
+            .execute()
+            .await
+            .expect("the fsync-only hook must not fire without local_fsync");
+        assert_eq!(read_ids(&default_table).await, vec![1, 2]);
+
+        let durable_db = connect(path)
+            .storage_option("local_fsync", "true")
+            .execute()
+            .await
+            .unwrap();
+        let durable_target = dir.path().join("connection_fsync_enabled.lance");
+        std::fs::create_dir_all(&durable_target).unwrap();
+        let _durable_hook = test_hooks::arm_post_versions_rename_fsync_error(&durable_target);
+        let err = durable_db
+            .create_table("connection_fsync_enabled", int_batch(vec![3, 4]))
+            .execute()
+            .await
+            .expect_err("connection-level local_fsync must enable the durable create path");
+        assert!(
+            err.to_string()
+                .contains("injected post-_versions-rename fsync EIO"),
+            "expected the connection-level fsync error to propagate, got {err:?}"
+        );
+
+        let override_target = dir.path().join("connection_fsync_override.lance");
+        std::fs::create_dir_all(&override_target).unwrap();
+        let _override_hook = test_hooks::arm_post_versions_rename_fsync_error(&override_target);
+        let override_table = durable_db
+            .create_table("connection_fsync_override", int_batch(vec![5, 6]))
+            .storage_option("local_fsync", "false")
+            .execute()
+            .await
+            .expect("table-level local_fsync=false must override the connection option");
+        assert_eq!(read_ids(&override_table).await, vec![5, 6]);
+    }
+
     #[tokio::test]
     async fn test_direct_create_on_preexisting_empty_dir_supports_create_branch_v1() {
         let dir = tempfile::tempdir().unwrap();

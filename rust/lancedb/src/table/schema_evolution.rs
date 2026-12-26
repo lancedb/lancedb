@@ -145,9 +145,14 @@ pub(crate) async fn execute_add_columns(
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
 ) -> Result<AddColumnsResult> {
-    table.ensure_not_a_view("add columns to").await?;
+    let dataset = table.dataset.writable_dataset().await?;
+    crate::materialized_view::ensure_not_a_view(
+        &table.name,
+        &dataset.schema().metadata,
+        "add columns to",
+    )?;
     computed_columns::ensure_not_function_bound(
-        table.schema().await?.as_ref(),
+        &ArrowSchema::from(dataset.schema()),
         "schema evolution",
         new_column_names(&transforms),
     )?;
@@ -167,7 +172,7 @@ pub(crate) async fn execute_add_columns(
         }
         _ => {}
     }
-    commit_add_columns(table, transforms, read_columns).await
+    commit_add_columns_on(table, (*dataset).clone(), transforms, read_columns).await
 }
 
 /// Declare validated computed columns, as one output group when `group` is
@@ -178,8 +183,20 @@ pub(crate) async fn execute_declare(
     options: computed_columns::ComputedColumnOptions,
     group: Option<&str>,
 ) -> Result<AddColumnsResult> {
+    let initial = table.dataset.writable_dataset().await?;
+    let expected_branch = initial.manifest().branch.clone();
     let schema = plan_declare(table, columns, options, group).await?;
-    commit_add_columns(table, NewColumnTransform::AllNulls(Arc::new(schema)), None).await
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?;
+    commit_add_columns_on(
+        table,
+        (*dataset).clone(),
+        NewColumnTransform::AllNulls(Arc::new(schema)),
+        None,
+    )
+    .await
 }
 
 /// Validate computed declarations and return their all-null fields. The only
@@ -252,13 +269,22 @@ pub(crate) async fn execute_add_mixed(
                 .append_to("Function columns are supported only in LanceDB Enterprise"),
         });
     }
-    table.ensure_not_a_view("add columns to").await?;
-    table.dataset.ensure_mutable()?;
+    let mut dataset = table.dataset.writable_dataset().await?;
+    let expected_branch = dataset.manifest().branch.clone();
+    crate::materialized_view::ensure_not_a_view(
+        &table.name,
+        &dataset.schema().metadata,
+        "add columns to",
+    )?;
 
     let mut nulls = Vec::<Arc<ArrowField>>::new();
     if !computed.is_empty() {
         let declared = plan_declare(table, &computed, options, None).await?;
         nulls.extend(declared.fields().iter().cloned());
+        dataset = table
+            .dataset
+            .writable_dataset_on_branch(expected_branch.as_deref())
+            .await?;
     }
     let mut evaluated = None;
     for transform in transforms {
@@ -288,7 +314,7 @@ pub(crate) async fn execute_add_mixed(
         }
     }
 
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*dataset).clone();
     let mut names = nulls
         .iter()
         .map(|field| field.name().clone())
@@ -325,7 +351,13 @@ pub(crate) async fn execute_add_mixed(
     }
     let null_schema = Arc::new(ArrowSchema::new(nulls));
     let Some(evaluated) = evaluated else {
-        return commit_add_columns(table, NewColumnTransform::AllNulls(null_schema), None).await;
+        return commit_add_columns_on(
+            table,
+            dataset,
+            NewColumnTransform::AllNulls(null_schema),
+            None,
+        )
+        .await;
     };
 
     let fragments = dataset.get_fragments();
@@ -491,13 +523,22 @@ pub(crate) fn new_column_names(transforms: &NewColumnTransform) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn commit_add_columns(
     table: &NativeTable,
     transforms: NewColumnTransform,
     read_columns: Option<Vec<String>>,
 ) -> Result<AddColumnsResult> {
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let dataset = (*table.dataset.writable_dataset().await?).clone();
+    commit_add_columns_on(table, dataset, transforms, read_columns).await
+}
+
+async fn commit_add_columns_on(
+    table: &NativeTable,
+    mut dataset: Dataset,
+    transforms: NewColumnTransform,
+    read_columns: Option<Vec<String>>,
+) -> Result<AddColumnsResult> {
     // Null columns change only the manifest. Any other transform computes data
     // before it commits, and that work must stop with the caller.
     let only_commits = matches!(transforms, NewColumnTransform::AllNulls(_));
@@ -578,8 +619,7 @@ pub(crate) async fn execute_alter_columns(
     table: &NativeTable,
     alterations: &[ColumnAlteration],
 ) -> Result<AlterColumnsResult> {
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
     let schema = std::sync::Arc::new(ArrowSchema::from(dataset.schema()));
     ensure_only_computed_columns_of_a_view(
         table,
@@ -660,8 +700,7 @@ pub(crate) async fn execute_drop_columns(
     table: &NativeTable,
     columns: &[&str],
 ) -> Result<DropColumnsResult> {
-    table.dataset.ensure_mutable()?;
-    let dataset = (*table.dataset.get().await?).clone();
+    let dataset = (*table.dataset.writable_dataset().await?).clone();
     let schema = std::sync::Arc::new(ArrowSchema::from(dataset.schema()));
     ensure_only_computed_columns_of_a_view(
         table,
@@ -808,8 +847,7 @@ pub(crate) async fn execute_update_field_metadata(
     table: &NativeTable,
     updates: &[FieldMetadataUpdate],
 ) -> Result<UpdateFieldMetadataResult> {
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
 
     // A declaration is validated as a whole at declare time; editing its keys
     // here would bypass that, fabricate one on a plain column, or move a

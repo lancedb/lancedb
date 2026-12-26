@@ -24,8 +24,8 @@ use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, LargeStringArray, PrimitiveArray,
-    RecordBatch, StringArray, StringViewArray,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, LargeBinaryArray,
+    LargeStringArray, PrimitiveArray, RecordBatch, StringArray, StringViewArray,
 };
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use datafusion_common::{Column, ScalarValue};
@@ -364,6 +364,20 @@ fn build_pk_array_from_sql(
                 .collect::<std::result::Result<_, _>>()?;
             Ok(Arc::new(BooleanArray::from(values)))
         }
+        DataType::Binary => {
+            let values: Vec<Vec<u8>> = exprs
+                .iter()
+                .map(|e| parse_sql_binary(e))
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(Arc::new(BinaryArray::from_iter_values(values)))
+        }
+        DataType::LargeBinary => {
+            let values: Vec<Vec<u8>> = exprs
+                .iter()
+                .map(|e| parse_sql_binary(e))
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(Arc::new(LargeBinaryArray::from_iter_values(values)))
+        }
         other => Err(format!(
             "unsupported primary-key type {other:?} for RTE predicate delete"
         )),
@@ -432,6 +446,28 @@ fn parse_sql_bool(expr: &SqlExpr) -> std::result::Result<bool, String> {
         },
         _ => Err(format!("expected a boolean key literal, got `{expr}`")),
     }
+}
+
+/// Parse a `X'0A1B'` literal the way Lance filters do: with an odd number of
+/// digits, the first digit is a byte of its own.
+fn parse_sql_binary(expr: &SqlExpr) -> std::result::Result<Vec<u8>, String> {
+    let digits = match unnest_sql_ref(expr) {
+        SqlExpr::Value(v) => match &v.value {
+            Value::HexStringLiteral(s) => s
+                .chars()
+                .map(|c| c.to_digit(16).map(|digit| digit as u8))
+                .collect::<Option<Vec<u8>>>(),
+            _ => None,
+        },
+        _ => None,
+    }
+    .ok_or_else(|| format!("expected a binary key literal such as X'0A1B', got `{expr}`"))?;
+    let mut bytes: Vec<u8> = digits
+        .rchunks(2)
+        .map(|pair| pair.iter().fold(0, |byte, digit| byte << 4 | digit))
+        .collect();
+    bytes.reverse();
+    Ok(bytes)
 }
 
 /// Convert a DataFusion [`DfExpr`] delete predicate into a primary-key-only
@@ -617,6 +653,20 @@ fn build_pk_array_from_scalars(
                 .collect::<std::result::Result<_, _>>()?;
             Ok(Arc::new(BooleanArray::from(values)))
         }
+        DataType::Binary => {
+            let values: Vec<Vec<u8>> = scalars
+                .iter()
+                .map(|v| parse_scalar_binary(v))
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(Arc::new(BinaryArray::from_iter_values(values)))
+        }
+        DataType::LargeBinary => {
+            let values: Vec<Vec<u8>> = scalars
+                .iter()
+                .map(|v| parse_scalar_binary(v))
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(Arc::new(LargeBinaryArray::from_iter_values(values)))
+        }
         other => Err(format!(
             "unsupported primary-key type {other:?} for RTE predicate delete"
         )),
@@ -666,6 +716,16 @@ fn parse_scalar_bool(val: &ScalarValue) -> std::result::Result<bool, String> {
     match val {
         ScalarValue::Boolean(Some(b)) => Ok(*b),
         other => Err(format!("expected a boolean key literal, got `{other}`")),
+    }
+}
+
+fn parse_scalar_binary(val: &ScalarValue) -> std::result::Result<Vec<u8>, String> {
+    match val {
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b))
+        | ScalarValue::FixedSizeBinary(_, Some(b)) => Ok(b.clone()),
+        other => Err(format!("expected a binary key literal, got `{other}`")),
     }
 }
 
@@ -795,6 +855,49 @@ mod tests {
         .unwrap();
         assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 7);
         assert_eq!(b.column(1).as_string::<i32>().value(0), "us");
+    }
+
+    #[test]
+    fn binary_keys_from_sql_and_expr() {
+        let pk = vec!["k".to_string()];
+        for dtype in [DataType::Binary, DataType::LargeBinary] {
+            let schema = ArrowSchema::new(vec![Field::new("k", dtype.clone(), false)]);
+            let keys = |predicate: Predicate<'_>| {
+                let batch = parse_pk_predicate(predicate, &schema, &pk).unwrap();
+                assert_eq!(batch.schema().as_ref(), &schema);
+                let keys = arrow_cast::cast(batch.column(0), &DataType::Binary).unwrap();
+                keys.as_binary::<i32>()
+                    .iter()
+                    .map(|key| key.unwrap().to_vec())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                keys(Predicate::String("k IN (X'00fF', x'', (X'ABC'))")),
+                vec![vec![0x00, 0xff], vec![], vec![0x0a, 0xbc]]
+            );
+            let bytes = vec![0x00, 0xff];
+            for value in [
+                ScalarValue::Binary(Some(bytes.clone())),
+                ScalarValue::LargeBinary(Some(bytes.clone())),
+                ScalarValue::BinaryView(Some(bytes.clone())),
+                ScalarValue::FixedSizeBinary(2, Some(bytes.clone())),
+            ] {
+                let expr = col("k").eq(lit(value));
+                assert_eq!(keys(Predicate::Expr(&expr)), vec![bytes.clone()]);
+            }
+
+            for bad in ["k = X'0G'", "k = 'ab'", "k = 1", "k = NULL"] {
+                let err = parse_pk_predicate(Predicate::String(bad), &schema, &pk).unwrap_err();
+                assert!(
+                    err.to_string().contains("binary key literal"),
+                    "{bad}: {err}"
+                );
+            }
+            for bad in [lit("ab"), lit(ScalarValue::Binary(None))] {
+                let expr = col("k").eq(bad);
+                assert!(parse_pk_predicate(Predicate::Expr(&expr), &schema, &pk).is_err());
+            }
+        }
     }
 
     #[test]

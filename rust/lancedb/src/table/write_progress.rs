@@ -43,7 +43,8 @@ impl WriteProgress {
     ///
     /// Remote multipart writes report acknowledged IPC part bytes, starting at
     /// zero. Retransmitted parts are counted once. Other writers report their
-    /// encoded bytes when available, otherwise the scanned Arrow memory size.
+    /// encoded bytes when available, otherwise the Arrow bytes that the scanned
+    /// rows cover.
     /// This does not indicate that the write has been committed.
     pub fn output_bytes(&self) -> usize {
         self.output_bytes
@@ -305,9 +306,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use arrow_array::record_batch;
+    use arrow_array::{RecordBatch, record_batch};
 
     use crate::connect;
+    use crate::data::scannable::sample_batch_bytes;
+    use crate::test_utils::wide_ipc_batches;
 
     #[tokio::test]
     async fn test_progress_monitor_fires_callback() {
@@ -492,7 +495,7 @@ mod tests {
             .unwrap();
 
         let new_data = record_batch!(("id", Int32, [4, 5, 6])).unwrap();
-        let in_memory_bytes = new_data.get_array_memory_size();
+        let in_memory_bytes = sample_batch_bytes(&new_data);
         let final_bytes = Arc::new(AtomicUsize::new(0));
         let seen_non_memory_bytes = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let final_bytes_cb = final_bytes.clone();
@@ -521,6 +524,46 @@ mod tests {
             final_bytes.load(Ordering::SeqCst),
             in_memory_bytes,
             "final progress bytes should come from Lance write stats"
+        );
+    }
+
+    /// 1.5 MiB in 128 slices, which all keep the whole allocation.
+    fn slices_of_one_batch() -> Vec<RecordBatch> {
+        let ids = arrow_array::Int64Array::from(vec![7; 196_608]);
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as _)]).unwrap();
+        (0..128).map(|i| batch.slice(i * 1536, 1536)).collect()
+    }
+
+    /// Both inputs hold less than 2 MiB, but their batches share allocations.
+    #[rstest::rstest]
+    #[case::slices_of_one_batch(slices_of_one_batch())]
+    #[case::shared_ipc_buffer(wide_ipc_batches())]
+    #[tokio::test]
+    async fn test_progress_counts_only_the_bytes_rows_cover(#[case] batches: Vec<RecordBatch>) {
+        let table = connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_empty_table("shared_buffers", batches[0].schema())
+            .execute()
+            .await
+            .unwrap();
+
+        let peak_bytes = Arc::new(AtomicUsize::new(0));
+        let peak_bytes_cb = peak_bytes.clone();
+        table
+            .add(batches)
+            .progress(move |p| {
+                peak_bytes_cb.fetch_max(p.output_bytes(), Ordering::SeqCst);
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let peak_bytes = peak_bytes.load(Ordering::SeqCst);
+        assert!(
+            (1..4 << 20).contains(&peak_bytes),
+            "progress reported {peak_bytes} bytes for less than 2 MiB of data"
         );
     }
 

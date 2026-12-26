@@ -181,11 +181,17 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const inputs = await tokenizer(data, this.#tokenizerOptions);
     const attentionMask = inputs.attention_mask;
     const [batchSize, tokenCount] = attentionMask.dims;
+    const mask = attentionMask.data;
     for (let index = 0; index < batchSize; index++) {
       const offset = index * tokenCount;
-      if (
-        !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
-      ) {
+      let hasToken = false;
+      for (let i = offset; i < offset + tokenCount; i++) {
+        if (mask[i]) {
+          hasToken = true;
+          break;
+        }
+      }
+      if (!hasToken) {
         throw new Error(
           `Transformers embedding input at index ${index} has no valid tokens`,
         );

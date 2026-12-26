@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib.util
+import math
 import random
 from unittest import mock
 
@@ -1296,6 +1297,27 @@ def test_normalize_scores():
             )
 
 
+@pytest.mark.parametrize(
+    "scores, tie_value, expected",
+    [
+        ([0.0, 0.25, 1.0, math.inf], 0.0, [0.0, 0.125, 0.5, 1.0]),
+        ([-math.inf, 0.0, 1.0], 0.0, [0.0, 0.5, 1.0]),
+        ([-math.inf, 1e20, math.inf], 0.0, [0.0, 0.5, 1.0]),
+        ([math.inf, math.inf], 0.0, [0.0, 0.0]),
+        ([-math.inf, -math.inf], 1.0, [1.0, 1.0]),
+        ([None, math.nan, 0.0, math.inf], 0.0, [None, math.nan, 0.0, 1.0]),
+        # The range of these finite scores overflows
+        ([-2.56e38, 0.0, 2.56e38], 0.0, [0.0, 0.5, 1.0]),
+    ],
+)
+def test_normalize_infinite_scores(scores, tie_value, expected):
+    scores = pa.array(scores, pa.float32())
+    for scores in [scores, pa.chunked_array([scores[:1], scores[1:]])]:
+        result = LanceHybridQueryBuilder._normalize_scores(scores, tie_value=tie_value)
+        assert result.type == pa.float32()
+        assert result.to_pylist() == pytest.approx(expected, nan_ok=True)
+
+
 @pytest.mark.parametrize("normalize", ["score", "rank"])
 @pytest.mark.parametrize("container", ["list", "numpy", "arrow"])
 def test_hybrid_batch_restores_distances_per_query(mem_db, normalize, container):
@@ -1526,6 +1548,32 @@ def test_hybrid_batch_ignores_columns_of_empty_queries(mem_db):
 
     # The offset skips the only hit.
     assert query.offset(1).to_arrow().schema == result.schema
+
+
+def test_hybrid_without_hits_with_nested_extension_column(mem_db):
+    tensor = pa.fixed_shape_tensor(pa.float32(), [2])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+            ("nested", pa.struct([("t", tensor)])),
+        ]
+    )
+    table = mem_db.create_table("docs", schema=schema)
+    table.add(EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([0.0, 0.0])
+        .text("cherry")
+    )
+
+    assert query.where("id < 0").to_arrow().num_rows == 0
+    query = table.search(query_type="hybrid", vector_column_name="vector")
+    query = query.vector([0.0, 0.0]).text("apple").offset(50)
+    assert query.to_arrow().num_rows == 0
 
 
 def test_partition_by_query_index_edge_cases():
@@ -2022,6 +2070,53 @@ def test_hybrid_tied_fts_matches_share_fts_weight(tmp_path, normalize):
     # Both FTS matches have the same BM25 score, so both rank above the
     # document without the keyword.
     assert results["text"].to_pylist()[-1] == "cherry plum"
+
+
+@pytest.mark.parametrize(
+    "query, metric, expected",
+    [
+        ([1.0, 0.0], "l2", [2, 3, 0, 1]),
+        ([-1e20, 0.0], "l2", [0, 1, 2, 3]),
+        ([1e20, 0.0], "dot", [1, 2, 3, 0]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_hybrid_search_with_infinite_distances(tmp_path, query, metric, expected):
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table(
+            {
+                "id": range(4),
+                "text": ["apple a", "apple b", "apple c", "apple d"],
+                "vector": pa.array(
+                    [[0.0, 0.0], [1e20, 0.0], [1.0, 0.0], [1.0, 0.1]],
+                    pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    reranker = LinearCombinationReranker(return_score="all")
+    results = (
+        table.search(query_type="hybrid")
+        .vector(query)
+        .text("apple")
+        .distance_type(metric)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    async_results = await (
+        async_table.query()
+        .nearest_to(query)
+        .nearest_to_text("apple")
+        .distance_type(metric)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    for result in [results, async_results]:
+        assert result["id"].to_pylist() == expected
+        assert all(map(math.isfinite, result["_relevance_score"].to_pylist()))
 
 
 @pytest.mark.parametrize("column", ["_score", "_distance"])

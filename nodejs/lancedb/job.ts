@@ -6,6 +6,7 @@ import { Table as ArrowTable, tableFromIPC } from "apache-arrow";
 import { decodeCleanupResult } from "./cleanup";
 import { decodeCompactionResult } from "./compaction";
 import { bindErrorTranslator } from "./errors";
+import { decodeRefreshColumnJobResult } from "./function_recovery";
 import type { JobFailureInfo, Job as NativeJob } from "./native";
 import { decodePrewarmDataResult } from "./prewarm";
 import {
@@ -147,7 +148,11 @@ export class Job<T = void> {
           ? (decodeCompactionResult as (value: unknown) => T)
           : inner.jobType === "cleanup"
             ? (decodeCleanupResult as (value: unknown) => T)
-            : undefined);
+            : inner.jobType === "function_refresh" ||
+                inner.jobType === "computed_refresh" ||
+                inner.jobType === "refresh_column"
+              ? (decodeRefreshColumnJobResult as (value: unknown) => T)
+              : undefined);
   }
 
   /**

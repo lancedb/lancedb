@@ -222,6 +222,42 @@ directory on disk.
     </CodeBlock>
 </CodeGroup>
 
+##### Local filesystem requirements {#local-filesystem-requirements}
+
+When LanceDB Embedded stores a database on a local or network-mounted
+filesystem, it relies on these filesystem operations:
+
+| Requirement | Where LanceDB uses it |
+| --- | --- |
+| Standard file and directory I/O | Reads, positional reads (`pread`), writes, `stat`/`fstat`/`lstat` (including `(dev, ino)` identity checks on Unix), directory creation, directory listing, and file/directory removal (`unlink`/`unlinkat` and `rmdir`). |
+| Atomic `rename` (`renameat` on Unix) | Publishing newly created tables from a sibling staging directory (`<parent>/.lancedb_staging_<rand>`), publishing initial `_versions` from `<final_dir>/.lancedb_ver_<rand>`, committing local file writes and overwrites, and updating native tag and branch metadata. |
+| Hard links (`linkat` / `hard_link`) | Create-only puts (`PutMode::Create`), create-only and overwrite copies (`CopyMode::Create`, `CopyMode::Overwrite`), create-if-not-exists renames (`RenameTargetMode::Create`), and initial version publication into `_versions`. Local manifest commits fail if hard links are forbidden. Both `hard_link` and `rename` require each source and destination to share a filesystem; a multi-mount directory still works as long as each staged source and its destination sit on the same filesystem. |
+| Advisory file locking (`flock` / `fcntl` on Unix, `LockFileEx` on Windows) | Serializing local initial version creation (`.lancedb_v1.lock`) so locks release automatically if a writer crashes, and coordinating native tag and branch mutations on supported Unix filesystems (listed Linux/Android types and Apple HFS/APFS). |
+| Durability (`fsync` / `sync_all`, optional) | Disabled by default (`local_fsync` = `"false"`). Set `local_fsync` to `"true"` in `storage_options` to sync written files and, on Unix, parent directories (including newly created ancestor directories during local writes, table creation, and deep-clone promotion). Standalone file deletes and native tag or branch deletes do not sync the parent directory. |
+
+Two platform details matter on shared or restricted filesystems:
+
+- **Native tag and branch locking on Linux:** Supported local filesystems are
+  identified through `/proc/thread-self/fdinfo/<fd>` and
+  `/proc/thread-self/mountinfo` (`ext2`, `ext3`, `ext4`, `xfs`, `btrfs`,
+  `f2fs`, `overlay`, `tmpfs`, and `tmpfs`-backed `rootfs`). If procfs or the
+  dataset's mount entry is hidden from the process root, mount detection fails
+  with an unsupported error only when `fstatfs` cannot rule out native locking;
+  expose them, or set `local_tag_external_coordination` to `"true"` in
+  `storage_options` only when tag and branch writers are coordinated externally.
+- **Symlinks:** The underlying local storage backend follows symlinks in parent
+  directories normally, including symlinks that resolve outside the database
+  root. Broken symlinks are silently ignored during listing, and deleting a
+  symlink removes only the symlink; overwrite writes replace a symlink at the
+  final path component, while create-only writes fail with `AlreadyExists`.
+  Separately, LanceDB's staged table creation, recovery, and cleanup paths
+  inspect symlink metadata and use `O_NOFOLLOW` on Unix so symlinks at
+  `_versions`, `.lancedb_v1.lock`, or staging paths do not redirect
+  publication or removal (other initial-lock callers do not use `O_NOFOLLOW`).
+
+See [Storage durability](/basics/guarantees#durability) for how `local_fsync`
+relates to crash recovery.
+
 #### Object storage {#object-storage}
 
 With an object storage URI the library is still embedded: your process runs

@@ -77,6 +77,7 @@ In model training, model quality can be hurt by unintentionally learning pattern
 <Note>
 `StreamingDataset` shuffle seeds combine `shuffle_seed` with `epoch`; each epoch produces a different permutation while runs
 with the same inputs remain reproducible. Set `shuffle_seed = None` to generate a random seed upon pipeline initialization.
+With more than one rank, [pass the same integer seed on every rank](/training/distributed-training#choosing-the-rank) instead.
 </Note>
 
 ### Row-Level Shuffle {#one-phase-shuffle}
@@ -96,11 +97,35 @@ for epoch in range(num_epochs):
         train_step(sample)
 
 #Evaluation: deterministic sequential order, no shuffle.
-eval_ds = StreamingDataset(table, shuffle=False)
+# rank=0, world_size=1 reads the whole table, even in a multi-rank job.
+eval_ds = StreamingDataset(table, shuffle=False, rank=0, world_size=1)
 for sample in eval_ds:
     eval_step(sample)
 ```
 </CodeGroup>
+
+#### Keep the same rows in each split {#fixed-splits}
+
+By default, a new epoch also moves rows between splits. To keep each split's rows the same in every epoch and change only their order, set `reshuffle_splits_per_epoch=False`:
+
+<CodeGroup>
+```py Python icon=Python
+for epoch in range(num_epochs):
+    ds = StreamingDataset(
+        table,
+        num_splits=48,
+        shuffle_seed=42,
+        epoch=epoch,  # changes only the order within each split
+        reshuffle_splits_per_epoch=False,
+    )
+    for sample in ds:
+        train_step(sample)
+```
+</CodeGroup>
+
+If the row count is not divisible by `num_splits`, the leftover rows are the same in every epoch, so training never reads them. The default leaves out different rows each epoch.
+
+This option also works with `shuffle_clump_size`, but some clumps are broken up unless both the row count and the rows per split are multiples of the clump size. Reads are then less contiguous than with the default. For `block_size`, use `reshuffle_blocks_per_epoch` instead.
 
 ### Clumped Shuffle {#two-phase-shuffle}
 
@@ -121,7 +146,8 @@ for epoch in range(num_epochs):
         train_step(sample)
 
 # Evaluation: deterministic sequential order, no shuffle.
-eval_ds = StreamingDataset(table, shuffle=False)
+# rank=0, world_size=1 reads the whole table, even in a multi-rank job.
+eval_ds = StreamingDataset(table, shuffle=False, rank=0, world_size=1)
 for sample in eval_ds:
     eval_step(sample)
 ```
@@ -175,7 +201,7 @@ for epoch in range(num_epochs):
 
 By default, every `StreamingDataset` builds a new in-memory permutation during initialization. In multi-rank training jobs, you can build and persist the fixed-split permutation once with [`PermutationBuilder.persist`](/training/permutation#persisting), then pass the opened plan table to `StreamingDataset(table, permutation_table=plan)` on every rank. Construction validates the plan's split manifest without scanning the base table, pins the plan to its current snapshot, and reopens persisted plans by reference in spawned DataLoader workers instead of copying the full plan into each worker's pickle payload.
 
-The plan table and base table can use different connections, such as a persisted plan on local NVMe paired with a base table in object storage or LanceDB Enterprise. Because row selection and ordering come from the plan, `permutation_table` cannot be combined with `filter`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `split_strategy`, or `block_size`.
+The plan table and base table can use different connections, such as a persisted plan on local NVMe paired with a base table in object storage or LanceDB Enterprise. Because row selection and ordering come from the plan, `permutation_table` cannot be combined with `filter`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `reshuffle_splits_per_epoch`, `split_strategy`, or `block_size`.
 
 <CodeGroup>
 ```py Python icon=Python

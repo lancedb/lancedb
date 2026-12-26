@@ -9,7 +9,7 @@ availability:
   enterprise: available
 ---
 
-import { PyGroupedTrainingTakes } from '/snippets/curation_sampling.mdx';
+import { PyGroupedTrainingTakes, PyReadWindow, PyReadWindowUsage } from '/snippets/curation_sampling.mdx';
 
 Selective sampling fetches specific, already-known rows -- by row ID, row
 address or offset -- rather than drawing a random fraction of the table.
@@ -150,6 +150,62 @@ Arrow table per original training batch, with repeats at their original
 positions. A missing offset shortens the result and raises `ValueError` before
 the function yields any batch from that group. Apply the same length check
 when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
+
+### Read a contiguous window {#contiguous-windows}
+
+To read thousands of consecutive rows, such as 4,096 or 16,384 frames of one
+recording, scan the window in order instead of listing every offset. The scan
+reads about the same number of bytes as `take_offsets`, and spends less time
+assembling the result.
+
+The `read_window` function below works on LanceDB Embedded tables only. For any
+other table, use `take_offsets` as described at the end of this section. Do the
+same for a table in the legacy storage format (0.1). There the scan also reads
+the rows before the window, which can be many times more data.
+
+An offset is only a position in one version of the table, and a scan doesn't
+know where one recording ends and the next begins. Keep a segment table with the
+`segment_id`, `first_row`, `length` and `split` of each recording, and compute it
+from the version you read. `first_row` is an offset, so it counts only the rows
+that remain after deletions.
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyReadWindow}
+</CodeBlock>
+
+Check out the version that the segments describe, then read by position within
+a segment:
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyReadWindowUsage}
+</CodeBlock>
+
+The function returns exactly the rows you asked for, in stored order, or raises:
+
+- **Segment check**: a window can't run into the next recording, or from the
+  training split into the test split. The check also rejects an empty window and
+  negative values. A negative offset means "from the first row", and a negative
+  limit means "no limit".
+- **Row count check**: a scan that reaches the end of the table returns fewer
+  rows without an error. This can happen when the segments describe another
+  version.
+- **Pinned version**: deletions, updates and compaction can move rows to other
+  offsets. A checked-out version doesn't change.
+- **`use_rte(False)`**: on RTE tables, the scan reads only the base table, which
+  is what the offsets count.
+
+If the table isn't a LanceDB Embedded table, uses the legacy storage format, or
+the window starts above 4,294,967,295, where `offset` raises `OverflowError`,
+call
+`table.take_offsets(list(range(start, start + length)), preserve_order=True)`.
+Keep both the segment check and the row count check: `take_offsets` leaves out
+missing rows without an error, and returns rows in no particular order unless you
+set `preserve_order=True`. On an RTE table, append `.use_rte(False)` so that the
+take reads the base table, which is what the offsets count.
+
+To train on many shuffled windows of the same length, use
+[windows in a permutation](/training/permutation#windows). It finds the windows
+inside each recording, pins the version and splits the data for you.
 
 ## From SQL {#sql}
 

@@ -4,6 +4,7 @@
 import * as fs from "fs";
 import { getEventListeners } from "node:events";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import * as path from "path";
 import * as tmp from "tmp";
 
@@ -1113,6 +1114,40 @@ describe.each(arrowVersions)(
       ).rejects.toThrow(message(2, 0));
     });
 
+    it("writes ArrayBuffer values to binary columns", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("v", new arrow.Binary(), true),
+        new arrow.Field("fixed", new arrow.FixedSizeBinary(2), true),
+      ]);
+      const row = (id: number, ...bytes: number[]) => {
+        const v = new Uint8Array(bytes).buffer;
+        return { id, v, fixed: v };
+      };
+      const table = await db.createTable("array_buffers", [row(1, 1, 2)], {
+        schema,
+      });
+      await table.add([row(2, 3, 4), { id: 3, v: null, fixed: null }]);
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row(3, 5, 6), row(4, 7, 8)]);
+
+      const stored = await table.query().toArray();
+      stored.sort((a, b) => a.id - b.id);
+      expect(stored.map(({ v }) => Array.from(v))).toEqual([
+        [1, 2],
+        [3, 4],
+        [5, 6],
+        [7, 8],
+      ]);
+      expect(stored.map(({ fixed }) => Array.from(fixed))).toEqual(
+        stored.map(({ v }) => Array.from(v)),
+      );
+    });
+
     it("rejects binary values whose length differs from the column", async () => {
       const db = await connect(tmpDir.name);
       const binary = new arrow.FixedSizeBinary(4);
@@ -1246,6 +1281,24 @@ describe.each(arrowVersions)(
       // `update` stores the same values
       await table.update({ values: { s: date, ns: date } });
       expect(await found()).toBe(2);
+    });
+
+    it("finds the same timestamp in mixed and separate writes", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("at", new arrow.TimestampNanosecond(), true),
+      ]);
+      const whole = { at: 1_700_000_000_123 };
+      const fractional = { at: whole.at + 0.5 };
+      const mixed = await db.createTable("mixed", [whole, fractional], {
+        schema,
+      });
+      const separate = await db.createTable("separate", [whole], { schema });
+      await separate.add([fractional]);
+
+      const filter = "at = timestamp '2023-11-14 22:13:20.123'";
+      expect(await separate.countRows(filter)).toBe(1);
+      expect(await mixed.countRows(filter)).toBe(1);
     });
 
     it("rejects timestamp overflow in map values during createTable", async () => {
@@ -2084,6 +2137,122 @@ describe.each(arrowVersions)(
       expect(await table.countRows()).toBe(2);
     });
 
+    it("keeps all struct fields when a value is given as a Map", async () => {
+      const inner = new arrow.Struct([
+        new arrow.Field("p", new arrow.Int32(), true),
+        new arrow.Field("q", new arrow.Utf8(), true),
+      ]);
+      const meta = new arrow.Struct([
+        new arrow.Field("a", new arrow.Int32(), true),
+        new arrow.Field("inner", inner, true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("meta", meta, true),
+      ]);
+      const partial = new Map([["a", 1]]);
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createTable(
+        "map_struct",
+        [
+          { id: 1, meta: partial },
+          { id: 2, meta: new Map([["inner", { p: 2 }]]) },
+          { id: 3, meta: { inner: new Map([["p", 3]]) } },
+        ],
+        { schema },
+      );
+      expect([...partial.keys()]).toEqual(["a"]);
+
+      // The first row of this call is an empty Map.
+      await tbl.add([
+        { id: 4, meta: new Map() },
+        { id: 5, meta: { a: 5, inner: { p: 5, q: "five" } } },
+      ]);
+
+      const rows = (await tbl.query().toArray()).sort((x, y) => x.id - y.id);
+      expect(
+        rows.map((r) => [r.meta.a, r.meta.inner.p, r.meta.inner.q]),
+      ).toEqual([
+        [1, null, null],
+        [null, 2, null],
+        [null, 3, null],
+        [null, null, null],
+        [5, 5, "five"],
+      ]);
+    });
+
+    it("round-trips plain objects for string-keyed map columns", async () => {
+      const intMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", new arrow.Int32(), true),
+          ]),
+          false,
+        ),
+      );
+      const structMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field(
+              "value",
+              new arrow.Struct([
+                new arrow.Field("id", new arrow.Int32(), true),
+              ]),
+              true,
+            ),
+          ]),
+          false,
+        ),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), false),
+        new arrow.Field("m", intMap, true),
+        new arrow.Field("ms", structMap, true),
+      ]);
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createEmptyTable("plain_obj_map", schema);
+      await tbl.add([
+        { id: 1, m: { a: 1 }, ms: { k: { id: 10 } } },
+        { id: 2, m: {}, ms: {} },
+      ]);
+      await tbl
+        .mergeInsert("id")
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 3, m: { b: 2 }, ms: { k: {} } }]);
+
+      const jsonRows = JSON.parse(JSON.stringify(await tbl.query().toArray()));
+      const created = await db.createTable("plain_obj_map_create", jsonRows, {
+        schema,
+      });
+      await created.add([{ id: 4, m: { c: 3 }, ms: { z: { id: 40 } } }]);
+
+      const read = (rows: Record<string, unknown>[]) =>
+        rows
+          .sort((a, b) => Number(a.id) - Number(b.id))
+          .map((row) => ({
+            id: row.id,
+            m: Array.from(row.m as Iterable<[string, number]>),
+            ms: Array.from(
+              row.ms as Iterable<[string, Record<string, unknown>]>,
+              ([k, v]) => [k, { id: v.id }],
+            ),
+          }));
+      expect(read(await created.query().toArray())).toEqual([
+        { id: 1, m: [["a", 1]], ms: [["k", { id: 10 }]] },
+        { id: 2, m: [], ms: [] },
+        { id: 3, m: [["b", 2]], ms: [["k", { id: null }]] },
+        { id: 4, m: [["c", 3]], ms: [["z", { id: 40 }]] },
+      ]);
+
+      await expect(
+        tbl.add([{ id: 5, m: {}, ms: { k: { id: 1, extra: 2 } } }]),
+      ).rejects.toThrow("Found field not in schema: ms[k].extra at row 0");
+    });
+
     it("should support take queries", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();
@@ -2798,6 +2967,61 @@ describe.each(arrowVersions)(
 
       const rows = await table.query().toArray();
       expect(rows.map((r) => r.vector)).toEqual([null, null]);
+    });
+
+    it("should handle null vectors at the end of lists and structs", async () => {
+      const db = await connect("memory://");
+      // Long enough that the padding of Arrow buffers does not hide missing
+      // values.
+      const vector = new Array(32).fill(0.5);
+      const vectorType = new arrow.FixedSizeList(
+        32,
+        new arrow.Field("item", new arrow.Float32(), true),
+      );
+      const chunkType = new arrow.Struct([
+        new arrow.Field("text", new arrow.Utf8(), true),
+        new arrow.Field("embedding", vectorType, true),
+      ]);
+      const chunksType = new arrow.List(
+        new arrow.Field("item", chunkType, true),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("chunks", chunksType, true),
+        new arrow.Field(
+          "multivector",
+          new arrow.List(new arrow.Field("item", vectorType, true)),
+          true,
+        ),
+        new arrow.Field(
+          "doc",
+          new arrow.Struct([new arrow.Field("chunks", chunksType, true)]),
+          true,
+        ),
+      ]);
+      const chunks = [
+        { text: "a", embedding: vector },
+        { text: "b", embedding: null },
+      ];
+      const table = await db.createEmptyTable("nested_nulls", schema);
+      await table.add([
+        { id: 0, chunks, multivector: [vector, null], doc: { chunks } },
+        { id: 1, chunks: [{ text: "c" }], multivector: [null], doc: null },
+        { id: 2, chunks: [], multivector: null, doc: { chunks: null } },
+      ]);
+
+      const rows = await table.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      expect(JSON.parse(JSON.stringify(rows))).toEqual([
+        { id: 0, chunks, multivector: [vector, null], doc: { chunks } },
+        {
+          id: 1,
+          chunks: [{ text: "c", embedding: null }],
+          multivector: [null],
+          doc: null,
+        },
+        { id: 2, chunks: [], multivector: null, doc: { chunks: null } },
+      ]);
     });
 
     it("should allow undefined and omitted nullable vector fields", async () => {
@@ -6989,6 +7213,80 @@ describe("when dealing with blob columns", () => {
     ).toEqual([beta.length, null]);
   });
 
+  it("stores null for structs left out of lists with blobs", async () => {
+    const db = await connect(tmpDir.name);
+    const meta = new Field(
+      "meta",
+      new Struct([
+        new Field("score", new Int32(), false),
+        new Field("price", new Float64(), false),
+        new Field("note", new Utf8(), false),
+        new Field("ok", new arrow.Bool(), false),
+        new Field("tag", new Utf8(), true),
+      ]),
+      true,
+    );
+    const blobList = (name: string, ...more: Field[]) =>
+      new Field(
+        name,
+        new List(
+          new Field("item", new Struct([blob("image"), meta, ...more]), true),
+        ),
+        true,
+      );
+    const schema = new Schema([
+      new Field("id", new Int32(), true),
+      blobList("items", blobList("parts")),
+    ]);
+    const image = Buffer.from("alpha");
+    const set = { score: 7, price: 1.5, note: "n", ok: true };
+    const otherRealmMap = runInNewContext("new Map()") as Map<string, unknown>;
+    otherRealmMap.set("image", image);
+    const table = await db.createTable(
+      "list_blobs_left_out",
+      [
+        {
+          id: 1,
+          items: [
+            { image, meta: set, parts: [{ image, meta: set }, { image }] },
+            { image },
+            { image, meta: undefined },
+            [image],
+            new Map([["image", image]]),
+            otherRealmMap,
+            undefined,
+          ],
+        },
+      ],
+      { schema },
+    );
+    await table.add([{ id: 2, items: [{ image }] }]);
+
+    type Item = { meta: object | null; parts?: Iterable<Item> | null };
+    const metas = (items: Iterable<Item | null>) =>
+      Array.from(items, (item) =>
+        item === null ? "null item" : item.meta && { ...item.meta },
+      );
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    const stored = { ...set, tag: null };
+    expect(metas(rows[0].items)).toEqual([
+      stored,
+      null,
+      null,
+      null,
+      null,
+      null,
+      "null item",
+    ]);
+    expect(metas(rows[0].items.get(0).parts)).toEqual([stored, null]);
+    expect(metas(rows[1].items)).toEqual([null]);
+
+    // A struct that is set still has to set its non-nullable fields.
+    await expect(
+      table.add([{ id: 3, items: [{ image, meta: { score: 7 } }] }]),
+    ).rejects.toThrow(/unmasked nulls for non-nullable/);
+  });
+
   (hostArrowSupportsViewTypes ? it : it.skip)(
     "stores blob fields inside LargeList columns including Web Blob inputs",
     async () => {
@@ -8790,6 +9088,32 @@ describe.each(arrowVersions)(
       expect(table.search("hello", "vector").toArray()).rejects.toThrow(
         "No embedding functions are defined in the table",
       );
+    });
+
+    test("full text search with a LanceSchema without embedding functions", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "test",
+        [
+          { id: 1, text: "hello world" },
+          { id: 2, text: "goodbye world" },
+        ],
+        { schema: LanceSchema({ id: new Int32(), text: new Utf8() }) },
+      );
+      await table.createIndex("text", { config: Index.fts() });
+
+      const rows = await table.search("hello").toArray();
+      expect(rows.map((row) => row.text)).toEqual(["hello world"]);
+      const result = await table
+        .search("hello")
+        .toResult({ trackTotalHits: true });
+      expect((await result.finish()).totalHits?.value).toBe(1n);
+
+      for (const queryType of ["vector", "hybrid"]) {
+        await expect(
+          table.search("hello", queryType).toArray(),
+        ).rejects.toThrow("No embedding functions are defined in the table");
+      }
     });
 
     test("full text search if only an unrelated embedding function is registered", async () => {

@@ -254,6 +254,12 @@ the `restore` function.
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
 
+Any operation that modifies the table fails while the handle is checked
+out, including when a concurrent `checkout()` lands before a mutation
+captures its snapshot. Call `checkoutLatest()` before retrying on the same
+handle, or open a separate table handle with `db.openTable(...)` for time
+travel alongside writes.
+
 In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
 `checkoutLatest()` returns to this handle's original branch. Restoring a
 snapshot from another branch is rejected before writing. Use
@@ -317,6 +323,11 @@ Checkout the latest version of the table. _This is an in-place operation._
 
 The table will be set back into standard mode, and will track the latest
 version of the table.
+
+In LanceDB Embedded, if the table was dropped and created again at the same
+path, the handle can move to the new table, whose version can be lower. It
+can also miss the new table, because this compares commit times. Open the
+table again before writing to it.
 
 #### Returns
 
@@ -1962,7 +1973,7 @@ Get the schema of the table.
 abstract search(
    query,
    queryType?,
-   ftsColumns?): Query | VectorQuery | AutoQuery
+   ftsColumns?): VectorQuery | Query | AutoQuery
 ```
 
 Create a search query to find the nearest neighbors
@@ -1989,7 +2000,7 @@ of the given query
 
 #### Returns
 
-[`Query`](Query.md) \| [`VectorQuery`](VectorQuery.md) \| [`AutoQuery`](AutoQuery.md)
+[`VectorQuery`](VectorQuery.md) \| [`Query`](Query.md) \| [`AutoQuery`](AutoQuery.md)
 
 ***
 
@@ -2232,8 +2243,8 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint`, `Float32Array`
-with finite elements, and the Arrow vectors that queries return for vector
+Direct column values also accept 64-bit `bigint`, `Float32Array` with
+finite elements, and the Arrow vectors that queries return for vector
 and list columns. A vector of dates, times, timestamps, decimals, structs or
 maps is rejected.
 
@@ -2437,9 +2448,13 @@ abstract vectorSearch(vector): VectorQuery
 
 Search the table with a given query vector.
 
-This is a convenience method for preparing a vector query and
-is the same thing as calling `nearestTo` on the builder returned
-by `query`.
+This is a convenience method for preparing a vector query. For a single
+vector, it is the same thing as calling `nearestTo` on the builder
+returned by `query`.
+
+The vector can come from a row that a query returned, such as
+`row.vector`. A multivector row and an array of row vectors work too.
+A multivector row that mixes vectors and nulls is refused.
 
 #### Parameters
 

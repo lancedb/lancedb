@@ -472,7 +472,7 @@ This plan demonstrates a basic search without index optimizations: it performs a
 
 ### Non-vector queries {#analyzing-non-vector-queries}
 
-Query plans also cover filters and full-text search. Python can show both
+Query plans also cover filters and full-text search, and show both
 sub-plans of a hybrid query. Check where a filter runs and how many rows flow
 through each operator; a separate `FilterExec` does not by itself establish
 that the plan is inefficient or that an index is missing.
@@ -507,7 +507,7 @@ matters. Check filter placement separately from text-index use.
 
 #### Hybrid queries {#hybrid-queries}
 
-For hybrid queries, `explain_plan` returns the reranker label followed by the vector and FTS sub-plans, indented for readability:
+A hybrid query has two sub-plans, one for the vector search and one for the full-text search:
 
 <CodeGroup>
 ```python Python icon="python"
@@ -522,10 +522,52 @@ print(plan)
 #   <vector sub-plan>
 #   <FTS sub-plan>
 ```
+
+```typescript TypeScript icon="square-js"
+const plan = await table
+    .query()
+    .nearestTo(queryEmbed)
+    .fullTextSearch("flower moon")
+    .where("category = 'film'")
+    .limit(10)
+    .explainPlan(true);
+console.log(plan);
+// Vector Search Plan:
+// <vector sub-plan>
+// FTS Search Plan:
+// <FTS sub-plan>
+```
+
+```rust Rust icon="rust"
+let plan = table
+    .query()
+    .full_text_search(FullTextSearchQuery::new("flower moon".to_string()))
+    .nearest_to(query_embed)?
+    .only_if("category = 'film'")
+    .limit(10)
+    .explain_plan(true)
+    .await?;
+println!("{plan}");
+// Vector Search Plan:
+// <vector sub-plan>
+// FTS Search Plan:
+// <FTS sub-plan>
+```
 </CodeGroup>
 
-`analyze_plan` executes both sub-queries and labels them `Vector Search Plan:`
-and `FTS Search Plan:`. Compare their filter placement and execution measurements.
+In Python, `explain_plan` starts with the reranker and indents the two sub-plans
+below it. In TypeScript and Rust, it labels them `Vector Search Plan:` and
+`FTS Search Plan:` and leaves out the reranker.
+
+`analyze_plan` executes both sub-queries and uses these two labels. Python's async
+API labels them `Vector Search Query:` and `FTS Search Query:` instead. Compare
+their filter placement and execution measurements.
+
+<Note>
+If queries are pushed down to a namespace server, `analyze_plan` returns an error
+for a hybrid query on a branch or a checked-out version, because the server cannot
+analyze plans. `explain_plan` still works there.
+</Note>
 
 `analyze_plan` executes the query and returns the physical plan annotated with
 runtime metrics such as elapsed time, rows produced, bytes read and index comparisons.

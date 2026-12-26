@@ -175,5 +175,9 @@ def test_cohere_preserves_valid_relevance_scores(
     assert result["_rowid"].to_pylist() == [1]
     assert result["_relevance_score"].type == pa.float32()
     assert result["_relevance_score"].to_pylist() == pytest.approx([score])
-    assert ("_distance" in result.column_names) == (return_score == "all")
-    assert ("_score" in result.column_names) == (return_score == "all")
+    assert ("_distance" in result.column_names) == (
+        return_score == "all" or method_name == "rerank_fts"
+    )
+    assert ("_score" in result.column_names) == (
+        return_score == "all" or method_name == "rerank_vector"
+    )

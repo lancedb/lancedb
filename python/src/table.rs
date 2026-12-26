@@ -1626,6 +1626,26 @@ impl Table {
         })
     }
 
+    /// Whether `version` is a compaction that kept every row at the same scan
+    /// position. Always false for a table without a local dataset.
+    pub fn _compaction_keeps_row_order_sync(
+        self_: PyRef<'_, Self>,
+        version: u64,
+    ) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native
+                    .compaction_keeps_row_order(version)
+                    .await
+                    .infer_error()
+            })
+        })
+    }
+
     /// Closes the table, releasing any resources associated with it.
     pub fn close(&mut self) {
         self.inner.take();
@@ -2229,6 +2249,25 @@ impl Table {
         future_into_py(self_.py(), async move {
             Ok(Self::new(inner.query_snapshot().await.infer_error()?))
         })
+    }
+
+    /// Synchronous counterpart of `_query_snapshot`.
+    pub fn _query_snapshot_sync(self_: PyRef<'_, Self>) -> PyResult<Self> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+            })
+        })
+    }
+
+    /// Whether every read of this table checks storage for a new version.
+    /// False once the table is closed, so a query built earlier still runs.
+    pub fn _checks_version_on_read(&self) -> bool {
+        self.inner
+            .as_ref()
+            .and_then(|table| table.dataset())
+            .is_some_and(|dataset| dataset.checks_version_on_read())
     }
 
     /// Return an independent handle pinned to the currently selected snapshot.
