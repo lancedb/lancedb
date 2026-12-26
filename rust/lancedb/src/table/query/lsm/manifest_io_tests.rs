@@ -758,3 +758,85 @@ async fn multi_shard_live_writer_skips_storage_replay_for_own_shard() {
     assert_eq!(snapshots.len(), 3);
     assert!(mem.contains_key(&own_shard));
 }
+
+#[tokio::test]
+async fn build_read_context_applies_unversioned_writer_config_defaults_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = connect(dir.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let schema = id_value_schema();
+    let table = db
+        .create_table(
+            "unversioned_geom",
+            id_value_batch(schema.clone(), vec![1], vec![10]),
+        )
+        .execute()
+        .await
+        .unwrap();
+    table.set_unenforced_primary_key(["id"]).await.unwrap();
+    table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+    // Write one unflushed durable WAL entry via `table` without closing its writer.
+    let mut merge = table.merge_insert(&[]);
+    merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+    merge
+        .execute(Box::new(RecordBatchIterator::new(
+            vec![Ok(id_value_batch(schema.clone(), vec![2], vec![20]))],
+            schema,
+        )))
+        .await
+        .unwrap();
+
+    // Open a cold reader handle and construct genuinely unversioned
+    // `writer_config_defaults` (NO `lance:writer_defaults_version` key) with
+    // custom `max_memtable_batches = 64` (distinct from ShardWriterConfig::default() = 1000).
+    let cold_table = db.open_table("unversioned_geom").execute().await.unwrap();
+    let native = cold_table.as_native().unwrap();
+    let ds = native.dataset.get().await.unwrap();
+    let mut details = ds.mem_wal_index_details().await.unwrap().unwrap();
+    details
+        .writer_config_defaults
+        .remove("lance:writer_defaults_version");
+    details
+        .writer_config_defaults
+        .insert("max_memtable_batches".to_string(), "64".to_string());
+    assert!(
+        !details
+            .writer_config_defaults
+            .contains_key("lance:writer_defaults_version")
+    );
+
+    let (_snapshots, mem_map) = build_read_context(native, &ds, &details, &[])
+        .await
+        .unwrap();
+    let recovered = mem_map
+        .values()
+        .next()
+        .expect("cold reader must recover unflushed WAL rows");
+    assert_eq!(
+        recovered.active.batch_store.capacity(),
+        64,
+        "unversioned max_memtable_batches=64 must govern recovered BatchStore capacity"
+    );
+    assert_eq!(recovered.active.batch_store.len(), 1);
+
+    // Also verify unversioned `max_unflushed_memtable_bytes = 1` is enforced.
+    let mut tight_details = details.clone();
+    tight_details
+        .writer_config_defaults
+        .insert("max_unflushed_memtable_bytes".to_string(), "1".to_string());
+    let err = build_read_context(native, &ds, &tight_details, &[])
+        .await
+        .err()
+        .expect("unversioned max_unflushed_memtable_bytes=1 must fail closed");
+    assert!(
+        err.to_string().contains("max_resident_bytes"),
+        "expected memory ceiling error, got {err}"
+    );
+
+    table.close_rte_writers().await.unwrap();
+}

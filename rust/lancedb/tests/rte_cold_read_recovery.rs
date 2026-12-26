@@ -582,7 +582,11 @@ async fn cold_read_preserves_wal_only_mode() {
 
 #[tokio::test]
 async fn cold_read_legacy_unversioned_writer_config_defaults_recovers_cleanly() {
-    use lance::dataset::mem_wal::WriterOptions;
+    use lance::dataset::CommitBuilder;
+    use lance::dataset::transaction::{Operation, Transaction};
+    use lance::index::DatasetIndexExt;
+    use lance_index::mem_wal::MEM_WAL_INDEX_NAME;
+    use lance_table::system_index::mem_wal::new_mem_wal_index_meta;
 
     let dir = tempfile::tempdir().unwrap();
     let db_dir = dir.path().to_str().unwrap();
@@ -595,37 +599,83 @@ async fn cold_read_legacy_unversioned_writer_config_defaults_recovers_cleanly() 
         .unwrap();
     table.set_unenforced_primary_key(["id"]).await.unwrap();
 
-    // Initialize MemWAL via Lance directly (default writer_config_defaults without
-    // setting a future config_version) and write an unflushed durable row.
+    // Initialize MemWAL and rewrite its persisted MemWalIndexDetails with
+    // genuinely unversioned `writer_config_defaults` (NO `lance:writer_defaults_version`
+    // key) so this fixture truly tests legacy pre-versioning metadata!
     let mut ds = lance::Dataset::open(&format!("{db_dir}/legacy_cfg_tbl.lance"))
         .await
         .unwrap();
-    ds.initialize_mem_wal()
-        .unsharded()
-        .writer_defaults(WriterOptions {
-            durable_write: Some(true),
-            max_memtable_batches: Some(64),
-            ..Default::default()
-        })
-        .execute()
+    ds.initialize_mem_wal().unsharded().execute().await.unwrap();
+
+    let old_meta = ds
+        .load_indices_by_name(MEM_WAL_INDEX_NAME)
         .await
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("MemWAL index metadata must exist");
+    let mut legacy_details = ds.mem_wal_index_details().await.unwrap().unwrap();
+    legacy_details.writer_config_defaults.clear();
+    legacy_details
+        .writer_config_defaults
+        .insert("durable_write".to_string(), "true".to_string());
+    legacy_details
+        .writer_config_defaults
+        .insert("max_memtable_batches".to_string(), "64".to_string());
+    legacy_details
+        .writer_config_defaults
+        .insert("max_memtable_rows".to_string(), "100".to_string());
+    assert!(
+        !legacy_details
+            .writer_config_defaults
+            .contains_key("lance:writer_defaults_version")
+    );
+
+    let read_version = ds.manifest.version;
+    let updated_meta = new_mem_wal_index_meta(read_version, legacy_details).unwrap();
+    let tx = Transaction::new(
+        read_version,
+        Operation::CreateIndex {
+            new_indices: vec![updated_meta],
+            removed_indices: vec![old_meta],
+        },
+        None,
+    );
+    let ds = CommitBuilder::new(Arc::new(ds)).execute(tx).await.unwrap();
+    let persisted_defaults = ds
+        .mem_wal_index_details()
+        .await
+        .unwrap()
+        .unwrap()
+        .writer_config_defaults;
+    assert!(
+        !persisted_defaults.contains_key("lance:writer_defaults_version"),
+        "persisted fixture must remain genuinely unversioned"
+    );
+    assert_eq!(
+        persisted_defaults
+            .get("max_memtable_batches")
+            .map(String::as_str),
+        Some("64")
+    );
 
     let writer_handle = db.open_table("legacy_cfg_tbl").execute().await.unwrap();
-    let mut merge = writer_handle.merge_insert(&[]);
-    merge
-        .when_matched_update_all(None)
-        .when_not_matched_insert_all();
-    merge
-        .execute(Box::new(RecordBatchIterator::new(
-            vec![Ok(id_text_batch(&[(2, "unflushed_legacy")]))],
-            id_text_schema(),
-        )))
-        .await
-        .unwrap();
+    for (id, text) in [(2, "unflushed_legacy_1"), (3, "unflushed_legacy_2")] {
+        let mut merge = writer_handle.merge_insert(&[]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                vec![Ok(id_text_batch(&[(id, text)]))],
+                id_text_schema(),
+            )))
+            .await
+            .unwrap();
+    }
 
     let cold_reader = db.open_table("legacy_cfg_tbl").execute().await.unwrap();
-    assert_eq!(cold_reader.count_rows(None).await.unwrap(), 2);
+    assert_eq!(cold_reader.count_rows(None).await.unwrap(), 3);
     let batches: Vec<RecordBatch> = cold_reader
         .query()
         .execute()
@@ -636,7 +686,62 @@ async fn cold_read_legacy_unversioned_writer_config_defaults_recovers_cleanly() 
         .unwrap();
     assert_eq!(
         collect_id_text(batches).await,
-        BTreeMap::from([(1, "base".to_string()), (2, "unflushed_legacy".to_string()),])
+        BTreeMap::from([
+            (1, "base".to_string()),
+            (2, "unflushed_legacy_1".to_string()),
+            (3, "unflushed_legacy_2".to_string()),
+        ])
+    );
+
+    // Also prove the unversioned `max_unflushed_memtable_bytes` key is actually
+    // enforced by LanceDB's cold-read recovery (rather than ignored when
+    // `lance:writer_defaults_version` is absent).
+    let ds = lance::Dataset::open(&format!("{db_dir}/legacy_cfg_tbl.lance"))
+        .await
+        .unwrap();
+    let prev_meta = ds
+        .load_indices_by_name(MEM_WAL_INDEX_NAME)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let mut tight_details = ds.mem_wal_index_details().await.unwrap().unwrap();
+    tight_details
+        .writer_config_defaults
+        .insert("max_unflushed_memtable_bytes".to_string(), "1".to_string());
+    assert!(
+        !tight_details
+            .writer_config_defaults
+            .contains_key("lance:writer_defaults_version")
+    );
+    let v = ds.manifest.version;
+    let tight_meta = new_mem_wal_index_meta(v, tight_details).unwrap();
+    let tx_tight = Transaction::new(
+        v,
+        Operation::CreateIndex {
+            new_indices: vec![tight_meta],
+            removed_indices: vec![prev_meta],
+        },
+        None,
+    );
+    let _ = CommitBuilder::new(Arc::new(ds))
+        .execute(tx_tight)
+        .await
+        .unwrap();
+
+    let tight_reader = db.open_table("legacy_cfg_tbl").execute().await.unwrap();
+    let err = match tight_reader.query().execute().await {
+        Err(err) => err,
+        Ok(stream) => stream
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .err()
+            .expect("unversioned max_unflushed_memtable_bytes=1 must be enforced on cold read"),
+    };
+    assert!(
+        err.to_string().contains("max_resident_bytes"),
+        "expected memory ceiling error from unversioned defaults, got {err}"
     );
     writer_handle.close_rte_writers().await.unwrap();
 }
