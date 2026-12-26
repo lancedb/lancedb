@@ -228,3 +228,59 @@ def test_struct_offsets_union_with_dictionary_preserves_type_and_nullability():
         assert cleaned.num_rows == batch.num_rows
         assert cleaned.to_pylist() == batch.to_pylist()
         assert not _has_struct_offset(cleaned.column(0))
+
+
+def test_struct_offsets_map_with_sliced_dictionary_struct_keys_and_items():
+    from lancedb.sql import to_parameter_batch
+
+    point = pa.struct(
+        [
+            pa.field("x", pa.int32()),
+            pa.field("tag", pa.dictionary(pa.int32(), pa.string())),
+        ]
+    )
+
+    # Sliced items struct inside a map (cast resets outer map offset to 0 while
+    # leaving items.offset non-zero).
+    map_items = pa.array(
+        [None if i % 4 == 0 else [("k", {"x": i, "tag": f"t{i}"})] for i in range(10)],
+        type=pa.map_(pa.string(), point),
+    )
+    map_items_cast = map_items.slice(6).cast(pa.map_(pa.large_string(), point))
+    assert map_items_cast.offset == 0
+    assert map_items_cast.items.offset > 0
+    assert _has_struct_offset(map_items_cast)
+
+    items_batch = pa.record_batch([map_items_cast], names=["m"])
+    items_cleaned = remove_struct_offsets(items_batch)
+    assert items_cleaned.schema == items_batch.schema
+    assert items_cleaned.to_pylist() == items_batch.to_pylist()
+    assert items_cleaned.column("m").items.offset == 0
+    assert not _has_struct_offset(items_cleaned.column("m"))
+
+    items_param = to_parameter_batch(items_batch.slice(0, 1))
+    assert items_param.to_pylist() == items_batch.slice(0, 1).to_pylist()
+    assert items_param.column("m").items.offset == 0
+    assert not _has_struct_offset(items_param.column("m"))
+
+    # Sliced keys struct inside a map.
+    map_keys = pa.array(
+        [[({"x": i, "tag": f"t{i}"}, f"v{i}")] for i in range(10)],
+        type=pa.map_(point, pa.string()),
+    )
+    map_keys_cast = map_keys.slice(6).cast(pa.map_(point, pa.large_string()))
+    assert map_keys_cast.offset == 0
+    assert map_keys_cast.keys.offset > 0
+    assert _has_struct_offset(map_keys_cast)
+
+    keys_batch = pa.record_batch([map_keys_cast], names=["m"])
+    keys_cleaned = remove_struct_offsets(keys_batch)
+    assert keys_cleaned.schema == keys_batch.schema
+    assert keys_cleaned.to_pylist() == keys_batch.to_pylist()
+    assert keys_cleaned.column("m").keys.offset == 0
+    assert not _has_struct_offset(keys_cleaned.column("m"))
+
+    keys_param = to_parameter_batch(keys_batch.slice(0, 1))
+    assert keys_param.to_pylist() == keys_batch.slice(0, 1).to_pylist()
+    assert keys_param.column("m").keys.offset == 0
+    assert not _has_struct_offset(keys_param.column("m"))

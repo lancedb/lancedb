@@ -143,8 +143,8 @@ def _clear_struct_offsets(array: pa.Array, sliced: bool = False) -> pa.Array:
             mask=mask,
         )
     if pa.types.is_map(data_type):
-        cleaned_keys = _clear_struct_offsets(array.keys, False)
-        cleaned_items = _clear_struct_offsets(array.items, False)
+        cleaned_keys = _clear_struct_offsets(array.keys, True)
+        cleaned_items = _clear_struct_offsets(array.items, True)
         entries_type = data_type.field(0).type
         entries = pa.StructArray.from_arrays(
             [cleaned_keys, cleaned_items], fields=list(entries_type)
