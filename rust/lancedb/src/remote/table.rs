@@ -2117,6 +2117,7 @@ impl<S: HttpSend> RemoteTable<S> {
     fn validate_vector_query_options(query: &VectorQueryRequest) -> Result<()> {
         query.validate_search_effort()?;
         query.validate_query_parallelism()?;
+        query.validate_distance_range()?;
         if query.query_parallelism.is_some() {
             return Err(Error::NotSupported {
                 message: "Enterprise vector search does not support query_parallelism".into(),
@@ -26072,6 +26073,57 @@ mod tests {
         assert!(
             !called.load(std::sync::atomic::Ordering::SeqCst),
             "null query vector must be rejected before issuing HTTP request"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_finite_distance_range_rejected_before_http() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = called.clone();
+        let table = Table::new_with_handler("my_table", move |_| {
+            called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            http::Response::builder()
+                .status(500)
+                .body(Vec::<u8>::new())
+                .unwrap()
+        });
+
+        let query_vec: Arc<dyn arrow_array::Array> =
+            Arc::new(arrow_array::Float32Array::from(vec![1.0_f32, 2.0_f32]));
+
+        for (lower, upper, expected_bound) in [
+            (Some(f32::NAN), None, "lower_bound"),
+            (Some(f32::INFINITY), Some(1.0), "lower_bound"),
+            (None, Some(f32::NEG_INFINITY), "upper_bound"),
+            (Some(0.0), Some(f32::NAN), "upper_bound"),
+        ] {
+            let req = VectorQueryRequest {
+                query_vector: vec![query_vec.clone()],
+                lower_bound: lower,
+                upper_bound: upper,
+                ..Default::default()
+            };
+            let err = table
+                .base_table()
+                .query(
+                    &AnyQuery::VectorQuery(req),
+                    QueryExecutionOptions::default(),
+                )
+                .await
+                .err()
+                .expect("expected non-finite distance_range to fail");
+            assert!(
+                matches!(
+                    err,
+                    Error::InvalidInput { ref message }
+                        if message.contains(expected_bound) && message.contains("finite")
+                ),
+                "expected InvalidInput mentioning {expected_bound}, got {err:?}"
+            );
+        }
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "non-finite distance_range must be rejected before issuing HTTP request"
         );
     }
 
