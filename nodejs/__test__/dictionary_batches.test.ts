@@ -327,6 +327,37 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
     await expectStored(table([[0, 1], [0], [0, 1, 2]]));
   });
 
+  it("tells copies of a dictionary from ones that share some bytes", async () => {
+    const lists = [
+      ["ab", "c"],
+      ["ab", "c"],
+      ["a", "bc"], // the same text with other offsets
+      ["a", ""],
+      ["a", null], // the same text and offsets with a null
+      ["a", null],
+    ];
+    await expectStored(
+      dictionaryTable(
+        [utf8Dictionary()],
+        lists.map((list) => ({ values: utf8(list), indices: upTo(2) })),
+      ),
+    );
+  });
+
+  it("tells dictionaries with the same bytes but other nulls apart", async () => {
+    // Slices share their bitmap, but each one keeps its own null count
+    const source = arrow.vectorFromArray([11, 22, null], new arrow.Int32());
+    const slices = [source.slice(0, 2), source.slice(0, 2)];
+    expect(slices.map((slice) => slice.nullCount)).toEqual([0, 0]);
+    slices[1].set(1, null);
+    await expectStored(
+      dictionaryTable(
+        [new arrow.Dictionary(new arrow.Int32(), new arrow.Int32())],
+        slices.map((values) => ({ values, indices: upTo(2) })),
+      ),
+    );
+  });
+
   it("stores batches whose dictionaries are all empty", async () => {
     const part = { indices: [0], nulls: [0] };
     await expectStored(

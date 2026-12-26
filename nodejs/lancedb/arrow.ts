@@ -4385,6 +4385,62 @@ function mapDictionaryData(
   );
 }
 
+/** Whether dictionary values of `type` are equal exactly when their bytes are. */
+function hasComparableBytes(type: DataType): boolean {
+  return (
+    DataType.isInt(type) ||
+    DataType.isFloat(type) ||
+    isUtf8(type) ||
+    isLargeUtf8(type) ||
+    isBinary(type) ||
+    isLargeBinary(type)
+  );
+}
+
+function sameBytes(a?: ArrayBufferView, b?: ArrayBufferView): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return (a?.byteLength ?? 0) === (b?.byteLength ?? 0);
+  }
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  return Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(
+    Buffer.from(b.buffer, b.byteOffset, b.byteLength),
+  );
+}
+
+/**
+ * Whether two dictionaries are stored in the same way, byte for byte.
+ *
+ * Each batch of `query().toArrow()` has its own copy of the whole dictionary of
+ * its fragment, and comparing the copies is much cheaper than hashing them.
+ */
+function sameDictionary(a: Vector, b: Vector): boolean {
+  return (
+    a.data.length === b.data.length &&
+    a.data.every((chunk, i) => {
+      const other = b.data[i];
+      return (
+        hasComparableBytes(chunk.type) &&
+        chunk.type.toString() === other.type.toString() &&
+        utilTypes.isTypedArray(chunk.values) &&
+        utilTypes.isTypedArray(other.values) &&
+        chunk.values.BYTES_PER_ELEMENT === other.values.BYTES_PER_ELEMENT &&
+        chunk.length === other.length &&
+        chunk.offset === other.offset &&
+        // Arrow keeps its own null count, and ignores the bitmap when it is 0
+        chunk.nullCount === other.nullCount &&
+        sameBytes(chunk.valueOffsets, other.valueOffsets) &&
+        sameBytes(chunk.values, other.values) &&
+        sameBytes(chunk.nullBitmap, other.nullBitmap)
+      );
+    })
+  );
+}
+
 /**
  * A key for each entry of a dictionary chunk, equal only for equal values.
  *
@@ -4399,14 +4455,7 @@ function dictionaryKeys(data: ArrowData): unknown[] {
     return Array.from(new Vector([data]));
   }
   const values: unknown = data.values;
-  const comparable =
-    DataType.isInt(type) ||
-    DataType.isFloat(type) ||
-    isUtf8(type) ||
-    isLargeUtf8(type) ||
-    isBinary(type) ||
-    isLargeBinary(type);
-  if (!comparable || !utilTypes.isTypedArray(values)) {
+  if (!hasComparableBytes(type) || !utilTypes.isTypedArray(values)) {
     return Array.from({ length: data.length }, () => ({}));
   }
   const bytes = Buffer.from(
@@ -4476,7 +4525,12 @@ function mergeDictionaries(
   const indexOfKey = new Map<unknown, number>();
   const remaps = new Map<Vector, Int32Array>();
   let length = 0;
+  let previous: { dictionary: Vector; remap: Int32Array } | undefined;
   for (const dictionary of dictionaries) {
+    if (previous && sameDictionary(previous.dictionary, dictionary)) {
+      remaps.set(dictionary, previous.remap);
+      continue;
+    }
     const remap = new Int32Array(dictionary.length);
     let start = 0;
     for (const chunk of dictionary.data) {
@@ -4494,6 +4548,7 @@ function mergeDictionaries(
       start += chunk.length;
     }
     remaps.set(dictionary, remap);
+    previous = { dictionary, remap };
   }
   if (ordered && contributors.size > 1) {
     return undefined;
