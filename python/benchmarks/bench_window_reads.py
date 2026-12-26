@@ -62,6 +62,8 @@ STATE_DIM = 32
 ACTION_DIM = 8
 PATHS = ("take", "scan", "fragments")
 WINDOW_CASES = ("within", "across", "deleted", "session", "split")
+# What an S3 client needs from a response, besides the body and its length.
+RESPONSE_HEADERS = ("Content-Range", "Content-Type", "ETag", "Last-Modified")
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +235,8 @@ class CountingProxy:
         if region:
             options["region"] = region
         endpoint = urlsplit(endpoint or f"https://s3.{region}.amazonaws.com")
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+            raise SystemExit("The S3 endpoint must be an http:// or https:// URL.")
         self.connect = (
             http.client.HTTPSConnection
             if endpoint.scheme == "https"
@@ -261,7 +265,10 @@ class CountingProxy:
                 for attempt in range(2):
                     conn = getattr(local, "conn", None)
                     if conn is None:
-                        conn = proxy.connect(url.hostname, url.port, timeout=60)
+                        # Always the configured endpoint, whatever the request names.
+                        conn = proxy.connect(
+                            endpoint.hostname, endpoint.port, timeout=60
+                        )
                         local.conn = conn
                     try:
                         conn.request(self.command, target, headers=headers)
@@ -280,15 +287,19 @@ class CountingProxy:
                     # Opening a table may probe for objects that don't exist.
                     proxy.failures += response.status >= 400 and response.status != 404
                 self.send_response(response.status)
-                # S3 may send a chunked body, such as a listing. It is complete here,
-                # so give its length instead. A HEAD response keeps the object's.
-                skip = {"connection", "transfer-encoding"}
-                if self.command != "HEAD":
-                    skip.add("content-length")
+                names = RESPONSE_HEADERS
+                if self.command == "HEAD":
+                    names += ("Content-Length",)
+                else:
+                    # S3 may send a chunked body, such as a listing. It is complete
+                    # here, so give its length instead.
                     self.send_header("Content-Length", str(len(body)))
-                for key, value in response.getheaders():
-                    if key.lower() not in skip:
-                        self.send_header(key, value)
+                for name in names:
+                    value = response.getheader(name)
+                    if value is not None:
+                        # A line break would let a value start another header.
+                        value = value.replace("\r", "").replace("\n", "")
+                        self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
 
