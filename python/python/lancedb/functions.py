@@ -2067,6 +2067,27 @@ def _unwrap_optional(annotation: Any) -> tuple[Any, bool]:
     return annotation, False
 
 
+def _annotated_base_is_nullable(base: Any) -> bool:
+    """Check the Python type of an ``Annotated`` type that names its Arrow type."""
+    base, nullable = _unwrap_optional(base)
+    # A struct value is written as a dict, while Decimal and timedelta carry no
+    # precision or unit of their own; the Annotated metadata supplies those types,
+    # also for the items of a list.
+    if (
+        base is dict
+        or get_origin(base) is dict
+        or base is list
+        or base is Decimal
+        or base is timedelta
+    ):
+        return nullable
+    if get_origin(base) is list:
+        for item in get_args(base):
+            _annotated_base_is_nullable(item)
+        return nullable
+    return _annotation_type(base)[1] or nullable
+
+
 def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
     annotation, nullable = _unwrap_optional(annotation)
 
@@ -2078,18 +2099,7 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
             raise TypeError(
                 "Annotated Function types require exactly one PyArrow DataType"
             )
-        # A struct value is written as a dict, while Decimal and timedelta
-        # carry no precision or unit of their own; the Annotated metadata
-        # supplies those types.
-        unwrapped_base, base_nullable = _unwrap_optional(base)
-        if not (
-            unwrapped_base is dict
-            or get_origin(unwrapped_base) is dict
-            or unwrapped_base is Decimal
-            or unwrapped_base is timedelta
-        ):
-            _, base_nullable = _annotation_type(base)
-        return arrow_types[0], nullable or base_nullable
+        return arrow_types[0], nullable or _annotated_base_is_nullable(base)
 
     if isinstance(annotation, pa.DataType):
         return annotation, nullable
@@ -5575,6 +5585,8 @@ def function(
     ``Annotated[datetime, pyarrow.timestamp(unit, tz=...)]`` or an explicit
     schema. A bare ``timedelta`` has no unit and is rejected; use
     ``Annotated[timedelta, pyarrow.duration(unit)]`` or an explicit schema.
+    Lists take their item type from the annotation too, as in
+    ``Annotated[list[dict], pyarrow.list_(pyarrow.struct(...))]``.
 
     **Large values.** A ``bytes`` parameter receives the whole value, which
     is held in memory with its row and counts against the server's per-row
