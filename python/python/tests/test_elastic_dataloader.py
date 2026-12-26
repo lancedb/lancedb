@@ -3211,6 +3211,43 @@ def _packed_dataset(table, pack_sequences, *, blocks_per_epoch, pad_id=0, **kwar
     )
 
 
+# One row per split, or one block with every row: the sample covers every row.
+@pytest.mark.parametrize("num_splits, block_size", [(4, None), (1, 4)])
+@pytest.mark.parametrize(
+    "on_error, extra, blocks",
+    [
+        ("skip", {}, 12),
+        ("warn", {}, 12),
+        (lambda exc: True, {}, 12),
+        ("fill", {"fill_value": [5, 5, 5]}, 16),
+    ],
+)
+def test_pack_auto_blocks_with_null_token_lists(
+    tmp_path, on_error, extra, blocks, num_splits, block_size
+):
+    docs = [None, [1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    options = dict(
+        blocks_per_epoch="auto", num_splits=num_splits, block_size=block_size
+    )
+    table = _create_token_table(tmp_path / "some", docs)
+    with (
+        pytest.warns(UserWarning, match="approximate"),
+        pytest.raises(ValueError, match="null token lists"),
+    ):
+        _packed_dataset(table, 1, **options)
+
+    options.update(on_transform_error=on_error, **extra)
+    with pytest.warns(UserWarning, match="approximate"):
+        dataset = _packed_dataset(table, 1, **options)
+    assert dataset.state_dict()["blocks_per_epoch"] == blocks
+    assert len(list(dataset)) == blocks
+
+    all_null = _create_token_table(tmp_path / "all", [None] * 4)
+    with pytest.warns(UserWarning, match="approximate"):
+        dataset = _packed_dataset(all_null, 1, **options)
+    assert dataset.state_dict()["blocks_per_epoch"] == num_splits
+
+
 @pytest.mark.parametrize("list_kind", ["list", "large_list", "fixed_size_list"])
 @pytest.mark.parametrize("labeled", [False, True])
 @pytest.mark.parametrize("token_type", [pa.uint16(), pa.uint64()])
