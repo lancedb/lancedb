@@ -27,6 +27,92 @@ def _stored_function_version():
     return json.loads(fixture.read_text())
 
 
+@pytest.mark.asyncio
+async def test_checkout_git_commit_round_trips_outside_version_inputs(
+    tmp_path, monkeypatch
+):
+    flight = pytest.importorskip("pyarrow.flight")
+    stored = _stored_function_version()
+    project = lancedb.CheckoutProject(tmp_path, "c" * 40, "")
+    requests = []
+
+    @function(name=stored["name"])
+    def scale(value: float) -> float:
+        return value * 2
+
+    @function(name=stored["name"])
+    def revised(value: float) -> float:
+        return value * 3
+
+    versions = {}
+    request = scale.registration_request
+
+    def prepare(self, module, export):
+        return request, ("project text", "lock text")
+
+    monkeypatch.setattr(lancedb.CheckoutProject, "_prepare", prepare)
+
+    class FunctionServer(flight.FlightServerBase):
+        def do_get(self, context, ticket):
+            if b"CREATE FUNCTION" in ticket.ticket:
+                _, marker, body = ticket.ticket.partition(b" FROM '{")
+                assert marker
+                request, _ = json.JSONDecoder().raw_decode("{" + body.decode())
+                requests.append(request)
+                inputs = {k: v for k, v in request.items() if k != "git_commit"}
+                stored["version"] = versions.setdefault(
+                    json.dumps(inputs, sort_keys=True), str(len(versions) + 1)
+                )
+                if "git_commit" in request:
+                    stored["git_commit"] = request["git_commit"]
+                else:
+                    stored.pop("git_commit", None)
+                result = pa.table({"definition": [json.dumps(stored)]})
+            else:
+                assert b"DESCRIBE FUNCTION" in ticket.ticket
+                result = pa.table({"description": [json.dumps(stored)]})
+                result = result.replace_schema_metadata(
+                    {b"lancedb.describe.format": b"json"}
+                )
+            return flight.RecordBatchStream(result)
+
+    with FunctionServer("grpc://127.0.0.1:0") as server:
+        options = {
+            "api_key": "test-key",
+            "host_override": "http://127.0.0.1:1",
+            "sql_host_override": f"grpc://127.0.0.1:{server.port}",
+        }
+        db = lancedb.connect("db://analytics", **options)
+        async_db = await lancedb.connect_async("db://analytics", **options)
+        args = (project, "demo", "scale")
+        first = db.create_function_from_checkout(*args, git_commit="A" * 40)
+        assert first.git_commit == "a" * 40
+        second = await async_db.create_function_from_checkout(
+            *args, git_commit="B" * 64
+        )
+        assert second.git_commit == "b" * 64
+        assert second.version == first.version
+        assert db.get_function(first.name, version=first.version).git_commit == "b" * 64
+        job = await async_db.create_function_from_checkout_async(*args)
+        unknown = await job.wait()
+        assert unknown.git_commit is None
+        assert unknown.version == first.version
+        assert db.get_function(first.name).git_commit is None
+
+        request = revised.registration_request
+        changed = db.create_function_from_checkout(*args)
+        assert changed.version != first.version
+        for invalid in ("a" * 39, "g" * 40, "１" * 40):
+            with pytest.raises(ValueError, match="git_commit"):
+                db.create_function_from_checkout(*args, git_commit=invalid)
+
+    original, updated, omitted, changed_request = requests
+    assert changed_request["artifact"]["digest"] != omitted["artifact"]["digest"]
+    assert "git_commit" not in omitted
+    assert original == {**omitted, "git_commit": "a" * 40}
+    assert updated == {**omitted, "git_commit": "b" * 64}
+
+
 class Scale:
     def __init__(self, factor: float, offset: int = 0):
         self.factor = factor

@@ -23,8 +23,7 @@ use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::{BlobRangeRequest as LanceBlobRangeRequest, Dataset, WriteParams};
 use lance_arrow::FieldExt;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, uri_to_url};
-use object_store::path::Path;
+use lance_io::storage::{Path, Storage, uri_to_url};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -170,33 +169,23 @@ impl From<crate::remote::table::blobs::RemoteBlobFile> for BlobFile {
 
 impl BlobFile {
     /// Inline reader over a data-file slice.
-    pub fn new_inline(
-        object_store: Arc<ObjectStore>,
-        path: Path,
-        position: u64,
-        size: u64,
-    ) -> Self {
+    pub fn new_inline(object_store: Arc<Storage>, path: Path, position: u64, size: u64) -> Self {
         lance::dataset::BlobFile::new_inline(object_store, path, position, size).into()
     }
 
     /// Dedicated sidecar-file reader.
-    pub fn new_dedicated(object_store: Arc<ObjectStore>, path: Path, size: u64) -> Self {
+    pub fn new_dedicated(object_store: Arc<Storage>, path: Path, size: u64) -> Self {
         lance::dataset::BlobFile::new_dedicated(object_store, path, size).into()
     }
 
     /// Packed reader for a slice in a shared sidecar.
-    pub fn new_packed(
-        object_store: Arc<ObjectStore>,
-        path: Path,
-        position: u64,
-        size: u64,
-    ) -> Self {
+    pub fn new_packed(object_store: Arc<Storage>, path: Path, position: u64, size: u64) -> Self {
         lance::dataset::BlobFile::new_packed(object_store, path, position, size).into()
     }
 
     /// External reader at a resolved object location.
     pub fn new_external(
-        object_store: Arc<ObjectStore>,
+        object_store: Arc<Storage>,
         path: Path,
         uri: String,
         position: u64,

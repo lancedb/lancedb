@@ -20,7 +20,7 @@ import {
   tokenize as nativeTokenize,
 } from "./native.js";
 
-import type { HeaderProvider } from "./header";
+import { type HeaderProvider, resolveHeaders } from "./header";
 import type { BaseTokenizer } from "./indices";
 import type { FtsToken } from "./table";
 
@@ -198,6 +198,7 @@ export {
   HnswSqOptions,
   BloomFilterOptions,
   FtsOptions,
+  type DocumentGranularity,
   RTreeOptions,
   BaseTokenizer,
 } from "./indices";
@@ -590,7 +591,7 @@ export async function connect(
       typeof finalHeaderProvider.getHeaders === "function"
     ) {
       nativeProvider = new NativeJsHeaderProvider(async () =>
-        finalHeaderProvider.getHeaders(),
+        resolveHeaders(finalHeaderProvider),
       );
     }
   }

@@ -54,6 +54,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -348,6 +349,32 @@ public class RetryingRestNamespaceTest {
     body.put("managed_versioning", Boolean.FALSE);
     body.put("storage_options", Collections.emptyMap());
     enqueue(200, new ObjectMapper().writeValueAsString(body));
+  }
+
+  @Test
+  public void endpointTrailingSlashesAreIgnored() {
+    String origin = "http://127.0.0.1:" + server.getAddress().getPort();
+    for (String suffix : new String[] {"", "/", "//", "/prefix", "/prefix/"}) {
+      enqueue(200, "{\"tables\":[\"events\"]}");
+      try (RestNamespace namespace =
+          (RestNamespace)
+              LanceDbNamespaceClientBuilder.newBuilder()
+                  .apiKey("test-key")
+                  .database("test-db")
+                  .endpoint(origin + suffix)
+                  .build()) {
+        namespace.listTables(listTables());
+      }
+    }
+
+    assertEquals(
+        Arrays.asList(
+            "/v1/namespace/test/table/list",
+            "/v1/namespace/test/table/list",
+            "/v1/namespace/test/table/list",
+            "/prefix/v1/namespace/test/table/list",
+            "/prefix/v1/namespace/test/table/list"),
+        requestPaths);
   }
 
   @Test

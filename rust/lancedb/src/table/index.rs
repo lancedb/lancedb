@@ -9,7 +9,7 @@ use lance_index::scalar::InvertedIndexParams;
 use crate::error::{Error, Result};
 use crate::index::{Index, IndexBuilder, IndexConfig, IndexStatistics, IndexType};
 use crate::job::Job;
-use crate::utils::{public_fts_field_path_by_id, resolve_arrow_field_path};
+use crate::utils::{public_fts_field_path_by_id, resolve_arrow_fts_field_path};
 
 use super::tokenize::tokenize_with_params;
 use super::{
@@ -25,8 +25,9 @@ impl Table {
     ///
     /// There are a variety of indices available.  They are described more in
     /// [`crate::index::Index`].  The simplest thing to do is to use `index::Index::Auto` which
-    /// selects `IvfPq` for vector columns and `BTree` for scalar columns supported by Lance's
-    /// BTree index, including numeric, temporal, string, and binary columns.
+    /// selects `IvfPq` for vector columns (with cosine distance for multivectors), `IvfFlat`
+    /// with hamming distance for binary vector columns and `BTree` for scalar columns supported
+    /// by Lance's BTree index, including numeric, temporal, string, and binary columns.
     ///
     /// Once an index is created it will remain until the data is overwritten (e.g. an
     /// add operation with mode overwrite) or the indexed column is dropped.
@@ -178,7 +179,7 @@ impl Table {
     /// client dictionary setup and Enterprise requirements.
     pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
         let schema = self.inner.schema().await?;
-        let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
+        let (column, _) = resolve_arrow_fts_field_path(schema.as_ref(), column)?;
         let indices = self.inner.list_indices().await?;
         let matches = indices
             .iter()
@@ -281,6 +282,10 @@ impl Table {
     ///
     /// This does not delete the index from disk, it just removes it from the table.
     /// To delete the index, run [`Self::optimize()`] after dropping the index.
+    ///
+    /// On an Embedded table with RTE writes, dropping an index that an open
+    /// writer maintains starts a flush of the rows it holds in memory. This
+    /// method does not wait for that flush.
     ///
     /// Use [`Self::list_indices()`] to find the names of the indices.
     pub async fn drop_index(&self, name: &str) -> Result<()> {

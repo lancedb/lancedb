@@ -13,7 +13,7 @@ use futures::{FutureExt, Stream};
 use lance::arrow::json::JsonDataType;
 use lance::dataset::{ReadParams, WriteParams};
 use lance::index::vector::utils::infer_vector_dim;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
+use lance::io::{BackendWrapper, StorageParams};
 use lance_index::scalar::{
     InvertedIndexParams, bitmap::BitmapIndexPlugin, btree::BTreeIndexPlugin,
     fmindex::FMIndexPlugin, inverted::InvertedIndexPlugin, label_list::LabelListIndexPlugin,
@@ -52,38 +52,34 @@ const MAX_DB_NAME_CHARS: usize = 64;
 pub trait PatchStoreParam {
     fn patch_with_store_wrapper(
         self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<Option<ObjectStoreParams>>;
+        wrapper: Arc<dyn BackendWrapper>,
+    ) -> Result<Option<StorageParams>>;
 }
 
-impl PatchStoreParam for Option<ObjectStoreParams> {
+impl PatchStoreParam for Option<StorageParams> {
     fn patch_with_store_wrapper(
         self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<Option<ObjectStoreParams>> {
+        wrapper: Arc<dyn BackendWrapper>,
+    ) -> Result<Option<StorageParams>> {
         let mut params = self.unwrap_or_default();
-        if params.object_store_wrapper.is_some() {
+        if !params.backend_wrappers.is_empty() {
             return Err(Error::Other {
                 message: "can not patch param because object store is already set".into(),
                 source: None,
             });
         }
-        params.object_store_wrapper = Some(wrapper);
+        params.backend_wrappers.push(wrapper);
 
         Ok(Some(params))
     }
 }
 
 pub trait PatchWriteParam {
-    fn patch_with_store_wrapper(self, wrapper: Arc<dyn WrappingObjectStore>)
-    -> Result<WriteParams>;
+    fn patch_with_store_wrapper(self, wrapper: Arc<dyn BackendWrapper>) -> Result<WriteParams>;
 }
 
 impl PatchWriteParam for WriteParams {
-    fn patch_with_store_wrapper(
-        mut self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<WriteParams> {
+    fn patch_with_store_wrapper(mut self, wrapper: Arc<dyn BackendWrapper>) -> Result<WriteParams> {
         self.store_params = self.store_params.patch_with_store_wrapper(wrapper)?;
         Ok(self)
     }
@@ -93,15 +89,12 @@ impl PatchWriteParam for WriteParams {
 // WriteParam is found in the form of Option<WriteParam> and ReadParam is found in the form of ReadParam
 
 pub trait PatchReadParam {
-    fn patch_with_store_wrapper(self, wrapper: Arc<dyn WrappingObjectStore>) -> Result<ReadParams>;
+    fn patch_with_store_wrapper(self, wrapper: Arc<dyn BackendWrapper>) -> Result<ReadParams>;
 }
 
 impl PatchReadParam for ReadParams {
-    fn patch_with_store_wrapper(
-        mut self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<ReadParams> {
-        self.store_options = self.store_options.patch_with_store_wrapper(wrapper)?;
+    fn patch_with_store_wrapper(mut self, wrapper: Arc<dyn BackendWrapper>) -> Result<ReadParams> {
+        self.store_params = self.store_params.patch_with_store_wrapper(wrapper)?;
         Ok(self)
     }
 }
@@ -309,17 +302,40 @@ pub fn validate_database_name(name: &str) -> Result<()> {
 /// Find one default column to create index or perform vector query.
 pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result<String> {
     // Try to find a vector column.
-    let mut candidates = Vec::new();
+    let mut all_vectors = Vec::new();
     for field in schema.fields() {
-        collect_vector_columns(field, &mut Vec::new(), dim, &mut candidates);
+        collect_vector_columns(field, &mut Vec::new(), &mut all_vectors);
     }
+    let mut matches: Vec<_> = all_vectors
+        .iter()
+        .filter(|(_, d, _)| dim.is_none_or(|query_dim| i32::try_from(*d).ok() == Some(query_dim)))
+        .collect();
+    // Any fixed-size list has a dimension. Integers or booleans next to a vector, such
+    // as a bounding box, don't make the choice ambiguous.
+    if matches.iter().any(|(_, _, supported)| *supported) {
+        matches.retain(|(_, _, supported)| *supported);
+    }
+    let candidates: Vec<&str> = matches.iter().map(|(name, _, _)| name.as_str()).collect();
     if candidates.is_empty() {
-        Err(Error::InvalidInput {
-            message: format!(
-                "No vector column found to match with the query vector dimension: {}",
-                dim.unwrap_or_default()
+        let message = match dim {
+            Some(query_dim) if all_vectors.is_empty() => format!(
+                "No vector column found to match with the query vector dimension: {query_dim}. \
+                 No vector columns found in schema."
             ),
-        })
+            Some(query_dim) => {
+                let available = all_vectors
+                    .iter()
+                    .map(|(name, d, _)| format!("{name} (dim={d})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "No vector column found to match with the query vector dimension: {query_dim}. \
+                     Available vector columns: {available}"
+                )
+            }
+            None => "No vector column found in schema.".to_string(),
+        };
+        Err(Error::InvalidInput { message })
     } else if candidates.len() != 1 {
         Err(Error::Schema {
             message: format!(
@@ -329,26 +345,27 @@ pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result
             ),
         })
     } else {
-        Ok(candidates[0].clone())
+        Ok(candidates[0].to_string())
     }
 }
 
+/// Collect the path and dimension of each list column, and if its type is supported.
 fn collect_vector_columns(
     field: &Field,
     path: &mut Vec<String>,
-    dim: Option<i32>,
-    candidates: &mut Vec<String>,
+    candidates: &mut Vec<(String, usize, bool)>,
 ) {
     path.push(field.name().clone());
     match infer_vector_dim(field.data_type()) {
-        Ok(d) if dim.is_none() || dim == Some(d as i32) => {
+        Ok(d) => {
             let path_segments = path.iter().map(String::as_str).collect::<Vec<_>>();
-            candidates.push(lance_core::datatypes::format_field_path(&path_segments));
+            let name = lance_core::datatypes::format_field_path(&path_segments);
+            candidates.push((name, d, supported_vector_data_type(field.data_type())));
         }
-        _ => {
+        Err(_) => {
             if let DataType::Struct(fields) = field.data_type() {
                 for child in fields {
-                    collect_vector_columns(child, path, dim, candidates);
+                    collect_vector_columns(child, path, candidates);
                 }
             }
         }
@@ -525,7 +542,6 @@ pub(crate) fn public_fts_field_path_by_id(
     })
 }
 
-#[cfg(any(feature = "remote", test))]
 pub(crate) fn resolve_arrow_fts_field_path(
     schema: &Schema,
     column: &str,
@@ -1051,6 +1067,118 @@ mod tests {
             .to_string();
         assert!(err.contains("image.embedding"));
         assert!(err.contains("text.embedding"));
+    }
+
+    #[test]
+    fn test_default_vector_column_prefers_supported_lists() {
+        let list = |name: &str, item: DataType| {
+            let item = Arc::new(Field::new("item", item, true));
+            Field::new(name, DataType::FixedSizeList(item, 4), true)
+        };
+        for item in [DataType::Int32, DataType::Int8, DataType::Boolean] {
+            let nested = DataType::Struct(vec![list("tokens", item.clone())].into());
+            let schema = Schema::new(vec![
+                list("bbox", item.clone()),
+                Field::new("text", nested, true),
+                list("vector", DataType::Float32),
+            ]);
+            for dim in [None, Some(4)] {
+                assert_eq!(default_vector_column(&schema, dim).unwrap(), "vector");
+            }
+
+            // A list without a rival is still found. Queries can hold int8 vectors.
+            let schema = Schema::new(vec![list("embedding", item)]);
+            assert_eq!(
+                default_vector_column(&schema, Some(4)).unwrap(),
+                "embedding"
+            );
+        }
+
+        // Binary vectors are lists of uint8.
+        let schema = Schema::new(vec![
+            list("bits", DataType::UInt8),
+            list("vector", DataType::Float16),
+        ]);
+        let err = default_vector_column(&schema, Some(4)).unwrap_err();
+        assert!(err.to_string().contains("More than one"));
+    }
+
+    #[test]
+    fn test_default_vector_column_reports_available_dims() {
+        let single = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+        ]);
+        let err = default_vector_column(&single, Some(3))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("No vector column found to match with the query vector dimension: 3"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("vector (dim=2)"), "unexpected error: {err}");
+
+        let nested_and_multi = Schema::new(vec![
+            Field::new(
+                "image-meta",
+                DataType::Struct(
+                    vec![Field::new(
+                        "embedding.v1",
+                        DataType::FixedSizeList(
+                            Arc::new(Field::new("item", DataType::Float32, false)),
+                            4,
+                        ),
+                        false,
+                    )]
+                    .into(),
+                ),
+                false,
+            ),
+            Field::new(
+                "tokens",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, false)),
+                        8,
+                    ),
+                    false,
+                ))),
+                true,
+            ),
+        ]);
+        let err = default_vector_column(&nested_and_multi, Some(3))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`image-meta`.`embedding.v1` (dim=4)"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("tokens (dim=8)"), "unexpected error: {err}");
+
+        let no_vectors = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        let err = default_vector_column(&no_vectors, Some(3))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("No vector column found to match with the query vector dimension: 3"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("No vector columns found in schema."),
+            "unexpected error: {err}"
+        );
+        let err_no_dim = default_vector_column(&no_vectors, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_no_dim.contains("No vector column found in schema."),
+            "unexpected error: {err_no_dim}"
+        );
     }
 
     #[test]

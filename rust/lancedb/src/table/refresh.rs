@@ -47,9 +47,9 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{BlobHandling, Schema as LanceSchema};
 use serde::{Deserialize, Serialize};
 
+use super::NativeTable;
 use super::computed_columns::{BoundExpression, ComputedColumnKind, computed_column_from_field};
 use super::freshness::{self, SignatureMap, StalenessPlan};
-use super::{BaseTable, NativeTable};
 use crate::function::validate_gpu_class_name;
 use crate::job::Job;
 use crate::{Error, Result};
@@ -667,7 +667,7 @@ pub(crate) async fn execute_refresh_column(
     column: &str,
 ) -> Result<RefreshColumnResult> {
     crate::require_experimental_functions()?;
-    Ok(execute_refresh_column_with_source(table, column)
+    Ok(execute_refresh_column_with_source(table, column, None)
         .await?
         .result)
 }
@@ -675,10 +675,13 @@ pub(crate) async fn execute_refresh_column(
 async fn execute_refresh_column_with_source(
     table: &NativeTable,
     column: &str,
+    expected_branch: Option<Option<&str>>,
 ) -> Result<RefreshExecution> {
-    table.dataset.ensure_mutable()?;
-    ensure_no_rte_spec(table).await?;
-    let dataset = table.dataset.get().await?;
+    let dataset = match expected_branch {
+        Some(branch) => table.dataset.writable_dataset_on_branch(branch).await?,
+        None => table.dataset.writable_dataset().await?,
+    };
+    ensure_no_rte_spec(&dataset).await?;
     declared_expression(&dataset, column)?;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let bases = freshness::Bases::of(&dataset)?;
@@ -1014,16 +1017,18 @@ pub(crate) async fn execute_refresh_column_async(
     crate::require_experimental_functions()?;
     // Validate before spawning so bad input is reported by this call rather
     // than only by the job.
-    table.dataset.ensure_mutable()?;
-    ensure_no_rte_spec(table).await?;
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
+    ensure_no_rte_spec(&dataset).await?;
     declared_expression(&dataset, column)?;
+    let expected_branch = dataset.manifest().branch.clone();
     drop(dataset);
 
     let table = table.clone();
     let column = column.to_string();
     Ok(Job::spawned(tokio::spawn(async move {
-        let execution = execute_refresh_column_with_source(&table, &column).await?;
+        let execution =
+            execute_refresh_column_with_source(&table, &column, Some(expected_branch.as_deref()))
+                .await?;
         table.bump_freshness();
         Ok(crate::function::RefreshColumnResult {
             error_groups: Vec::new(),
@@ -1043,20 +1048,14 @@ pub(crate) async fn execute_refresh_column_async(
 /// Refresh enumerates base fragments, and a write spec keeps visible rows in
 /// un-compacted RTE tiers it cannot reach -- success would silently omit
 /// readable rows.
-async fn ensure_no_rte_spec(table: &NativeTable) -> Result<()> {
+async fn ensure_no_rte_spec(dataset: &Dataset) -> Result<()> {
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
     // Unset drops the MemWAL index, so the spec alone stops describing a table
     // whose SSTables still hold rows. The shard directories outlive it and are
     // the durable evidence.
-    let retained_sstables = !table
-        .dataset
-        .get()
-        .await?
-        .list_mem_wal_latest_shard_ids()
-        .await?
-        .is_empty();
-    if retained_sstables || table.get_rte_spec().await?.is_some() {
+    let retained_sstables = !dataset.list_mem_wal_latest_shard_ids().await?.is_empty();
+    if retained_sstables || dataset.mem_wal_index_details().await?.is_some() {
         return Err(Error::NotSupported {
             message: "refresh_column is not supported on a table with an LSM write \
                       spec: rows in un-compacted tiers are invisible to refresh"
@@ -1602,7 +1601,6 @@ mod tests {
             crate::table::NewColumnTransform::AllNulls(Arc::new(arrow_schema::Schema::new(
                 planned,
             ))),
-            None,
             None,
         )
         .await

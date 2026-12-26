@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use pyo3::{Bound, PyAny, PyRef, PyResult, pyclass, pymethods};
+use pyo3::{Bound, PyAny, PyRef, PyResult, prelude::PyAnyMethods, pyclass, pymethods};
 use uuid::Uuid;
 
 use crate::arrow::RecordBatchStream;
@@ -76,11 +76,15 @@ pub struct QueryDescription {
 
 #[pymethods]
 impl QueryDescription {
-    fn __repr__(&self) -> String {
-        format!(
-            "QueryDescription(id={:?}, job_id={:?}, status={:?}, progress={:?}, expires_at={:?})",
-            self.id, self.job_id, self.status, self.progress, self.expires_at
-        )
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(format!(
+            "QueryDescription(id={}, job_id={}, status={}, progress={}, expires_at={})",
+            slf.getattr("id")?.repr()?,
+            slf.getattr("job_id")?.repr()?,
+            slf.getattr("status")?.repr()?,
+            slf.getattr("progress")?.repr()?,
+            slf.getattr("expires_at")?.repr()?,
+        ))
     }
 }
 

@@ -8,6 +8,7 @@ import numpy as np
 
 from collections import defaultdict
 from .base import Reranker
+from .util import vector_results_to_tables
 
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
@@ -93,21 +94,7 @@ class MRRReranker(Reranker):
         Set `deduplicate=False` to keep all result rows with their fused scores.
         Rank fusion requires a non-null `_rowid` for every row in either mode.
         """
-        if not vector_results:
-            raise ValueError("vector_results must not be empty")
-
-        if not all(isinstance(v, type(vector_results[0])) for v in vector_results):
-            raise ValueError(
-                "All elements in vector_results should be of the same type"
-            )
-
-        # avoid circular import
-        if type(vector_results[0]).__name__ == "LanceVectorQueryBuilder":
-            vector_results = [result.to_arrow() for result in vector_results]
-        elif not isinstance(vector_results[0], pa.Table):
-            raise ValueError(
-                "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
-            )
+        vector_results = vector_results_to_tables(vector_results)
 
         if not all("_rowid" in result.column_names for result in vector_results):
             raise ValueError(
@@ -150,7 +137,4 @@ class MRRReranker(Reranker):
         )
         combined = self._sort_by_relevance_score(combined)
 
-        if self.score == "relevance":
-            combined = self._keep_relevance_score(combined)
-
-        return combined
+        return self._drop_search_score(combined, "_distance")

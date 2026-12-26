@@ -204,6 +204,28 @@ def test_foundry_cohere_add_with_null_text(foundry_cohere, mem_db):
     assert [v and v[:2] for v in vectors] == [[1.0, 0.0], None, [0.0, 1.0]]
 
 
+def test_foundry_cohere_add_with_empty_text(foundry_cohere, mem_db):
+    options, requests, statuses = foundry_cohere
+    statuses[""] = 400
+    func = CohereEmbeddingFunction.create(**options, max_retries=0)
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: list[float] = func.VectorField()
+
+    table = mem_db.create_table("docs", schema=Document)
+    table.add(
+        [{"text": ""}, {"text": "matching document"}, {"text": "distractor"}],
+        on_bad_vectors="null",
+    )
+
+    assert [body["texts"] for _, _, body in requests] == [
+        ["matching document", "distractor"]
+    ]
+    vectors = table.to_arrow()["vector"].to_pylist()
+    assert [v and v[:2] for v in vectors] == [None, [1.0, 0.0], [0.0, 1.0]]
+
+
 def test_cohere_empty_batch_skips_client(monkeypatch):
     def unexpected_client(self):
         pytest.fail("An empty batch should not initialize the Cohere client")
@@ -234,6 +256,28 @@ def test_cohere_source_embeddings_skip_null_texts(monkeypatch):
         (["first", "last"], "classification"),
         (["query"], "search_query"),
     ]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_cohere_source_embeddings_skip_empty_texts(monkeypatch, method):
+    requests = []
+
+    def embed(*, texts, model, input_type):
+        requests.append(texts)
+        if "" in texts:
+            raise ValueError("inputs contains an element that is the empty string")
+        return SimpleNamespace(embeddings=[[float(len(text))] for text in texts])
+
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", SimpleNamespace(embed=embed))
+    compute = getattr(CohereEmbeddingFunction.create(max_retries=0), method)
+
+    assert compute(["first", "", None, " "]) == [[5.0], None, None, [1.0]]
+    assert compute(pa.array(["", None])) == [None, None]
+    assert compute("") == [None]
+    assert requests == [["first", " "]]
 
 
 def test_foundry_cohere_retries_only_failed_batch(foundry_cohere, monkeypatch):
@@ -513,6 +557,9 @@ def test_cohere_v1_rejects_wrong_total_from_sdk_batching(monkeypatch):
         [float("nan"), 1],
         [float("inf"), 1],
         [-float("inf"), 1],
+        [1e40, 1],
+        [-1e40, 1],
+        [10**400, 1],
         [1, "bad"],
     ],
 )

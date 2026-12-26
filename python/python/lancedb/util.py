@@ -17,7 +17,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
-from typing import Tuple, Union, Optional, Any, List
+from typing import Callable, Tuple, Union, Optional, Any, List
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
 import pydantic
+from packaging.version import Version
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import (
@@ -224,10 +225,13 @@ def _format_field_path(path: List[str]) -> str:
 
 
 def _iter_vector_columns(
-    field: pa.Field, path: List[str], dim: Optional[int] = None
+    field: pa.Field,
+    path: List[str],
+    dim: Optional[int],
+    is_vector: Callable[[pa.DataType], bool],
 ) -> List[str]:
     field_path = [*path, field.name]
-    if is_vector_column(field.type):
+    if is_vector(field.type):
         vector_dim = infer_vector_column_dim(field.type)
         if dim is None or vector_dim == dim:
             return [_format_field_path(field_path)]
@@ -235,8 +239,22 @@ def _iter_vector_columns(
     if pa.types.is_struct(field.type):
         columns = []
         for idx in range(field.type.num_fields):
-            columns.extend(_iter_vector_columns(field.type.field(idx), field_path, dim))
+            columns.extend(
+                _iter_vector_columns(field.type.field(idx), field_path, dim, is_vector)
+            )
         return columns
+    return []
+
+
+def _find_vector_columns(schema: pa.Schema, dim: Optional[int] = None) -> List[str]:
+    # Int8 columns only count when nothing else matches, so that a table with both
+    # a float32 and an int8 column keeps searching the float32 one by default.
+    for is_vector in (is_vector_column, _is_int8_vector_column):
+        columns = []
+        for field in schema:
+            columns.extend(_iter_vector_columns(field, [], dim, is_vector))
+        if columns:
+            return columns
     return []
 
 
@@ -253,18 +271,14 @@ def inf_vector_column_query(schema: pa.Schema, dim: Optional[int] = None) -> str
     -------
     str: the vector column name.
     """
-    vector_col_names = []
-    for field in schema:
-        vector_col_names.extend(_iter_vector_columns(field, [], dim))
+    vector_col_names = _find_vector_columns(schema, dim)
 
     if len(vector_col_names) == 0 and dim is not None:
         # The query's dimension matched no column. If the schema is
         # unambiguous without that filter, the single vector column is still
         # the right one to search: a dimension mismatch is a query-execution
         # error, not a missing-column error.
-        unfiltered = []
-        for field in schema:
-            unfiltered.extend(_iter_vector_columns(field, []))
+        unfiltered = _find_vector_columns(schema)
         if len(unfiltered) == 1:
             return unfiltered[0]
         vector_col_names = unfiltered
@@ -307,6 +321,13 @@ def is_vector_column(data_type: pa.DataType) -> bool:
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
+
+
+def _is_int8_vector_column(data_type: pa.DataType) -> bool:
+    data_type = _unwrap_rank1_tensor_type(data_type)
+    return pa.types.is_fixed_size_list(data_type) and pa.types.is_int8(
+        data_type.value_type
+    )
 
 
 def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
@@ -487,6 +508,21 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
     return None
 
 
+def _with_column_names(config: dict) -> dict:
+    """Add the Python names of the columns to a config that Node.js wrote.
+
+    Node.js writes `sourceColumn` and `vectorColumn`. A config that Python wrote
+    is returned as is.
+    """
+    for name, node_name in (
+        ("source_column", "sourceColumn"),
+        ("vector_column", "vectorColumn"),
+    ):
+        if name not in config and node_name in config:
+            config = {**config, name: config[node_name]}
+    return config
+
+
 def _has_embedding_vector_column(schema: pa.Schema) -> bool:
     """Check for embedding metadata on a vector column without restoring models."""
     metadata = schema.metadata or {}
@@ -501,13 +537,9 @@ def _has_embedding_vector_column(schema: pa.Schema) -> bool:
     field_names = set(schema.names)
     embedding_paths = set()
     for config in json.loads(serialized):
-        name = config["vector_column"]
+        name = _with_column_names(config)["vector_column"]
         embedding_paths.add(_format_field_path([name]) if name in field_names else name)
-    return any(
-        path in embedding_paths
-        for field in schema
-        for path in _iter_vector_columns(field, [])
-    )
+    return any(path in embedding_paths for path in _find_vector_columns(schema))
 
 
 def infer_vector_column_name(
@@ -604,12 +636,44 @@ def _(value: float):
     return str(float(value))
 
 
-@value_to_sql.register(Decimal)
-def _(value: Decimal):
+# The largest precision of an Arrow decimal type, Decimal256.
+_MAX_DECIMAL_PRECISION = 76
+
+
+def _decimal_text(value: Decimal) -> str:
     if not value.is_finite():
         raise ValueError("Non-finite Decimal values cannot be converted to SQL")
-    # Quote exact decimal text so the target-column cast avoids float rounding.
-    return value_to_sql(format(value, "f"))
+    return format(value, "f")
+
+
+def _nested_value_to_sql(value) -> str:
+    # A decimal inside a list or struct stays quoted text: the whole value is
+    # cast to the column type, and decimals of different types next to each
+    # other would need a common type wider than Decimal128.
+    if isinstance(value, Enum):
+        return _nested_value_to_sql(value.value)
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _nested_value_to_sql(value.value if value.is_valid else None)
+    if isinstance(value, pa.Scalar) and pa.types.is_decimal(value.type):
+        value = value.as_py()
+    if isinstance(value, Decimal):
+        return value_to_sql(_decimal_text(value))
+    return value_to_sql(value)
+
+
+@value_to_sql.register(Decimal)
+def _(value: Decimal):
+    # Exact decimal text avoids float rounding. A quoted literal alone is a
+    # string, which a filter cannot compare with a decimal column, so it is cast
+    # to a decimal type that holds it exactly. An update still casts it to the
+    # type of the target column.
+    text = _decimal_text(value)
+    scale = max(-value.as_tuple().exponent, 0)
+    whole = text.lstrip("-").split(".")[0].lstrip("0")
+    precision = max(len(whole) + scale, 1)
+    if precision > _MAX_DECIMAL_PRECISION:
+        return value_to_sql(text)
+    return f"CAST({value_to_sql(text)} AS DECIMAL({precision}, {scale}))"
 
 
 @value_to_sql.register(bool)
@@ -646,14 +710,14 @@ def _(value: date):
 
 
 @value_to_sql.register(time)
-def _(value: time):
+def _time_to_sql(value: time, *, unit: str = "Microsecond") -> str:
     if value.utcoffset() is not None:
         raise ValueError(
             "time values with a timezone cannot be converted to SQL, "
             "because Arrow time columns do not store one"
         )
     # A plain string literal can be assigned to a time column but not compared with one.
-    return f"arrow_cast('{value.isoformat()}', 'Time64(Microsecond)')"
+    return f"arrow_cast('{value.isoformat()}', 'Time64({unit})')"
 
 
 @value_to_sql.register(timedelta)
@@ -670,12 +734,89 @@ _SQL_LITERAL = re.compile(
     r"'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|TRUE|FALSE|NULL",
     re.DOTALL,
 )
+_HEX_LITERAL = re.compile(r"X'[0-9a-f]*'")
+_UNSIGNED_INTEGER = re.compile(r"\d+")
+_INT64_MAX = 2**63 - 1
+_UINT64_MAX = 2**64 - 1
+_ARROW_CAST = re.compile(
+    r"arrow_cast\("
+    r"(?:'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?), "
+    r"'([^']+)'\)"
+)
+
+
+def _sql_arrow_type(element: str) -> Optional[str]:
+    if _HEX_LITERAL.fullmatch(element):
+        return "Binary"
+    match = _ARROW_CAST.fullmatch(element)
+    if match is not None:
+        return match.group(1)
+    return None
+
+
+def _array_element_to_sql(value) -> str:
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _array_element_to_sql(value.value if value.is_valid else None)
+    # make_array cannot coerce different time units, even across nested lists.
+    if isinstance(value, time):
+        return _time_to_sql(value, unit="Nanosecond")
+    if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
+        if value.type.unit != "ns":
+            value = value.cast(pa.time64("ns"))
+    if (
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
+        and value.is_valid
+        and _list_of_times(value.type)
+    ):
+        value = value.cast(_with_nanosecond_times(value.type))
+    if isinstance(value, pa.StructScalar) and value.is_valid:
+        # Give the fields the types a Python dict next to it gets.
+        value = value.cast(_as_python_field_types(value.type))
+    return _nested_value_to_sql(value)
+
+
+def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_dictionary(data_type):
+        value_type = _as_python_field_types(data_type.value_type)
+        if value_type != data_type.value_type:
+            return value_type
+    if pa.types.is_time32(data_type):
+        # A Python time is written as Time64(Microsecond).
+        return pa.time64("us")
+    if not pa.types.is_time(data_type) and _list_of_times(data_type):
+        return _with_nanosecond_times(data_type)
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [field.with_type(_as_python_field_types(field.type)) for field in data_type]
+        )
+    return data_type
 
 
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [value_to_sql(v) for v in value]
+    elements = [_array_element_to_sql(v) for v in value]
+    numbers = [e for e in elements if e != "NULL"]
+    if (
+        numbers
+        and all(_UNSIGNED_INTEGER.fullmatch(e) for e in numbers)
+        and any(int(e) > _INT64_MAX for e in numbers)
+        and all(int(e) <= _UINT64_MAX for e in numbers)
+    ):
+        # Lance types an integer literal above the int64 range as UInt64 and the
+        # others as Int64, and an array needs one type, so cast them all.
+        elements = [
+            e if e == "NULL" else f"arrow_cast({e}, 'UInt64')" for e in elements
+        ]
+    if "NULL" in elements:
+        # DataFusion's make_array cannot unify untyped NULL with types outside
+        # its union categories (such as Binary and FixedSizeBinary).
+        arrow_types = {_sql_arrow_type(e) for e in elements if e != "NULL"}
+        if len(arrow_types) == 1:
+            arrow_type = next(iter(arrow_types))
+            if arrow_type is not None:
+                typed_null = f"arrow_cast(NULL, '{arrow_type}')"
+                elements = [typed_null if e == "NULL" else e for e in elements]
     if all(_SQL_LITERAL.fullmatch(e) for e in elements):
         return "[" + ", ".join(elements) + "]"
     # Lance accepts only literal values inside [...], so build arrays of casts
@@ -705,7 +846,8 @@ def _(value: dict):
     return (
         "named_struct("
         + ", ".join(
-            f"{value_to_sql(str(k))}, {value_to_sql(v)}" for k, v in value.items()
+            f"{value_to_sql(str(k))}, {_nested_value_to_sql(v)}"
+            for k, v in value.items()
         )
         + ")"
     )
@@ -745,9 +887,7 @@ def _(value: pa.TimestampScalar):
         except OverflowError:
             # Only bypass Python for out-of-range dates. A numeric cast
             # truncates negative fractions toward zero at lower precision.
-            unit = _ARROW_TIME_UNITS[value.type.unit]
-            tz = 'Some("UTC")' if value.type.tz is not None else "None"
-            return f"arrow_cast({value.value}, 'Timestamp({unit}, {tz})')"
+            return _timestamp_to_sql(value.value, value.type.unit, value.type.tz)
         return value_to_sql(timestamp)
     # Arrow can format nanoseconds directly, without a pandas Timestamp.
     # Use UTC for zoned values so the literal preserves the instant.
@@ -772,7 +912,39 @@ def _(value: pa.ListScalar):
     # and duration[ns] children to Python time and timedelta first.
     if not value.is_valid:
         return value_to_sql(None)
+    child_type = value.type.value_type
+    if _list_of_times(value.type) and len(value.values) > 0:
+        # The children share one declared unit, so keep it: elements of a Python
+        # list are widened to nanoseconds, and a list of another unit cannot be
+        # compared with the column.
+        if pa.types.is_time(child_type):
+            null = f"arrow_cast(NULL, '{_arrow_time_type_to_sql(child_type)}')"
+        else:
+            null = "NULL"
+        elements = [value_to_sql(v) if v.is_valid else null for v in value.values]
+        return "make_array(" + ", ".join(elements) + ")"
     return value_to_sql(list(value.values))
+
+
+def _list_of_times(data_type: pa.DataType) -> bool:
+    while (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ):
+        data_type = data_type.value_type
+    return pa.types.is_time(data_type)
+
+
+def _with_nanosecond_times(data_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_time(data_type):
+        return pa.time64("ns")
+    value_type = _with_nanosecond_times(data_type.value_type)
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(value_type, data_type.list_size)
+    if pa.types.is_large_list(data_type):
+        return pa.large_list(value_type)
+    return pa.list_(value_type)
 
 
 @value_to_sql.register(pa.StructScalar)
@@ -788,19 +960,38 @@ _ARROW_TIME_UNITS = {
     "us": "Microsecond",
     "ns": "Nanosecond",
 }
+_NANOSECONDS_PER_ARROW_UNIT = {
+    "s": 1_000_000_000,
+    "ms": 1_000_000,
+    "us": 1_000,
+    "ns": 1,
+}
 _SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
 
 
+def _timestamp_to_sql(count: int, unit: str, tz: Optional[str]) -> str:
+    arrow_unit = _ARROW_TIME_UNITS[unit]
+    arrow_tz = 'Some("UTC")' if tz is not None else "None"
+    return f"arrow_cast({count}, 'Timestamp({arrow_unit}, {arrow_tz})')"
+
+
+def _arrow_time_type_to_sql(data_type: pa.DataType) -> str:
+    return f"Time{data_type.bit_width}({_ARROW_TIME_UNITS[data_type.unit]})"
+
+
 @value_to_sql.register(pa.DurationScalar)
+@value_to_sql.register(pa.Time32Scalar)
 @value_to_sql.register(pa.Time64Scalar)
-def _(value: Union[pa.DurationScalar, pa.Time64Scalar]):
-    # Cast the raw count in the scalar's own unit: as_py() would round a
-    # nanosecond value to the microseconds of a Python timedelta or time.
+def _(value: Union[pa.DurationScalar, pa.Time32Scalar, pa.Time64Scalar]):
+    # Cast the raw count in the scalar's own type: as_py() would round a
+    # nanosecond value to the microseconds of a Python timedelta or time, and
+    # a Python time is written as Time64, which a Time32 column cannot match.
     if not value.is_valid:
         return value_to_sql(None)
-    kind = "Duration" if pa.types.is_duration(value.type) else "Time64"
-    unit = _ARROW_TIME_UNITS[value.type.unit]
-    return f"arrow_cast({value.value}, '{kind}({unit})')"
+    if pa.types.is_duration(value.type):
+        unit = _ARROW_TIME_UNITS[value.type.unit]
+        return f"arrow_cast({value.value}, 'Duration({unit})')"
+    return f"arrow_cast({value.value}, '{_arrow_time_type_to_sql(value.type)}')"
 
 
 @value_to_sql.register(pa.MapScalar)
@@ -837,12 +1028,82 @@ def _(value: np.floating):
 
 
 @value_to_sql.register(np.datetime64)
-def _(value: np.datetime64):
+def _numpy_datetime_to_sql(
+    value: np.datetime64,
+    *,
+    target_type: Optional[pa.DataType] = None,
+    typed_literal: bool = False,
+) -> str:
     if np.isnat(value):
         return value_to_sql(None)
-    if np.datetime_data(value.dtype)[0] in ("ps", "fs", "as"):
+    unit, step = np.datetime_data(value.dtype)
+    if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
+    if target_type is None or not typed_literal:
+        timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
+        if target_type is None or len(timestamp.partition("-")[0]) == 4:
+            return value_to_sql(timestamp)
+
+    # The date and timestamp parsers require a four-digit year. Use a typed
+    # epoch count and floor to the column precision, including before the epoch.
+    is_date = pa.types.is_date(target_type)
+    kind = "date" if is_date else "timestamp"
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    elif unit in ("Y", "M"):
+        seconds = value.astype("datetime64[s]")
+        if np.isnat(seconds) or seconds.astype(value.dtype) != value:
+            raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+        count = int(seconds.view(np.int64))
+        unit = "s"
+
+    if is_date:
+        nanos_per_tick = 86_400_000_000_000  # days
+    else:
+        nanos_per_tick = _NANOSECONDS_PER_ARROW_UNIT[target_type.unit]
+    count = count * _NANOSECONDS_PER_ARROW_UNIT[unit] // nanos_per_tick
+    if pa.types.is_date64(target_type):
+        # Date64 stores whole calendar days as milliseconds.
+        count *= 86_400_000
+    limit = 1 << (target_type.bit_width - 1)
+    if not -limit <= count < limit:
+        raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+    if is_date:
+        return f"arrow_cast({count}, 'Date{target_type.bit_width}')"
+    return _timestamp_to_sql(count, target_type.unit, "UTC")
+
+
+def _numpy_datetime_array_to_sql(
+    value: np.ndarray, target_type: Optional[pa.DataType]
+) -> str:
+    for _ in range(value.ndim):
+        if target_type is None or not (
+            pa.types.is_list(target_type)
+            or pa.types.is_large_list(target_type)
+            or pa.types.is_fixed_size_list(target_type)
+        ):
+            return value_to_sql(value)
+        target_type = target_type.value_type
+    if target_type is None or not (
+        pa.types.is_timestamp(target_type) or pa.types.is_date(target_type)
+    ):
+        return value_to_sql(value)
+
+    def render(item: Union[np.ndarray, np.datetime64]) -> str:
+        if item is np.ma.masked:
+            return value_to_sql(None)
+        if isinstance(item, np.datetime64):
+            # make_array requires a common type for ordinary and extended years.
+            return _numpy_datetime_to_sql(
+                item, target_type=target_type, typed_literal=True
+            )
+        if len(item) == 0:
+            return "[]"
+        return "make_array(" + ", ".join(render(child) for child in item) + ")"
+
+    return render(value[()] if value.ndim == 0 else value)
 
 
 @value_to_sql.register(np.timedelta64)
@@ -899,6 +1160,275 @@ def add_note(base_exception: BaseException, note: str):
         )
     else:
         raise ValueError("Cannot add note to exception")
+
+
+def _polars_field(field: pa.Field) -> pa.Field:
+    """Describe a column by types that Polars has.
+
+    Extension types become their storage type, maps become lists of key and value
+    structs, dictionaries of anything but strings become their values, and half
+    floats become 32-bit floats.
+    """
+    data_type = field.type
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+    elif _field_extension_name(field) == "lance.json":
+        # Tables store JSON as binary, but reads return it as text.
+        data_type = pa.string()
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_polars_field(child) for child in data_type])
+    elif pa.types.is_map(data_type):
+        entry = pa.struct(
+            [_polars_field(data_type.key_field), _polars_field(data_type.item_field)]
+        )
+        data_type = pa.list_(entry)
+    elif pa.types.is_fixed_size_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field), data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_polars_field(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field))
+    elif pa.types.is_dictionary(data_type):
+        # Polars only has categories of strings.
+        value_type = _without_view(data_type.value_type)
+        if pa.types.is_string(value_type) or pa.types.is_large_string(value_type):
+            data_type = pa.dictionary(
+                data_type.index_type, value_type, data_type.ordered
+            )
+        else:
+            data_type = _polars_field(pa.field(field.name, value_type)).type
+    elif pa.types.is_float16(data_type):
+        data_type = pa.float32()
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"ARROW:extension:")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def _without_view(data_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_string_view(data_type):
+        return pa.string()
+    return pa.binary() if pa.types.is_binary_view(data_type) else data_type
+
+
+def _contains_dictionary(data_type: pa.DataType) -> bool:
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+    return pa.types.is_dictionary(data_type) or any(
+        _contains_dictionary(data_type.field(i).type)
+        for i in range(data_type.num_fields)
+    )
+
+
+def _plain_dictionaries(array: pa.Array) -> pa.Array:
+    """Replace dictionaries of views, and null values in dictionaries.
+
+    PyArrow can't take views out of a dictionary, and older versions of Polars read
+    null values in a dictionary as empty strings.
+    """
+    from .table import _is_list_like, _with_list_values
+
+    data_type = array.type
+    if not _contains_dictionary(data_type):
+        return array
+    if isinstance(data_type, pa.BaseExtensionType):
+        # Polars gets the storage of every extension type.
+        return _plain_dictionaries(array.storage)
+    if pa.types.is_dictionary(data_type):
+        indices, values = array.indices, array.dictionary
+        value_type = _without_view(values.type)
+        if value_type != values.type:
+            # PyArrow 16 can't cast views either.
+            values = pa.array(values.to_pylist(), value_type)
+        if values.null_count:
+            missing = values.is_null().take(indices)
+            indices = pc.if_else(missing, pa.scalar(None, indices.type), indices)
+        return pa.DictionaryArray.from_arrays(
+            indices, values, ordered=data_type.ordered
+        )
+    if pa.types.is_struct(data_type):
+        children = [
+            _plain_dictionaries(array.field(i)) for i in range(data_type.num_fields)
+        ]
+        fields = [f.with_type(c.type) for f, c in zip(data_type, children)]
+        # PyArrow 16 rejects map entries with a mask, even if nothing is null.
+        mask = array.is_null() if array.null_count else None
+        return pa.StructArray.from_arrays(children, fields=fields, mask=mask)
+    if _is_list_like(data_type) or pa.types.is_map(data_type):
+        return _with_list_values(array, _plain_dictionaries(array.values))
+    return array
+
+
+def _without_polars_enum(field: pa.Field) -> pa.Field:
+    """Remove the categories that a Polars Enum adds to the metadata of a field."""
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_without_polars_enum(child) for child in data_type])
+    elif pa.types.is_fixed_size_list(data_type):
+        child = _without_polars_enum(data_type.value_field)
+        data_type = pa.list_(child, data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_without_polars_enum(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_without_polars_enum(data_type.value_field))
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"_PL_ENUM_VALUES")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def _polars_null_count(series: "pl.Series") -> int:
+    """Count the nulls of a series at every depth."""
+    import polars
+
+    count = series.null_count()
+    if series.dtype == polars.Struct:
+        fields = series.struct.unnest().get_columns()
+        count += sum(_polars_null_count(field) for field in fields)
+    elif series.dtype in (polars.List, polars.Array):
+        count += _polars_null_count(series.explode())
+    return count
+
+
+def polars_enums_to_widen(
+    data: Union[pa.Table, pa.RecordBatch], frame: Optional["pl.DataFrame"] = None
+) -> List["pl.Series"]:
+    """Read the Enum columns with other values than their categories as Categorical.
+
+    A table keeps the categories of a Polars Enum, but accepts any string. Polars
+    1.32 and later reads a string outside the categories as null. ``frame`` is the
+    data as Polars reads it, if the caller has it.
+    """
+    import polars
+
+    if Version(polars.__version__) < Version("1.32"):
+        return []
+
+    def read(column, field):
+        if not column.type.equals(field.type, check_metadata=True):
+            column = column.cast(field.type)
+        table = pa.Table.from_arrays([column], schema=pa.schema([field]))
+        return polars.from_arrow(table).to_series()
+
+    widened = []
+    for index, (column, field) in enumerate(zip(data.columns, data.schema)):
+        plain_field = _without_polars_enum(field)
+        if plain_field.equals(field, check_metadata=True):
+            continue
+        enum = read(column, field) if frame is None else frame.to_series(index)
+        plain = read(column, plain_field)
+        if _polars_null_count(enum) > _polars_null_count(plain):
+            # Polars names a column without a name after its position.
+            widened.append(plain.alias(enum.name))
+    return widened
+
+
+def _contains_fixed_size_list(data_type: pa.DataType) -> bool:
+    return pa.types.is_fixed_size_list(data_type) or any(
+        _contains_fixed_size_list(data_type.field(i).type)
+        for i in range(data_type.num_fields)
+    )
+
+
+def _has_spare_values(array: pa.Array) -> bool:
+    """Whether a fixed-size list at any depth holds values of other rows."""
+    from .table import _is_list_like
+
+    if pa.types.is_struct(array.type):
+        children = (array.field(i) for i in range(array.type.num_fields))
+        return any(_has_spare_values(child) for child in children)
+    if not _is_list_like(array.type):
+        return False
+    if pa.types.is_fixed_size_list(array.type):
+        if len(array.values) != len(array) * array.type.list_size:
+            return True
+    return _has_spare_values(array.values)
+
+
+def _without_spare_values(
+    data: Union[pa.Table, pa.RecordBatch],
+) -> Union[pa.Table, pa.RecordBatch]:
+    """Copy the columns with fixed-size lists that hold values of other rows.
+
+    Polars before 2.2 fails on them if the rows contain a null, and versions before
+    1.0 can read the values of the wrong rows. A slice of a table has such columns,
+    and a cast of a sliced struct or list column gives its children such values.
+    """
+    is_table = isinstance(data, pa.Table)
+    batches = None
+    for i, field in enumerate(data.schema):
+        if not _contains_fixed_size_list(field.type):
+            continue
+        if not is_table:
+            chunks = [data.column(i)]
+        elif pa.types.is_fixed_size_list(field.type):
+            # Polars reads batches, which slice a column whose chunks are longer.
+            batches = data.to_batches() if batches is None else batches
+            chunks = [batch.column(i) for batch in batches]
+        else:
+            # Older Polars versions lose a dictionary column next to a struct column
+            # with several chunks, so don't add any here.
+            chunks = data.column(i).chunks
+        spare = [_has_spare_values(chunk) for chunk in chunks]
+        if any(spare):
+            chunks = [
+                pa.concat_arrays([chunk]) if copy else chunk
+                for chunk, copy in zip(chunks, spare)
+            ]
+            column = pa.chunked_array(chunks, field.type) if is_table else chunks[0]
+            data = data.set_column(i, field, column)
+    return data
+
+
+def polars_schema(schema: pa.Schema) -> pa.Schema:
+    """Replace the types in a schema that Polars does not have."""
+    return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
+
+
+def to_polars_arrow(data: Any) -> Any:
+    """Convert the columns of a table or batch whose types Polars does not have."""
+    if not isinstance(data, (pa.Table, pa.RecordBatch)):
+        return data
+    if any(_contains_dictionary(field.type) for field in data.schema):
+        columns = [
+            pa.chunked_array(
+                [_plain_dictionaries(chunk) for chunk in column.chunks]
+                or [_plain_dictionaries(pa.nulls(0, column.type))]
+            )
+            if isinstance(column, pa.ChunkedArray)
+            else _plain_dictionaries(column)
+            for column in data.columns
+        ]
+        fields = [f.with_type(c.type) for f, c in zip(data.schema, columns)]
+        data = type(data).from_arrays(
+            columns, schema=pa.schema(fields, metadata=data.schema.metadata)
+        )
+    schema = polars_schema(data.schema)
+    if schema.equals(data.schema, check_metadata=True):
+        return _without_spare_values(data)
+    columns = [
+        # Nested extension types can be declared by field metadata alone.
+        column
+        if column.type.equals(field.type, check_metadata=True)
+        else column.cast(field.type)
+        for column, field in zip(data.columns, schema)
+    ]
+    return _without_spare_values(type(data).from_arrays(columns, schema=schema))
+
+
+def arrow_to_polars(data: Any) -> "pl.DataFrame":
+    """Convert Arrow data to a Polars DataFrame."""
+    import polars
+
+    data = to_polars_arrow(data)
+    frame = polars.from_arrow(data)
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        frame = frame.with_columns(polars_enums_to_widen(data, frame))
+    return frame
 
 
 def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):

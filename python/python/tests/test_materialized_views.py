@@ -982,3 +982,19 @@ def test_query_with_no_data_and_invalid_query(tmp_path, background):
         if background:
             result.wait()
     assert "invalid" not in db.table_names()
+
+
+@pytest.mark.asyncio
+async def test_async_create_materialized_view_preserves_session():
+    session = lancedb.Session()
+    fake_inner_table = object()
+
+    class _FakeInnerConnection:
+        async def create_materialized_view(self, *args, **kwargs):
+            return fake_inner_table
+
+    db = AsyncConnection(_FakeInnerConnection(), session=session)  # type: ignore[arg-type]
+    mv = await db.create_materialized_view("mv", "source")
+
+    assert mv.table._inner is fake_inner_table
+    assert mv.table._session is session

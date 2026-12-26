@@ -70,6 +70,7 @@ mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
 mod tags;
+pub(crate) mod take_ranges;
 mod tokenize;
 pub mod update;
 mod versions;
@@ -124,6 +125,8 @@ pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
 pub use tags::{NativeTags, Tags};
+#[doc(hidden)]
+pub use take_ranges::TakeRangesRequest;
 pub use tokenize::{FtsToken, tokenize};
 pub use update::{UpdateBuilder, UpdateResult};
 
@@ -190,6 +193,37 @@ fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64
 /// A Table is a collection of strong typed Rows.
 ///
 /// The type of the each row is defined in Apache Arrow [arrow_schema::Schema].
+///
+/// # Cancellation
+///
+/// If you drop the future of a write before it completes, the outcome of the
+/// write is unknown. An in-flight commit can still succeed after you read an
+/// unchanged table version.
+///
+/// In LanceDB Embedded, this handle still moves to the new version when one of
+/// these writes commits after you dropped its future:
+///
+/// - [`Table::add`]
+/// - [`Table::add_columns`] with null columns, computed columns, or several kinds
+///   of columns in one call
+/// - [`Table::alter_columns`] that only renames columns or makes them nullable
+/// - [`Table::drop_columns`] and [`Table::set_unenforced_primary_key`]
+/// - [`Table::update_metadata`], [`Table::update_config`],
+///   [`Table::update_schema_metadata`] and [`Table::update_field_metadata`]
+///
+/// A background task does this, so the Tokio runtime must stay alive until the
+/// commit completes. For a table from [`connect_namespace`](crate::connect_namespace),
+/// the task also raises the freshness timestamp sent with later reads, so the
+/// namespace server is asked for a snapshot at least as new as that commit. A
+/// table opened through your own namespace client sends no such timestamp, so a
+/// server that caches table versions can still answer with an older one.
+///
+/// Call [`Table::checkout_latest`] to see what was committed after you cancel:
+///
+/// - any other write
+/// - any write in LanceDB Enterprise
+/// - any write that a namespace server executes, see
+///   [`NamespaceClientPushdownOperation`](crate::connection::NamespaceClientPushdownOperation)
 #[derive(Clone, Debug)]
 pub struct Table {
     inner: Arc<dyn BaseTable>,
@@ -335,6 +369,24 @@ impl Table {
 
     /// Count the number of rows in this dataset.
     ///
+    /// On an Embedded RTE table, the count includes the rows that are not in
+    /// the base table yet, like a query does. A handle that is checked out to
+    /// a version counts the base table at that version.
+    ///
+    /// On a namespace connection with QueryTable pushdown, the count
+    /// runs on the namespace server: it uses the scalar
+    /// `count_table_rows` operation on the selected snapshot, falling
+    /// back to a bounded QueryTable count projecting only the
+    /// narrowest fixed-width scalar column (at most 32 bytes) when
+    /// the server does not implement the scalar operation, so the
+    /// fallback response does not scale with payload width. When the
+    /// schema has no eligible bounded column (for example only a
+    /// binary payload or an embedding vector), the fallback projects
+    /// the `_rowid` system column instead, whose fixed 8-byte width
+    /// is independent of user column types, so the count still
+    /// succeeds without transferring payloads. Authorization
+    /// failures never fall back: they propagate.
+    ///
     /// # Arguments
     ///
     /// * `filter` if present, only count rows matching the filter
@@ -354,8 +406,10 @@ impl Table {
         filter: Option<String>,
         use_scalar_index: Option<bool>,
     ) -> Result<usize> {
-        // Embedded already counts base fragments. Enterprise must explicitly
-        // bypass the WAL on the count endpoint, as on the accompanying scan.
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        // Enterprise must explicitly bypass the WAL on the count endpoint, as on
+        // the accompanying scan.
         #[cfg(feature = "remote")]
         {
             use crate::remote::table::RemoteTable;
@@ -388,6 +442,17 @@ impl Table {
                 .project::<String>(&[])?
                 .with_row_id();
             return Ok(scanner.count_rows().await? as usize);
+        }
+        // `count_rows` on an RTE table includes the rows that are not in the
+        // base table yet, so count the base dataset itself.
+        if let Some(native) = self.as_native() {
+            let dataset = native.dataset.get().await?;
+            if dataset.mem_wal_index_details().await?.is_some() {
+                let filter = filter
+                    .map(|predicate| crate::expr::canonicalize_sql_predicate(&predicate))
+                    .transpose()?;
+                return Ok(dataset.count_rows(filter).await?);
+            }
         }
         self.count_rows(filter).await
     }
@@ -473,6 +538,20 @@ impl Table {
     }
 
     /// Delete the rows from table that match the predicate.
+    ///
+    /// On a table with an [`RTEWriteSpec`] installed, deletes write tombstone
+    /// rows to the RTE tier so both base and fresh rows are hidden on
+    /// RTE-enabled reads. Only primary-key predicates (`pk = v`, `pk IN (...)`,
+    /// `(pk1, ...) IN ((...), ...)`, or `pk1 = v1 AND ...`) on integer, UTF-8,
+    /// or boolean primary keys, and on Embedded also binary ones such as
+    /// `pk = X'0A1B'`, are accepted (memtable mode required; for
+    /// sharded specs the sharding column must belong to the primary key). On
+    /// Embedded, `DeleteResult::version` is `0` (no base commit is produced)
+    /// and `num_deleted_rows` counts the live rows removed.
+    ///
+    /// Fails if this handle is checked out to a specific version, including when a
+    /// concurrent checkout lands before the delete captures its snapshot. The error
+    /// is [`Error::InvalidInput`] on Embedded and [`Error::NotSupported`] on Enterprise.
     ///
     /// # Arguments
     /// - `predicate` - A SQL string (`&str`) or DataFusion expression (`&Expr`)
@@ -1009,3 +1088,9 @@ impl Table {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests;
+
+#[cfg(test)]
+mod commit_conflict_tests;
+
+#[cfg(test)]
+mod writable_dataset_tests;

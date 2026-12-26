@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import math
 import os
 import threading
 from functools import cached_property
@@ -10,9 +9,14 @@ from typing import Any, List, Literal, Optional
 from pydantic import Field
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction, _slice_bounds
+from .base import TextEmbeddingFunction, _embedding_query, _slice_bounds
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    MissingApiKeyError,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 ASSETFEED_BASE_URL = "https://api.assetfeed.com/api/v1/models"
 MAX_BATCH_SIZE = 64
@@ -68,24 +72,31 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
     def ndims(self) -> int:
         return self.dim
 
-    def compute_query_embeddings(
-        self, query: str, *args, **kwargs
-    ) -> List[Optional[List[float]]]:
-        return self._embed(query, input_type="query")
-
     def generate_embeddings(self, texts: TEXT) -> List[Optional[List[float]]]:
-        return self._embed(texts, input_type="document")
+        input_type = "query" if _embedding_query.get() else "document"
+        return self._embed(texts, input_type=input_type)
 
     # Retry each request rather than the whole call, so a transient failure does
     # not resend batches that already succeeded.
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            AssetFeedEmbeddings,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed(query, input_type="query", max_retries=self.max_retries)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            AssetFeedEmbeddings, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self._embed(texts, input_type="document", max_retries=self.max_retries)
 
     def _embed(
@@ -125,10 +136,7 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(vector, list)
                     or len(vector) != self.dim
-                    or any(
-                        type(value) not in (int, float) or not math.isfinite(value)
-                        for value in vector
-                    )
+                    or not all(_is_float32_coordinate(value) for value in vector)
                 ):
                     raise ValueError(
                         "AssetFeed returned an invalid embedding: expected "
@@ -162,6 +170,11 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
             source = self.__copy__()
             source.__dict__.pop("_client", None)
         return super(AssetFeedEmbeddings, source).model_copy(update=update, deep=deep)
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            self.__dict__.pop("_client", None)
 
     def __deepcopy__(self, memo=None):
         # Deep-copy the configuration without copying the live HTTP pool.

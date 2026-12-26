@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use lance_namespace::LanceNamespace as LanceNamespaceTrait;
+use lance_namespace::error::NamespaceError;
 use lance_namespace::models::*;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict};
 
 /// Wrapper that allows any Python object implementing LanceNamespace protocol
 /// to be used as a Rust LanceNamespace.
@@ -74,7 +75,20 @@ fn get_dict_with_model_dump_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> 
     def __getattr__(self, name):
         if name.startswith('__'):
             raise AttributeError(name)
-        return self.get(name)",
+        value = self.get(name)
+        cls = type(self)
+        if isinstance(value, dict) and not isinstance(value, cls):
+            value = cls(value)
+            self[name] = value
+        elif isinstance(value, list):
+            value = [
+                cls(item)
+                if isinstance(item, dict) and not isinstance(item, cls)
+                else item
+                for item in value
+            ]
+            self[name] = value
+        return value",
         None,
         Some(&locals),
     )?;
@@ -85,6 +99,27 @@ fn get_dict_with_model_dump_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> 
     // Cache it
     builtins.setattr("_DictWithModelDump", &class)?;
     Ok(class)
+}
+
+/// Convert an exception raised by a Python namespace method. Namespace errors
+/// keep their code, because callers check it, for example to find out that a
+/// table doesn't exist yet.
+fn map_py_error(method_name: &str, err: PyErr) -> lance_core::Error {
+    let message = format!("Python error in {method_name}: {err}");
+    let code = Python::attach(|py| {
+        let value = err.value(py);
+        let base = py
+            .import("lance_namespace")?
+            .getattr("LanceNamespaceError")?;
+        if !value.is_instance(&base)? {
+            return Ok(None);
+        }
+        value.getattr("code")?.extract::<u32>().map(Some)
+    });
+    match code {
+        Ok(Some(code)) => NamespaceError::from_code(code, message).into(),
+        Ok(None) | Err(_) => lance_core::Error::io(message),
+    }
 }
 
 /// Helper to call a Python namespace method with JSON serialization.
@@ -134,7 +169,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))?;
+    .map_err(|e: PyErr| map_py_error(method_name, e))?;
 
     serde_json::from_str(&response_json).map_err(|e| {
         lance_core::Error::io(format!(
@@ -176,7 +211,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))
+    .map_err(|e: PyErr| map_py_error(method_name, e))
 }
 
 /// Helper for methods that return a primitive type
@@ -213,7 +248,144 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))
+    .map_err(|e: PyErr| map_py_error(method_name, e))
+}
+
+/// Extract the integer count from a Python `count_table_rows` result.
+///
+/// The `lance-namespace` contract returns a `CountTableRowsResponse`
+/// carrying the count in its `count` field, while some REST
+/// transports surface the bare number. Accept the response model, a
+/// mapping with a `count` entry, a model whose `model_dump()` carries
+/// `count`, and a bare integer. The Rust namespace trait keeps its
+/// integer result; anything else is malformed.
+fn extract_count_table_rows(result: &Bound<'_, PyAny>) -> lance_core::Result<i64> {
+    fn malformed(result: &Bound<'_, PyAny>) -> lance_core::Error {
+        lance_core::Error::io(format!(
+            "count_table_rows returned a malformed response: {result:?}"
+        ))
+    }
+
+    fn is_numpy_bool(value: &Bound<'_, PyAny>) -> bool {
+        let py = value.py();
+        let Ok(sys) = py.import("sys") else {
+            return false;
+        };
+        let Ok(modules) = sys.getattr("modules") else {
+            return false;
+        };
+        let Ok(numpy) = modules.get_item("numpy") else {
+            return false;
+        };
+        let Ok(np_bool) = numpy.getattr("bool_") else {
+            return false;
+        };
+        value.is_instance(&np_bool).unwrap_or(false)
+    }
+
+    fn extract_non_bool_i64(value: &Bound<'_, PyAny>) -> Option<i64> {
+        if value.is_instance_of::<PyBool>() || is_numpy_bool(value) {
+            return None;
+        }
+        value.extract::<i64>().ok()
+    }
+
+    if let Some(count) = extract_non_bool_i64(result) {
+        return Ok(count);
+    }
+    if let Ok(count) = result.getattr("count")
+        && !count.is_none()
+        && !count.is_callable()
+    {
+        return extract_non_bool_i64(&count).ok_or_else(|| malformed(result));
+    }
+    if let Ok(dict) = result.cast::<PyDict>()
+        && let Ok(Some(count)) = dict.get_item("count")
+        && !count.is_none()
+    {
+        return extract_non_bool_i64(&count).ok_or_else(|| malformed(result));
+    }
+    if let Ok(dumped) = result.call_method0("model_dump")
+        && let Ok(dict) = dumped.cast::<PyDict>()
+        && let Ok(Some(count)) = dict.get_item("count")
+        && !count.is_none()
+    {
+        return extract_non_bool_i64(&count).ok_or_else(|| malformed(result));
+    }
+    Err(malformed(result))
+}
+
+/// Map a Python `count_table_rows` failure, preserving the explicit
+/// unsupported signal as `NamespaceError::Unsupported` so the Rust
+/// count dispatch can fall back to a QueryTable count. The
+/// `LanceNamespace` base class raises `UnsupportedOperationError`
+/// (error code 0) for QueryTable-only clients. Authorization and
+/// other errors keep the generic IO mapping and propagate.
+fn map_count_py_error(py: Python<'_>, err: PyErr) -> lance_core::Error {
+    let value = err.value(py);
+    let type_name = value
+        .get_type()
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+    let module = value
+        .get_type()
+        .getattr("__module__")
+        .ok()
+        .and_then(|module| module.extract::<String>().ok())
+        .unwrap_or_default();
+    let code_is_unsupported = value
+        .getattr("code")
+        .ok()
+        .and_then(|code| code.extract::<i64>().ok())
+        == Some(0);
+    let is_unsupported = type_name == "UnsupportedOperationError"
+        || (module.starts_with("lance_namespace") && code_is_unsupported);
+    if is_unsupported {
+        return NamespaceError::Unsupported {
+            message: err.to_string(),
+        }
+        .into();
+    }
+    lance_core::Error::io(format!("Python error in count_table_rows: {err}"))
+}
+
+/// Call Python `count_table_rows` and normalize its result to the
+/// Rust trait's integer count.
+async fn call_py_count_table_rows(
+    py_namespace: Arc<Py<PyAny>>,
+    request: CountTableRowsRequest,
+) -> lance_core::Result<i64> {
+    let request_json = serde_json::to_string(&request).map_err(|e| {
+        lance_core::Error::io(format!(
+            "Failed to serialize request for count_table_rows: {}",
+            e
+        ))
+    })?;
+
+    tokio::task::spawn_blocking(move || {
+        Python::attach(|py| -> lance_core::Result<i64> {
+            let json_module = py.import("json").map_err(|e| map_count_py_error(py, e))?;
+            let request_dict = json_module
+                .call_method1("loads", (&request_json,))
+                .map_err(|e| map_count_py_error(py, e))?;
+
+            // Wrap dict in DictWithModelDump
+            let dict_class =
+                get_dict_with_model_dump_class(py).map_err(|e| map_count_py_error(py, e))?;
+            let request_arg = dict_class
+                .call1((request_dict,))
+                .map_err(|e| map_count_py_error(py, e))?;
+
+            // Call the Python method
+            let result = py_namespace
+                .call_method1(py, "count_table_rows", (request_arg,))
+                .map_err(|e| map_count_py_error(py, e))?;
+            extract_count_table_rows(result.bind(py))
+        })
+    })
+    .await
+    .map_err(|e| lance_core::Error::io(format!("Task join error for count_table_rows: {}", e)))?
 }
 
 /// Helper for methods that return Bytes
@@ -243,13 +415,18 @@ where
 
             // Call the Python method
             let result = py_namespace.call_method1(py, method_name, (request_arg,))?;
-            let bytes_data: Vec<u8> = result.extract(py)?;
+            // `QueryTableResponse` holds the bytes in its `data` field.
+            let result = result.bind(py);
+            let bytes_data: Vec<u8> = match result.getattr_opt("data")? {
+                Some(data) => data.extract()?,
+                None => result.extract()?,
+            };
             Ok::<_, PyErr>(Bytes::from(bytes_data))
         })
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))
+    .map_err(|e: PyErr| map_py_error(method_name, e))
 }
 
 /// Helper for methods that take request + data and return a response
@@ -296,7 +473,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))?;
+    .map_err(|e: PyErr| map_py_error(method_name, e))?;
 
     serde_json::from_str(&response_json).map_err(|e| {
         lance_core::Error::io(format!(
@@ -381,7 +558,7 @@ impl LanceNamespaceTrait for PyLanceNamespace {
     }
 
     async fn count_table_rows(&self, request: CountTableRowsRequest) -> lance_core::Result<i64> {
-        call_py_method_primitive(self.py_namespace.clone(), "count_table_rows", request).await
+        call_py_count_table_rows(self.py_namespace.clone(), request).await
     }
 
     async fn create_table(
@@ -722,4 +899,177 @@ pub fn create_namespace_storage_options_provider(
         namespace_client,
         table_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_namespace::error::ErrorCode;
+
+    #[test]
+    fn test_extract_count_table_rows_shapes() {
+        Python::initialize();
+        Python::attach(|py| {
+            // Bare integer (REST bare-number responses).
+            let bare = 42i64.into_pyobject(py).unwrap().into_any();
+            assert_eq!(extract_count_table_rows(&bare).unwrap(), 42);
+
+            // Response model shape: an object with a `count` field.
+            let locals = PyDict::new(py);
+            py.run(
+                c"class CountTableRowsResponse:\n    def __init__(self, count):\n        self.count = count",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let model_class = locals.get_item("CountTableRowsResponse").unwrap().unwrap();
+            let model = model_class.call1((7,)).unwrap();
+            assert_eq!(extract_count_table_rows(&model).unwrap(), 7);
+
+            // Mapping shape.
+            let mapping = PyDict::new(py);
+            mapping.set_item("count", 5).unwrap();
+            assert_eq!(extract_count_table_rows(&mapping.into_any()).unwrap(), 5);
+
+            // Malformed shapes error instead of counting.
+            let none = py.None().into_bound(py);
+            assert!(extract_count_table_rows(&none).is_err());
+            let boolean = PyBool::new(py, true).to_owned().into_any();
+            assert!(extract_count_table_rows(&boolean).is_err());
+
+            // Nested booleans and non-integer counts must also be rejected.
+            let bool_model = model_class
+                .call1((PyBool::new(py, true).to_owned(),))
+                .unwrap();
+            assert!(extract_count_table_rows(&bool_model).is_err());
+            let float_model = model_class.call1((1.9f64,)).unwrap();
+            assert!(extract_count_table_rows(&float_model).is_err());
+
+            let bool_mapping = PyDict::new(py);
+            bool_mapping.set_item("count", true).unwrap();
+            assert!(extract_count_table_rows(&bool_mapping.into_any()).is_err());
+            let float_mapping = PyDict::new(py);
+            float_mapping.set_item("count", 1.9f64).unwrap();
+            assert!(extract_count_table_rows(&float_mapping.into_any()).is_err());
+
+            py.run(
+                c"class DumpedResponse:\n    def __init__(self, val):\n        self._val = val\n    def model_dump(self):\n        return {'count': self._val}",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let dumped_class = locals.get_item("DumpedResponse").unwrap().unwrap();
+            let valid_dumped = dumped_class.call1((9,)).unwrap();
+            assert_eq!(extract_count_table_rows(&valid_dumped).unwrap(), 9);
+            let bool_dumped = dumped_class
+                .call1((PyBool::new(py, false).to_owned(),))
+                .unwrap();
+            assert!(extract_count_table_rows(&bool_dumped).is_err());
+
+            // Simulate older NumPy releases (e.g. NumPy 2.2.x) where numpy.bool_
+            // implements __index__, so PyO3 extract::<i64>() would otherwise coerce
+            // it to 1 or 0 unless explicitly rejected before extraction.
+            py.run(
+                c"
+import sys, types
+
+class LegacyNumpyBool:
+    def __init__(self, v):
+        self._v = bool(v)
+    def __index__(self):
+        return 1 if self._v else 0
+
+_orig_numpy = sys.modules.get('numpy')
+_fake_numpy = types.SimpleNamespace(bool_=LegacyNumpyBool)
+sys.modules['numpy'] = _fake_numpy
+try:
+    legacy_bool_values = [LegacyNumpyBool(True), LegacyNumpyBool(False)]
+    legacy_shapes = []
+    for val in legacy_bool_values:
+        legacy_shapes.append(val)
+        legacy_shapes.append(CountTableRowsResponse(val))
+        legacy_shapes.append({'count': val})
+        legacy_shapes.append(DumpedResponse(val))
+finally:
+    pass
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let legacy_shapes = locals.get_item("legacy_shapes").unwrap().unwrap();
+            let results: Vec<(String, bool)> = legacy_shapes
+                .try_iter()
+                .unwrap()
+                .map(|shape| {
+                    let shape = shape.unwrap();
+                    (
+                        format!("{shape:?}"),
+                        extract_count_table_rows(&shape).is_err(),
+                    )
+                })
+                .collect();
+            // Always restore original sys.modules['numpy'] before asserting.
+            py.run(
+                c"
+if _orig_numpy is None:
+    sys.modules.pop('numpy', None)
+else:
+    sys.modules['numpy'] = _orig_numpy
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            for (repr, rejected) in results {
+                assert!(
+                    rejected,
+                    "legacy indexable numpy.bool_ must be rejected: {repr}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_map_count_py_error_preserves_unsupported_only() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"class UnsupportedOperationError(Exception):\n    code = 0\nclass PermissionDeniedError(Exception):\n    code = 15",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+
+            let unsupported_class = locals
+                .get_item("UnsupportedOperationError")
+                .unwrap()
+                .unwrap();
+            let unsupported_err = PyErr::from_value(
+                unsupported_class
+                    .call1(("Not supported: count_table_rows",))
+                    .unwrap(),
+            );
+            let mapped = map_count_py_error(py, unsupported_err);
+            match &mapped {
+                lance_core::Error::Namespace { source, .. } => {
+                    let ns_error = source
+                        .downcast_ref::<NamespaceError>()
+                        .expect("unsupported maps to NamespaceError");
+                    assert_eq!(ns_error.code(), ErrorCode::Unsupported);
+                }
+                other => panic!("expected Namespace error, got {other:?}"),
+            }
+
+            // Authorization failures stay generic IO errors and propagate.
+            let denied_class = locals.get_item("PermissionDeniedError").unwrap().unwrap();
+            let denied_err = PyErr::from_value(denied_class.call1(("denied",)).unwrap());
+            let mapped = map_count_py_error(py, denied_err);
+            assert!(
+                matches!(mapped, lance_core::Error::IO { .. }),
+                "authorization failure must not map to Unsupported: {mapped:?}"
+            );
+        });
+    }
 }

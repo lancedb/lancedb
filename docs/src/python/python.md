@@ -376,6 +376,12 @@ reader = db.execute_query(
 # await query.cancel()
 ```
 
+For a deferred query, `finished` means the result is ready to read. The server
+may still need to compute rows as you read them. Call `query.cancel()` to
+discard an unread result or close an active stream, even after `finished`.
+After the stream ends, cancelling has no effect. Directly streamed queries
+report `running` until the stream ends.
+
 Set `timeout` to bound submission and result consumption together, including
 any time before opening a reader. Set `read_timeout` to limit each server read.
 Both accept `datetime.timedelta` and apply to one execution. An expired timeout
@@ -850,6 +856,17 @@ dependencies. An edit to the packaged source can create a new Function version
 while reusing the dependency layers. This path requires an Enterprise deployment
 with checkout Function support.
 
+To record the Git commit that produced the checkout, pass its full 40- or
+64-digit hexadecimal object ID as `git_commit` to either registration method.
+For example, a CI job can pass `git_commit=os.environ["GITHUB_SHA"]` when
+it builds that commit. The SDK sends the ID in lowercase. It does not use
+the ID to select or verify the checkout.
+
+Read `version.git_commit` or fetch the version again with `db.get_function`
+to see its current commit. Registering identical content updates the commit
+on the same version. Omitting the ID clears it. An unknown commit reads as
+`None`. Omit the argument on servers without Git provenance support.
+
 ::: lancedb.CheckoutProject
 
 ### Worker types in Python module Functions
@@ -1124,6 +1141,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 ::: lancedb.query.LanceEmptyQueryBuilder
 
 ::: lancedb.query.LanceTakeQueryBuilder
+    options:
+      inherited_members: true
 
 ## Full text queries
 
@@ -1191,6 +1210,10 @@ applies to each response rather than the decoded image or a batch of images.
 ::: lancedb.context.contextualize
 
 ::: lancedb.context.Contextualizer
+
+::: lancedb.context.search_with_context
+
+::: lancedb.context.search_with_document_cap
 
 ## Full text search
 
@@ -1591,6 +1614,8 @@ Install the integration with `pip install "lancedb[wandb]"`.
 ::: lancedb.pydantic.Vector
 
 ::: lancedb.pydantic.MultiVector
+
+::: lancedb.pydantic.Blob
 
 ::: lancedb.pydantic.LanceModel
 

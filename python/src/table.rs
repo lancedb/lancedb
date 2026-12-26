@@ -15,11 +15,13 @@ use crate::runtime::{
     spawn_background,
 };
 use crate::{
+    arrow::RecordBatchStream,
     connection::Connection,
     error::PythonErrorExt,
     expr::PyExpr,
     index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
+    permutation::{PyPermutationReader, parse_ranges},
     query::{Query, TakeQuery},
     table::scannable::PyScannable,
 };
@@ -32,12 +34,13 @@ use arrow::{
 use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
+use lancedb::query::Select;
 use lancedb::table::{
     AddDataMode, BatchUDF, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef,
     DeltaScanOptions, Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig, FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform,
     Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
-    TableDelta as LanceDbTableDelta, Transaction as LanceDbTransaction,
+    TableDelta as LanceDbTableDelta, TakeRangesRequest, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -735,6 +738,9 @@ impl RTEWriteSpec {
 
     /// Replace the default `ShardWriter` configuration recorded in the
     /// MemWAL index, so every writer starts from the same defaults.
+    /// If the writer rejects `max_wal_flush_interval_ms`, omit the key for
+    /// the 100 ms default or set it to a string from `"1"` to `"60000"`.
+    /// The timer is required even when `durable_write` is false.
     pub fn with_writer_config_defaults(&self, defaults: HashMap<String, String>) -> Self {
         Self {
             inner: self.inner.clone().with_writer_config_defaults(defaults),
@@ -1620,6 +1626,26 @@ impl Table {
         })
     }
 
+    /// Whether `version` is a compaction that kept every row at the same scan
+    /// position. Always false for a table without a local dataset.
+    pub fn _compaction_keeps_row_order_sync(
+        self_: PyRef<'_, Self>,
+        version: u64,
+    ) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native
+                    .compaction_keeps_row_order(version)
+                    .await
+                    .infer_error()
+            })
+        })
+    }
+
     /// Closes the table, releasing any resources associated with it.
     pub fn close(&mut self) {
         self.inner.take();
@@ -2225,6 +2251,25 @@ impl Table {
         })
     }
 
+    /// Synchronous counterpart of `_query_snapshot`.
+    pub fn _query_snapshot_sync(self_: PyRef<'_, Self>) -> PyResult<Self> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+            })
+        })
+    }
+
+    /// Whether every read of this table checks storage for a new version.
+    /// False once the table is closed, so a query built earlier still runs.
+    pub fn _checks_version_on_read(&self) -> bool {
+        self.inner
+            .as_ref()
+            .and_then(|table| table.dataset())
+            .is_some_and(|dataset| dataset.checks_version_on_read())
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
@@ -2316,6 +2361,145 @@ impl Table {
             .dataset()
             .map(|dataset| dataset.tracking_branch())
             .unwrap_or_else(|| inner.current_branch()))
+    }
+
+    /// The authoritative `(branch, pinned version)` selectors of the
+    /// visible native snapshot, sampled atomically. `None` for tables
+    /// without a local dataset (Enterprise), where the Python pin mirror
+    /// remains the selector source.
+    pub fn _snapshot_selectors(&self) -> PyResult<Option<(Option<String>, Option<u64>)>> {
+        let inner = self.inner_ref()?;
+        Ok(inner.dataset().map(|dataset| dataset.snapshot_selectors()))
+    }
+
+    /// Capture the outgoing namespace selectors and their branch
+    /// identity from one native dataset-state sample, as
+    /// `(branch, version, guard)`, where `guard` is
+    /// `(branch, identifier_json)` for a pinned branch snapshot and
+    /// `None` for main and live reads. Returns `None` for tables
+    /// without a local dataset (Enterprise), where the Python pin
+    /// mirror remains the selector source.
+    ///
+    /// Selectors and identity must come from this single call: sampling
+    /// them separately would let a concurrent checkout land between
+    /// the samples and pair one snapshot's selectors with another
+    /// snapshot's guard. `pinned_version` overrides the handle's
+    /// pinned version (hybrid legs); the branch and guard still come
+    /// from the same sample. Capturing re-reads storage, so an
+    /// already-recreated branch errors here, before dispatch. Pair the
+    /// guard with `_validate_snapshot_branch_guard` after the namespace
+    /// response returns to reject a replacement that lands mid-request.
+    #[pyo3(signature = (pinned_version=None))]
+    pub fn _capture_snapshot_selectors(
+        self_: PyRef<'_, Self>,
+        pinned_version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let (branch, version, guard) = dataset
+                .capture_snapshot_selectors(pinned_version)
+                .await
+                .infer_error()?;
+            let guard = guard
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            Ok(Some((branch, version, guard)))
+        })
+    }
+
+    /// Capture one pinned snapshot for a multi-request operation, as
+    /// `(branch, version, guard)`, where `version` is always set: a
+    /// live handle captures its currently resolved version, and a
+    /// pinned handle keeps its version. Retaining the
+    /// capture across requests (hybrid legs) binds them to one
+    /// snapshot even if this handle is checked out in between.
+    /// Returns `None` for tables without a local dataset
+    /// (Enterprise).
+    pub fn _capture_pinned_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let capture = dataset.capture_pinned_snapshot(false).await.infer_error()?;
+            let guard = capture
+                .guard()
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            Ok(Some((
+                capture.branch().map(str::to_string),
+                capture.version(),
+                guard,
+            )))
+        })
+    }
+
+    /// Capture the snapshot a namespace count executes against, as
+    /// `(branch, version, guard, bounded_column)`. The bounded column
+    /// is chosen from the captured dataset's schema, so the fallback
+    /// width bound holds for the snapshot the forwarded version
+    /// actually reads; `bounded_column` is `None` when that schema
+    /// has no narrow scalar column. Returns `None` for tables
+    /// without a local dataset (Enterprise).
+    pub fn _capture_count_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let capture = dataset.capture_pinned_snapshot(true).await.infer_error()?;
+            let guard = capture
+                .guard()
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            let bounded_column = capture.bounded_count_column();
+            Ok(Some((
+                capture.branch().map(str::to_string),
+                capture.version(),
+                guard,
+                bounded_column,
+            )))
+        })
+    }
+
+    /// Validate a branch identity captured by
+    /// `_capture_snapshot_selectors` against fresh storage state.
+    /// Errors when the branch was deleted and recreated (or deleted)
+    /// after capture, so a namespace response produced by a
+    /// replacement branch is rejected instead of exposed.
+    #[pyo3(signature = (branch, identifier_json))]
+    pub fn _validate_snapshot_branch_guard(
+        self_: PyRef<'_, Self>,
+        branch: String,
+        identifier_json: String,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let identifier = serde_json::from_str(&identifier_json)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset
+                .validate_snapshot_branch_guard(&branch, &identifier)
+                .await
+                .infer_error()
+        })
     }
 
     /// Serialize the original branch identity as opaque pickle state.
@@ -2434,6 +2618,34 @@ impl Table {
         Ok(TakeQuery::new(
             self_.inner_ref()?.clone().take_offsets(offsets),
         ))
+    }
+
+    /// Read `(start, length)` ranges of row offsets, in order. Internal: a
+    /// missing row is an error.
+    fn _take_ranges<'py>(
+        self_: PyRef<'py, Self>,
+        ranges: Vec<(u64, u64)>,
+        columns: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let select = if columns.is_instance_of::<PyDict>() {
+            PyPermutationReader::parse_selection(Some(columns))?
+        } else {
+            Select::Columns(columns.extract()?)
+        };
+        let request = TakeRangesRequest {
+            ranges: parse_ranges(ranges)?,
+            select,
+            use_rte: None,
+        };
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let stream = inner
+                .base_table()
+                .take_ranges(request)
+                .await
+                .infer_error()?;
+            Ok(RecordBatchStream::new(stream))
+        })
     }
 
     #[pyo3(signature = (row_ids))]
@@ -3659,12 +3871,20 @@ impl Table {
         let updates = updates
             .iter()
             .map(|update| {
+                for key in update.keys().iter() {
+                    let key = key.extract::<String>()?;
+                    if !matches!(key.as_str(), "path" | "metadata" | "replace") {
+                        return Err(PyValueError::new_err(format!(
+                            "Unknown field metadata update key '{key}'"
+                        )));
+                    }
+                }
                 let path: String = update
                     .get_item("path")?
                     .ok_or_else(|| PyValueError::new_err("Missing path"))?
                     .extract()?;
                 let mut field_update = FieldMetadataUpdate::new(path);
-                if let Some(metadata) = update.get_item("metadata")? {
+                if let Some(metadata) = update.get_item("metadata")?.filter(|val| !val.is_none()) {
                     let metadata_dict = metadata.cast::<PyDict>()?;
                     for (key, value) in metadata_dict.iter() {
                         let key: String = key.extract()?;
@@ -3675,7 +3895,7 @@ impl Table {
                         }
                     }
                 }
-                if let Some(replace) = update.get_item("replace")?
+                if let Some(replace) = update.get_item("replace")?.filter(|val| !val.is_none())
                     && replace.extract::<bool>()?
                 {
                     field_update = field_update.replace();
@@ -4088,12 +4308,12 @@ impl Branches {
             match inner.create_branch(&name, from).await {
                 Ok(table) => Ok(Table::new(table)),
                 Err(error) => {
-                    // A missing branch is a native NotFound. A missing version
-                    // is VersionNotFound, and a remote 404 is an ambiguous
-                    // TableNotFound, so only the native branch case hints.
+                    // Only a missing Embedded branch gets a hint. A missing version
+                    // is VersionNotFound, and an Enterprise 404 is ambiguous.
                     let missing_branch = matches!(
                         &error,
-                        lancedb::Error::Lance { source } if source.is_not_found()
+                        lancedb::Error::Lance { source }
+                            if matches!(source, lance_core::Error::RefNotFound { .. }) || source.is_not_found()
                     );
                     let error = Err::<(), _>(error).infer_error().unwrap_err();
                     match from_branch {

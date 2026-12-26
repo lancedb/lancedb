@@ -92,18 +92,21 @@ def test_linear_combination_keeps_first_duplicate_rowid(return_score):
 
 
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-def test_linear_combination_ignores_nullable_opposite_side_columns(return_score):
+@pytest.mark.parametrize("stale_type", [pa.float32(), pa.float64()])
+def test_linear_combination_ignores_nullable_opposite_side_columns(
+    return_score, stale_type
+):
     vector_results = pa.table(
         {
             "_rowid": pa.array([1, 2, 3], pa.uint64()),
             "_distance": pa.array([0.25, 0.5, None], pa.float32()),
-            "_score": pa.array([None, 99.0, 77.0], pa.float32()),
+            "_score": pa.array([None, 99.0, 77.0], stale_type),
         }
     )
     fts_results = pa.table(
         {
             "_rowid": pa.array([2, 4, 5], pa.uint64()),
-            "_distance": pa.array([66.0, None, 88.0], pa.float32()),
+            "_distance": pa.array([66.0, None, 88.0], stale_type),
             "_score": pa.array([0.5, 0.75, None], pa.float32()),
         }
     )
@@ -116,6 +119,8 @@ def test_linear_combination_ignores_nullable_opposite_side_columns(return_score)
     assert result["_rowid"].to_pylist() == [1, 4, 2, 3, 5]
     assert result["_relevance_score"].to_pylist() == [0.625, 0.625, 0.5, None, None]
     if return_score == "all":
+        assert result["_distance"].type == pa.float32()
+        assert result["_score"].type == pa.float32()
         assert result["_distance"].to_pylist() == [0.25, None, 0.5, None, None]
         assert result["_score"].to_pylist() == [None, 0.75, 0.5, None, None]
     else:
@@ -304,3 +309,24 @@ def test_single_sided_shared_user_int_query_index_dedups_by_rowid():
 
     assert result["_rowid"].to_pylist() == [1]
     assert result["query_index"].to_pylist() == [0]
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_single_sided_ignores_score_columns_of_the_empty_side(return_score):
+    hits = pa.table({"_rowid": pa.array([1, 2], pa.uint64()), "text": ["a", "b"]})
+    empty = pa.table(
+        {
+            "_rowid": pa.array([], pa.uint64()),
+            "_distance": pa.array([], pa.string()),
+            "_score": pa.array([], pa.string()),
+            "extra": pa.array([], pa.int32()),
+        }
+    )
+    reranker = LinearCombinationReranker(
+        weight=0.5, fill=0.5, return_score=return_score
+    )
+
+    for vector, fts in ((hits, empty), (empty, hits)):
+        result = reranker.rerank_hybrid("query", vector, fts)
+        assert result["_relevance_score"].to_pylist() == [0.5, 0.5]
+        assert result["extra"].to_pylist() == [None, None]

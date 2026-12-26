@@ -82,6 +82,19 @@ public class RTEWriteSpec {
       Integer numBuckets,
       List<String> maintainedIndexes,
       Map<String, String> writerConfigDefaults) {
+    if (sharding != Sharding.UNSHARDED && (column == null || column.trim().isEmpty())) {
+      throw new IllegalArgumentException("Column cannot be null or empty");
+    }
+    if (sharding == Sharding.BUCKET
+        && (numBuckets == null || numBuckets < MIN_BUCKETS || numBuckets > MAX_BUCKETS)) {
+      throw new IllegalArgumentException(
+          "numBuckets must be between "
+              + MIN_BUCKETS
+              + " and "
+              + MAX_BUCKETS
+              + ", got "
+              + numBuckets);
+    }
     this.sharding = sharding;
     this.column = column;
     this.numBuckets = numBuckets;
@@ -101,18 +114,6 @@ public class RTEWriteSpec {
    *     outside {@code [1, 1024]}.
    */
   public static RTEWriteSpec bucket(String column, int numBuckets) {
-    if (column == null || column.trim().isEmpty()) {
-      throw new IllegalArgumentException("Column cannot be null or empty");
-    }
-    if (numBuckets < MIN_BUCKETS || numBuckets > MAX_BUCKETS) {
-      throw new IllegalArgumentException(
-          "numBuckets must be between "
-              + MIN_BUCKETS
-              + " and "
-              + MAX_BUCKETS
-              + ", got "
-              + numBuckets);
-    }
     return new RTEWriteSpec(
         Sharding.BUCKET, column, numBuckets, null, new HashMap<String, String>());
   }
@@ -126,9 +127,6 @@ public class RTEWriteSpec {
    * key can land in different shards and a stale version can win.
    */
   public static RTEWriteSpec identity(String column) {
-    if (column == null || column.trim().isEmpty()) {
-      throw new IllegalArgumentException("Column cannot be null or empty");
-    }
     return new RTEWriteSpec(Sharding.IDENTITY, column, null, null, new HashMap<String, String>());
   }
 
@@ -161,7 +159,9 @@ public class RTEWriteSpec {
    * durable_write}, {@code max_wal_buffer_size}, {@code max_memtable_size}, {@code
    * max_memtable_rows}, {@code max_memtable_batches}, {@code manifest_scan_batch_size}, {@code
    * max_unflushed_memtable_bytes}, and {@code enable_memtable}. Duration knobs carry an {@code _ms}
-   * suffix, such as {@code max_wal_flush_interval_ms}.
+   * suffix. If the writer rejects {@code max_wal_flush_interval_ms}, omit the key for the 100 ms
+   * default or set it to an integer string from {@code "1"} to {@code "60000"}. The timer is
+   * required even when {@code durable_write} is false.
    */
   public RTEWriteSpec withWriterConfigDefaults(Map<String, String> writerConfigDefaults) {
     if (writerConfigDefaults == null) {
@@ -294,7 +294,11 @@ public class RTEWriteSpec {
               });
     }
 
-    return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);
+    try {
+      return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalStateException(CONTEXT + " has invalid sharding: " + e.getMessage(), e);
+    }
   }
 
   private static String optionalShardingText(JsonNode shardingNode, String field) {

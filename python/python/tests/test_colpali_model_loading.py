@@ -190,6 +190,216 @@ def test_colpali_forwards_offload_folder(model_loading):
     )
 
 
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [
+        ("cpu", "bfloat16"),
+        ("cpu", "float16"),
+        ("cpu", "float32"),
+        ("cpu", "float64"),
+        ("mps", "bfloat16"),
+        ("mps", "float16"),
+        ("mps", "float32"),
+        ("mps:0", "bfloat16"),
+        ("mps:0", "float16"),
+        ("xpu", "bfloat16"),
+        ("cuda", "float32"),
+        ("cuda", "float64"),
+        ("cuda:0", "float32"),
+        ("cuda:0", "float64"),
+        ("cuda:", "bfloat16"),
+        ("cuda:00", "bfloat16"),
+        ("cuda:\u00b2", "bfloat16"),
+        ("cuda:abc", "bfloat16"),
+        ("cuda0", "bfloat16"),
+        ("CUDA", "bfloat16"),
+    ],
+)
+def test_colpali_disables_flash_attn_2_on_unsupported_device_or_dtype(
+    model_loading, mocker, device, dtype
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+    flash_attn.assert_not_called()
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0", "cuda:1"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_colpali_enables_flash_attn_2_on_cuda_half_precision(
+    model_loading, mocker, device, dtype
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    assert (
+        model_class.from_pretrained.call_args.kwargs["attn_implementation"]
+        == "flash_attention_2"
+    )
+    flash_attn.assert_called_once_with()
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_colpali_disables_flash_attn_2_when_unavailable(
+    model_loading, mocker, device, dtype
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=False
+    )
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+    flash_attn.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    (
+        "cuda_available",
+        "mps_available",
+        "dtype",
+        "expected_device",
+        "expected_torch_dtype",
+        "expected_attn",
+    ),
+    [
+        (True, False, "bfloat16", "cuda", "bfloat16", "flash_attention_2"),
+        (True, False, "float16", "cuda", "float16", "flash_attention_2"),
+        (True, False, "float32", "cuda", "float32", None),
+        (True, False, "float64", "cuda", "float64", None),
+        (False, True, "bfloat16", "mps", "float32", None),
+        (False, True, "float16", "mps", "float16", None),
+        (False, True, "float32", "mps", "float32", None),
+        (False, False, "bfloat16", "cpu", "bfloat16", None),
+        (False, False, "float16", "cpu", "float16", None),
+        (False, False, "float32", "cpu", "float32", None),
+    ],
+)
+def test_colpali_auto_device_flash_attn_2_selection(
+    model_loading,
+    mocker,
+    cuda_available,
+    mps_available,
+    dtype,
+    expected_device,
+    expected_torch_dtype,
+    expected_attn,
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    torch = colpali.attempt_import_or_raise("torch", "torch")
+    torch.cuda.is_available.return_value = cuda_available
+    torch.backends.mps.is_available.return_value = mps_available
+
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device="auto",
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    kwargs = model_class.from_pretrained.call_args.kwargs
+    assert kwargs["attn_implementation"] == expected_attn
+    assert kwargs["torch_dtype"] is getattr(torch, expected_torch_dtype)
+    model_class.from_pretrained.return_value.to.assert_any_call(expected_device)
+    if expected_attn is not None:
+        flash_attn.assert_called_once_with()
+    else:
+        flash_attn.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype", "expected_attn"),
+    [
+        ("cuda", "bfloat16", "flash_attention_2"),
+        ("cuda:1", "float16", "flash_attention_2"),
+        ("cuda", "float32", None),
+        ("cuda:1", "float64", None),
+        ("cpu", "bfloat16", None),
+        ("cpu", "float16", None),
+    ],
+)
+def test_colpali_quantized_flash_attn_2_selection(
+    model_loading, mocker, device, dtype, expected_attn
+):
+    config_type, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    config = config_type()
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+        quantization_config=config,
+    )
+    kwargs = model_class.from_pretrained.call_args.kwargs
+    assert kwargs["quantization_config"] is config
+    assert kwargs["device_map"] == {"": device}
+    assert kwargs["attn_implementation"] == expected_attn
+    if expected_attn is not None:
+        flash_attn.assert_called_once_with()
+    else:
+        flash_attn.assert_not_called()
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_colpali_model_copy_updates_flash_attn_2(model_loading, mocker, deep):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    original = colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device="cpu",
+        dtype="bfloat16",
+        pooling_strategy=None,
+    )
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+
+    on_cuda = original.model_copy(update={"device": "cuda:0"}, deep=deep)
+    assert (
+        model_class.from_pretrained.call_args.kwargs["attn_implementation"]
+        == "flash_attention_2"
+    )
+
+    on_cuda_fp32 = on_cuda.model_copy(update={"dtype": "float32"}, deep=deep)
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+
+    on_cuda_fp16 = on_cuda_fp32.model_copy(update={"dtype": "float16"}, deep=deep)
+    assert (
+        model_class.from_pretrained.call_args.kwargs["attn_implementation"]
+        == "flash_attention_2"
+    )
+
+    on_cuda_fp16.model_copy(update={"device": "mps"}, deep=deep)
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+    assert model_class.from_pretrained.call_count == 5
+    assert flash_attn.call_count == 2
+
+
 @pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize(
     "method",
@@ -432,3 +642,228 @@ def test_colpali_invalid_weight_dtype(model_loading):
     model_class.from_pretrained.assert_not_called()
     for dtype in ("float16", "float32", "float64", "bfloat16"):
         assert colpali.ColPaliEmbeddings(**options, dtype=dtype).dtype == dtype
+
+
+def test_colpali_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    provider = colpali.ColPaliEmbeddings.model_construct()
+    for source in (path, [path]):
+        (image,) = provider._prepare_images(source)
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+
+
+@pytest.mark.parametrize("flatten", [True, False])
+def test_colpali_pool_width(model_loading, flatten):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0][0] if flatten else items[0][:, :2]]
+    )
+    with pytest.raises(ValueError, match="ColPali.*shape"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e100])
+def test_colpali_final_values(model_loading, value):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0] * value]
+    )
+    with pytest.raises(ValueError, match="ColPali.*non-finite"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)
+
+
+@pytest.fixture
+def fake_backends(mocker):
+    from contextlib import nullcontext
+    from functools import lru_cache
+
+    import numpy as np
+
+    widths = {"vidore/colpali-v1.3": 2, "vidore/colqwen2-v1.0": 3}
+    torch = SimpleNamespace(no_grad=nullcontext, nan_to_num=lambda x: x)
+    mocker.patch.object(colpali, "attempt_import_or_raise", return_value=torch)
+    cls = colpali.ColPaliEmbeddings
+    loads = []
+
+    def load(name, dtype, device, strategy, *args):
+        loads.append((name, dtype, device, strategy))
+        output = np.ones((1, 1, widths[name]))
+        model = mocker.Mock(device=device, return_value=output)
+        processor = mocker.Mock()
+        batch = {"attention_mask": [[1]]}
+        processor.process_queries.return_value.to.return_value = batch
+        processor.process_images.return_value.to.return_value = batch
+        return model, processor, strategy and mocker.Mock(name=strategy)
+
+    mocker.patch.object(cls, "_load_model", staticmethod(lru_cache(maxsize=1)(load)))
+    mocker.patch.object(cls, "_prepare_images", side_effect=lambda images: images)
+    mocker.patch.object(
+        cls, "_process_embeddings", side_effect=lambda x, *a, **kw: x.tolist()
+    )
+    return loads
+
+
+def _create_colpali(**kwargs):
+    kwargs = {"pooling_strategy": None, "max_retries": 0, **kwargs}
+    return colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", **kwargs
+    )
+
+
+def _restore(provider):
+    config = EmbeddingFunctionConfig(
+        function=provider, source_column="image", vector_column="vector"
+    )
+    registry = get_registry()
+    metadata = registry.get_table_metadata([config])
+    return registry.parse_functions(metadata)["vector"].function
+
+
+def test_colpali_in_place_change_reloads_backend_once(fake_backends):
+    provider = _create_colpali()
+    assert provider.ndims() == 2
+
+    provider.model_name = "vidore/colqwen2-v1.0"
+    provider.device = "cuda"
+    provider.dtype = "float16"
+    assert len(fake_backends) == 1
+
+    assert provider.ndims() == 3
+    assert provider.compute_query_embeddings("query") == [[[1, 1, 1]]]
+    assert provider.compute_source_embeddings(["image"]) == [[[1, 1, 1]]]
+    assert fake_backends[1:] == [("vidore/colqwen2-v1.0", "float16", "cuda", None)]
+
+    restored = _restore(provider)
+    assert restored._model is provider._model
+    assert restored.ndims() == 3
+
+
+def test_colpali_in_place_pooling_strategy(fake_backends):
+    provider = _create_colpali()
+    provider.pooling_strategy = "hierarchical"
+    provider.ndims()
+    assert provider._token_pooler is not None
+    assert _restore(provider).pooling_strategy == "hierarchical"
+
+
+@pytest.mark.filterwarnings("ignore:use_token_pooling is deprecated:DeprecationWarning")
+@pytest.mark.parametrize("masked_change", [{}, {"device": "cuda"}])
+def test_colpali_in_place_pooling_toggle(fake_backends, masked_change):
+    provider = _create_colpali(pooling_strategy="hierarchical")
+    provider.use_token_pooling = False
+    provider.ndims()
+    assert provider.pooling_strategy is None
+    assert provider._token_pooler is None
+    for name, value in masked_change.items():
+        setattr(provider, name, value)
+        provider.ndims()
+
+    provider.use_token_pooling = True
+    provider.ndims()
+    assert provider.pooling_strategy == "hierarchical"
+    assert provider._token_pooler is not None
+    assert _restore(provider).pooling_strategy == "hierarchical"
+
+
+def test_colpali_in_place_runtime_settings_keep_backend(fake_backends):
+    provider = _create_colpali()
+    model = provider._model
+    provider.batch_size = 4
+    provider.pool_factor = 3
+    provider.ndims()
+    assert provider._model is model
+    assert len(fake_backends) == 1
+    assert provider.safe_model_dump()["pool_factor"] == 3
+    with pytest.raises(ValueError, match="pool_factor"):
+        provider.pool_factor = 0
+    assert provider.pool_factor == 3
+
+
+def test_colpali_in_place_change_retries_failed_load(fake_backends):
+    provider = _create_colpali()
+    provider.model_name = "vidore/colpali-missing"
+    for _ in range(2):
+        with pytest.raises(KeyError):
+            provider.compute_query_embeddings("query")
+    provider.model_name = "vidore/colqwen2-v1.0"
+    assert provider.compute_query_embeddings("query") == [[[1, 1, 1]]]
+
+
+@pytest.mark.parametrize("kind", ["query", "source", "ndims"])
+def test_colpali_change_during_call_keeps_one_backend(fake_backends, kind):
+    provider = _create_colpali(batch_size=1)
+    old_model, old_processor = provider._model, provider._processor
+    process = (
+        old_processor.process_images
+        if kind == "source"
+        else old_processor.process_queries
+    )
+
+    def change_model(items):
+        process.side_effect = None
+        provider.model_name = "vidore/colqwen2-v1.0"
+        assert provider.compute_query_embeddings("query") == [[[1, 1, 1]]]
+        return process.return_value
+
+    process.side_effect = change_model
+    if kind == "query":
+        assert provider.generate_text_embeddings(["a", "b"]) == [[[1, 1]]] * 2
+    elif kind == "source":
+        assert provider.compute_source_embeddings(["a", "b"]) == [[[1, 1]]] * 2
+    else:
+        assert provider.ndims() == 2
+    assert old_model.call_count == (1 if kind == "ndims" else 2)
+    assert provider.ndims() == 3
+
+
+def test_colpali_concurrent_reload_loads_once(fake_backends):
+    provider = _create_colpali(batch_size=1, max_concurrency=4)
+    provider.model_name = "vidore/colqwen2-v1.0"
+    vectors = provider.compute_source_embeddings_with_retry(["image"] * 8)
+    assert vectors == [[[1, 1, 1]]] * 8
+    assert len(fake_backends) == 2
+
+
+def test_colpali_changed_provider_copies_and_pickles(mocker):
+    import copy
+    import pickle
+
+    cls = colpali.ColPaliEmbeddings
+    mocker.patch.object(colpali, "attempt_import_or_raise")
+    load = mocker.patch.object(
+        cls, "_load_model", side_effect=lambda name, dtype, device, *_: (device, "", "")
+    )
+    provider = _create_colpali()
+    provider.device = "cuda"
+    for clone in (
+        copy.copy(provider),
+        copy.deepcopy(provider),
+        provider.model_copy(deep=True),
+        provider.model_copy(update={"batch_size": 4}),
+        pickle.loads(pickle.dumps(provider)),
+    ):
+        load.reset_mock()
+        assert clone._loaded_snapshot()._model == "cuda"
+        load.assert_called_once()
+
+
+def test_colpali_used_provider_stays_equal(fake_backends):
+    provider, unused = _create_colpali(), _create_colpali()
+    provider.ndims()
+    assert provider == unused
+    assert provider == _restore(provider)
+
+    provider.device = "cuda"
+    provider.ndims()
+    assert provider != unused
+    assert provider == _restore(provider)

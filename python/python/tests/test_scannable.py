@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from datetime import date, datetime, timedelta
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -273,6 +275,48 @@ def test_columnar_dict_non_native_byte_order():
     assert table["vector"].to_pylist() == [[1.5, None], [3.5, 4.5]]
 
 
+def test_columnar_dict_numpy_unit_multiplier():
+    # datetime64[3ms] counts units of three milliseconds.
+    stamps = np.array([2, "NaT"], dtype="datetime64[3ms]")
+    durations = np.ma.array(
+        np.array([2, 4], dtype="timedelta64[3ms]"), mask=[False, True]
+    )
+    days = np.array([2, 2], dtype="datetime64[2D]")
+
+    table = to_arrow({"stamp": stamps, "duration": durations, "day": days})
+
+    assert table["stamp"].type == pa.timestamp("ms")
+    assert table["stamp"].to_pylist() == [datetime(1970, 1, 1, 0, 0, 0, 6000), None]
+    assert table["duration"].type == pa.duration("ms")
+    assert table["duration"].to_pylist() == [timedelta(milliseconds=6), None]
+    assert table["day"].to_pylist() == [date(1970, 1, 5)] * 2
+
+    pairs = to_arrow({"pair": np.array([[2, 4]], dtype="timedelta64[5us]")})
+    assert pairs["pair"].to_pylist() == [
+        [timedelta(microseconds=10), timedelta(microseconds=20)]
+    ]
+
+
+def test_columnar_dict_numpy_unit_multiplier_range():
+    # The largest counts of three nanoseconds that fit in int64 nanoseconds.
+    limit = np.iinfo(np.int64).max // 3
+    edges = np.array([-limit, limit], dtype="timedelta64[3ns]")
+    assert to_arrow({"d": edges})["d"].cast(pa.int64()).to_pylist() == [
+        -limit * 3,
+        limit * 3,
+    ]
+
+    for count in (limit + 1, -limit - 1):
+        with pytest.raises(OverflowError, match="out of range for timedelta64"):
+            to_arrow({"d": np.array([count], dtype="timedelta64[3ns]")})
+
+    # A masked value is written as null, so its stored count is not checked.
+    masked = np.ma.array(
+        np.array([2, limit + 1], dtype="timedelta64[3ns]"), mask=[False, True]
+    )
+    assert to_arrow({"d": masked})["d"].cast(pa.int64()).to_pylist() == [6, None]
+
+
 def test_to_arrow_and_to_scannable_columnar_dict():
     from types import MappingProxyType
     from lancedb.common import data_to_reader
@@ -528,10 +572,8 @@ def test_without_list_views_keeps_values_at_any_depth(view):
             "struct": pa.StructArray.from_arrays(
                 [ints, pa.array([1, 2, 3, 4])], names=["items", "n"]
             ),
-            "map": pa.MapArray.from_arrays(
-                pa.array([0, 1, 1, 2, 2], pa.int32()),
-                pa.array(["a", "b"]),
-                pa.array([[5, 6], None], type=view(pa.int64())),
+            "map": pa.array(
+                [[("a", [5, 6])], None, [("b", None)], []],
                 type=pa.map_(pa.string(), view(pa.int64()), keys_sorted=True),
             ),
             "fixed": pa.FixedSizeListArray.from_arrays(
@@ -562,6 +604,25 @@ def test_without_list_views_keeps_values_at_any_depth(view):
     )
     plain_batch = pa.record_batch({"x": [1, 2]})
     assert _without_list_views(plain_batch) is plain_batch
+
+
+@pytest.mark.parametrize(
+    "view_class,list_type",
+    [(pa.ListViewArray, pa.list_), (pa.LargeListViewArray, pa.large_list)],
+)
+def test_append_sparse_list_view_with_nonempty_null_row(mem_db, view_class, list_type):
+    source = view_class.from_arrays(
+        [4, 0, 2, 1],
+        [2, 3, 2, 1],
+        pa.array([10, 11, 12, 13, 14, 15]),
+        mask=pa.array([False, True, False, False]),
+    ).slice(1)
+    table = mem_db.create_table(
+        "sparse_views", schema=pa.schema([("items", list_type(pa.int64()))])
+    )
+    table.add(iter([pa.record_batch({"items": source})]))
+
+    assert table.to_arrow()["items"].to_pylist() == [None, [12, 13], [11]]
 
 
 def test_duckdb_relation_matches_arrow_table_ingest(tmp_db):
@@ -755,3 +816,252 @@ def test_duckdb_detection_stays_lazy(tmp_path, monkeypatch):
         "assert 'duckdb' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("container", [iter, tuple])
+def test_polars_lazyframe_batch_append_and_converters(tmp_db, container):
+    pl = pytest.importorskip("polars")
+    from lancedb.common import data_to_reader
+
+    lf0 = pl.LazyFrame({"id": [1], "name": ["a"]})
+    expected0 = lf0.collect().to_arrow()
+    assert to_arrow(lf0) == expected0
+    assert data_to_reader(lf0).read_all() == expected0
+
+    table = tmp_db.create_table("lazy_batches", lf0)
+    batches = [
+        pl.LazyFrame({"id": [2], "name": ["b"]}),
+        pl.LazyFrame({"name": ["c"], "id": [3]}),
+    ]
+    table.add(container(batches))
+
+    write = table.begin_write()
+    write.add(container([pl.LazyFrame({"id": [4], "name": ["d"]})]))
+    write.commit()
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "name": "a"},
+        {"id": 2, "name": "b"},
+        {"id": 3, "name": "c"},
+        {"id": 4, "name": "d"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_polars_lazyframe_batch_append_async(mem_db_async):
+    pl = pytest.importorskip("polars")
+
+    table = await mem_db_async.create_table(
+        "lazy_batches_async", pl.LazyFrame({"id": [1], "name": ["a"]})
+    )
+    await table.add(
+        (
+            pl.LazyFrame({"id": [2], "name": ["b"]}),
+            pl.LazyFrame({"id": [3], "name": ["c"]}),
+        )
+    )
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": 1, "name": "a"},
+        {"id": 2, "name": "b"},
+        {"id": 3, "name": "c"},
+    ]
+
+
+def test_to_arrow_registers_optional_converters_on_demand(tmp_path):
+    pytest.importorskip("polars")
+    pytest.importorskip("duckdb")
+    import subprocess
+    import sys
+
+    code = (
+        "import lancedb\n"
+        "from lancedb.arrow import to_arrow\n"
+        f"db = lancedb.connect({str(tmp_path)!r})\n"
+        "tbl = db.create_table('lazy_imports', [{'id': 1}])\n"
+        "def gen_batches():\n"
+        "    import polars as pl\n"
+        "    import duckdb\n"
+        "    yield pl.DataFrame({'id': [2]})\n"
+        "    yield pl.LazyFrame({'id': [3]})\n"
+        "    yield duckdb.sql('SELECT 4::BIGINT AS id')\n"
+        "tbl.add(gen_batches())\n"
+        "assert tbl.to_arrow().sort_by('id')['id'].to_pylist() == [1, 2, 3, 4]\n"
+        "import polars as pl, duckdb\n"
+        "assert to_arrow(pl.DataFrame({'id': [5]})).to_pylist() == [{'id': 5}]\n"
+        "assert to_arrow(pl.LazyFrame({'id': [6]})).to_pylist() == [{'id': 6}]\n"
+        "rel = duckdb.sql('SELECT 7::BIGINT AS id')\n"
+        "assert to_arrow(rel).to_pylist() == [{'id': 7}]\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_optional_converter_registration_waits_for_concurrent_caller():
+    import subprocess
+    import sys
+
+    import lancedb
+
+    code = """
+import builtins
+import sys
+import threading
+import types
+import pyarrow as pa
+import lancedb
+from lancedb import scannable
+
+assert lancedb.__file__ == sys.argv[1]
+
+class FakeDataFrame:
+    def __init__(self, values):
+        self._values = values
+    def __len__(self):
+        return len(self._values)
+    def to_arrow(self):
+        return pa.table({"id": self._values})
+    def __iter__(self):
+        raise AssertionError("fell back to iterable instead of waiting for converter")
+
+class FakeLazyFrame:
+    pass
+
+fake_pl = types.ModuleType("polars")
+fake_pl.DataFrame = FakeDataFrame
+fake_pl.LazyFrame = FakeLazyFrame
+
+entered = threading.Event()
+release = threading.Event()
+real_import = builtins.__import__
+first_hook = threading.Event()
+
+def blocking_import(name, *args, **kwargs):
+    if name == "polars" and not first_hook.is_set():
+        first_hook.set()
+        entered.set()
+        assert release.wait(timeout=10), "timed out waiting to release import"
+    return real_import(name, *args, **kwargs)
+
+scannable._registered_modules.discard("polars")
+sys.modules["polars"] = fake_pl
+builtins.__import__ = blocking_import
+
+results = {}
+errors = {}
+
+def call_worker(label, fn):
+    try:
+        results[label] = fn().reader().read_all().to_pylist()
+    except BaseException as exc:
+        errors[label] = exc
+
+target = pa.schema([("id", pa.int64())])
+t1 = threading.Thread(
+    target=call_worker,
+    args=("first", lambda: scannable.to_scannable(FakeDataFrame([1]))),
+)
+t2 = threading.Thread(
+    target=call_worker,
+    args=("second", lambda: scannable.to_scannable(FakeDataFrame([2]))),
+)
+t3 = threading.Thread(
+    target=call_worker,
+    args=(
+        "append",
+        lambda: scannable._to_scannable_for_append(FakeDataFrame([3]), target),
+    ),
+)
+
+try:
+    t1.start()
+    assert entered.wait(timeout=10)
+    t2.start()
+    t3.start()
+    t2.join(timeout=0.2)
+    t3.join(timeout=0.2)
+finally:
+    release.set()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    t3.join(timeout=10)
+    builtins.__import__ = real_import
+
+assert not errors, errors
+assert results == {
+    "first": [{"id": 1}],
+    "second": [{"id": 2}],
+    "append": [{"id": 3}],
+}
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, lancedb.__file__],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_optional_converter_registration_retries_after_import_error():
+    import subprocess
+    import sys
+
+    import lancedb
+
+    code = """
+import builtins
+import sys
+import types
+import pyarrow as pa
+import lancedb
+from lancedb import scannable
+
+assert lancedb.__file__ == sys.argv[1]
+
+class FakeDataFrame:
+    def __init__(self, values):
+        self._values = values
+    def __len__(self):
+        return len(self._values)
+    def to_arrow(self):
+        return pa.table({"id": self._values})
+    def __iter__(self):
+        raise AssertionError("fell back to iterable after transient import error")
+
+class FakeLazyFrame:
+    pass
+
+fake_pl = types.ModuleType("polars")
+fake_pl.DataFrame = FakeDataFrame
+fake_pl.LazyFrame = FakeLazyFrame
+
+real_import = builtins.__import__
+should_fail = [True]
+
+def flaky_import(name, *args, **kwargs):
+    if name == "polars" and should_fail[0]:
+        should_fail[0] = False
+        raise ImportError("transient failure")
+    return real_import(name, *args, **kwargs)
+
+scannable._registered_modules.discard("polars")
+sys.modules["polars"] = fake_pl
+builtins.__import__ = flaky_import
+
+try:
+    try:
+        scannable._register_optional_converters()
+    except ImportError:
+        pass
+    else:
+        raise AssertionError("expected transient ImportError")
+    assert "polars" not in scannable._registered_modules
+    actual = scannable.to_scannable(FakeDataFrame([42])).reader().read_all()
+    assert actual.to_pylist() == [{"id": 42}]
+finally:
+    builtins.__import__ = real_import
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, lancedb.__file__],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

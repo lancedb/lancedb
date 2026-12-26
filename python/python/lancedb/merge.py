@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, List, Optional, Union
 from .expr import Expr
 
 if TYPE_CHECKING:
+    from ._lancedb import MergeResult
     from .common import DATA
-    from ._lancedb import (
-        MergeInsertResult,
-    )
+    from .table import Table
+    from .types import OnBadVectorsType
 
 
 class LanceMergeInsertBuilder(object):
@@ -24,7 +24,7 @@ class LanceMergeInsertBuilder(object):
     more context
     """
 
-    def __init__(self, table: "Table", on: List[str]):  # noqa: F821
+    def __init__(self, table: "Table", on: List[str]):
         # Do not put a docstring here.  This method should be hidden
         # from API docs.  Users should use merge_insert to create
         # this object.
@@ -178,17 +178,14 @@ class LanceMergeInsertBuilder(object):
     def execute(
         self,
         new_data: DATA,
-        on_bad_vectors: str = "error",
+        on_bad_vectors: OnBadVectorsType = "error",
         fill_value: float = 0.0,
         timeout: Optional[timedelta] = None,
         *,
         retries: Optional[int] = None,
         allow_external_blob_outside_bases: bool = False,
-    ) -> MergeInsertResult:
-        """
-        Executes the merge insert operation
-
-        Nothing is returned but the [`Table`][lancedb.table.Table] is updated
+    ) -> MergeResult:
+        """Execute the merge insert operation and return its write statistics.
 
         Parameters
         ----------
@@ -196,9 +193,8 @@ class LanceMergeInsertBuilder(object):
             New records which will be matched against the existing records
             to potentially insert or update into the table.  This parameter
             can be anything you use for [`add`][lancedb.table.Table.add]
-        on_bad_vectors: str, default "error"
+        on_bad_vectors: {"error", "drop", "fill", "null"}, default "error"
             What to do if any of the vectors are not the same size or contains NaNs.
-            One of "error", "drop", "fill".
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         timeout: Optional[timedelta], default None
@@ -238,8 +234,16 @@ class LanceMergeInsertBuilder(object):
 
         Returns
         -------
-        MergeInsertResult
-            version: the new version number of the table after doing merge insert.
+        MergeResult
+            The commit `version`, the counts `num_inserted_rows`,
+            `num_updated_rows`, and `num_deleted_rows`, and `num_attempts`
+            including the initial attempt and any retries. `num_rows` counts
+            inserted and updated rows. A zero `version` or `num_attempts`
+            indicates that the corresponding value is unavailable.
+
+            On the RTE write path, `num_rows` is the total number of rows
+            written to the shard. The other fields are zero because that path
+            does not report a commit version, attempt count, or row breakdown.
         """
         merge = copy.copy(self)
         merge._timeout = timeout

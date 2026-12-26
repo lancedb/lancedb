@@ -238,15 +238,16 @@ computes every new column from the existing rows in it, rather than growing
 the table's version history with many small updates.
 
 <Info>
-On local tables, Python `add_columns` also accepts pandas or Polars
+On LanceDB Embedded tables, Python `add_columns` also accepts pandas or Polars
 DataFrames, PyArrow Tables, RecordBatches, RecordBatchReaders, and iterables
-of batches. Pass only the new columns, with exactly one row per current live
+of batches. In TypeScript, pass an Arrow Table to `table.addColumns`. For either
+SDK, pass only the new columns, with exactly one row per current live
 table row in storage scan order. DataFrame indexes are ignored, and reader
 batch boundaries need not match table fragments. Keep the table unchanged
 between computing the values and adding them. Readers are consumed once.
 
 Data inputs cannot be combined with `computed` columns and are not supported
-on remote tables. Python callables and batch UDFs are not accepted; compute
+on LanceDB Enterprise tables. Python callables and batch UDFs are not accepted; compute
 those values first, then pass the result as a DataFrame or reader.
 </Info>
 

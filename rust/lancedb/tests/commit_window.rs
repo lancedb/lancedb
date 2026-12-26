@@ -17,8 +17,11 @@ use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
-use lancedb::connect;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use lancedb::table::datafusion::insert::commit_hook::{self, CommitHook};
+use lancedb::table::{ColumnAlteration, FieldMetadataUpdate, MetadataUpdate, NewColumnTransform};
+use lancedb::{Table, connect};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -120,6 +123,66 @@ async fn cancel_after_commit_keeps_the_write_visible() {
         base_version + 1,
         "the version must advance exactly once"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_defers_progress_completion_until_commit_update_finishes() {
+    let table = fresh_table("progress_commit_window").await;
+    let table_uri = table.uri().await.unwrap();
+    let hook = CommitHook::new();
+    commit_hook::install(&table_uri, hook.clone());
+    let partition_zero_dropped = hook.partition_dropped_signal(0);
+    let partition_one_dropped = hook.partition_dropped_signal(1);
+
+    let (done, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let table_for_task = table.clone();
+    let task = tokio::spawn(async move {
+        table_for_task
+            .add(batch(0, 10_000))
+            .progress(move |progress| {
+                if progress.done() {
+                    done.send(progress.active_tasks()).unwrap();
+                }
+            })
+            .write_parallelism(2)
+            .execute()
+            .await
+    });
+
+    hook.before_gate.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hook.commit_before_update_reached.acquire(),
+    )
+    .await
+    .expect("commit did not reach the update window")
+    .unwrap()
+    .forget();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        partition_zero_dropped.acquire().await.unwrap().forget();
+        partition_one_dropped.acquire().await.unwrap().forget();
+    })
+    .await
+    .expect("partition tasks did not drop after cancellation");
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "cancellation must not emit done while commit update is blocked"
+    );
+    hook.after_gate.add_permits(1);
+    hook.commit_before_update_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(events.recv().await, Some(0));
+        assert_eq!(table.version().await.unwrap(), 2);
+        assert_eq!(events.recv().await, None, "duplicate terminal callback");
+    })
+    .await
+    .expect("progress callback did not finish");
+    commit_hook::clear(&table_uri);
 }
 
 /// Cancel between the commit and the handle update.
@@ -232,5 +295,118 @@ async fn append_reports_its_own_commit_version(#[case] pin: bool) {
     assert_eq!(
         table.count_rows(Some("id = 11".to_owned())).await.unwrap(),
         1
+    );
+}
+
+/// One write for each way to reach a covered commit. The table and schema
+/// metadata updates take the same path as `Config`.
+#[derive(Debug, Clone, Copy)]
+enum Write {
+    Config,
+    FieldMetadata,
+    PrimaryKey,
+    AddNullColumn,
+    AddMixedColumns,
+    RenameColumn,
+    DropColumn,
+}
+
+/// The future that runs `write` on `table`. It starts when it is first polled.
+fn prepare(table: Table, write: Write) -> BoxFuture<'static, lancedb::Result<()>> {
+    let note = Schema::new(vec![Field::new("note", DataType::Utf8, true)]);
+    let note = NewColumnTransform::AllNulls(Arc::new(note));
+    match write {
+        Write::Config => async move {
+            let owner = MetadataUpdate::new().set("owner", "search");
+            table.update_config(owner).await.map(drop)
+        }
+        .boxed(),
+        Write::PrimaryKey => async move { table.set_unenforced_primary_key(["id"]).await }.boxed(),
+        Write::FieldMetadata => async move {
+            let unit = FieldMetadataUpdate::new("value").set("unit", "ms");
+            table.update_field_metadata(&[unit]).await.map(drop)
+        }
+        .boxed(),
+        Write::AddNullColumn => {
+            let add = table.add_columns().transform(note);
+            async move { add.execute().await.map(drop) }.boxed()
+        }
+        Write::AddMixedColumns => {
+            let doubled = vec![("doubled".to_string(), "id * 2".to_string())];
+            let add = table
+                .add_columns()
+                .transform(NewColumnTransform::SqlExpressions(doubled))
+                .transform(note);
+            async move { add.execute().await.map(drop) }.boxed()
+        }
+        Write::RenameColumn => async move {
+            let rename = ColumnAlteration::new("value".into()).rename("score".into());
+            table.alter_columns(&[rename]).await.map(drop)
+        }
+        .boxed(),
+        Write::DropColumn => async move { table.drop_columns(&["value"]).await.map(drop) }.boxed(),
+    }
+}
+
+/// Cancel each write between its commit and the handle update, then check that
+/// the handle still reaches the version a new handle sees.
+#[rstest::rstest]
+#[case::config(Write::Config)]
+#[case::field_metadata(Write::FieldMetadata)]
+#[case::primary_key(Write::PrimaryKey)]
+#[case::add_null_column(Write::AddNullColumn)]
+#[case::add_mixed_columns(Write::AddMixedColumns)]
+#[case::rename_column(Write::RenameColumn)]
+#[case::drop_column(Write::DropColumn)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_write_updates_handle(#[case] write: Write) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = connect(dir.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let ids = Arc::new(Int64Array::from_iter_values(0..10));
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]);
+    let rows = RecordBatch::try_new(Arc::new(schema), vec![ids.clone(), ids]).unwrap();
+    let table = db
+        .create_table("cancelled_write", rows)
+        .execute()
+        .await
+        .unwrap();
+    let base = table.version().await.unwrap();
+    let uri = table.uri().await.unwrap();
+    let hook = CommitHook::new();
+    commit_hook::install(&uri, hook.clone());
+    let limit = Duration::from_secs(15);
+
+    let mut task = tokio::spawn(prepare(table.clone(), write));
+    tokio::time::timeout(limit, async {
+        tokio::select! {
+            reached = hook.commit_before_update_reached.acquire() => reached.unwrap().forget(),
+            result = &mut task => panic!("the write ended before the update window: {result:?}"),
+        }
+    })
+    .await
+    .expect("the write did not reach the update window");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    hook.commit_before_update_gate.add_permits(1);
+    // If the update was cancelled too, this times out and the last assertion
+    // reports the stale version.
+    let _ = tokio::time::timeout(limit, hook.after_reached.acquire()).await;
+    hook.after_gate.add_permits(1);
+    commit_hook::clear(&uri);
+
+    let fresh = db.open_table("cancelled_write").execute().await.unwrap();
+    let committed = fresh.version().await.unwrap();
+    assert!(committed > base, "the write must have committed");
+    assert_eq!(
+        table.version().await.unwrap(),
+        committed,
+        "the handle must reach the version its own write committed"
     );
 }

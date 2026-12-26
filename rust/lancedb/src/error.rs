@@ -226,6 +226,19 @@ fn http_timeout_hint(source: &(dyn std::error::Error + 'static)) -> &'static str
     }
 }
 
+// The SDKs surface only the message, so the way out of a stale handle has to be
+// in it. Some paths refresh the handle themselves, hence "may".
+fn commit_conflict_hint(source: &lance::Error) -> &'static str {
+    match source.find_root() {
+        lance::Error::RetryableCommitConflict { .. } => {
+            "; before you retry, call checkout_latest() (checkoutLatest() in Node.js). Then \
+             compute again any input that you read from the table. Another writer committed \
+             first, and this table handle may still read an earlier version"
+        }
+        _ => "",
+    }
+}
+
 /// The error that ended a streamed response.
 ///
 /// It is shared so that a copy of [`Error::ResponseInterrupted`] keeps it:
@@ -467,8 +480,8 @@ pub enum Error {
 
     // 3rd party / external errors
     #[snafu(display("object_store error: {source}"))]
-    ObjectStore { source: object_store::Error },
-    #[snafu(display("lance error: {source}"))]
+    ObjectStore { source: lance_io::storage::Error },
+    #[snafu(display("lance error: {source}{}", commit_conflict_hint(source)))]
     Lance { source: lance::Error },
     #[cfg(feature = "remote")]
     #[snafu(display(
@@ -647,9 +660,9 @@ fn has_unsupported_local_filesystem_source(error: &(dyn std::error::Error + 'sta
     let mut is_unsupported = false;
     while let Some(error) = current {
         is_local_filesystem |= error
-            .downcast_ref::<object_store::Error>()
+            .downcast_ref::<lance_io::storage::Error>()
             .is_some_and(|error| {
-                matches!(error, object_store::Error::Generic { store, .. } if *store == "LocalFileSystem")
+                matches!(error, lance_io::storage::Error::Generic { store, .. } if *store == "LocalFileSystem")
             });
         is_unsupported |= error
             .downcast_ref::<std::io::Error>()
@@ -834,17 +847,33 @@ impl Error {
     }
 }
 
+impl From<lance_io::storage::Error> for Error {
+    fn from(source: lance_io::storage::Error) -> Self {
+        if matches!(source, lance_io::storage::Error::InvalidInput { .. })
+            || has_unsupported_local_filesystem_source(&source)
+        {
+            // URI resolution and local commit errors retain their SDK categories.
+            return lance::Error::from(source).into();
+        }
+        Self::ObjectStore { source }
+    }
+}
+
+impl From<lance_io::storage::path::Error> for Error {
+    fn from(source: lance_io::storage::path::Error) -> Self {
+        lance_io::storage::Error::from(source).into()
+    }
+}
+
 impl From<object_store::Error> for Error {
     fn from(source: object_store::Error) -> Self {
-        Self::ObjectStore { source }
+        lance_io::storage::backend::object_store::from_error(source).into()
     }
 }
 
 impl From<object_store::path::Error> for Error {
     fn from(source: object_store::path::Error) -> Self {
-        Self::ObjectStore {
-            source: object_store::Error::InvalidPath { source },
-        }
+        object_store::Error::InvalidPath { source }.into()
     }
 }
 
@@ -898,6 +927,25 @@ impl From<candle_core::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_store_path_parse_error_keeps_its_category() {
+        fn parse_path(path: &str) -> crate::Result<object_store::path::Path> {
+            Ok(object_store::path::Path::parse(path)?)
+        }
+
+        let error = parse_path("directory//file").unwrap_err();
+        let Error::ObjectStore {
+            source: lance_io::storage::Error::InvalidPath { source },
+        } = error
+        else {
+            panic!("expected an object store invalid-path error, got {error}");
+        };
+        assert!(matches!(
+            source.downcast_ref::<object_store::path::Error>(),
+            Some(object_store::path::Error::EmptySegment { path }) if path == "directory//file"
+        ));
+    }
 
     #[test]
     fn missing_filter_column_retains_its_type_across_lance_conversion() {
@@ -991,15 +1039,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unsupported_filesystem_operations_have_actionable_error() {
-        let object_store_error = object_store::Error::Generic {
+    #[rstest::rstest]
+    #[case::direct(false)]
+    #[case::wrapped_by_lance(true)]
+    fn unsupported_filesystem_operations_have_actionable_error(#[case] wrapped: bool) {
+        let storage_error = lance_io::storage::Error::Generic {
             store: "LocalFileSystem",
             source: Box::new(std::io::Error::from(std::io::ErrorKind::Unsupported)),
         };
-        let lance_error = lance::Error::io_source(Box::new(object_store_error));
-
-        let error = Error::from(lance_error);
+        let error = if wrapped {
+            Error::from(lance::Error::io_source(Box::new(storage_error)))
+        } else {
+            Error::from(storage_error)
+        };
 
         assert!(matches!(
             error,
@@ -1011,11 +1063,11 @@ mod tests {
 
     #[test]
     fn other_io_errors_remain_lance_errors() {
-        let object_store_error = object_store::Error::Generic {
+        let storage_error = lance_io::storage::Error::Generic {
             store: "LocalFileSystem",
             source: Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
         };
-        let lance_error = lance::Error::io_source(Box::new(object_store_error));
+        let lance_error = lance::Error::io_source(Box::new(storage_error));
 
         assert!(matches!(Error::from(lance_error), Error::Lance { .. }));
     }

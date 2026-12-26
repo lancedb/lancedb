@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,14 +12,14 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use lance::dataset::ReadParams;
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
+use lance::dataset::mem_wal::{DatasetMemWalExt, WriterOptions};
+use lance::io::{BackendWrapper, StorageParams};
 use lance_index::mem_wal::MemWalIndexDetails;
-use object_store::list::PaginatedListStore;
-use object_store::path::Path as ObjectPath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+use lance_io::storage::Path as ObjectPath;
+use lance_io::storage::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, StorageBackend,
 };
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ pub(super) struct ManifestIoTracker {
     in_flight_shards: Mutex<HashMap<Uuid, usize>>,
     peak_in_flight_shards: AtomicUsize,
     fail_shards: Mutex<HashMap<Uuid, Duration>>,
+    fail_writes: AtomicBool,
 }
 
 impl ManifestIoTracker {
@@ -45,6 +46,7 @@ impl ManifestIoTracker {
             in_flight_shards: Mutex::new(HashMap::new()),
             peak_in_flight_shards: AtomicUsize::new(0),
             fail_shards: Mutex::new(HashMap::new()),
+            fail_writes: AtomicBool::new(false),
         })
     }
 
@@ -64,6 +66,20 @@ impl ManifestIoTracker {
 
     pub(super) fn fail_shard_after(&self, shard_id: Uuid, delay: Duration) {
         self.fail_shards.lock().unwrap().insert(shard_id, delay);
+    }
+
+    pub(super) fn fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    fn check_write(&self) -> storage::Result<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(storage::Error::Generic {
+                store: "test",
+                source: "injected write failure".into(),
+            });
+        }
+        Ok(())
     }
 
     fn fail_delay(&self, shard_id: Uuid) -> Option<Duration> {
@@ -110,8 +126,8 @@ fn manifest_shard_id(path: &ObjectPath, mem_wal_dir: &str) -> Option<Uuid> {
     Uuid::parse_str(shard_part).ok()
 }
 
-fn manifest_io_error(shard_id: Uuid) -> object_store::Error {
-    object_store::Error::Generic {
+fn manifest_io_error(shard_id: Uuid) -> storage::Error {
+    storage::Error::Generic {
         store: "test",
         source: format!("injected manifest failure for shard {shard_id}").into(),
     }
@@ -120,26 +136,18 @@ fn manifest_io_error(shard_id: Uuid) -> object_store::Error {
 #[derive(Debug)]
 struct ManifestIoWrapper(Arc<ManifestIoTracker>);
 
-impl WrappingObjectStore for ManifestIoWrapper {
-    fn wrap(&self, _prefix: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ManifestIoWrapper {
+    fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ManifestIoStore {
             inner,
             tracker: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct ManifestIoStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     tracker: Arc<ManifestIoTracker>,
 }
 
@@ -149,31 +157,9 @@ impl fmt::Display for ManifestIoStore {
     }
 }
 
-#[async_trait::async_trait]
-impl ObjectStore for ManifestIoStore {
-    async fn put_opts(
-        &self,
-        path: &ObjectPath,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(path, payload, options).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        path: &ObjectPath,
-        options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
-    }
-
-    async fn get_opts(
-        &self,
-        path: &ObjectPath,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        let _guard = if let Some(shard_id) = manifest_shard_id(path, &self.tracker.mem_wal_dir) {
+impl ManifestIoStore {
+    async fn observe_read(&self, path: &ObjectPath) -> storage::Result<Option<InFlightGuard>> {
+        let guard = if let Some(shard_id) = manifest_shard_id(path, &self.tracker.mem_wal_dir) {
             self.tracker.manifest_reads.fetch_add(1, Ordering::SeqCst);
             let guard = self.tracker.enter_shard(shard_id);
             if let Some(fail_delay) = self.tracker.fail_delay(shard_id) {
@@ -189,21 +175,14 @@ impl ObjectStore for ManifestIoStore {
         } else {
             None
         };
-        self.inner.get_opts(path, options).await
+        Ok(guard)
     }
 
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
+    fn observe_listing(
         &self,
         prefix: Option<&ObjectPath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let inner = self.inner.list(prefix);
+        inner: BoxStream<'static, storage::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         let Some(shard_id) = prefix.and_then(|p| manifest_shard_id(p, &self.tracker.mem_wal_dir))
         else {
             return inner;
@@ -236,11 +215,74 @@ impl ObjectStore for ManifestIoStore {
         })
         .boxed()
     }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for ManifestIoStore {
+    async fn put_opts(
+        &self,
+        path: &ObjectPath,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> storage::Result<PutResult> {
+        self.tracker.check_write()?;
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &ObjectPath,
+        options: PutMultipartOptions,
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
+        self.tracker.check_write()?;
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(&self, path: &ObjectPath, options: GetOptions) -> storage::Result<GetResult> {
+        let _guard = self.observe_read(path).await?;
+        self.inner.get_opts(path, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        path: &ObjectPath,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        let _guard = self.observe_read(path).await?;
+        self.inner.get_ranges(path, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, storage::Result<ObjectPath>>,
+    ) -> BoxStream<'static, storage::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.observe_listing(prefix, self.inner.list(prefix))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjectPath>,
+        offset: &ObjectPath,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.observe_listing(prefix, self.inner.list_with_offset(prefix, offset))
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> storage::Result<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
 
     async fn list_with_delimiter(
         &self,
         prefix: Option<&ObjectPath>,
-    ) -> object_store::Result<ListResult> {
+    ) -> storage::Result<ListResult> {
         if prefix
             .and_then(|p| manifest_shard_id(p, &self.tracker.mem_wal_dir))
             .is_some()
@@ -255,8 +297,19 @@ impl ObjectStore for ManifestIoStore {
         from: &ObjectPath,
         to: &ObjectPath,
         options: CopyOptions,
-    ) -> object_store::Result<()> {
+    ) -> storage::Result<()> {
+        self.tracker.check_write()?;
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: RenameOptions,
+    ) -> storage::Result<()> {
+        self.tracker.check_write()?;
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -287,11 +340,11 @@ pub(super) async fn open_table_with_tracker(
     tracker: Arc<ManifestIoTracker>,
     io_parallelism: Option<usize>,
 ) -> Table {
-    let wrapper: Arc<dyn WrappingObjectStore> = Arc::new(ManifestIoWrapper(tracker));
+    let wrapper: Arc<dyn BackendWrapper> = Arc::new(ManifestIoWrapper(tracker));
     db.open_table("items")
         .lance_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(wrapper),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![wrapper],
                 io_parallelism,
                 ..Default::default()
             }),
@@ -328,17 +381,14 @@ pub(super) async fn seed_bucketed_rte_table(
 
     let shard_ids: Vec<Uuid> = (1..=shard_count).map(Uuid::from_u128).collect();
     for (idx, &shard_id) in shard_ids.iter().enumerate() {
-        // Disable the periodic 100ms WAL flush ticker; `writer.close()` drains
-        // and flushes both WAL and SSTable immediately.
+        // Keep the required WAL timer and close each writer to drain buffered writes.
         let writer = dataset
-            .mem_wal_writer(
-                shard_id,
-                ShardWriterConfig {
-                    durable_write: false,
-                    max_wal_flush_interval: None,
-                    ..Default::default()
-                },
-            )
+            .mem_wal_writer_builder(shard_id)
+            .with_options(WriterOptions {
+                durable_write: Some(false),
+                ..Default::default()
+            })
+            .open()
             .await
             .unwrap();
         writer
