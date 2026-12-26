@@ -3659,6 +3659,25 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
     return type(bound) is FunctionDefinition and bound._function is target
 
 
+def _is_being_defined(target: Any, namespace: Mapping[str, Any]) -> bool:
+    """Whether the module is running the `def` statement of `target`.
+
+    A notebook cell can run again. The name means the earlier definition then, until the
+    statement is done, but the body of a function only looks it up later. The body of a
+    class reads the earlier definition."""
+    if not inspect.isfunction(target):
+        return False
+    code = target.__code__
+    last_line = max(line for _, _, line in code.co_lines() if line)
+    frame = inspect.currentframe()
+    while frame is not None:
+        if frame.f_globals is namespace and frame.f_locals is namespace:
+            if any(value is code for value in frame.f_code.co_consts):
+                return code.co_firstlineno <= frame.f_lineno <= last_line
+        frame = frame.f_back
+    return False
+
+
 def _public_module(module_name: str, qualname: str, value: Any) -> str:
     """The public standard library module that exposes `value`.
 
@@ -3945,7 +3964,10 @@ class _SourcePackager:
         unresolved = []
         for name in sorted(references):
             if name == target.__name__:
-                if not _is_self_reference(target, namespace, name):
+                if not (
+                    _is_self_reference(target, namespace, name)
+                    or _is_being_defined(target, namespace)
+                ):
                     raise ValueError(
                         f"@function cannot package {name!r}: the module binds that "
                         "name to another value, which the artifact's own "

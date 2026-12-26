@@ -8,6 +8,7 @@ import contextlib
 import functools
 import importlib.util
 import inspect
+import linecache
 import types
 from datetime import date, datetime, timedelta
 import http.server
@@ -1320,6 +1321,83 @@ def test_function_recursion_versus_a_rebound_module_name(tmp_path):
     )
     with pytest.raises(ValueError, match="binds that name to another value"):
         function(raw_fact)
+
+
+@pytest.fixture
+def run_cell():
+    """Runs source like a notebook does, in one module but with a file per cell."""
+    module = types.ModuleType("rerun_udfs")
+    module.function = function
+    sys.modules["rerun_udfs"] = module
+    filenames = []
+
+    def run(source: str) -> types.ModuleType:
+        filenames.append(f"<rerun cell {len(filenames)}>")
+        lines = source.splitlines(True)
+        linecache.cache[filenames[-1]] = (len(source), None, lines, filenames[-1])
+        exec(compile(source, filenames[-1], "exec"), module.__dict__)
+        return module
+
+    yield run
+    del sys.modules["rerun_udfs"]
+    for filename in filenames:
+        linecache.cache.pop(filename, None)
+
+
+_FACT = """def fact(value: int) -> int:
+    return 1 if value <= 1 else value * fact(value - 1)
+"""
+
+_SCORE = """class Score:
+    scale = {scale}
+
+    def __call__(self, value: int) -> int:
+        return value * Score.scale
+"""
+
+
+def test_function_that_names_itself_can_be_defined_again(run_cell):
+    run_cell(_FACT)
+    for decorator in ("@function", "@function", "@function(\n    pip=[],\n)"):
+        module = run_cell(f"{decorator}\n{_FACT}")
+        assert _run_packaged(module.fact, 5) == 120
+    # Twice in one cell, and after the name was something else.
+    module = run_cell(f"fact = 5\n@function\n{_FACT}@function\n{_FACT}")
+    assert _run_packaged(module.fact, 5) == 120
+
+
+def test_class_that_reads_its_earlier_version_is_rejected(run_cell):
+    body = _SCORE.format(scale="Score.scale")
+    default = _SCORE.format(scale=3).replace(
+        "    def __call__",
+        "    def __init__(self, scale: int = Score.scale):\n"
+        "        self.scale = scale\n\n"
+        "    def __call__",
+    )
+    run_cell(_SCORE.format(scale=2))
+    for source in (body, default):
+        with pytest.raises(ValueError, match="binds that name to another value"):
+            run_cell(f"@function\n{source}")
+
+
+@pytest.mark.parametrize("cells", ["one", "several"])
+def test_saved_function_that_names_another_one_is_rejected(run_cell, cells):
+    """The name in the saved definition means the later one, which differs."""
+    steps = [
+        f"{_FACT}saved = fact\n",
+        "def fact(value: int) -> int:\n    return 10\n",
+        _SCORE.format(scale=2) + "saved_class = Score\n",
+        _SCORE.format(scale=10),
+    ]
+    for source in ["".join(steps)] if cells == "one" else steps:
+        module = run_cell(source)
+    assert module.saved(3) == 30
+    assert module.saved_class()(7) == 70
+    for name in ("saved", "saved_class"):
+        with pytest.raises(ValueError, match="binds that name to another value"):
+            function(getattr(module, name))
+        with pytest.raises(ValueError, match="binds that name to another value"):
+            run_cell(f"function({name})\n")
 
 
 def test_canonical_arrow_type_uses_exact_json_for_list_child_properties():
