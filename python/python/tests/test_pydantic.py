@@ -395,6 +395,39 @@ def test_recursive_type_alias_is_rejected(annotation):
         pydantic_to_schema(model)
 
 
+def test_recursive_model_schema_is_rejected():
+    class Node(LanceModel):
+        children: list["Node"]
+
+    with pytest.raises(TypeError, match="recursive.*Node"):
+        Node.to_arrow_schema()
+
+
+def test_mutually_recursive_model_schema_is_rejected():
+    class Parent(BaseModel):
+        child: "Child"
+
+    class Child(BaseModel):
+        parent: Optional[Parent]
+
+    Parent.model_rebuild()
+    with pytest.raises(TypeError, match="recursive.*Child"):
+        pydantic_to_schema(Parent)
+
+
+def test_nested_model_can_be_reused_in_sibling_fields():
+    class Point(BaseModel):
+        x: int
+
+    class Line(LanceModel):
+        start: Point
+        end: Point
+
+    schema = Line.to_arrow_schema()
+    assert schema.field("start").type == schema.field("end").type
+    assert pa.types.is_struct(schema.field("start").type)
+
+
 def test_type_alias_vector_field():
     embedding = MockTextEmbeddingFunction.create()
 
