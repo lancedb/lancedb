@@ -3119,7 +3119,12 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
         if nulled is items and keys.type == key_type:
             return array
         # A key can hold maps too, whose own keys are cast first.
-        keys = _null_children_of_null_structs(keys, key_type).cast(key_type)
+        keys = _null_children_of_null_structs(keys, key_type)
+        # The map key cast runs before the batch's timezone conversion. A
+        # direct cast would label naive timestamps as UTC and hide the shift.
+        if _needs_timezone_localization(keys.type, key_type):
+            keys = _localize_naive_timestamps(keys, key_type)
+        keys = keys.cast(key_type)
         fields = [
             array.type.key_field.with_type(keys.type),
             array.type.item_field.with_type(nulled.type),

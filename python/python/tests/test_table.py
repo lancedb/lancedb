@@ -14060,3 +14060,47 @@ def test_localized_map_key_collision(mem_db):
     }
     with pytest.raises(ValueError, match="duplicate map key"):
         mem_db.create_table("events", [{"events": keys}], schema=schema)
+
+
+@pytest.mark.parametrize("nesting", ["map", "struct", "list"])
+def test_arrow_map_key_wall_clock(mem_db, nesting):
+    def column_type(timestamp):
+        events = pa.map_(timestamp, pa.string())
+        if nesting == "struct":
+            return pa.struct({"events": events})
+        if nesting == "list":
+            return pa.list_(events)
+        return events
+
+    def wrap(key):
+        events = [(key, "event")]
+        if nesting == "struct":
+            return {"events": events}
+        if nesting == "list":
+            return [events]
+        return events
+
+    wall_time = datetime(2026, 1, 2, 3)
+    instant = datetime(2026, 1, 2, 8, tzinfo=timezone.utc)
+    source = pa.table(
+        {
+            "id": [1],
+            "data": pa.array([wrap(wall_time)], column_type(pa.timestamp("us"))),
+        }
+    )
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "data": column_type(pa.timestamp("us", "America/New_York")),
+        }
+    )
+
+    table = mem_db.create_table("events", schema=schema)
+    table.add(source)
+    assert table.to_arrow()["data"].to_pylist() == [wrap(instant)]
+    table.merge_insert("id").when_matched_update_all().execute(source)
+    assert table.to_arrow()["data"].to_pylist() == [wrap(instant)]
+    created = mem_db.create_table("created", source, schema=schema)
+    assert created.to_arrow()["data"].to_pylist() == [wrap(instant)]
+    table.add(source, on_bad_vectors="drop")
+    assert table.to_arrow()["data"].to_pylist() == [wrap(instant)] * 2
