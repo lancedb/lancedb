@@ -169,6 +169,36 @@ def _wrap_blob_extensions(array: Any, target_type: pa.DataType) -> Any:
     return array
 
 
+def _check_same_blob_extension(source: pa.DataType, target: pa.DataType) -> None:
+    """Raise as Arrow's cast does when a blob v2 column changes extension class."""
+    if _is_blob_v2_extension_type(source):
+        if isinstance(target, pa.ExtensionType) and not source.equals(target):
+            raise pa.ArrowTypeError(
+                f"Casting from '{source}' to different extension type "
+                f"'{target}' not permitted. One can first cast to the storage "
+                "type, then to the extension type."
+            )
+        return
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        for field in source:
+            index = target.get_field_index(field.name)
+            if index >= 0:
+                _check_same_blob_extension(field.type, target.field(index).type)
+    elif _is_list_like(source) and _is_list_like(target):
+        _check_same_blob_extension(source.value_type, target.value_type)
+    elif pa.types.is_map(source) and pa.types.is_map(target):
+        _check_same_blob_extension(source.key_type, target.key_type)
+        _check_same_blob_extension(source.item_type, target.item_type)
+
+
+def _is_list_like(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    )
+
+
 def _cast_array_with_blobs(array: Any, target_type: pa.DataType) -> Any:
     """Cast an array without passing nested blob v2 extensions to Arrow cast."""
     source_has_blob = _type_contains_blob_v2(array.type)
@@ -176,6 +206,7 @@ def _cast_array_with_blobs(array: Any, target_type: pa.DataType) -> Any:
     if not source_has_blob and not target_has_blob:
         return array.cast(target_type)
     if source_has_blob:
+        _check_same_blob_extension(array.type, target_type)
         array = _unwrap_blob_extensions(array)
     cast = array.cast(_blob_storage_type(target_type))
     if not target_has_blob:
@@ -208,6 +239,11 @@ def _cast_table_with_blobs(table: pa.Table, target_schema: pa.Schema) -> pa.Tabl
         return table.cast(target_schema)
 
     if source_blob_cols:
+        for i in source_blob_cols:
+            if i < len(target_schema):
+                _check_same_blob_extension(
+                    table.schema.field(i).type, target_schema.field(i).type
+                )
         unwrapped_columns = [
             _unwrap_blob_extensions(table.column(i))
             if i in source_blob_cols
