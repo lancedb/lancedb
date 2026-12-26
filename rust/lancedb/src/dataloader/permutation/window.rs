@@ -116,7 +116,7 @@ impl WindowSpec {
     ) -> Self {
         let offsets = offsets.into_iter().map(|(name, list)| (name.into(), list));
         let fields = FieldWindows::new(offsets.collect::<BTreeMap<_, _>>(), at_ends);
-        let (length, _) = fields.extent();
+        let (length, _) = fields.extent(1);
         Self {
             fields: Some(fields),
             ..Self::fixed(length, stride)
@@ -296,6 +296,7 @@ fn invalid(message: String) -> Error {
 /// While the builder splits and shuffles, a window's start, or its anchor, takes the
 /// place of a row id in the `_rowid` column.
 pub(super) struct FixedWindows {
+    /// The number of rows a run needs to have a window.
     length: u64,
     stride: u64,
     /// The offsets of each column, if windows are relative to an anchor.
@@ -339,6 +340,9 @@ impl FixedWindows {
                 "the window key and the time column must be different columns".into(),
             ));
         }
+        let length = fields
+            .as_ref()
+            .map_or(length, |fields| fields.extent(stride).0);
         let mut runs = Runs::new(length, stride, fields);
         if key.is_none() && time_column.is_none() && scan.filter.is_none() {
             let num_rows = base_table.count_base_rows(None, None).await? as u64;
@@ -517,8 +521,10 @@ impl FixedWindows {
         let mut run = self.windows_before.partition_point(|n| *n <= range.start) - 1;
         let mut runs = Vec::with_capacity((range.end - range.start) as usize);
         let mut starts = Vec::with_capacity(runs.capacity());
-        // An anchor comes after the rows its window needs before it.
-        let lead = self.fields.as_ref().map_or(0, |fields| fields.extent().1);
+        let lead = self
+            .fields
+            .as_ref()
+            .map_or(0, |fields| fields.extent(self.stride).1);
         for window in range {
             while self.windows_before.get(run + 1) == Some(&window) {
                 run += 1;
@@ -1082,7 +1088,77 @@ mod tests {
             lists::<Int32Type>(&batch, "t")
         };
         assert_eq!(anchors(1).await, [[3, 6], [4, 7], [5, 8]]);
-        assert_eq!(anchors(2).await, [[3, 6], [5, 8]]);
+        assert_eq!(anchors(2).await, [[4, 7]]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn dropping_windows_does_not_move_anchors(
+        #[values(vec![-1, 2], vec![-4, 0, 3], vec![-3, -1], vec![1, 3])] offsets: Vec<i64>,
+        #[values(2, 3, 5)] stride: u64,
+    ) {
+        let lengths = [9, 1, 4, 14, 6, 10];
+        let table = frames(&lengths).await;
+        let build = async |at_ends| {
+            let spec = WindowSpec::offsets([("t", offsets.clone())], stride, at_ends);
+            let plan = PermutationBuilder::new(table.clone())
+                .with_windows(spec.with_key("episode"))
+                .build();
+            let plan = plan.await.unwrap();
+            let batches = plan.query().execute().await.unwrap();
+            let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+            let anchors = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch[WINDOW_ANCHOR_COL]
+                        .as_primitive::<UInt64Type>()
+                        .values()
+                })
+                .map(|anchor| *anchor as i64)
+                .collect::<Vec<_>>();
+            (plan, anchors)
+        };
+
+        let (mut every, mut complete) = (Vec::new(), Vec::new());
+        let mut start = 0;
+        for length in lengths.map(i64::from) {
+            let run = start..start + length;
+            for anchor in run.clone().step_by(stride as usize) {
+                every.push(anchor);
+                if offsets
+                    .iter()
+                    .all(|offset| run.contains(&(anchor + offset)))
+                {
+                    complete.push(anchor);
+                }
+            }
+            start = run.end;
+        }
+
+        let (plan, padded) = build(WindowEnds::Pad).await;
+        assert_eq!(padded, every);
+        let reader = reader(&table, &plan).await;
+        let all = (0..reader.count_rows()).collect::<Vec<_>>();
+        let batch = reader.take_offsets(&all, Select::All).await.unwrap();
+        let unmasked = padded
+            .into_iter()
+            .zip(masks(&batch, "pad.time.t"))
+            .filter(|(_, mask)| !mask.contains(&true))
+            .map(|(anchor, _)| anchor)
+            .collect::<Vec<_>>();
+        assert_eq!(unmasked, complete);
+
+        let (_, dropped) = build(WindowEnds::Drop).await;
+        assert_eq!(dropped, complete);
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_complete_window_at_an_anchor_has_none() {
+        let table = frames(&[4]).await;
+        let spec = WindowSpec::offsets([("t", vec![-1, 2])], 2, WindowEnds::Drop);
+        let plan = PermutationBuilder::new(table).with_windows(spec).build();
+        let error = plan.await.map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("no windows"), "{error}");
     }
 
     #[tokio::test]

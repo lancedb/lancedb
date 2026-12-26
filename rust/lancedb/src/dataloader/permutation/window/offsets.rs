@@ -150,14 +150,15 @@ impl FieldWindows {
         Ok(())
     }
 
-    /// The rows a run needs around an anchor: how many in all, the anchor included,
-    /// and how many of them come before it.
-    pub fn extent(&self) -> (u64, u64) {
+    /// The rows a run needs to have a window, and how many of them come before the
+    /// first anchor whose window is kept. Every `stride`-th row of a run is an anchor.
+    pub fn extent(&self, stride: u64) -> (u64, u64) {
         if self.at_ends == WindowEnds::Pad {
             return (1, 0);
         }
         let offsets = || self.offsets.values().flatten().copied();
         let before = offsets().min().unwrap_or(0).min(0).unsigned_abs();
+        let before = before.next_multiple_of(stride);
         let after = offsets().max().unwrap_or(0).max(0) as u64;
         (before.saturating_add(after).saturating_add(1), before)
     }
