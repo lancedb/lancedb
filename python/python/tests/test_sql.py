@@ -348,6 +348,31 @@ def test_pandas_parameters_keep_nanoseconds():
     ]
     assert keyed.column(3)[0][0].value == 123456789
 
+    # A count or NumPy time next to a pandas time would change in nanoseconds,
+    # so those times keep the type pyarrow infers.
+    count = 1_700_000_000_000_000
+    late = pd.Timestamp(count * 1000 + 789, unit="ns")
+    siblings = to_parameter_batch(
+        [
+            [late, count],
+            [late, np.datetime64(count, "us")],
+            np.array([late, count], dtype=object),
+            [pd.Timedelta(123456789, unit="ns"), 5],
+            [late, datetime(2023, 1, 1)],
+            [{"a": late, "b": late}, {"a": None, "b": datetime(3000, 1, 1)}],
+        ]
+    )
+    assert siblings.schema.types == [
+        pa.list_(pa.timestamp("us")),
+        pa.list_(pa.timestamp("us")),
+        pa.list_(pa.timestamp("us"), 2),
+        pa.list_(pa.duration("us")),
+        pa.list_(pa.timestamp("ns")),
+        pa.list_(pa.struct([("a", pa.timestamp("ns")), ("b", pa.timestamp("us"))])),
+    ]
+    assert siblings.column(0)[0][1].as_py() == datetime(2023, 11, 14, 22, 13, 20)
+    assert siblings.column(3)[0][1].as_py() == timedelta(microseconds=5)
+
     before = to_parameter_batch([pd.Timestamp(-1, unit="ns")]).column(0)
     assert before.type == pa.timestamp("ns") and before[0].value == -1
     if hasattr(when, "unit"):
