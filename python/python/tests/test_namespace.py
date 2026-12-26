@@ -5374,6 +5374,42 @@ def test_live_count_uses_fresh_bounded_column(tmp_path):
     assert all(size < 64 * 1024 for size in ns.response_sizes)
 
 
+def test_open_table_names_a_missing_version(tmp_path):
+    db = lancedb.connect(tmp_path)
+    db.create_namespace(["child"])
+    namespace_db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    # This namespace reports a missing version in its own way.
+    tracked_db = lancedb.connect_namespace(
+        "dir",
+        {
+            "root": str(tmp_path / "tracked"),
+            "manifest_enabled": "true",
+            "table_version_tracking_enabled": "true",
+        },
+    )
+    for connection, namespace_path in (
+        (db, []),
+        (db, ["child"]),
+        (namespace_db, ["child"]),
+        (tracked_db, []),
+    ):
+        table = connection.create_table(
+            "t", [{"id": 1}], namespace_path=namespace_path, exist_ok=True
+        )
+        if "exp" not in table.branches.list():
+            table.branches.create("exp")
+        for branch, message in (
+            (None, "version 99 of table 't' does not exist"),
+            ("exp", "version 99 of table 't' does not exist on branch 'exp'"),
+        ):
+            with pytest.raises(ValueError, match=f"{message}$"):
+                connection.open_table(
+                    "t", namespace_path=namespace_path, branch=branch, version=99
+                )
+        with pytest.raises((ValueError, TableNotFoundError), match="not found"):
+            connection.open_table("other", namespace_path=namespace_path, version=99)
+
+
 def test_namespace_clone_table_sync(tmp_path):
     props = {"root": str(tmp_path), "manifest_enabled": "true"}
     db = lancedb.connect_namespace("dir", props)

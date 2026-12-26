@@ -158,6 +158,25 @@ fn validate_direct_branch_name(branch: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a load failed because the table or the requested version is missing.
+/// A namespace that tracks versions reports the latter as `NotFound`.
+fn is_not_found(error: &lance::Error) -> bool {
+    matches!(
+        error,
+        lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. }
+    )
+}
+
+/// The error for a table that opens fine, but not at the requested version.
+fn missing_version_error(name: &str, branch: Option<&str>, version: u64) -> Error {
+    let branch = branch
+        .map(|branch| format!(" on branch '{branch}'"))
+        .unwrap_or_default();
+    Error::InvalidInput {
+        message: format!("version {version} of table '{name}' does not exist{branch}"),
+    }
+}
+
 impl NativeTable {
     /// Opens an existing Table
     ///
@@ -470,7 +489,8 @@ impl NativeTable {
             Self::validate_branch_name(branch, "branch name")?;
         }
         let build_dataset = |target_uri: &str,
-                             use_branch: Option<&str>|
+                             use_branch: Option<&str>,
+                             version: Option<u64>|
          -> Result<DatasetBuilder> {
             let mut builder = DatasetBuilder::from_uri(target_uri).with_read_params(params.clone());
             for (base_path, store_params) in &base_store_params {
@@ -499,27 +519,35 @@ impl NativeTable {
             && !uri.contains('?')
         {
             let branch_uri = format!("{}/tree/{branch}", uri.trim_end_matches('/'));
-            match build_dataset(&branch_uri, None)?.load().await {
+            match build_dataset(&branch_uri, None, version)?.load().await {
                 Err(lance::Error::DatasetNotFound { .. }) => {
-                    build_dataset(uri, Some(branch))?.load().await
+                    build_dataset(uri, Some(branch), version)?.load().await
                 }
                 other => other,
             }
         } else {
-            build_dataset(uri, branch)?.load().await
+            build_dataset(uri, branch, version)?.load().await
         };
 
         let dataset = match load_result {
             Ok(dataset) => dataset,
-            Err(e @ lance::Error::DatasetNotFound { .. }) => {
+            Err(e) => {
+                if is_not_found(&e)
+                    && let Some(version) = version
+                    && build_dataset(uri, branch, None)?.load().await.is_ok()
+                {
+                    return Err(missing_version_error(name, branch, version));
+                }
                 // The manifest load is the existence check. A physical prefix may be
                 // from a concurrent or abandoned create, so it cannot refine this error.
-                return Err(Error::TableNotFound {
-                    name: name.to_string(),
-                    source: Box::new(e),
+                return Err(match e {
+                    e @ lance::Error::DatasetNotFound { .. } => Error::TableNotFound {
+                        name: name.to_string(),
+                        source: Box::new(e),
+                    },
+                    e => e.into(),
                 });
             }
-            Err(e) => return Err(e.into()),
         };
 
         let dataset = if version.is_some() {
@@ -916,31 +944,33 @@ impl NativeTable {
         if let Some(branch) = branch {
             Self::validate_branch_name(branch, "branch name")?;
         }
-        let build_dataset =
-            |target_uri: &str, use_branch: Option<&str>| -> Result<DatasetBuilder> {
-                let mut builder = DatasetBuilder::from_uri(target_uri);
-                if let Some(commit_handler) = managed_commit_handler.clone() {
-                    builder = builder.with_commit_handler(commit_handler);
-                }
-                if let Some(store_options) = store_options.clone() {
-                    builder = builder.with_store_params(store_options);
-                }
-                for (base_path, store_params) in &base_store_params {
-                    let store_params = match write_store_wrapper.clone() {
-                        Some(wrapper) => Some(store_params.clone())
-                            .patch_with_store_wrapper(wrapper)?
-                            .expect("patching Some(StorageParams) returns Some"),
-                        None => store_params.clone(),
-                    };
-                    builder = builder.with_base_store_params(base_path.clone(), store_params);
-                }
-                if let Some(branch) = use_branch {
-                    builder = builder.with_branch(branch, version);
-                } else if let Some(version) = version {
-                    builder = builder.with_version(version);
-                }
-                Ok(builder.with_read_params(params.clone()))
-            };
+        let build_dataset = |target_uri: &str,
+                             use_branch: Option<&str>,
+                             version: Option<u64>|
+         -> Result<DatasetBuilder> {
+            let mut builder = DatasetBuilder::from_uri(target_uri);
+            if let Some(commit_handler) = managed_commit_handler.clone() {
+                builder = builder.with_commit_handler(commit_handler);
+            }
+            if let Some(store_options) = store_options.clone() {
+                builder = builder.with_store_params(store_options);
+            }
+            for (base_path, store_params) in &base_store_params {
+                let store_params = match write_store_wrapper.clone() {
+                    Some(wrapper) => Some(store_params.clone())
+                        .patch_with_store_wrapper(wrapper)?
+                        .expect("patching Some(StorageParams) returns Some"),
+                    None => store_params.clone(),
+                };
+                builder = builder.with_base_store_params(base_path.clone(), store_params);
+            }
+            if let Some(branch) = use_branch {
+                builder = builder.with_branch(branch, version);
+            } else if let Some(version) = version {
+                builder = builder.with_version(version);
+            }
+            Ok(builder.with_read_params(params.clone()))
+        };
 
         let direct_branch = match branch {
             Some(branch) if validate_direct_branch_name(branch)? => Some(branch),
@@ -951,23 +981,39 @@ impl NativeTable {
             && !table_uri.contains('?')
         {
             let branch_uri = format!("{}/tree/{branch}", table_uri.trim_end_matches('/'));
-            match build_dataset(&branch_uri, None)?.load().await {
+            match build_dataset(&branch_uri, None, version)?.load().await {
                 Err(lance::Error::DatasetNotFound { .. }) => {
-                    build_dataset(&table_uri, Some(branch))?.load().await
+                    build_dataset(&table_uri, Some(branch), version)?
+                        .load()
+                        .await
                 }
                 other => other,
             }
         } else {
-            build_dataset(&table_uri, branch)?.load().await
+            build_dataset(&table_uri, branch, version)?.load().await
         };
 
-        let dataset = load_result.map_err(|e| match e {
-            lance::Error::DatasetNotFound { .. } => Error::TableNotFound {
-                name: name.to_string(),
-                source: Box::new(e),
-            },
-            e => e.into(),
-        })?;
+        let dataset = match load_result {
+            Ok(dataset) => dataset,
+            Err(e) => {
+                if is_not_found(&e)
+                    && let Some(version) = version
+                    && build_dataset(&table_uri, branch, None)?
+                        .load()
+                        .await
+                        .is_ok()
+                {
+                    return Err(missing_version_error(name, branch, version));
+                }
+                return Err(match e {
+                    e @ lance::Error::DatasetNotFound { .. } => Error::TableNotFound {
+                        name: name.to_string(),
+                        source: Box::new(e),
+                    },
+                    e => e.into(),
+                });
+            }
+        };
 
         if branch.is_none()
             && managed_store_active
