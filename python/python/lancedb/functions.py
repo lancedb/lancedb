@@ -2959,6 +2959,38 @@ def _module_references(module_source: str) -> set[str]:
     return found
 
 
+def _load_time_references(
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+) -> tuple[set[str], set[str]]:
+    """The module names that `definition` needs when it is defined, and those that it
+    calls then. The names that only the bodies of functions use can come later."""
+
+    class WithoutBodies(ast.NodeTransformer):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+            node.body = [ast.Pass()]
+            return self.generic_visit(node)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
+            node.body = ast.Constant(None)
+            return self.generic_visit(node)
+
+    statement = WithoutBodies().visit(copy.deepcopy(definition))
+    source = ast.unparse(statement)
+    return _module_references(f"{_SOURCE_HEADER}\n\n{source}\n"), _called(statement)
+
+
+def _called(tree: ast.AST) -> set[str]:
+    """The names that `tree` calls or uses as decorators."""
+    called = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            called.append(node.func)
+        called.extend(getattr(node, "decorator_list", ()))
+    return {node.id for node in called if isinstance(node, ast.Name)}
+
+
 # A quoted type never names a global that holds one of these.
 _PLAIN_DATA = (str, bytes, int, float, tuple, list, dict, set, frozenset)
 
@@ -3870,13 +3902,15 @@ class _SourcePackager:
         self._requirements = requirements
         self._imports: dict[str, str] = {}
         self._support_imports: dict[str, str] = {}
-        self._definitions: list[str] = []
+        self._definitions: dict[str, str] = {}
+        # The names that each definition needs and calls while the module loads, and
+        # all the names that it uses and calls.
+        self._needs: dict[str, tuple[set[str], set[str]]] = {}
+        self._uses: dict[str, tuple[set[str], set[str]]] = {}
         self._packaged: set[int] = set()
         self._in_model: set[int] = set()
         self._names: dict[str, Any] = {}
-        # The names that `_definitions` binds so far, and those each alias needs.
-        self._defined: set[str] = set()
-        self._alias_names: dict[str, set[str]] = {}
+        self._alias_names: dict[str, set[str]] = {}  # the names each alias needs
         self._warned_imports: set[str] = set()
 
     def package(self, target: Any, signature: FunctionSignature) -> str:
@@ -3889,10 +3923,47 @@ class _SourcePackager:
         ]
         if imports:
             parts.extend(["", *imports])
-        for definition in self._definitions:
-            parts.extend(["", definition])
+        for name in self._load_order():
+            parts.extend(["", self._definitions[name]])
         parts.extend(["", entry, ""])
         return "\n".join(parts)
+
+    def _load_needs(self, name: str) -> set[str]:
+        """The names that the definition of `name` can need while the module loads."""
+        needs, calls = self._needs[name]
+        called: set[str] = set()
+        while calls:  # a function that runs now needs all the names it uses
+            called |= calls
+            running = [self._uses[call] for call in calls if call in self._uses]
+            needs = needs.union(*(uses for uses, _ in running))
+            calls = set().union(*(more for _, more in running)) - called
+        return needs - {name}
+
+    def _load_order(self) -> list[str]:
+        """The names of the definitions, in an order in which the module loads."""
+        missing = set(self._definitions)
+        for name in self._definitions:
+            missing.remove(name)
+            if self._load_needs(name) & missing:
+                break
+        else:
+            return list(self._definitions)
+        # A class whose method names a subclass is finished last, but has to come
+        # first. The user's module did load, so follow its order.
+        defined = {name: i for i, name in enumerate(vars(sys.modules["__main__"]))}
+        waiting = sorted(self._definitions, key=lambda name: defined.get(name, -1))
+        order: list[str] = []
+        while waiting:
+            # A name keeps its place when a notebook cell runs again, so what it
+            # needs can still come later.
+            missing = set(waiting)
+            ready = [name for name in waiting if not self._load_needs(name) & missing]
+            ready += [
+                name for name in waiting if not self._needs[name][0] & missing - {name}
+            ]
+            order.append((ready or waiting)[0])
+            waiting.remove(order[-1])
+        return order
 
     def _definition(
         self, target: Any, *, entry: bool, signature: Optional[FunctionSignature] = None
@@ -3966,7 +4037,13 @@ class _SourcePackager:
             nested |= references
         if hasattr(target, "__pydantic_validator__"):
             nested |= field_types
+        defined = set(self._definitions)
         self._bind_nested_field_types(nested, definition, namespace)
+        uses = references | (self._definitions.keys() - defined)
+        if isinstance(definition, ast.ClassDef):
+            uses |= field_types
+        self._needs[target.__name__] = _load_time_references(definition)
+        self._uses[target.__name__] = uses, _called(definition)
         return source
 
     def _blob_annotations(
@@ -4065,8 +4142,11 @@ class _SourcePackager:
             if self._names.get(name) != meaning:
                 self._claim(name, meaning)
                 source = self._alias_source(name, value)
-                self._definitions.append(source)
-                self._defined.add(name)
+                # It has the names of later definitions in quotes.
+                needs = self._alias_names[name] & self._definitions.keys()
+                self._needs[name] = needs, _called(ast.parse(source))
+                self._uses[name] = self._needs[name]
+                self._definitions[name] = source
             return
         if _packaged_by_source(value):
             if value.__name__ != name:
@@ -4075,10 +4155,9 @@ class _SourcePackager:
                     f"must be referenced by its own name, not {name!r}"
                 )
             if id(value) not in self._packaged:
-                # `_bind_field_type` may replace the list while this runs.
+                # `_bind_field_type` may replace the dict while this runs.
                 source = self._definition(value, entry=False)
-                self._definitions.append(source)
-                self._defined.add(name)
+                self._definitions[name] = source
             self._claim(name, ("definition", id(value)))
             return
         line = self._global_source(name, value, definition=definition)
@@ -4160,7 +4239,7 @@ class _SourcePackager:
                     raise unsupported(value)
                 self._bind(own_name, value)
                 names.add(own_name)
-                if lazy or own_name in self._defined:
+                if lazy or own_name in self._definitions:
                     return own_name
                 if is_type:
                     # Its definition uses this alias, so it comes later.

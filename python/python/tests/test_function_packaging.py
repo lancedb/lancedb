@@ -3456,6 +3456,209 @@ def test_notebook_class_without_a_matching_cell_is_rejected(created, other):
     assert "requires inspectable Python source for 'Settings'" in result.stderr
 
 
+def test_main_class_comes_before_the_subclass_its_method_names(tmp_path):
+    script = tmp_path / "subclasses.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+
+            from lancedb import function
+            from pydantic import BaseModel, Field
+
+
+            def register(cls):
+                return mark(cls)
+
+
+            def mark(cls):
+                cls.marked = True
+                return cls
+
+
+            class Size(BaseModel):
+                value: int = 2
+
+
+            @register
+            class Shape(BaseModel):
+                size: Size = Size()
+                parts: list = Field(default_factory=lambda: [Square.__name__])
+
+                def grow(self):
+                    return Square(size={"value": self.size.value + 1})
+
+
+            class Square(Shape):
+                def area(self):
+                    return self.size.value**2
+
+
+            @function
+            def area(value: int) -> int:
+                return value + Shape().grow().area() + len(Shape().parts)
+
+
+            print(area(7))
+            content = area.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == "17"
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(area(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+_CALLBACK_SCRIPT = """
+def factory():
+    return Product()
+
+
+def choose(callback=factory):
+    return callback
+
+
+def get_callback():
+    return choose()
+
+
+class Product:
+    value = 7
+    callback = get_callback()
+
+
+def result():
+    return Product.callback().value
+"""
+
+_HELPER_SCRIPT = """
+class Shape:
+    sides = 7
+
+    def related(self):
+        return Registry.sides
+
+
+def count_sides():
+    return Shape().sides
+
+
+class Registry:
+    sides = count_sides()
+
+
+def result():
+    return Shape().related()
+"""
+
+_SUBCLASS_SCRIPT = """
+class Shape:
+    def grow(self):
+        return Square()
+
+
+class Square(Shape):
+    sides = 7
+
+
+def default_shape():
+    return Square()
+
+
+class Registry(Shape):
+    shape = default_shape()
+
+
+def result():
+    return Registry.shape.grow().sides
+"""
+
+# In a notebook, a name keeps its place among the globals when it is defined again.
+_REDEFINED_SCRIPT = """
+def make_product():
+    return 0
+
+
+class Registry:
+    pass
+
+
+class Product:
+    def related(self):
+        return Special()
+
+
+def make_product():
+    return Product()
+
+
+class Registry:
+    product = make_product()
+
+    def value(self):
+        return 7
+
+
+class Special(Registry):
+    pass
+
+
+def result():
+    return Special.product.related().value()
+"""
+
+
+@pytest.mark.parametrize(
+    "definitions",
+    [_CALLBACK_SCRIPT, _HELPER_SCRIPT, _SUBCLASS_SCRIPT, _REDEFINED_SCRIPT],
+    ids=["callback", "helper", "subclass", "redefined"],
+)
+def test_main_class_body_calls_helpers_that_use_other_classes(tmp_path, definitions):
+    script = tmp_path / "helpers.py"
+    script.write_text(
+        "import base64\n\nfrom lancedb import function\n\n"
+        + definitions
+        + textwrap.dedent(
+            """
+
+            @function
+            def compute(value: int) -> int:
+                return value + result()
+
+
+            assert compute(7) == 14
+            content = compute.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            print("print(compute(7))")
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(result.stdout)
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "14"
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(
