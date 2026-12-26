@@ -4537,6 +4537,7 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
 
             token = "client-only-secret"
             Size = Annotated[int, Field(gt=0)]
+            Count = Annotated[int, Field(gt=0)]
 
 
             class Settings:
@@ -4561,8 +4562,15 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
 
                     return Item(size=size)
 
+                class Group:
+                    class Total(BaseModel):
+                        count: Count
+
+                    Count = str
+
                 item = checked(value)
-                return f"{asdict(Point(value))} {item} {Settings.Limits()}"
+                text = f"{asdict(Point(value))} {item} {Settings.Limits()}"
+                return f"{text} {Group.Total(count=value)}"
 
             source = built.registration_request.artifact.content.data
             print(json.dumps([built(7), base64.b64decode(source).decode()]))
@@ -4574,7 +4582,7 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     expected, source = json.loads(result.stdout)
-    assert expected == "{'x': 7, 'note': 0} tag=None size=7 low=1"
+    assert expected == "{'x': 7, 'note': 0} tag=None size=7 low=1 count=7"
     assert "client-only-secret" not in source
 
     (tmp_path / "user_function.py").write_text(source)
@@ -4603,6 +4611,7 @@ def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
             token = "client-only-secret"
             Note = Annotated[int, token]
             kind = Note
+            Base = object
 
 
             @dataclass
@@ -4724,8 +4733,52 @@ def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
                 return Checked(value).item
 
 
-            functions = [wrapped, aliased, Scaled, nested]
-            functions += [adapted, scoped, skipped, named, replaced]
+            @function
+            def ordered(value: int) -> int:
+                class Group:
+                    @dataclass
+                    class Box:
+                        item: Note
+
+                    class Other(Base):
+                        item: Note = 0
+
+                    from pydantic import BaseModel as Base
+                    from pydantic.dataclasses import dataclass
+
+                return Group.Box(value).item
+
+
+            @function
+            class Ordered:
+                def __call__(self, value: int) -> int:
+                    class Group:
+                        @dataclass
+                        class Box:
+                            item: Note
+
+                        from pydantic.dataclasses import dataclass
+
+                    return Group.Box(value).item
+
+
+            @function
+            def branched(value: int) -> int:
+                class Group:
+                    from dataclasses import dataclass
+
+                    if value < 0:
+                        from pydantic.dataclasses import dataclass
+
+                    @dataclass
+                    class Box:
+                        item: Note
+
+                return Group.Box(value).item
+
+
+            functions = [wrapped, aliased, Scaled, nested, adapted, scoped]
+            functions += [skipped, named, ordered, Ordered, branched, replaced]
             sources = []
             for fn in functions:
                 content = fn.registration_request.artifact.content.data
@@ -4741,8 +4794,8 @@ def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
     sources = json.loads(result.stdout)
     assert not any("client-only-secret" in source for source in sources)
 
-    names = ["wrapped", "aliased", "Scaled()", "nested"]
-    names += ["adapted", "scoped", "skipped", "named"]
+    names = ["wrapped", "aliased", "Scaled()", "nested", "adapted", "scoped"]
+    names += ["skipped", "named", "ordered", "Ordered()", "branched"]
     if tuple(map(int, pydantic.VERSION.split(".")[:2])) >= (2, 12):
         names.append("replaced")  # older versions also read the field in `Box`
     for source, name in zip(sources, names):

@@ -3194,6 +3194,11 @@ def _scope_nodes(scope: ast.AST) -> Iterator[ast.AST]:
         arguments = scope.args
         listed = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
         pending += [*listed, *filter(None, (arguments.vararg, arguments.kwarg))]
+    return _own_nodes(pending)
+
+
+def _own_nodes(pending: list[ast.AST]) -> Iterator[ast.AST]:
+    pending = [*pending]
     while pending:
         node = pending.pop()
         yield node
@@ -3203,17 +3208,16 @@ def _scope_nodes(scope: ast.AST) -> Iterator[ast.AST]:
             pending += ast.iter_child_nodes(node)
 
 
-def _scope_bindings(scope: ast.AST) -> dict[str, Any]:
-    """The names that a class or function binds itself, each with the class statement
-    or the imported object that it means, or None if that is not certain."""
+def _bindings(nodes: Iterable[ast.AST]) -> dict[str, Any]:
+    """The names that `nodes` bind, each with the class statement or the imported object
+    that it means, or None if that is not certain."""
     found: dict[str, Any] = {}
-    outside: set[str] = set()
 
     def bind(name: Optional[str], value: Any = None) -> None:
         if name is not None:
             found[name] = value if found.get(name, value) is value else None
 
-    for node in _scope_nodes(scope):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 module = alias.name if alias.asname else alias.name.partition(".")[0]
@@ -3229,29 +3233,62 @@ def _scope_bindings(scope: ast.AST) -> dict[str, Any]:
                 bind(node.id)
         elif isinstance(node, ast.arg):
             bind(node.arg)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            outside.update(node.names)
         elif isinstance(node, ast.MatchMapping):
             bind(node.rest)
         elif isinstance(getattr(node, "name", None), str) and not isinstance(
             node, ast.alias
         ):
             bind(getattr(node, "name"))  # a function, an exception or a pattern
-    return {name: value for name, value in found.items() if name not in outside}
+    return found
+
+
+def _class_bindings(
+    cls: ast.ClassDef, until: Optional[ast.AST] = None
+) -> dict[str, Any]:
+    """The names that the body of a class has bound when it gets to `until`, or at its
+    end, with the same values as `_bindings`."""
+    found = _bindings(_own_nodes([*getattr(cls, "type_params", ())]))
+    for statement in cls.body:
+        if statement is until:
+            break
+        nodes = [*_own_nodes([statement])]
+        bound = _bindings(nodes)
+        if not isinstance(statement, (ast.Import, ast.ImportFrom, *_DEFINITIONS)):
+            bound = dict.fromkeys(bound)  # it can be skipped, or run more than once
+        found.update(bound)
+        if until in nodes:
+            break
+    return found
 
 
 def _nested_scopes(definition: ast.AST) -> dict[ast.AST, dict[str, Any]]:
-    """The classes and functions inside `definition`, each with the names that the
-    functions around it bind, and the class if it is in one."""
+    """The classes and functions inside `definition`, each with the names that it sees
+    where it stands, without those of the module."""
     scopes: dict[ast.AST, dict[str, Any]] = {}
+    # These bind names of another scope, so what that scope says about them is not
+    # certain. `:=` in a comprehension does it too.
+    shared: dict[str, Any] = {}
+    for node in ast.walk(definition):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            shared.update(dict.fromkeys(node.names))
+        elif isinstance(node, ast.NamedExpr):
+            shared[node.target.id] = None
 
     def collect(scope: ast.AST, visible: dict[str, Any]) -> None:
-        here = {**visible, **_scope_bindings(scope)}
+        own = _bindings(_scope_nodes(scope))
+        inner = {**visible, **own}
+        if isinstance(scope, ast.ClassDef):
+            # Functions and classes in a class do not see its names. A decorator does,
+            # and before the class binds one it reads that of the module. If a function
+            # around the class has the name too, annotations mean that one instead.
+            inner = visible
+            visible = {name: None if name in own else visible[name] for name in visible}
         for node in _scope_nodes(scope):
             if isinstance(node, _DEFINITIONS):
-                scopes[node] = here
-                # Functions and classes in a class do not see its names.
-                collect(node, visible if isinstance(scope, ast.ClassDef) else here)
+                if isinstance(scope, ast.ClassDef):
+                    own = _class_bindings(scope, node)
+                scopes[node] = {**visible, **own, **shared}
+                collect(node, inner)
 
     collect(definition, {})
     return scopes
@@ -3356,7 +3393,7 @@ def _nested_field_types(
         for name, (owner, annotation) in fields(cls).items():
             if cls in in_models and name.startswith("_"):
                 continue  # a private attribute
-            own = {owner.name: owner, **_scope_bindings(owner)}
+            own = {owner.name: owner, **_class_bindings(owner)}
             names = ChainMap(own, scopes[owner], namespace, vars(builtins))
             loaded, named = _annotation_references([annotation], names, own)
             pending += [
