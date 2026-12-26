@@ -104,8 +104,10 @@ export interface CreateTableOptions {
    * also if this schema declares others.  Build the Arrow columns with the types
    * you want to store.  There are two exceptions.  Binary and string columns that
    * this schema declares with `blob` or `makeJsonField` become blob and JSON
-   * columns.  A vector column whose missing vectors an embedding function fills in
-   * can be converted to a `FixedSizeList`.  Arrays
+   * columns, also in structs and lists, but not in a `LargeList` or a `Map`.  A
+   * JSON column needs valid JSON text; declare plain text as `Utf8`.  A vector
+   * column whose missing vectors an embedding function fills in can be converted
+   * to a `FixedSizeList`.  Arrays
    * of records are converted to this schema: a field that no record sets is null,
    * and a struct that a record leaves out gets null children.  Pass `null` for an
    * optional struct whose children are not nullable.
