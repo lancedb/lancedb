@@ -1746,6 +1746,94 @@ def test_blob_write_rejects_unsupported_input(write, source_type, value):
             db.create_table("create_invalid", data=rows, schema=schema)
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_async):
+    script = textwrap.dedent(
+        """\
+        import asyncio
+        import inspect
+        import sys
+
+        import lancedb
+        import pyarrow as pa
+
+        uri, nested, use_async = sys.argv[1:]
+        nested = nested == "True"
+        use_async = use_async == "True"
+        storage = pa.struct(list(lancedb.blob("image").type.storage_type)[:2])
+        field = pa.field("image", storage, metadata={
+            "ARROW:extension:name": "lance.blob.v2",
+        })
+        if nested:
+            field = pa.field("info", pa.struct([field]))
+
+        def row(key, data):
+            image = {"data": data}
+            if nested:
+                return {"id": key, "info": {"image": image}}
+            return {"id": key, "image": image}
+
+        async def resolve(value):
+            return await value if inspect.isawaitable(value) else value
+
+        async def main():
+            schema = pa.schema([pa.field("id", pa.int64()), field])
+            initial = pa.Table.from_pylist([row(1, b"before")], schema=schema)
+            connect = lancedb.connect_async if use_async else lancedb.connect
+            db = await resolve(connect(uri))
+            table = await resolve(db.create_table("images", initial))
+            actual = await resolve(table.schema() if use_async else table.schema)
+            image = actual.field(field.name)
+            if nested:
+                image = image.type.field("image")
+            assert isinstance(image.type, pa.ExtensionType)
+            assert image.type.storage_type == storage
+            assert (await resolve(table.to_arrow())).num_rows == 1
+
+            await resolve(table.add([row(2, b"added")]))
+            merged = await resolve(
+                table.merge_insert("id")
+                .when_matched_update_all()
+                .execute([row(1, b"updated")])
+            )
+            assert merged.num_updated_rows == 1
+
+            query = table.query() if use_async else table.search()
+            rows = await resolve(query.to_list(blob_mode="bytes"))
+            payloads = {
+                r["id"]: (r["info"] if nested else r)["image"]
+                for r in rows
+            }
+            assert payloads == {1: b"updated", 2: b"added"}
+
+            if use_async:
+                reader = await table.query().to_batches(max_batch_length=1)
+                batches = await reader.read_all()
+                assert not await reader.read_all()
+            else:
+                reader = table.search().to_batches(batch_size=1)
+                batches = list(reader)
+                assert not list(reader)
+            assert len(batches) == 2
+            ids = sorted(i for batch in batches for i in batch["id"].to_pylist())
+            assert ids == [1, 2]
+            assert all(batch.schema.equals(reader.schema, check_metadata=True)
+                       for batch in batches)
+
+        asyncio.run(main())
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(nested), str(use_async)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_merge_insert_bytes_after_reopen_without_touching_blob_type(tmp_path):
     db = lancedb.connect(tmp_path)
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
