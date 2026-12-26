@@ -32,6 +32,7 @@ from .utils import (
     _ImageDownloadError,
     MissingEmbeddingConfigError,
     RetryStopped,
+    _series_to_list,
     retry_with_exponential_backoff,
     url_retrieve,
 )
@@ -631,6 +632,9 @@ class EmbeddingFunction(BaseModel, ABC):
     def sanitize_input(self, texts: TEXT) -> Union[List[str], np.ndarray]:
         """
         Sanitize the input to the embedding function.
+
+        Missing values in a pandas Series of strings, bytes or objects, including
+        `NaN` and `pd.NA`, become None. Overrides may leave them as they are.
         """
         if isinstance(texts, str):
             texts = [texts]
@@ -641,6 +645,9 @@ class EmbeddingFunction(BaseModel, ABC):
             texts = [texts.item()]
         elif isinstance(texts, (pa.Array, pa.ChunkedArray)):
             texts = texts.to_pylist()
+        else:
+            # A Series without missing values reaches the function unchanged.
+            texts = _series_to_list(texts, only_if_missing=True)
         return texts
 
     @classmethod
@@ -908,7 +915,7 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         max_retries: int,
         description: Optional[str] = None,
     ) -> list:
-        images = self.sanitize_input(images)
+        images = _series_to_list(self.sanitize_input(images))
         if isinstance(images, np.ma.MaskedArray):
             images = [images.tolist()] if images.ndim == 0 else images.tolist()
         elif isinstance(images, np.ndarray) and images.ndim == 0:
@@ -992,6 +999,8 @@ class TextEmbeddingFunction(EmbeddingFunction):
         all_present = len(present) == len(texts)
         if not all_present and not present:
             return [None] * len(texts)
+        if not all_present:
+            texts = _series_to_list(texts)
         generated = generate(texts if all_present else [texts[i] for i in present])
         if len(generated) != len(present):
             raise ValueError(

@@ -22,7 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ..dependencies import pandas as pd
+from ..dependencies import _check_for_pandas, pandas as pd
 from ..util import attempt_import_or_raise
 
 
@@ -82,6 +82,37 @@ IMAGES = Union[
     str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.ndarray
 ]
 AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.ndarray]
+
+
+# Arrow types of text or image columns that `is_string_dtype` does not cover.
+_ARROW_OBJECT_TYPES = (
+    "binary",
+    "large_binary",
+    "string_view",
+    "null",
+    "dictionary<values=string",
+)
+
+
+def _series_to_list(values, *, only_if_missing: bool = False):
+    """
+    A pandas Series as a list, so rows are read by position, not by label.
+    Missing values become None in a Series of strings, bytes or objects. Other
+    types, such as numbers and dates, keep them.
+
+    Any other input is returned as it is. With `only_if_missing`, so is a Series
+    that has no value to replace.
+    """
+    if not (_check_for_pandas(values) and isinstance(values, pd.Series)):
+        return values
+    dtype = getattr(values.dtype, "categories", values).dtype
+    if pd.api.types.is_string_dtype(dtype) or str(dtype).startswith(
+        _ARROW_OBJECT_TYPES
+    ):
+        missing = values.isna()
+        if missing.any():
+            return [None if null else value for value, null in zip(values, missing)]
+    return values if only_if_missing else list(values)
 
 
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
@@ -252,9 +283,11 @@ class FunctionWrapper:
         if not length:
             return
         batch_size = self._batch_size or length
+        # A pandas Series with a float index slices by label without iloc.
+        arr = getattr(arr, "iloc", arr)
 
         def _chunker(arr):
-            for start_i in range(0, len(arr), batch_size):
+            for start_i in range(0, length, batch_size):
                 yield arr[start_i : start_i + batch_size]
 
         if self._progress:
