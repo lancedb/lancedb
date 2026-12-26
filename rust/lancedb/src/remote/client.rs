@@ -1362,6 +1362,19 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             {
                 return Err(Error::pagination(pagination_error));
             }
+            // Blob routes check the identity they are sent, and have no error code
+            // for this.
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && let Some(message) = response_text
+                    .as_deref()
+                    .filter(|text| text.contains("snapshot identity mismatch"))
+            {
+                return Err(Error::SnapshotVerification {
+                    message: format!(
+                        "the table was dropped and created again (request {request_id}): {message}"
+                    ),
+                });
+            }
             let source = match response_text {
                 Some(response_text) => HttpErrorSource::new(
                     format!("{}: {}", status, response_text),

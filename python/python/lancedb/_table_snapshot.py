@@ -11,7 +11,7 @@ from .background_loop import LOOP
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from .table import LanceTable
+    from .table import LanceTable, Table
 
 
 QUERY_VERSION_METADATA_KEY = b"lancedb:query_version"
@@ -28,6 +28,31 @@ def _query_snapshot_metadata(schema: pa.Schema) -> tuple[int | None, str | None]
     if re.fullmatch(rb"v1:[0-9a-f]{64}", raw_identity):
         identity = raw_identity.decode("ascii")
     return version if 0 < version < 2**64 else None, identity
+
+
+def _identify_snapshot(table: Table) -> tuple[int, tuple[str, str | None] | None]:
+    """The selected version, and what identifies its commit if anything does.
+
+    Version numbers start over when a table is dropped and created again, so only
+    the second value tells whether a later read reaches the same rows.
+    """
+
+    async def identify():
+        return await table._table._inner._identify_snapshot()
+
+    return LOOP.run(identify())
+
+
+def _require_snapshot(
+    table: Table, version: int, snapshot: tuple[str, str | None]
+) -> None:
+    """Make reads of ``table``, checked out to ``version``, fail unless they reach
+    the commit that `_identify_snapshot` found."""
+
+    async def require():
+        return await table._table._inner._require_snapshot(version, *snapshot)
+
+    table._table._inner = LOOP.run(require())
 
 
 def _embedded_generation(table: LanceTable, version: int) -> str | None:

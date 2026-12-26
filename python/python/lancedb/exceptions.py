@@ -98,6 +98,19 @@ class UnsupportedMetadata(NotImplementedError):
     """This execution cannot produce the requested metadata."""
 
 
+class SnapshotVerificationError(NotImplementedError):
+    """A read could not be confirmed to come from the snapshot it was planned for.
+
+    Either the table or branch was dropped and created again, possibly at the same
+    version number, or the server did not say which snapshot it read. None of the
+    rows or bytes that the read reached are returned. Plan the read again, for
+    example by building a new permutation from the current table.
+
+    This is a ``NotImplementedError`` because blob reads raised that before this
+    type existed.
+    """
+
+
 class MetadataPending(RuntimeError):
     """The consumer has not observed successful end of stream."""
 

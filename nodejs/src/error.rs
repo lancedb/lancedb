@@ -37,6 +37,15 @@ pub fn convert_error(err: &(dyn StdError + 'static)) -> napi::Error {
 }
 
 fn convert_error_at(err: &(dyn StdError + 'static), depth: usize) -> napi::Error {
+    // Blob files return Lance errors, which can wrap a LanceDB one.
+    let err = match err
+        .downcast_ref::<lance_core::Error>()
+        .and_then(|err| err.external_source())
+        .and_then(|source| source.downcast_ref::<LanceError>())
+    {
+        Some(inner) => inner,
+        None => err,
+    };
     let mut napi_err = napi::Error::from_reason(format_message(err));
     if depth < MAX_CAUSE_DEPTH
         && let Some(source) = error_cause(err)
@@ -113,6 +122,7 @@ fn error_code(err: &LanceError) -> &'static str {
         LanceError::ResponseInterrupted { .. } => "ResponseInterrupted",
         LanceError::Arrow { .. } => "Arrow",
         LanceError::NotSupported { .. } => "NotSupported",
+        LanceError::SnapshotVerification { .. } => "SnapshotVerification",
         LanceError::External { .. } => "External",
         LanceError::Other { .. } => "Other",
     }

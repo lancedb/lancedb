@@ -309,7 +309,21 @@ export class NotAComputedColumnError extends LanceError {
 
 /** The operation is not implemented for this table or build. */
 export class NotSupportedError extends LanceError {
-  static override readonly code = "NotSupported";
+  static override readonly code: string = "NotSupported";
+}
+
+/**
+ * A read could not be confirmed to come from the snapshot it was planned for.
+ *
+ * Either the table or branch was dropped and created again, possibly at the same
+ * version number, or the server did not say which snapshot it read. None of the
+ * rows or bytes that the read reached are returned.
+ *
+ * This is also a {@link NotSupportedError}, which blob reads threw before this
+ * type existed.
+ */
+export class SnapshotVerificationError extends NotSupportedError {
+  static override readonly code = "SnapshotVerification";
 }
 
 /** The requested final metadata is unavailable for this query. */
@@ -430,6 +444,7 @@ const ERROR_CLASSES = new Map<string, LanceErrorConstructor>([
   ["ColumnAlreadyExists", ColumnAlreadyExistsError],
   ["NotAComputedColumn", NotAComputedColumnError],
   ["NotSupported", NotSupportedError],
+  ["SnapshotVerification", SnapshotVerificationError],
   ["UnsupportedMetadata", UnsupportedMetadataError],
   ["Timeout", TimeoutError],
   ["Runtime", LanceRuntimeError],

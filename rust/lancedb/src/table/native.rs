@@ -67,6 +67,7 @@ use super::schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
+use super::snapshot::{SnapshotId, replaced_error};
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::{NativeTags, Tags};
@@ -1575,6 +1576,34 @@ impl BaseTable for NativeTable {
             .pushdown_operations
             .remove(&NamespaceClientPushdownOperation::QueryTable);
         Ok(Some(Arc::new(table)))
+    }
+
+    async fn snapshot_id(&self) -> Result<Option<SnapshotId>> {
+        let dataset = self.dataset.get().await?;
+        // Each process rebuilds an in-memory table for itself, so its commits
+        // cannot be recognized anywhere else.
+        if dataset.uri().starts_with("memory:") || dataset.uri().starts_with("shared-memory:") {
+            return Ok(None);
+        }
+        Ok(SnapshotId::for_dataset(&dataset))
+    }
+
+    async fn require_snapshot(&self, version: u64, id: &SnapshotId) -> Result<Arc<dyn BaseTable>> {
+        // A pinned handle keeps the manifest it opened, and data files are never
+        // rewritten in place, so checking the manifest once covers every read.
+        let dataset = self.dataset.get().await?;
+        let same_commit =
+            SnapshotId::for_dataset(&dataset).is_some_and(|actual| id.matches(&actual));
+        if dataset.version().version != version || !same_commit {
+            let branch = self.current_branch();
+            return Err(replaced_error(&self.name, branch.as_deref(), version));
+        }
+        // A namespace server would look the table up again by name.
+        let mut table = self.clone();
+        table
+            .pushdown_operations
+            .remove(&NamespaceClientPushdownOperation::QueryTable);
+        Ok(Arc::new(table))
     }
 
     async fn checkout(&self, version: u64) -> Result<()> {

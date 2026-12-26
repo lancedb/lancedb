@@ -54,6 +54,7 @@ mod namespace_pushdown;
 mod native;
 pub mod optimize;
 mod options;
+pub(crate) mod snapshot;
 mod staged_write;
 mod stats;
 pub use optimize::CompactionResult;
@@ -119,6 +120,8 @@ pub use schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
+#[doc(hidden)]
+pub use snapshot::SnapshotId;
 #[doc(hidden)]
 pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
@@ -364,6 +367,34 @@ impl Table {
             embedding_registry: self.embedding_registry.clone(),
             source_collect_threshold_bytes: self.source_collect_threshold_bytes,
         })
+    }
+
+    /// Pin the selected version and find out which commit made it.
+    ///
+    /// See [`BaseTable::identified_snapshot`].
+    #[doc(hidden)]
+    pub async fn identified_snapshot(&self) -> Result<(Self, Option<SnapshotId>)> {
+        let inner = match self.inner.identified_snapshot().await? {
+            Some(snapshot) => snapshot,
+            None => self.inner.clone(),
+        };
+        let id = inner.snapshot_id().await?;
+        Ok((self.with_inner(inner), id))
+    }
+
+    /// Bind this pinned handle to a commit. See [`BaseTable::require_snapshot`].
+    #[doc(hidden)]
+    pub async fn require_snapshot(&self, version: u64, id: &SnapshotId) -> Result<Self> {
+        Ok(self.with_inner(self.inner.require_snapshot(version, id).await?))
+    }
+
+    fn with_inner(&self, inner: Arc<dyn BaseTable>) -> Self {
+        Self {
+            inner,
+            database: self.database.clone(),
+            embedding_registry: self.embedding_registry.clone(),
+            source_collect_threshold_bytes: self.source_collect_threshold_bytes,
+        }
     }
 
     /// Count the number of rows in this dataset.

@@ -905,7 +905,8 @@ def _rebase_plan(permutation_data: pa.Table, base_table: Table) -> pa.Table:
     metadata = dict(permutation_data.schema.metadata or {})
     if metadata.pop(b"base_version", None) is None:
         return permutation_data
-    metadata.pop(b"base_branch", None)
+    for key in (b"base_branch", b"base_snapshot", b"base_commit"):
+        metadata.pop(key, None)
     if _is_window_plan(permutation_data.schema):
         metadata[b"base_version"] = str(base_table.version).encode()
     return permutation_data.replace_schema_metadata(metadata)

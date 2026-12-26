@@ -397,7 +397,7 @@ impl RemoteBlobFile {
         }
         let bytes = tokio::select! {
             _ = closed => return Err(lance_core::Error::invalid_input("blob file is already closed")),
-            result = self.requester.read_blob_range(range, self.version, self.size) => result.map_err(remote_blob_error)?,
+            result = self.requester.read_blob_range(range, self.version, self.size) => result.map_err(remote_blob_read_error)?,
         };
         self.ensure_open()?;
         Ok(bytes)
@@ -612,6 +612,15 @@ fn cached_prefix(buffer: &RemoteBlobBuffer, cursor: u64, length: usize) -> Bytes
 
 fn remote_blob_error(error: impl std::fmt::Display) -> lance_core::Error {
     lance_core::Error::io(format!("remote blob read failed: {error}"))
+}
+
+/// Keeps the type of an error that says the table was replaced, so that callers
+/// can tell it from a failed request.
+fn remote_blob_read_error(error: Error) -> lance_core::Error {
+    match error {
+        error @ Error::SnapshotVerification { .. } => lance_core::Error::external(error.into()),
+        error => remote_blob_error(error),
+    }
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {

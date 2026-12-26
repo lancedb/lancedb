@@ -336,19 +336,15 @@ impl PermutationBuilder {
         // Remote tables resolve latest independently for each request, and a
         // native handle can refresh or answer a query from a namespace server.
         // Use a separate pinned handle so count, projection, and scan all refer
-        // to one snapshot without changing the caller's table checkout state.
-        if let Some(snapshot) = self
-            .base_table
-            .base_table()
-            .snapshot_at_current_version()
-            .await?
-        {
-            self.base_table = Table::from(snapshot);
-        }
+        // to one snapshot without changing the caller's table checkout state. Pin
+        // before anything is counted, so that all of it describes the same commit.
+        let (base_table, base_snapshot) = self.base_table.identified_snapshot().await?;
+        self.base_table = base_table;
 
         // The handle above is already pinned to one version.  Record which one, so a
         // reader -- in a DataLoader worker, against a table that has since moved --
-        // resolves these row addresses against the same snapshot.
+        // resolves these row addresses against the same snapshot.  The commit tells
+        // that version from the same version of a table created again.
         let base_version = self.base_table.version().await?;
         let base_branch = self.base_table.current_branch();
 
@@ -453,6 +449,9 @@ impl PermutationBuilder {
             BASE_VERSION_CONFIG_KEY.to_string(),
             base_version.to_string(),
         )]);
+        if let Some(snapshot) = &base_snapshot {
+            snapshot.write_metadata(&mut metadata);
+        }
         if let Some(windows) = &windows {
             let length = windows.length.to_string();
             metadata.insert(WINDOW_LENGTH_CONFIG_KEY.to_string(), length);
@@ -807,7 +806,27 @@ mod tests {
                 .status(200)
                 .body(b"1".to_vec())
                 .unwrap(),
-            path => panic!("the filtered scan must not be sent: {path}"),
+            // Finding out which snapshot the table is at; this server does not say.
+            "/v1/table/remote_base/query/" => {
+                let body = request.body().unwrap().as_bytes().unwrap();
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert!(
+                    body["filter"].is_null(),
+                    "the filtered scan must not be sent"
+                );
+                let mut file = Vec::new();
+                let schema = arrow_schema::Schema::empty();
+                arrow_ipc::writer::FileWriter::try_new(&mut file, &schema)
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/vnd.apache.arrow.file")
+                    .body(file)
+                    .unwrap()
+            }
+            path => panic!("unexpected request: {path}"),
         });
 
         let Err(err) = PermutationBuilder::new(table)
@@ -1042,6 +1061,15 @@ mod tests {
                     http::Response::builder()
                         .status(200)
                         .body(b"1".to_vec())
+                        .unwrap()
+                }
+                // This server does not say which snapshot it read, so the version
+                // is pinned from the describe response.
+                "/v1/table/remote_base/query/" if body.as_ref().unwrap()["k"] == 1 => {
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/vnd.apache.arrow.file")
+                        .body(query_body.clone())
                         .unwrap()
                 }
                 "/v1/table/remote_base/query/" => {

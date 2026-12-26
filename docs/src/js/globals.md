@@ -79,6 +79,7 @@
 - [Scannable](classes/Scannable.md)
 - [SchemaError](classes/SchemaError.md)
 - [Session](classes/Session.md)
+- [SnapshotVerificationError](classes/SnapshotVerificationError.md)
 - [SqlError](classes/SqlError.md)
 - [StagedWrite](classes/StagedWrite.md)
 - [StaticHeaderProvider](classes/StaticHeaderProvider.md)

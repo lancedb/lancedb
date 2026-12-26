@@ -6277,6 +6277,9 @@ class Table(ABC):
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray:
         """Materialize row-specific byte ranges from a blob column.
 
@@ -6304,6 +6307,24 @@ class Table(ABC):
         reads. Both protocols read one exact branch and version without changing
         the table's checkout. Errors from an advertised endpoint propagate without
         switching protocols. The final output occupies memory.
+
+        On remote tables, pass ``version`` and ``snapshot_identity`` together to
+        read the snapshot that a query read. The read fails if the server has
+        another one, even at the same version, as after the table was dropped and
+        created again. The error is a
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError].
+        Both are in the schema metadata of the query result:
+
+        ```python
+        hits = table.search().with_row_id(True).select(["id"]).to_arrow()
+        metadata = hits.schema.metadata
+        table.fetch_blob_ranges(
+            "image",
+            [(row_id, 0, 16) for row_id in hits["_rowid"].to_pylist()],
+            version=int(metadata[b"lancedb:query_version"]),
+            snapshot_identity=metadata[b"lancedb:query_snapshot"].decode(),
+        )
+        ```
         """
 
     @abstractmethod
@@ -8665,8 +8686,18 @@ class LanceTable(Table):
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
+        return LOOP.run(
+            self._table.fetch_blob_ranges(
+                column,
+                requests,
+                version=version,
+                snapshot_identity=snapshot_identity,
+            )
+        )
 
     def fetch_blob_files(
         self,
@@ -15360,13 +15391,18 @@ class AsyncTable:
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray:
         """Materialize row-specific byte ranges.
 
         See [Table.fetch_blob_ranges][lancedb.table.Table.fetch_blob_ranges].
         """
         normalized = _normalize_blob_range_requests(requests)
-        return await self._inner.fetch_blob_ranges(column, normalized)
+        return await self._inner.fetch_blob_ranges(
+            column, normalized, version=version, snapshot_identity=snapshot_identity
+        )
 
     async def fetch_blob_files(
         self,

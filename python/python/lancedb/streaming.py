@@ -50,6 +50,7 @@ from .permutation import (
     PermutationBuilder,
     Transforms,
     permutation_builder,
+    _ensure_tables_open,
     _extract_plan_base_pin,
     _is_persisted_plan,
     _is_window_plan,
@@ -57,6 +58,7 @@ from .permutation import (
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from ._table_snapshot import _identify_snapshot, _require_snapshot
 from .arrow import AsyncRecordBatchReader
 from .background_loop import LOOP
 from .query import _U32_MAX
@@ -2438,7 +2440,10 @@ class StreamingDataset(IterableDataset):
                     "table.checkpoint_rte() and table.disable_rte() "
                     "first, or construct StreamingDataset without block_size"
                 )
-            self._pinned_version = table.version
+            _ensure_tables_open(table)
+            # A table created again under the same name reuses version numbers, so
+            # also record the commit, and have every reader check it.
+            self._pinned_version, self._pinned_snapshot = _identify_snapshot(table)
             # Captured once, now, rather than recomputed on every
             # _open_pinned_table() call: for a memory table, the "pickle
             # state" below IS the row data (to_arrow()), not just reopen
@@ -2779,21 +2784,28 @@ class StreamingDataset(IterableDataset):
                 pinned = handle._private_copy()
             else:
                 pinned = deepcopy(handle)
-            pinned.checkout(self._pinned_version)
-            return pinned
+            return self._checkout_pin(pinned)
 
         if self._pinned_table_state is None:
             # Only a RemoteTable skips capturing _pinned_table_state (see
             # __init__) -- anything else reaching here is a construction
             # bug, not a runtime condition callers can hit.
-            pinned = deepcopy(self._table)
-            pinned.checkout(self._pinned_version)
-            return pinned
+            return self._checkout_pin(deepcopy(self._table))
 
         pinned = _table_from_pickle_state(self._pinned_table_state)
-        if self._pinned_table_state["kind"] != "memory":
-            pinned.checkout(self._pinned_version)
-        return pinned
+        if self._pinned_table_state["kind"] == "memory":
+            return pinned
+        return self._checkout_pin(pinned)
+
+    def _checkout_pin(self, table):
+        """Check ``table`` out to the pinned version, and have its reads fail if
+        that version is now from another table."""
+        table.checkout(self._pinned_version)
+        # Absent from datasets pickled before the commit was recorded.
+        snapshot = getattr(self, "_pinned_snapshot", None)
+        if snapshot is not None:
+            _require_snapshot(table, self._pinned_version, snapshot)
+        return table
 
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
@@ -2830,6 +2842,15 @@ class StreamingDataset(IterableDataset):
                     self._pinned_lance_ds_cache = pinned_table.to_lance()
                 except (NotImplementedError, ImportError):
                     self._pinned_lance_ds_cache = None
+                else:
+                    # This opened the table again, by version number only.
+                    if getattr(self, "_pinned_snapshot", None) is not None:
+                        _, snapshot = _identify_snapshot(pinned_table)
+                        identity = getattr(
+                            self._pinned_lance_ds_cache, "snapshot_identity", None
+                        )
+                        if snapshot is None or identity != snapshot[0]:
+                            self._pinned_lance_ds_cache = None
         return self._pinned_lance_ds_cache
 
     def _scan_live_offsets(self, pinned_table) -> np.ndarray:

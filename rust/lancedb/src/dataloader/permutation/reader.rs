@@ -21,7 +21,7 @@ use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
-use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, TakeRangesRequest};
+use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, SnapshotId, TakeRangesRequest};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
@@ -110,6 +110,9 @@ impl PermutationReader {
 
     /// Pins the base table to the version the permutation was built against.
     /// Permutations written before that was recorded carry no key and stay unpinned.
+    ///
+    /// If the permutation also records the commit, reads fail instead of
+    /// returning rows of a table or branch that was created again since.
     async fn pin_base_table(
         base_table: Arc<dyn BaseTable>,
         permutation_table: &Arc<dyn BaseTable>,
@@ -131,6 +134,11 @@ impl PermutationReader {
             .get(BASE_BRANCH_CONFIG_KEY)
             .map(String::as_str)
             .unwrap_or(MAIN_BRANCH);
+        let recorded = SnapshotId::from_metadata(&schema.metadata)?;
+        let require = async |snapshot: Arc<dyn BaseTable>| match &recorded {
+            Some(id) => snapshot.require_snapshot(version, id).await,
+            None => Ok(snapshot),
+        };
         if let Some(native) = base_table.as_native()
             && native.dataset.time_travel_version() == Some(version)
             && native.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
@@ -141,13 +149,13 @@ impl PermutationReader {
             if snapshot.version().await? == version
                 && snapshot.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
             {
-                return Ok((snapshot, true));
+                return Ok((require(snapshot).await?, true));
             }
         }
         let snapshot = base_table
             .checkout_branch_version(branch, Some(version))
             .await?;
-        Ok((snapshot, true))
+        Ok((require(snapshot).await?, true))
     }
 
     pub async fn try_from_tables(

@@ -1647,8 +1647,22 @@ class RemoteTable(Table):
     ) -> pa.LargeBinaryArray:
         return LOOP.run(self._table.fetch_blobs(column, row_ids))
 
-    def fetch_blob_ranges(self, column: str, requests) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
+    def fetch_blob_ranges(
+        self,
+        column: str,
+        requests,
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
+    ) -> pa.LargeBinaryArray:
+        return LOOP.run(
+            self._table.fetch_blob_ranges(
+                column,
+                requests,
+                version=version,
+                snapshot_identity=snapshot_identity,
+            )
+        )
 
     def add_bases(self, bases: Any) -> None:
         return LOOP.run(self._table.add_bases(bases))

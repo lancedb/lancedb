@@ -911,6 +911,12 @@ class Table:
         columns: Union[List[str], Dict[str, str]],
     ) -> RecordBatchStream: ...
     async def _checkout_current(self) -> Table: ...
+    async def _identify_snapshot(
+        self,
+    ) -> Tuple[int, Optional[Tuple[str, Optional[str]]]]: ...
+    async def _require_snapshot(
+        self, version: int, identity: str, commit: Optional[str]
+    ) -> Table: ...
     def _ensure_mutable(self) -> None: ...
     async def _prepare_pylance_write(
         self,
@@ -1183,6 +1189,9 @@ class Table:
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray: ...
     async def fetch_blob_files(
         self,

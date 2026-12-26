@@ -13,6 +13,8 @@ import {
   InvalidTableNameError,
   JobFailedError,
   LanceError,
+  NotSupportedError,
+  SnapshotVerificationError,
   SqlError,
   TableAlreadyExistsError,
   TableNotFoundError,
@@ -101,6 +103,18 @@ describe("materializeLanceError", () => {
     }
     expect(error.code).toBe("FieldNotFound");
     expect(error.columnName).toBe("vector");
+  });
+
+  it("maps unverified snapshots onto NotSupportedError and preserves the specific code", () => {
+    const error = materializeLanceError(
+      new Error('LanceError {"code":"SnapshotVerification"}\ntable replaced'),
+    );
+
+    expect(error).toBeInstanceOf(SnapshotVerificationError);
+    expect(error).toBeInstanceOf(NotSupportedError);
+    expect((error as SnapshotVerificationError).code).toBe(
+      "SnapshotVerification",
+    );
   });
 
   it("keeps an unknown Rust kind as LanceError with that code", () => {

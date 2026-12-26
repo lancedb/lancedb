@@ -3,7 +3,7 @@
 
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { type Table, connect } from "../lancedb";
+import { SnapshotVerificationError, type Table, connect } from "../lancedb";
 import {
   Table as ArrowTable,
   DataType,
@@ -435,7 +435,7 @@ describe("remote blob query snapshot", () => {
       await withSnapshotServer("recreate", async (table, requests) => {
         await expect(
           table.query()[terminal]({ blobMode: "bytes" }),
-        ).rejects.toThrow(/snapshot identity/);
+        ).rejects.toThrow(SnapshotVerificationError);
         const [fetch] = fetchRequests(requests);
         expect(fetch.body.version).toBe(1);
         expect(fetch.body.row_ids).toEqual([0]);
@@ -494,7 +494,7 @@ describe("remote blob query snapshot", () => {
       async (table) => {
         await expect(
           table.query().toArray({ blobMode: "bytes" }),
-        ).rejects.toThrow(/snapshot identity/);
+        ).rejects.toThrow(SnapshotVerificationError);
       },
       { echo: null },
     );

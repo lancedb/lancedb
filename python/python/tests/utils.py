@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import contextlib
+import hashlib
 import http.server
 import json
 import re
@@ -9,6 +10,7 @@ import threading
 import lancedb
 import pyarrow as pa
 import pytest
+from lancedb.background_loop import LOOP
 
 ARROW_FILE_CONTENT_TYPE = "application/vnd.apache.arrow.file"
 
@@ -146,9 +148,11 @@ class MockPermutationServer:
         request.wfile.write(json.dumps(payload).encode())
 
     @staticmethod
-    def _arrow(request, table):
+    def _arrow(request, table, headers=None):
         body = arrow_file_bytes(table)
         request.send_response(200)
+        for name, value in (headers or {}).items():
+            request.send_header(name, value)
         request.send_header("Content-Type", ARROW_FILE_CONTENT_TYPE)
         request.send_header("Content-Length", str(len(body)))
         request.end_headers()
@@ -221,24 +225,50 @@ class MockPermutationServer:
         return self._arrow(request, pa.table({"id": pa.array([], pa.int64())}))
 
 
+async def _manifest_commit(table):
+    return await table._table._inner._manifest_transaction_id()
+
+
 class TableServer(MockPermutationServer):
     """A stand-in server that answers from a real embedded table.
 
     Serves every version of ``table``, honors filters and projections, and returns
     rows in descending offset order, since a remote scan promises no order.
     ``missing`` offsets are left out of every answer.
+
+    Each answer to a query says which snapshot it read, unless
+    ``reports_snapshot`` is off. Set ``table`` to another table to act as if this
+    one was dropped and created again; ``replace_after`` does so just before the
+    server answers a later query.
     """
 
-    def __init__(self, table, missing=()):
+    def __init__(self, table, missing=(), reports_snapshot=True):
         super().__init__(name=table.name)
         self.table = table
         self.missing = set(missing)
+        self.reports_snapshot = reports_snapshot
+        self._lock = threading.Lock()
+        self._replacement = None
+
+    def replace_after(self, queries, table):
+        with self._lock:
+            self._replacement = (len(self.query_bodies) + queries, table)
 
     def _at(self, version):
         table = self.table._pin_current_snapshot()
         if version is not None:
             table.checkout(version)
         return table
+
+    def _snapshot_headers(self, table):
+        if not self.reports_snapshot:
+            return {}
+        version, commit = LOOP.run(_manifest_commit(table))
+        digest = hashlib.sha256(f"{version} {commit}".encode()).hexdigest()
+        return {
+            "x-lancedb-query-version": str(version),
+            "x-lancedb-query-snapshot": f"v1:{digest}",
+        }
 
     def __call__(self, request):
         path = request.path
@@ -280,14 +310,19 @@ class TableServer(MockPermutationServer):
         return super().__call__(request)
 
     def _query(self, request, body):
-        self.query_bodies.append(body)
-        columns = body.get("columns") or self.table.schema.names
+        with self._lock:
+            if self._replacement and len(self.query_bodies) >= self._replacement[0]:
+                self.table = self._replacement[1]
+                self._replacement = None
+            self.query_bodies.append(body)
+            table = self._at(body.get("version"))
+        columns = body.get("columns") or table.schema.names
         projection = (
             dict(columns)
             if isinstance(columns, dict)
             else {name: name for name in columns}
         )
-        query = self._at(body.get("version")).search()
+        query = table.search()
         if body.get("with_row_id"):
             query = query.with_row_id(True)
         if body.get("filter"):
@@ -304,7 +339,9 @@ class TableServer(MockPermutationServer):
         if self.missing:
             keep = [o not in self.missing for o in rows["server_offset"].to_pylist()]
             rows = rows.filter(pa.array(keep, pa.bool_()))
-        return self._arrow(request, rows.select(list(projection)))
+        return self._arrow(
+            request, rows.select(list(projection)), self._snapshot_headers(table)
+        )
 
 
 def start_server_thread(server, daemon=False) -> threading.Thread:

@@ -10,6 +10,18 @@ use pyo3::{
 
 use lancedb::error::{Error as LanceError, HttpErrorDetails, RemoteErrorMetadata};
 
+/// Builds a `lancedb.exceptions.SnapshotVerificationError`.
+pub fn snapshot_verification_error(message: String) -> PyErr {
+    Python::attach(|py| {
+        let error = py
+            .import(intern!(py, "lancedb.exceptions"))?
+            .getattr(intern!(py, "SnapshotVerificationError"))?
+            .call1((message,))?;
+        PyResult::Ok(PyErr::from_value(error))
+    })
+    .unwrap_or_else(|error| error)
+}
+
 pub trait PythonErrorExt<T> {
     /// Convert to a python error based on the Lance error type
     fn infer_error(self) -> PyResult<T>;
@@ -121,6 +133,9 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
                             .getattr(intern!(py, "ColumnNotFoundError"))?;
                         Err(PyErr::from_value(cls.call1((err.to_string(),))?))
                     })
+                }
+                LanceError::SnapshotVerification { .. } => {
+                    Err(snapshot_verification_error(err.to_string()))
                 }
                 LanceError::CreateDir { .. } => self.os_error(),
                 LanceError::ObjectStore { .. } => Err(PyIOError::new_err(err.to_string())),
