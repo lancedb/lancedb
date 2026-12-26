@@ -344,7 +344,7 @@ class PermutationBuilder:
         without offsets read as the anchor row's value.
 
         The table must be stored in the order the model should see: by run, then by
-        time.  The permutation stores only where each window starts, and reads the
+        time.  The permutation stores only where each window is, and reads the
         table at the version it was built on.
 
         This API is experimental and may change.
@@ -399,7 +399,7 @@ class PermutationBuilder:
         takes one read for each distinct list of offsets, plus one if it has columns
         without offsets.
 
-        Every column of a window is a fixed-size list.  Its items keep the type and
+        Every column with a window is a fixed-size list.  Its items keep the type and
         metadata of the base table's column, except that text and binary values use
         64-bit offsets (`large_string` and `large_binary`).  Lists, maps and extension
         types such as JSON keep 32-bit offsets, so one batch of windows can hold at
