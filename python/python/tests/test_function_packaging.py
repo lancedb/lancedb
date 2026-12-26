@@ -2882,6 +2882,41 @@ def test_shared_helpers_construct_state_on_every_path(tmp_path, helper_package):
         assert result.stdout.strip() == "([[2.0], [3.0]], 1, 5)"
 
 
+def test_functions_import_the_methods_that_modules_expose(helper_package):
+    """`random.randint` is a method of an object inside its module."""
+    module = helper_package(
+        "fx_module_methods",
+        {
+            "__init__.py": """
+                import random
+                from calendar import month as show_month
+                from random import randint as pick
+                from random import random as fraction
+                from lancedb.functions import function
+
+                own_pick = random.Random(3).randint
+
+                @function
+                def roll(value: int) -> str:
+                    assert 0 <= fraction() < 1
+                    return f"{pick(value, value)} {show_month(2026, value).strip()}"
+
+                def roll_own(value: int) -> int:
+                    return own_pick(value, value)
+                """
+        },
+    )
+    source = artifact(module.roll).decode()
+    assert "from random import randint as pick" in source
+    assert "from calendar import month as show_month" in source
+    namespace = {}
+    exec(source, namespace)
+    assert namespace["roll"](7) == module.roll(7)
+
+    with pytest.raises(TypeError, match="of type method in 'own_pick'"):
+        function(module.roll_own)
+
+
 def test_main_functions_load_the_submodules_they_use(tmp_path):
     """`import shop.text.case` binds only `shop`, which doesn't load the rest."""
     package = tmp_path / "shop" / "text"

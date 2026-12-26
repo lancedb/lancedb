@@ -3651,6 +3651,19 @@ def _public_module(module_name: str, qualname: str, value: Any) -> str:
     return module_name
 
 
+def _bound_method_import(value: Any) -> Optional[tuple[str, str]]:
+    """The module and name to import `value` from if it is a function such as
+    `random.randint`, a method that its module keeps under a name of its own."""
+    if isinstance(value, (types.MethodType, types.BuiltinMethodType)):
+        for module_name in (value.__module__, type(value.__self__).__module__):
+            module = sys.modules.get(module_name)
+            if module is not None and module_name != "__main__":
+                for name, member in vars(module).items():
+                    if member is value:
+                        return module_name, name
+    return None
+
+
 def _pydantic_type_name(value: Any) -> Optional[str]:
     """The name of a Pydantic type such as `PositiveInt`. These are `Annotated`
     types, which don't know their own name or module."""
@@ -4328,6 +4341,11 @@ class _SourcePackager:
                 module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
+        method = _bound_method_import(value)
+        if method is not None:
+            module_name, method_name = method
+            self._require_importable(module_name)
+            return f"from {module_name} import {method_name} as {name}"
         pydantic_name = _pydantic_type_name(value)
         if pydantic_name is not None:
             self._require_importable("pydantic")
