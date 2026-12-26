@@ -710,7 +710,9 @@ def test_shared_rows_reject_what_they_cannot_assemble(frames):
     with pytest.raises(TypeError, match="indices"):
         batch.assemble()
     with pytest.raises(ValueError, match="positions"):
-        WindowBatch(shared.take_offsets([0]).rows, {"id": np.array([[3]])}).assemble()
+        rows = shared.take_offsets([0]).rows
+        past_the_end = dict.fromkeys(rows.schema.names, np.array([[3]]))
+        WindowBatch(rows, past_the_end).assemble()
 
 
 def _decode(rows: pa.RecordBatch) -> list[dict]:
@@ -802,3 +804,97 @@ def test_streaming_shared_rows_fail_every_window_of_a_bad_row(frames, mode):
 
     with pytest.raises(RuntimeError, match="bad row"):
         list(_streaming(frames, plan, transform=transform, shared_rows=True))
+
+
+def test_shared_rows_indices_use_output_names(frames):
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    shared = _windows(frames, plan).select_columns(["id"]).with_shared_rows()
+    expected = [[0, 1, 2], [1, 2, 3]]
+
+    renamed = shared.rename_column("id", "frame").take_offsets([0, 1])
+    assert list(renamed.indices) == ["frame"]
+    assert renamed.indices["frame"].tolist() == expected
+
+    def add_column(rows):
+        ids = rows["id"].to_numpy()
+        return {"id": ids, "double": ids * 2}
+
+    added = shared.with_transform(add_column).take_offsets([0, 1])
+    assert list(added.indices) == ["id", "double"]
+    double = added.rows["double"][added.indices["double"]]
+    assert double.tolist() == [[0, 2, 4], [2, 4, 6]]
+
+    decoded = shared.with_transform(_decode).take_offsets([0, 1])
+    assert list(decoded.indices) == ["pixels"]
+    assert decoded.assemble()[1]["pixels"][:, 0, 0].tolist() == expected[1]
+
+
+@pytest.mark.parametrize("labeled", [0, 1])
+def test_shared_rows_reject_rows_with_different_keys(frames, labeled):
+    """Whether or not the first row has the extra key."""
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    shared = Permutation.from_tables(frames, plan).with_shared_rows()
+    batch = shared.map(
+        lambda row: {**row, "label": 1} if row["id"] % 2 == labeled else row
+    ).take_offsets([0, 1])
+    with pytest.raises(ValueError, match="same keys"):
+        batch.assemble()
+
+
+@pytest.mark.parametrize("mode", ["fill", "skip"])
+@pytest.mark.parametrize("problem", ["shapes", "keys"])
+def test_streaming_shared_rows_isolate_windows_that_cannot_be_built(
+    frames, mode, problem
+):
+    """Row 4 does not fit with its neighbors, so only its windows fail."""
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+
+    def transform(rows):
+        out = []
+        for i in rows["id"].to_pylist():
+            size = 3 if i == 4 and problem == "shapes" else 2
+            row = {"pixels": np.full(size, i)}
+            if i == 4 and problem == "keys":
+                row["label"] = 1
+            out.append(row)
+        return out
+
+    options = {"repair": lambda _, window: _ids(window)[0]} if mode == "fill" else {}
+    dataset = _streaming(
+        frames,
+        plan,
+        transform=transform,
+        shared_rows=True,
+        on_transform_error=mode,
+        **options,
+    )
+    samples = [
+        ("repaired", sample)
+        if isinstance(sample, list)
+        else ("built", sample["pixels"][:, 0].tolist())
+        for sample in dataset
+    ]
+    bad = [2, 3, 4]
+    assert samples == [
+        ("repaired" if s in bad else "built", [s, s + 1, s + 2])
+        for s in _expected_starts(3, 1)
+        if mode == "fill" or s not in bad
+    ]
+    assert (dataset.rows_filled, dataset.rows_skipped) == (
+        (3, 0) if mode == "fill" else (0, 3)
+    )
+
+    with pytest.raises(ValueError):
+        list(_streaming(frames, plan, transform=transform, shared_rows=True))
+
+
+def test_streaming_shared_rows_do_not_skip_a_wrong_return_type(frames):
+    dataset = _streaming(
+        frames,
+        _streaming_plan(frames),
+        transform=lambda rows: rows["id"].to_pylist(),
+        shared_rows=True,
+        on_transform_error="skip",
+    )
+    with pytest.raises(TypeError, match="one dict per row"):
+        list(dataset)

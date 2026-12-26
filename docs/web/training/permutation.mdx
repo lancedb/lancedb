@@ -115,9 +115,10 @@ for batch in loader:
 </CodeGroup>
 
 Each batch is a `WindowBatch`. `rows` is what the format or transform returned for the distinct rows, and `indices` maps
-each column to the positions of every window's rows, an array of shape `(windows, length)`. `assemble()` builds the batch
-you get without shared rows. To assemble on the GPU instead, and copy each frame there once, return the `WindowBatch`
-from the data loader and index the tensor yourself: `pixels[batch.indices["image"]]`.
+each column of `rows` to the positions of every window's rows, an array of shape `(windows, length)`. `assemble()`
+builds the batch you get without shared rows. To assemble on the GPU instead, and copy each frame there once, return the
+`WindowBatch` from the data loader and index the tensor yourself: `pixels[batch.indices["pixels"]]`, where `pixels` is
+`batch.rows["pixels"]`.
 
 Rows are shared within a batch only. If windows are fully shuffled, few windows of a batch overlap. To shuffle and still
 keep neighboring windows together, pass `clump_size` to `shuffle`, and to `split_random` if you use it. Training batches

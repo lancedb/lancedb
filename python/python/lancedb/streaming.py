@@ -1828,8 +1828,11 @@ class StreamingDataset(IterableDataset):
         as an ordinary batch of rows.  It must return one dict per row.  The
         dataset then builds each window from those dicts, stacking tensors and
         NumPy arrays and collecting other values in lists, so the samples are the
-        ones that an equivalent transform of whole windows returns.  A window
-        fails if the transform of any of its rows fails.  Checkpoints do not
+        ones that an equivalent transform of whole windows returns.  Tensors and
+        arrays are copied.  Other Python objects are not, so windows that share a
+        row share its objects.  A window fails if the transform of any of its rows
+        fails, or if its rows cannot be combined, such as arrays of different
+        shapes or dicts with different keys.  Checkpoints do not
         depend on this setting.  Rows are only shared within a fetch, so it helps
         when windows next to each other in the plan overlap.  ``split_random``
         scatters them unless it gets a ``clump_size``, such as
@@ -3458,6 +3461,13 @@ class StreamingDataset(IterableDataset):
                     "transform and pass on_transform_error='skip'."
                 )
 
+        def _check_rows(rows: list, num_rows: int) -> None:
+            _check_row_count(rows, num_rows)
+            if self._shared_rows and not all(isinstance(row, dict) for row in rows):
+                raise TypeError(
+                    "shared_rows requires a transform that returns one dict per row"
+                )
+
         def _row_outcomes(batch):
             """Transform one row at a time, yielding (input, output, error)."""
             for j in range(batch.num_rows):
@@ -3467,14 +3477,14 @@ class StreamingDataset(IterableDataset):
                 except Exception as exc:
                     yield row_batch, None, exc
                     continue
-                _check_row_count(rows, 1)
+                _check_rows(rows, 1)
                 yield row_batch, rows[0], None
 
         def _window_outcomes(batch):
             """Like _row_outcomes, for windows that share rows.
 
             Each distinct row is transformed once. A window fails with the error of
-            the first of its rows that failed.
+            the first of its rows that failed, or because its rows cannot be combined.
             """
             rows = []
             errors = {}
@@ -3486,15 +3496,22 @@ class StreamingDataset(IterableDataset):
                 indices = {name: idx[j : j + 1] for name, idx in batch.indices.items()}
                 used = sorted({i for idx in indices.values() for i in idx[0].tolist()})
                 exc = next((errors[i] for i in used if i in errors), None)
-                if exc is not None:
-                    yield WindowBatch(batch.rows, indices).assemble(), None, exc
-                else:
+                row = None
+                if exc is None:
                     good = [rows[i] for i in used]
-                    indices = {
+                    positions = {
                         name: np.searchsorted(used, idx)
                         for name, idx in indices.items()
                     }
-                    yield None, WindowBatch(good, indices).assemble()[0], None
+                    window = WindowBatch(batch.rows, positions)._with_rows(good)
+                    try:
+                        row = window.assemble()[0]
+                    except Exception as error:
+                        exc = error
+                if exc is None:
+                    yield None, row, None
+                else:
+                    yield WindowBatch(batch.rows, indices).assemble(), None, exc
 
         def _transform_isolated(abs_start, batch, batch_exc):
             """Re-run the transform on single rows to isolate failures."""
@@ -3547,9 +3564,14 @@ class StreamingDataset(IterableDataset):
                 if not _should_continue(exc):
                     raise
                 return _transform_isolated(abs_start, batch, exc)
-            _check_row_count(rows, source.num_rows)
+            _check_rows(rows, source.num_rows)
             if shared:
-                rows = WindowBatch(rows, batch.indices).assemble()
+                try:
+                    rows = batch._with_rows(rows).assemble()
+                except Exception as exc:
+                    if not _should_continue(exc):
+                        raise
+                    return _transform_isolated(abs_start, batch, exc)
             return [(abs_start + j, row) for j, row in enumerate(rows)], 0
 
         def _tx_call_guarded(abs_start, batch, fetch_ms):

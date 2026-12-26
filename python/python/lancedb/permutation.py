@@ -910,9 +910,11 @@ class WindowBatch:
         The distinct rows of the windows, in table order, as returned by the
         permutation's format or transform.
     indices: dict[str, np.ndarray]
-        For each selected column, the positions in `rows` of every window's values: an
-        int64 array of shape ``(B, length)``.  Columns with the same windows share one
-        array.
+        For each column of `rows`, under the name it has there, the positions of
+        every window's values: an int64 array of shape ``(B, length)``.  If a transform
+        returns something without column names, such as one tensor, the keys are the
+        selected columns.  Today every column shares the same array.  There is one
+        entry per column so that columns can have different windows in the future.
     """
 
     rows: Any
@@ -922,10 +924,11 @@ class WindowBatch:
         """The number of windows"""
         return len(next(iter(self.indices.values())))
 
-    def _positions(self, column: str) -> np.ndarray:
-        # A transform can rename and add columns. Every column of a permutation has
-        # the same windows, so any array is right for those.
-        return self.indices.get(column, next(iter(self.indices.values())))
+    def _with_rows(self, rows: Any) -> "WindowBatch":
+        """The same windows of transformed rows, whose columns can have new names."""
+        positions = next(iter(self.indices.values()))
+        names = _column_names(rows) or list(self.indices)
+        return WindowBatch(rows, dict.fromkeys(names, positions))
 
     def assemble(self) -> Any:
         """
@@ -938,22 +941,29 @@ class WindowBatch:
 
         Tensors and arrays are copied.  Other Python objects are not, so windows that
         share a row share its objects.
+
+        Raises a ValueError if `rows` is a list of dicts with different keys.
         """
         rows = self.rows
         if isinstance(rows, pa.RecordBatch):
-            positions = self._positions(rows.schema.names[0])
+            positions = self.indices[rows.schema.names[0]]
             indices = pa.FixedSizeListArray.from_arrays(
                 pa.array(positions.ravel(), pa.uint64()), positions.shape[1]
             )
             return PermutationReader._rows_to_windows(rows, indices)
         if isinstance(rows, dict):
             return {
-                name: _gather(values, self._positions(name))
+                name: _gather(values, self.indices[name])
                 for name, values in rows.items()
             }
         if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
             names = rows[0].keys() if rows else ()
-            positions = {name: self._positions(name).tolist() for name in names}
+            if any(row.keys() != names for row in rows):
+                raise ValueError(
+                    "Cannot assemble windows because the transform did not return "
+                    "the same keys for every row"
+                )
+            positions = {name: self.indices[name].tolist() for name in names}
             return [
                 {
                     name: _stack([rows[i][name] for i in positions[name][window]])
@@ -966,6 +976,17 @@ class WindowBatch:
             f"list with one dict per row, not {type(rows).__name__}; "
             "use indices instead"
         )
+
+
+def _column_names(rows: Any) -> list[str]:
+    """The names of the columns in the output of a transform, if it has any."""
+    if isinstance(rows, (pa.RecordBatch, pa.Table)):
+        return rows.schema.names
+    if isinstance(rows, dict):
+        return list(rows)
+    if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+        return list(dict.fromkeys(name for row in rows for name in row))
+    return list(getattr(rows, "columns", ()))
 
 
 def _gather(values: Any, positions: np.ndarray) -> Any:
@@ -2186,9 +2207,8 @@ class Permutation:
             rows, indices = LOOP.run(do_take_window_rows())
             positions = indices.flatten().to_numpy().astype(np.int64)
             positions = positions.reshape(len(offsets), indices.type.list_size)
-            return WindowBatch(
-                self.transform_fn(rows), dict.fromkeys(rows.schema.names, positions)
-            )
+            batch = WindowBatch(rows, dict.fromkeys(rows.schema.names, positions))
+            return batch._with_rows(self.transform_fn(rows))
 
         async def do_take_offsets():
             return await self.reader.take_offsets(offsets, selection=self.selection)
