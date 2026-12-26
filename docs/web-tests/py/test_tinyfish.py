@@ -92,7 +92,8 @@ def test_tinyfish_search_and_fetch() -> None:
 
     db = lancedb.connect(tempfile.mkdtemp(prefix="lancedb-tinyfish-"))
     table = db.create_table("tinyfish_pages", schema=WebChunk)
-    table.add(rows)
+    if rows:
+        table.add(rows)
     print(f"Added {table.count_rows()} chunks")
     # --8<-- [end:tinyfish_table]
 
@@ -119,18 +120,18 @@ def test_tinyfish_search_and_fetch() -> None:
         fetched_news = client.fetch.get_contents(urls=news_urls, format="markdown")
         for error in fetched_news.errors:
             print("Skipped", error.url, error.error)
-        table.add(
-            [
-                {
-                    "text": chunk,
-                    "source_url": page.final_url or page.url,
-                    "title": page.title or "",
-                }
-                for page in fetched_news.results
-                if page.text
-                for chunk in chunk_markdown(page.text)
-            ]
-        )
+        news_rows = [
+            {
+                "text": chunk,
+                "source_url": page.final_url or page.url,
+                "title": page.title or "",
+            }
+            for page in fetched_news.results
+            if page.text
+            for chunk in chunk_markdown(page.text)
+        ]
+        if news_rows:
+            table.add(news_rows)
     print(f"Table now holds {table.count_rows()} chunks")
     # --8<-- [end:tinyfish_add_news]
 
