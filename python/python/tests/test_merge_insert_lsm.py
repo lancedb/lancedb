@@ -282,6 +282,72 @@ def test_lsm_merge_insert_rejects_non_upsert(tmp_path):
         table.merge_insert([]).when_not_matched_insert_all().execute(_reader([4]))
 
 
+def test_lsm_merge_insert_after_schema_change(tmp_path):
+    tag = pa.field("tag", pa.string())
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False), tag])
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(seconds=0))
+    data = pa.Table.from_pylist([{"id": 1, "tag": "old"}], schema)
+    table = db.create_table("t", data)
+    table.set_unenforced_primary_key("id")
+    table.enable_rte(RTEWriteSpec.unsharded())
+
+    def upsert(row):
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(pa.Table.from_pylist([row], table.schema))
+        )
+
+    def rows():
+        return sorted(table.search().to_list(), key=lambda row: row["id"])
+
+    upsert({"id": 2, "tag": "old"})  # opens the shard writer
+
+    # The new column looks like the dropped one, but is empty.
+    table.drop_columns(["tag"])
+    table.add_columns(tag)
+    upsert({"id": 3, "tag": "new"})
+    expected = [
+        {"id": 1, "tag": None},
+        {"id": 2, "tag": None},
+        {"id": 3, "tag": "new"},
+    ]
+    assert rows() == expected
+    table.close_rte_writers()
+    assert rows() == expected
+
+    upsert({"id": 1, "tag": "new"})
+    table.alter_columns({"path": "tag", "rename": "label"})
+    upsert({"id": 2, "label": "renamed"})
+    assert [row["label"] for row in rows()] == ["new", "renamed", "new"]
+
+    table.add_columns(pa.field("score", pa.int64()))
+    upsert({"id": 4, "label": None, "score": 7})
+    assert [row["score"] for row in rows()] == [None, None, None, 7]
+
+    table.drop_columns(["label"])
+    upsert({"id": 5, "score": 8})
+    assert [row["score"] for row in rows()] == [None, None, None, 7, 8]
+
+
+def test_lsm_merge_insert_after_schema_change_by_another_handle(tmp_path):
+    table = _bucket_table(tmp_path)
+    _lsm_upsert(table, [4])
+
+    other = lancedb.connect(tmp_path).open_table("t")
+    other.add_columns(pa.field("tag", pa.string()))
+
+    row = {"id": 5, "value": 50, "tag": "a"}
+    (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(pa.Table.from_pylist([row], table.schema))
+    )
+    assert table.search().where("id = 5").to_list() == [row]
+
+
 def test_lsm_close_writers(tmp_path):
     table = _bucket_table(tmp_path)
     (
@@ -845,3 +911,38 @@ async def test_async_lsm_delete(tmp_path):
 
     reopened = await db.open_table("t")
     assert (await reopened.query().to_arrow())["id"].to_pylist() == [2]
+
+
+def test_lsm_count_rows(tmp_path):
+    from lancedb.expr import col, lit
+
+    table = _bucket_table(tmp_path)  # base ids 1, 2, 3
+    _lsm_upsert(table, [3, 4, 5, 6])  # replaces 3, adds 4, 5 and 6
+
+    assert table.search().to_arrow().num_rows == 6
+    assert table.count_rows() == len(table) == 6
+    assert table.count_rows("id > 3") == 3
+    assert table.count_rows(col("id") > lit(3)) == 3
+
+    table.delete("id IN (1, 4)")
+    assert table.count_rows() == 4
+    assert table.count_rows("id > 3") == 2
+
+
+@pytest.mark.asyncio
+async def test_async_lsm_count_rows(tmp_path):
+    db = await lancedb.connect_async(
+        tmp_path, read_consistency_interval=timedelta(seconds=0)
+    )
+    table = await db.create_table("t", _reader([1, 2, 3]))
+    await table.set_unenforced_primary_key("id")
+    await table.enable_rte(RTEWriteSpec.unsharded())
+    await (
+        table.merge_insert([])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(_reader([3, 4, 5]))
+    )
+
+    assert await table.count_rows() == 5
+    assert await table.count_rows("id > 3") == 2

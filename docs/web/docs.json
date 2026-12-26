@@ -631,11 +631,13 @@
               "integrations/embedding/imagebind",
               "integrations/embedding/instructor",
               "integrations/embedding/jina",
+              "integrations/embedding/martllm",
               "integrations/embedding/nvidia",
               "integrations/embedding/ollama",
               "integrations/embedding/openai",
               "integrations/embedding/openclip",
               "integrations/embedding/sentence-transformers",
+              "integrations/embedding/trustedrouter",
               "integrations/embedding/voyageai",
               "integrations/embedding/superlinked"
             ]

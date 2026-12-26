@@ -79,11 +79,17 @@ pub(crate) async fn execute_refresh(
     let native = view.as_native().ok_or_else(|| Error::NotSupported {
         message: "this operation is only supported on LanceDB Embedded".into(),
     })?;
-    native.dataset.ensure_mutable()?;
-    let lock = refresh_lock(native.dataset.get().await?.uri());
+    let initial = native.dataset.writable_dataset().await?;
+    let expected_branch = initial.manifest().branch.clone();
+    let lock = refresh_lock(initial.uri());
     let _guard = lock.lock().await;
     native.dataset.reload().await?;
-    let view_ds = native.dataset.get().await?.as_ref().clone();
+    let view_ds = native
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?
+        .as_ref()
+        .clone();
     ensure_no_mem_wal(&view_ds, "materialized view", view.name()).await?;
 
     let definition = match super::read_definition(&view_ds.schema().metadata)? {
@@ -201,11 +207,17 @@ pub async fn replace_materialized_view_fragments(
     let native = view.as_native().ok_or_else(|| Error::NotSupported {
         message: "this operation is only supported on LanceDB Embedded".into(),
     })?;
-    native.dataset.ensure_mutable()?;
-    let lock = refresh_lock(native.dataset.get().await?.uri());
+    let initial = native.dataset.writable_dataset().await?;
+    let expected_branch = initial.manifest().branch.clone();
+    let lock = refresh_lock(initial.uri());
     let _guard = lock.lock().await;
     native.dataset.reload().await?;
-    let dataset = native.dataset.get().await?.as_ref().clone();
+    let dataset = native
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?
+        .as_ref()
+        .clone();
     if super::read_definition_sql(&dataset.schema().metadata)?.is_none() {
         return Err(Error::NotAMaterializedView {
             name: view.name().to_string(),

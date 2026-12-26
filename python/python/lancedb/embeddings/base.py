@@ -7,14 +7,22 @@ import copy
 from functools import cached_property
 import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 import re
 import threading
-from typing import Any, Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+)
 from tqdm import tqdm
 
 from .utils import (
@@ -22,6 +30,7 @@ from .utils import (
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    MissingEmbeddingConfigError,
     RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
@@ -34,6 +43,8 @@ def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int,
     should be passed on whole: no `batch_size`, an input that cannot be sliced
     (a single string, say), or one that already fits in a slice.
     """
+    if batch_size is not None and isinstance(batch_size, (bool, np.bool_)):
+        raise ValueError("batch_size must be an integer, not bool")
     if batch_size is None or not isinstance(
         inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
     ):
@@ -65,6 +76,11 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 
 # Marks a worker thread with the function whose slice it is running.
 _slice_worker = threading.local()
+
+# Whether text is being embedded for a query. `generate_embeddings` has no argument
+# for it, so this carries it through subclass overrides to providers that embed
+# queries and documents differently.
+_embedding_query: ContextVar[bool] = ContextVar("_embedding_query", default=False)
 
 _STRIPPED = object()
 _EXECUTION_CONFIG_FIELDS = frozenset({"max_retries", "batch_size", "max_concurrency"})
@@ -141,6 +157,10 @@ class EmbeddingFunction(BaseModel, ABC):
     3. ndims() which returns the number of dimensions of the vector column
     """
 
+    # The text of a validation error would otherwise quote the settings, resolved API
+    # key included. `ValidationError.errors()` still has the rejected input.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     # Maximum number of retries for transient errors (rate limits, 5xx responses,
     # connection errors, ...), with exponential backoff capped at 60 seconds between
     # attempts. Permanent errors (HTTP 4xx other than 408/409/429) are never retried.
@@ -160,6 +180,13 @@ class EmbeddingFunction(BaseModel, ABC):
     _registry_name: str = PrivateAttr()
     _registry_variable_tokens: dict[str, object] = PrivateAttr(default_factory=dict)
     _registry_generation: int = PrivateAttr(default=0)
+
+    @field_validator("max_retries", "batch_size", "max_concurrency", mode="before")
+    @classmethod
+    def _reject_bool_execution_config(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{info.field_name} must be an integer, not bool")
+        return value
 
     @classmethod
     def create(cls, **kwargs):
@@ -227,6 +254,14 @@ class EmbeddingFunction(BaseModel, ABC):
         registry = EmbeddingFunctionRegistry.get_instance()
         sensitive_keys = cls.sensitive_keys()
         for k, v in new_args.items():
+            if (
+                from_metadata
+                and k in _EXECUTION_CONFIG_FIELDS
+                and isinstance(v, (bool, np.bool_))
+            ):
+                # Keep legacy table metadata written before bool rejection readable.
+                new_args[k] = int(v)
+                continue
             sensitive = k in sensitive_keys
             if isinstance(v, (dict, list, tuple)):
                 new_args[k] = cls._resolve_nested(
@@ -411,6 +446,16 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         return []
 
+    def fetches_input_urls(self) -> bool:
+        """
+        Return True if this function downloads URLs found in its input strings.
+
+        When the function is restored from table metadata, this must be allowed
+        with
+        [allow_input_urls][lancedb.embeddings.EmbeddingFunctionRegistry.allow_input_urls].
+        """
+        return False
+
     @abstractmethod
     def compute_query_embeddings(self, *args, **kwargs) -> list[Union[np.array, None]]:
         """
@@ -540,6 +585,8 @@ class EmbeddingFunction(BaseModel, ABC):
         failed: Optional[threading.Event] = None,
     ) -> list:
         """Run embedding slices with bounded concurrency and preserve input order."""
+        if isinstance(self.max_concurrency, (bool, np.bool_)):
+            raise ValueError("max_concurrency must be an integer, not bool")
         results: list = []
         workers = min(self.max_concurrency, len(bounds))
         if getattr(_slice_worker, "function", None) is self:
@@ -606,6 +653,12 @@ class EmbeddingFunction(BaseModel, ABC):
         return tuple(names)
 
     def model_copy(self, *, update=None, deep=False):
+        if update:
+            for field_name in _EXECUTION_CONFIG_FIELDS:
+                if field_name in update and isinstance(
+                    update[field_name], (bool, np.bool_)
+                ):
+                    raise ValueError(f"{field_name} must be an integer, not bool")
         trusted_update = (
             update
             and hasattr(self, "_original_args")
@@ -647,7 +700,19 @@ class EmbeddingFunction(BaseModel, ABC):
             changed = {}
             removed = set()
             for k, v in update.items():
-                if k not in type(self).model_fields or k in sensitive:
+                if k not in type(self).model_fields:
+                    continue
+                if k in sensitive:
+                    # Keep pure `$var:name` references so rotating a credential
+                    # variable updates table metadata without persisting raw
+                    # secrets or `:default` fallbacks.
+                    if (
+                        isinstance(v, str)
+                        and v.startswith("$var:")
+                        and v[5:]
+                        and ":" not in v[5:]
+                    ):
+                        changed[k] = v
                     continue
                 sanitized = _strip_hardcoded_credentials(k, v)
                 if sanitized is _STRIPPED:
@@ -813,6 +878,20 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
 
+    @field_validator("image_download_timeout", mode="before")
+    @classmethod
+    def _reject_bool_image_download_timeout(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("image_download_timeout must be a number, not bool")
+        return value
+
+    @field_validator("image_download_max_bytes", mode="before")
+    @classmethod
+    def _reject_bool_image_download_max_bytes(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("image_download_max_bytes must be an integer, not bool")
+        return value
+
     @staticmethod
     def _normalize_features(vector: np.ndarray) -> np.ndarray:
         # Scale before squaring to avoid overflow and underflow in the norm.
@@ -881,10 +960,17 @@ class TextEmbeddingFunction(EmbeddingFunction):
     A callable ABC for embedding functions that take text as input
     """
 
+    # Set by providers that reject empty strings, to skip them like null texts.
+    _skip_empty_texts: ClassVar[bool] = False
+
     def compute_query_embeddings(
         self, query: str, *args, **kwargs
     ) -> list[Union[np.array, None]]:
-        return self.compute_source_embeddings(query, *args, **kwargs)
+        token = _embedding_query.set(True)
+        try:
+            return self.compute_source_embeddings(query, *args, **kwargs)
+        finally:
+            _embedding_query.reset(token)
 
     def compute_source_embeddings(
         self, texts: TEXT, *args, **kwargs
@@ -897,7 +983,12 @@ class TextEmbeddingFunction(EmbeddingFunction):
         texts = self.sanitize_input(texts)
         # A null text has no embedding. Pass only real texts to the function so none
         # of them has to deal with null, then put None back in its place.
-        present = [i for i, text in enumerate(texts) if text is not None]
+        present = [
+            i
+            for i, text in enumerate(texts)
+            if text is not None
+            and not (self._skip_empty_texts and isinstance(text, str) and not text)
+        ]
         all_present = len(present) == len(texts)
         if not all_present and not present:
             return [None] * len(texts)
@@ -951,4 +1042,23 @@ class UntrustedEmbeddingFunction(EmbeddingFunction):
         raise self._error()
 
     def ndims(self) -> int:
+        raise self._error()
+
+
+class _UnsupportedNodeEmbeddingFunction(UntrustedEmbeddingFunction):
+    """
+    Stands in for a function that Node.js stored with options that Python can't
+    apply. The table stays usable for anything that doesn't need the function.
+    """
+
+    def _error(self) -> MissingEmbeddingConfigError:
+        return MissingEmbeddingConfigError(
+            f"Embedding function {self.function_name!r} was configured in Node.js "
+            "with options that the Python SDK does not support: "
+            f"{', '.join(self.reasons)}. Pass vectors yourself, or use the Node.js "
+            "SDK for automatic embeddings."
+        )
+
+    def safe_model_dump(self):
+        # Saving it for another table would lose the unsupported options.
         raise self._error()

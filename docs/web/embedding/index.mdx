@@ -106,6 +106,13 @@ to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 | API key | `api_key="..."`, environment variables, or `$var:` | `apiKey: "..."`, environment variables, or `$var:` | Constructor argument or environment variable |
 | Device | Provider-specific, for example `device="cuda"` | Provider-specific | Provider-specific |
 
+Python can use a table whose embedding function was set in TypeScript, if it can compute the same vectors. For
+the built-in functions it uses the stored model, and for OpenAI also the stored API key. VoyageAI always reads
+`VOYAGE_API_KEY`. Text search and rows without vectors raise an error if the table uses `outputDimension`,
+`truncation`, `baseUrl`, a multimodal model or a `$var:` model for VoyageAI, or `tokenizer` or `tokenizerOptions`
+for Hugging Face. Pass vectors yourself for such a table, and for a Hugging Face model that has no PyTorch
+weights. Register a function of your own in Python under the same name.
+
 In Python, the source column is passed to the embedding function in slices of `batch_size` rows. Without
 `batch_size`, each incoming batch is one call; the OpenAI function defaults to 256 rows per request. Each slice
 is retried on its own, so a transient error does not repeat slices that already finished. Set `max_concurrency`
@@ -136,11 +143,19 @@ keeps supplied vectors while filling null rows.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
-are null, not as a null struct.
+are null, not as a null struct. If a field inside it that is not itself a struct cannot be null, a null struct is
+stored instead.
 
-In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
-a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
-embedding functions receive the null values and must handle them, for example by returning null for that row.
+In TypeScript, the built-in `openai`, `voyageai` and `huggingface` functions skip rows whose source text is null
+and store a null vector for them, so the vector column must be nullable if the source column can contain nulls. The
+`openai` and `voyageai` functions do the same for empty strings, which their APIs reject. Custom embedding functions
+receive the null values and must handle them, for example by returning null for that row.
+
+In Rust, the built-in `OpenAIEmbeddingFunction`, `BedrockEmbeddingFunction`, and `SentenceTransformersEmbeddings`
+providers also skip source rows with null text and store a null vector for them, so the vector column must be nullable
+if the source column can contain nulls. `OpenAIEmbeddingFunction` does the same for empty strings, which the OpenAI API
+rejects (so the vector column must also be nullable if the source column can contain empty strings). Custom
+`EmbeddingFunction` implementations receive the source array with null values and must handle them.
 
 In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
 embedding definition. Remove extra columns such as `_distance` before you write search results back.
@@ -185,7 +200,7 @@ otherwise can't compute embeddings. Call `set_var("device", "cuda", secret=False
 every process that computes embeddings, as in the example above.
 </Note>
 
-Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
+Find the full list of arguments for each provider in the [integrations](/integrations/embedding/huggingface) section.
 
 ### Switch embedding models {#switch-embedding-models}
 
@@ -316,7 +331,7 @@ LanceDB supports most popular embedding providers.
 | ImageBind | `imagebind` | Text, Images, Audio, Video |
 | ... | ... | ... |
 
-You can find all supported embedding models in the [integrations](/integrations/embedding) section.
+You can find all supported embedding models in the [integrations](/integrations/embedding/huggingface) section.
 
 ## Embeddings in LanceDB Enterprise {#embeddings-in-lancedb-enterprise}
 <Badge color="red">Enterprise</Badge>
