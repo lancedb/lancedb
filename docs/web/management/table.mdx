@@ -760,6 +760,29 @@ Declare a blob column with `lancedb.blob()` in Python and TypeScript, or
     </CodeBlock>
 </CodeGroup>
 
+In Python, you can also declare blob columns on a `LanceModel` with `Blob`
+(non-nullable) or `Optional[Blob]` / `Blob | None` (nullable), including inside
+nested models:
+
+```python
+from typing import Optional
+from lancedb.pydantic import Blob, LanceModel, Vector
+
+
+class Photo(LanceModel):
+    id: int
+    embedding: Vector(128)
+    image: Blob
+    thumbnail: Optional[Blob] = None
+```
+
+`Photo.to_arrow_schema()` emits the same `lance.blob.v2` column fields as
+`lancedb.blob()`, and `Blob` fields accept `bytes`, `bytearray`, `memoryview`,
+non-empty URI strings, and blob input dicts (`{"data": ...}` or
+`{"uri": ..., "position": ..., "size": ...}`). `Blob` fields cannot be used as
+embedding function source fields (`fn.SourceField()`) yet because embedding
+functions receive blob storage dicts instead of raw bytes.
+
 #### Ingest blobs {#multimodal-blob-v2-ingest}
 
 Pass raw bytes for each blob value. In Python, a blob column accepts `bytes`.
@@ -798,14 +821,23 @@ above:
 </CodeGroup>
 
 In the Python SDK, `Table.to_pandas()`, `Table.to_arrow()`, and the query builder
-methods `to_pandas()`, `to_arrow()`, `to_list()`, and `to_batches()` accept a
-`blob_mode` argument. Sync and async query builders support the same modes:
+methods `to_pandas()`, `to_arrow()`, `to_list()`, `to_batches()`, and
+`to_pydantic()` accept a `blob_mode` argument. Sync and async query builders
+support the same modes:
 
 | `blob_mode` | `to_pandas()` | `to_arrow()` and `to_list()` |
 | --- | --- | --- |
 | `"lazy"` | Default. Local plain scans return seekable `BlobFile` handles; local vector, full-text, hybrid, and ordered queries return descriptor dicts. Enterprise queries raise `NotImplementedError`. | Default. Returns descriptors carrying `_lance_row_id` so the result table can be passed to `fetch_blobs` or `fetch_blob_files`. |
 | `"descriptions"` | Returns descriptor dicts with `kind`, `position`, `size`, `blob_id`, and `blob_uri`. | Returns the 5-field descriptor without `_lance_row_id`. |
 | `"bytes"` | Materializes each blob as `bytes` in the DataFrame. | Materializes each blob as `large_binary` in Arrow or `bytes` in Python dicts. |
+
+For `to_pydantic(Model, blob_mode=...)`, pass `blob_mode="bytes"` when `Model`
+contains top-level or struct-nested `Blob` fields. Calling `to_pydantic()` with
+`blob_mode="lazy"` (the default) or `blob_mode="descriptions"` raises
+`ValueError` when returned rows contain blob descriptors for a `Blob` field on
+`Model` (empty results return `[]`). Blobs inside lists cannot be materialized
+with `blob_mode="bytes"`; read their descriptors with `to_arrow()` or
+`to_list()` instead.
 
 Lazy descriptors carry `_lance_row_id` only when the result has no `_rowid`
 column. If you select `_rowid` by name or call `with_row_id(True)`, the fetch
@@ -819,8 +851,8 @@ For supported v2 blob projections, `to_pandas(blob_mode="bytes")` and
 pylance. Eligible local plain scans also convert row-addressable legacy blob
 bytes without pylance. Pandas conversions that need the Lance scanner,
 including local plain-scan `"lazy"` handles and scanner-only options, still
-require pylance. `to_arrow()`, `to_list()`, `to_batches()`, and the fetch
-methods do not require pylance for supported queries.
+require pylance. `to_arrow()`, `to_list()`, `to_batches()`, `to_pydantic()`,
+and the fetch methods do not require pylance for supported queries.
 
 On Enterprise tables, call `table.search()` for `blob_mode="bytes"`. The sync
 `Table.to_pandas()` and `Table.to_arrow()` conversions are unsupported. For

@@ -68,7 +68,10 @@ from ._lancedb import (
     _validate_arrow_extensions,
 )
 from ._blob import (
+    _BLOB_DESCRIPTOR_ERROR,
     BlobFile,
+    _is_blob_descriptor_dict,
+    _is_blob_descriptor_struct,
     _normalize_blob_descriptor,
     _normalize_blob_range_requests,
     _normalize_blob_row_ids,
@@ -185,11 +188,13 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    _BLOB_EXTENSION_NAME,
     _BLOB_V2_STORAGE_TYPE,
     BasePath,
     _field_extension_name,
     _is_json_field,
     _restore_blob_extensions,
+    _type_contains_blob_v2,
     blob_v2_column_paths,
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
@@ -992,74 +997,8 @@ def _legacy_create_index_params(**params: Any) -> List[str]:
     return names
 
 
-_BLOB_DESCRIPTOR_REQUIRED_FIELDS = frozenset(
-    {"kind", "position", "size", "blob_id", "blob_uri"}
-)
-_BLOB_DESCRIPTOR_OPTIONAL_FIELDS = frozenset({"_lance_row_id", "source"})
-_BLOB_DESCRIPTOR_ALLOWED_FIELDS = (
-    _BLOB_DESCRIPTOR_REQUIRED_FIELDS | _BLOB_DESCRIPTOR_OPTIONAL_FIELDS
-)
-_BLOB_DESCRIPTOR_ERROR = (
-    "Cannot write blob query descriptors back into a blob column. "
-    "Read blob payloads with blob_mode='bytes' or open_blob_files() before writing."
-)
 _OVERWRITE_LOOKAHEAD_MAX_BATCHES = 8
 _OVERWRITE_LOOKAHEAD_MAX_BYTES = 4 * 1024 * 1024
-
-
-def _is_blob_descriptor_int(value: Any) -> bool:
-    return value is None or (
-        isinstance(value, (int, np.integer)) and not isinstance(value, bool)
-    )
-
-
-def _is_blob_descriptor_dict(value: Any) -> bool:
-    if not isinstance(value, Mapping):
-        return False
-    keys = set(value.keys())
-    if not (
-        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= keys <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
-    ):
-        return False
-    return (
-        all(
-            _is_blob_descriptor_int(value[name])
-            for name in ("kind", "position", "size", "blob_id")
-        )
-        and (value["blob_uri"] is None or isinstance(value["blob_uri"], str))
-        and (
-            "_lance_row_id" not in value
-            or _is_blob_descriptor_int(value["_lance_row_id"])
-        )
-        and (
-            "source" not in value
-            or value["source"] is None
-            or isinstance(value["source"], Mapping)
-        )
-    )
-
-
-def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
-    if not pa.types.is_struct(data_type):
-        return False
-    names = set(struct_field_names(data_type))
-    if not (
-        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
-    ):
-        return False
-    validators = {
-        "kind": pa.types.is_integer,
-        "position": pa.types.is_integer,
-        "size": pa.types.is_integer,
-        "blob_id": pa.types.is_integer,
-        "blob_uri": _is_string_like,
-        "_lance_row_id": pa.types.is_integer,
-        "source": pa.types.is_struct,
-    }
-    return all(
-        pa.types.is_null(field.type) or validators[field.name](field.type)
-        for field in data_type
-    )
 
 
 def _blob_value_to_storage(
@@ -1404,6 +1343,138 @@ def _fields_with_uint64(
     ]
 
 
+def _blob_storage_type(data_type: pa.DataType) -> pa.DataType:
+    if (
+        isinstance(data_type, pa.ExtensionType)
+        and data_type.extension_name == _BLOB_EXTENSION_NAME
+    ):
+        return data_type.storage_type
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [field.with_type(_blob_storage_type(field.type)) for field in data_type]
+        )
+    if _is_list_like(data_type):
+        value_field = data_type.value_field.with_type(
+            _blob_storage_type(data_type.value_type)
+        )
+        return _with_list_value_field(pa.field("", data_type), value_field).type
+    return data_type
+
+
+def _convert_blob_row_value(value: Any, data_type: pa.DataType) -> Any:
+    if value is None:
+        return None
+    if (
+        isinstance(data_type, pa.ExtensionType)
+        and data_type.extension_name == _BLOB_EXTENSION_NAME
+    ):
+        return _blob_value_to_storage(value)
+    if pa.types.is_struct(data_type) and isinstance(value, Mapping):
+        changed = False
+        converted = {}
+        for field in data_type:
+            if field.name not in value:
+                continue
+            original = value[field.name]
+            updated = _convert_blob_row_value(original, field.type)
+            if updated is not original:
+                changed = True
+            converted[field.name] = updated
+        if not changed:
+            return value
+        result = dict(value)
+        result.update(converted)
+        return result
+    if _is_list_like(data_type) and isinstance(value, (list, tuple)):
+        return [_convert_blob_row_value(item, data_type.value_type) for item in value]
+    return value
+
+
+def _wrap_blob_extensions(
+    array: pa.Array | pa.ChunkedArray, target_type: pa.DataType
+) -> pa.Array | pa.ChunkedArray:
+    # Wrap storage structs recursively instead of Table.cast(schema), which fails
+    # for nested extension types on PyArrow 16.
+    if isinstance(array, pa.ChunkedArray):
+        if array.num_chunks == 0:
+            return pa.chunked_array([], type=target_type)
+        return pa.chunked_array(
+            [_wrap_blob_extensions(chunk, target_type) for chunk in array.chunks],
+            type=target_type,
+        )
+    if (
+        isinstance(target_type, pa.ExtensionType)
+        and target_type.extension_name == _BLOB_EXTENSION_NAME
+    ):
+        return pa.ExtensionArray.from_storage(target_type, array)
+    if pa.types.is_struct(target_type):
+        children = [
+            _wrap_blob_extensions(array.field(i), target_type.field(i).type)
+            for i in range(target_type.num_fields)
+        ]
+        mask = array.is_null() if array.null_count else None
+        return pa.StructArray.from_arrays(children, fields=list(target_type), mask=mask)
+    if _is_list_like(target_type):
+        mask = array.is_null() if array.null_count else None
+        values = _wrap_blob_extensions(array.values, target_type.value_type)
+        if pa.types.is_fixed_size_list(target_type):
+            return pa.FixedSizeListArray.from_arrays(
+                values, type=target_type, mask=mask
+            )
+        if pa.types.is_large_list(target_type):
+            return pa.LargeListArray.from_arrays(
+                array.offsets, values, type=target_type, mask=mask
+            )
+        return pa.ListArray.from_arrays(
+            array.offsets, values, type=target_type, mask=mask
+        )
+    return array
+
+
+def _pylist_to_arrow_with_blobs(
+    rows: list[dict[str, Any]], schema: pa.Schema
+) -> pa.Table:
+    blob_top_fields = {
+        field.name for field in schema if _type_contains_blob_v2(field.type)
+    }
+    storage_schema = pa.schema(
+        [
+            field.with_type(_blob_storage_type(field.type))
+            if field.name in blob_top_fields
+            else field
+            for field in schema
+        ],
+        metadata=schema.metadata,
+    )
+    if rows:
+        blob_fields = [field for field in schema if field.name in blob_top_fields]
+        converted_rows = []
+        for row in rows:
+            updated_row = dict(row)
+            for field in blob_fields:
+                if field.name in updated_row:
+                    updated_row[field.name] = _convert_blob_row_value(
+                        updated_row[field.name], field.type
+                    )
+            converted_rows.append(updated_row)
+    else:
+        converted_rows = rows
+    raw_table = pa.Table.from_pylist(converted_rows, schema=storage_schema)
+    columns = [
+        _wrap_blob_extensions(raw_table.column(i), field.type)
+        if field.name in blob_top_fields
+        else raw_table.column(i)
+        for i, field in enumerate(schema)
+    ]
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
+def _empty_table_for_schema(schema: pa.Schema) -> pa.Table:
+    if not blob_v2_column_paths(schema):
+        return schema.empty_table()
+    return _pylist_to_arrow_with_blobs([], schema)
+
+
 def _models_to_arrow(
     models: list,
     schema: Optional[pa.Schema],
@@ -1426,7 +1497,9 @@ def _models_to_arrow(
             else _fields_with_uint64(model_schema, target)
         )
         input_schema = pa.schema(fields, metadata=model_schema.metadata)
-        return pa.Table.from_pylist(rows, schema=input_schema)
+        if not blob_v2_column_paths(input_schema):
+            return pa.Table.from_pylist(rows, schema=input_schema)
+        return _pylist_to_arrow_with_blobs(rows, input_schema)
 
     try:
         table = convert(schema)
@@ -1833,7 +1906,7 @@ def _into_pyarrow_reader(
         if not data:
             if schema is None:
                 raise ValueError("Cannot create table from empty list without a schema")
-            return pa.Table.from_pylist(data, schema=schema).to_reader()
+            return _empty_table_for_schema(schema).to_reader()
 
         # convert to list of dict if data is a bunch of LanceModels
         if _is_model_list(data):
@@ -2352,7 +2425,7 @@ def _peek_staged_batches(
     batches = iter(data)
     end = object()
     first = next(batches, end)
-    return schema.empty_table() if first is end else chain((first,), batches)
+    return _empty_table_for_schema(schema) if first is end else chain((first,), batches)
 
 
 def _typed_batches(
@@ -2378,7 +2451,7 @@ def _typed_batches(
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
-        yield schema.empty_table()
+        yield _empty_table_for_schema(schema)
 
 
 class _EmbeddingFunctionCache:
@@ -2465,7 +2538,7 @@ async def _prepare_add_data(
 
     if isinstance(data, list) and not data:
         # An empty list carries no types, so take them from the table.
-        data = schema.empty_table()
+        data = _empty_table_for_schema(schema)
 
     # Resolve optional DataFrame converters before checking for batch iterables.
     _register_optional_converters()
@@ -6014,7 +6087,7 @@ class Table(ABC):
         # batches :(
         num_offsets = len(offsets)
         if num_offsets == 0:
-            return self.schema.empty_table()
+            return _empty_table_for_schema(self.schema)
         indices = list(range(num_offsets))
         permutation = sorted(indices, key=lambda idx: offsets[idx])
         permutation_inv = [0] * num_offsets
