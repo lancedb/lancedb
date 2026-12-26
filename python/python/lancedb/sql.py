@@ -73,9 +73,10 @@ def _without_coarse_pandas_timedeltas(value: Any) -> Any:
         if all(new is value[k] for k, new in entries.items()):
             return value
         return entries
-    if isinstance(value, (list, tuple)) or (
+    if isinstance(value, (list, tuple, set, frozenset)) or (
         isinstance(value, np.ndarray) and value.dtype == object and value.ndim == 1
     ):
+        # pyarrow reads a set as a list, in its iteration order.
         items = [_without_coarse_pandas_timedeltas(v) for v in value]
         if all(new is old for new, old in zip(items, value)):
             return value
@@ -153,9 +154,9 @@ def _with_pandas_nanoseconds(value: Any, data_type: pa.DataType) -> pa.DataType:
                 for field in data_type
             ]
         )
-    if isinstance(value, (list, tuple, np.ndarray)) and not pa.types.is_struct(
-        data_type
-    ):
+    if isinstance(
+        value, (list, tuple, set, frozenset, np.ndarray)
+    ) and not pa.types.is_struct(data_type):
         if not hasattr(data_type, "value_type"):
             return data_type
         value_type = _elements_with_pandas_nanoseconds(value, data_type.value_type)

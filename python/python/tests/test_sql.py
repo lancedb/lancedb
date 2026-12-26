@@ -335,6 +335,7 @@ def test_pandas_parameters_keep_nanoseconds():
             {b"at": when},
             [{"at": when}, {"other": far}],
             np.array(when, dtype=object),
+            {when},
         ]
     )
     assert keyed.schema.types == [
@@ -343,7 +344,9 @@ def test_pandas_parameters_keep_nanoseconds():
             pa.struct([("at", pa.timestamp("ns")), ("other", pa.timestamp("us"))])
         ),
         pa.timestamp("ns"),
+        pa.list_(pa.timestamp("ns")),
     ]
+    assert keyed.column(3)[0][0].value == 123456789
 
     before = to_parameter_batch([pd.Timestamp(-1, unit="ns")]).column(0)
     assert before.type == pa.timestamp("ns") and before[0].value == -1
@@ -353,7 +356,7 @@ def test_pandas_parameters_keep_nanoseconds():
         assert to_parameter_batch([far]).column(0)[0].as_py() == far.to_pydatetime()
         # pyarrow misreads such a Timedelta on pandas 2 (apache/arrow#37291).
         wait = pd.Timedelta(123, unit="s").as_unit("s")
-        batch = to_parameter_batch([wait, [wait]])
+        batch = to_parameter_batch([wait, {wait}])
         assert batch.schema.types == [pa.duration("us"), pa.list_(pa.duration("us"))]
         assert batch.to_pylist() == [
             {"1": timedelta(seconds=123), "2": [timedelta(seconds=123)]}
