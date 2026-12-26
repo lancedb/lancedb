@@ -19,6 +19,7 @@ operators::
 
 from __future__ import annotations
 
+import operator
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -81,6 +82,28 @@ def _is_signed_literal(value: object) -> bool:
     ) and not isinstance(value, bool)
 
 
+# NumPy's comparisons, with the operators for ``expr <= value`` and ``value <= expr``.
+_COMPARISONS = {
+    np.equal: (operator.eq, operator.eq),
+    np.not_equal: (operator.ne, operator.ne),
+    np.less: (operator.lt, operator.gt),
+    np.less_equal: (operator.le, operator.ge),
+    np.greater: (operator.gt, operator.lt),
+    np.greater_equal: (operator.ge, operator.le),
+}
+
+
+def _as_object(value: object) -> object:
+    """Wrap an expression in an object array, which NumPy does not dispatch on."""
+    if isinstance(value, np.generic):
+        value = lit(value)
+    if not isinstance(value, Expr):
+        return value
+    array = np.empty((), dtype=object)
+    array[()] = value
+    return array
+
+
 # Type alias used in annotations.
 ExprLike = Union[
     "Expr",
@@ -134,9 +157,30 @@ class Expr:
     # for dict keys / set membership.
     __hash__ = None  # type: ignore[assignment]
 
-    # Without this, NumPy handles ``np_value <= expr`` itself and first turns a
-    # nanosecond datetime64 or timedelta64 into a plain int.
-    __array_ufunc__ = None
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        """Evaluate ``np_value <= expr`` and ``np.add(1, expr)``.
+
+        NumPy itself would turn a nanosecond datetime64 or timedelta64 into a
+        plain int.
+        """
+        # For ``np_value <= expr`` the value comes as an array without dimensions.
+        inputs = [
+            value[()] if isinstance(value, np.ndarray) and value.ndim == 0 else value
+            for value in inputs
+        ]
+        if (
+            ufunc in _COMPARISONS
+            and method == "__call__"
+            and not kwargs
+            and not any(isinstance(value, np.ndarray) for value in inputs)
+        ):
+            left, right = inputs
+            compare, reflected = _COMPARISONS[ufunc]
+            if isinstance(left, Expr):
+                return compare(left, right)
+            return reflected(right, left)
+        # As objects, the operators of the expressions do the rest.
+        return getattr(ufunc, method)(*map(_as_object, inputs), **kwargs)
 
     def __init__(
         self,
@@ -451,8 +495,10 @@ def lit(
 
     An ``np.datetime64`` has no timezone and is compared as UTC, as in
     ``update()``. For a pandas column with a timezone, ``.values`` holds UTC times
-    too. One without a time of day, such as ``np.datetime64("2024-01-01")``, is a
-    date.
+    too. To compare with the local time of the column instead, pass a naive
+    ``datetime``, for example ``value.astype("datetime64[us]").item()``. An
+    ``np.datetime64`` without a time of day, such as
+    ``np.datetime64("2024-01-01")``, is a date.
 
     Selecting an aware ``datetime`` literal returns ``timestamp[us, tz=UTC]``.
     Cast the literal for another type: ``pa.timestamp("us", tz="Asia/Tokyo")``

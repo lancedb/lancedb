@@ -1363,6 +1363,39 @@ def test_numpy_timedelta_literal(mem_db, dtype):
 
 
 @pytest.mark.parametrize(
+    "value", [np.int64(2), np.float32(1.5), np.bool_(True), np.timedelta64(1, "ns")]
+)
+def test_numpy_value_on_the_left(value):
+    x = col("x")
+    for filt, expected in (
+        (value == x, x == value),
+        (value != x, x != value),
+        (value < x, x > value),
+        (value <= x, x >= value),
+        (value > x, x < value),
+        (value >= x, x <= value),
+        (value + x, lit(value) + x),
+        (value - x, lit(value) - x),
+    ):
+        assert filt.to_sql() == expected.to_sql()
+
+
+def test_numpy_functions_of_expressions():
+    x, hour = col("x"), np.timedelta64(1, "h")
+    for expr, expected in (
+        (np.add(1, x), 1 + x),
+        (np.subtract(x, hour), x - hour),
+        (np.less(hour, x), x > hour),
+        (np.bitwise_and(x > 1, x < 5), (x > 1) & (x < 5)),
+        (np.array([1, 2])[0] * x, 1 * x),
+        ((np.array([1, 2]) + x)[1], 2 + x),
+    ):
+        assert expr.to_sql() == expected.to_sql()
+    with pytest.raises(TypeError, match="ambiguous"):
+        np.array([1, 2]) < x
+
+
+@pytest.mark.parametrize(
     "value, message",
     [
         (np.datetime64(1, "ps"), "sub-nanosecond"),
