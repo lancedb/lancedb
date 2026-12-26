@@ -61,7 +61,9 @@ class Reranker(ABC):
             opntions are "relevance" or "all"
             The type of score to return. If "relevance", will return only the relevance
             score. If "all", will return all scores from the vector and FTS search along
-            with the relevance score.
+            with the relevance score. For a vector-only search, "relevance" removes
+            ``_distance`` and keeps a table column named ``_score``. For a text-only
+            search it is the other way around.
 
         """
         if return_score not in ["relevance", "all"]:
@@ -571,6 +573,14 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    def _drop_search_score(self, results: pa.Table, column: str) -> pa.Table:
+        """Drop one search mode's score column when returning relevance only."""
+        if self.score != "relevance" or column not in results.column_names:
+            return results
+        return results.select(
+            [i for i, name in enumerate(results.column_names) if name != column]
+        )
 
     @staticmethod
     def _drop_relevance_scores(table: pa.Table) -> pa.Table:

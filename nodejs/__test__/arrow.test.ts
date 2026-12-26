@@ -1168,6 +1168,30 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       );
     });
 
+    it("keeps exact nanoseconds when a list also contains fractional milliseconds", () => {
+      const type = new Timestamp(TimeUnit.NANOSECOND, "UTC");
+      const schema = new Schema([
+        new Field("times", new List(new Field("item", type, true)), true),
+      ]);
+      const ms = 1_700_000_000_123;
+      const fraction = ms + 0.5;
+      const child = (values: (number | Date | null)[]) =>
+        makeArrowTable([{ times: values }], { schema }).batches[0].data
+          .children[0].children[0];
+      const ticks = (data: ReturnType<typeof child>, i: number) =>
+        new DataView(data.values.buffer, data.values.byteOffset).getBigInt64(
+          i * 8,
+          true,
+        );
+      const fractionalTicks = ticks(child([fraction]), 0);
+      const mixed = child([fraction, ms, null, new Date(-ms), fraction]);
+      expect(mixed.getValid(2)).toBe(false);
+      expect(ticks(mixed, 0)).toBe(fractionalTicks);
+      expect(ticks(mixed, 1)).toBe(BigInt(ms) * 1_000_000n);
+      expect(ticks(mixed, 3)).toBe(BigInt(-ms) * 1_000_000n);
+      expect(ticks(mixed, 4)).toBe(fractionalTicks);
+    });
+
     it("keeps missing timestamps null on the fractional builder path", () => {
       const item = new Field("item", new Timestamp(TimeUnit.NANOSECOND), false);
       const schema = new Schema([
@@ -2239,6 +2263,2708 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
           makeArrowTable([{ value: first }, { value: second }]),
         ).toThrow(`Previously inferred type ${types} for field value at row 1`);
       }
+    });
+
+    it("will check object keys for maps with number keys", async function () {
+      const mapOf = (keyType: unknown, valueType: unknown = new Utf8()) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", keyType, false),
+              new Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const list = (type: unknown) => new List(new Field("item", type, true));
+      const convert = (type: unknown, m: unknown) =>
+        makeArrowTable([{ m }], {
+          schema: new Schema([new Field("m", type, true)]),
+        }).toArray()[0].m;
+      const int8 = new arrow.Int8();
+
+      for (const [keyType, object, keys] of [
+        [int8, { 127: "a", "-128": "b" }, [127, -128]],
+        [new Int32(), { 1: "a", 2: "b" }, [1, 2]],
+        [new Int64(), { "9007199254740993": "a" }, [9007199254740993n]],
+        [new Float32(), { "1.5": "a", "-Infinity": "b" }, [1.5, -Infinity]],
+        [new Float64(), { [Number.NaN]: "a" }, [Number.NaN]],
+        [new arrow.TimeMillisecond(), { 5: "a" }, [5]],
+        [new Float64(), { "-0": "a" }, [-0]],
+        [new Int64(), { " 0x20000000000001 ": "a" }, [9007199254740993n]],
+        [new TimestampMillisecond(), { 5: "a" }, [5]],
+        [new arrow.TimestampSecond(), { 5000: "a" }, [5000]],
+        [new arrow.TimestampMicrosecond(), { 5000: "a" }, [5000]],
+        [new arrow.TimestampNanosecond(), { 5000: "a" }, [5000]],
+        [new arrow.DurationSecond(), { 5: "a" }, [5n]],
+        [new Dictionary(new Int32(), new Int32()), { 1: "a" }, [1]],
+        [
+          new Dictionary(new TimestampMillisecond(), new Int32()),
+          { 1: "a", "01": "b" },
+          [1, 1],
+        ],
+        [
+          new Dictionary(new arrow.TimestampSecond(), new Int32()),
+          { 5000: "a" },
+          [5000],
+        ],
+        [new Utf8(), { foo: "a", "": "b" }, ["foo", ""]],
+      ] as const) {
+        const map = convert(list(mapOf(keyType)), [object]).get(0);
+        expect(Array.from(map as Iterable<unknown>)).toEqual(
+          Object.values(object).map((value, i) => [keys[i], value]),
+        );
+      }
+
+      // Arrow would store these as 0, NaN, or a wrapped or cut number.
+      for (const [keyType, name] of [
+        [int8, "foo"],
+        [int8, "300"],
+        [int8, "1.5"],
+        [int8, ""],
+        [new ArrowUint8(), "-1"],
+        [new Int64(), "foo"],
+        [new Int64(), ""],
+        [new Int64(), "9223372036854775808"],
+        [new Float16(), "foo"],
+        [new Float32(), "foo"],
+        [new Float64(), " "],
+        [new arrow.TimeMillisecond(), "foo"],
+        [new Int64(), "1.0000000000000001"],
+        [new Int64(), "1e-400"],
+        [new TimestampMillisecond(), ""],
+        [new TimestampMillisecond(), "9223372036854775808"],
+        [new TimestampMillisecond(), "-9223372036854775809"],
+        [new arrow.TimestampSecond(), "foo"],
+        [new Dictionary(new Int32(), new Int32()), "foo"],
+        [new Dictionary(new TimestampMillisecond(), new Int32()), ""],
+      ] as const) {
+        expect(() => convert(list(mapOf(keyType)), [{ [name]: "a" }])).toThrow(
+          `Cannot use the object key ${JSON.stringify(name)} in a map with`,
+        );
+      }
+
+      const latest = "9223372036854775807";
+      const table = makeArrowTable([{ m: [{ [latest]: "a" }] }], {
+        schema: new Schema([
+          new Field("m", list(mapOf(new TimestampMillisecond())), true),
+        ]),
+      });
+      const maps = table.getChild("m")?.data[0].children[0];
+      expect(maps?.children[0].children[0].values[0]).toBe(BigInt(latest));
+
+      const intMap = mapOf(new Int32());
+      const bad = { foo: "a" };
+      for (const [type, value] of [
+        [new FixedSizeList(1, new Field("item", intMap, true)), [bad]],
+        [list(list(intMap)), [[bad]]],
+        [list(new Struct([new Field("s", intMap, true)])), [{ s: bad }]],
+        [list(mapOf(new Utf8(), intMap)), [{ k: bad }]],
+        [mapOf(new Utf8(), intMap), new Map([["k", bad]])],
+        [
+          list(mapOf(new Int32(), new TimestampMillisecond())),
+          [{ foo: new Date(5) }],
+        ],
+      ]) {
+        expect(() => convert(type, value)).toThrow(
+          'Cannot use the object key "foo" in a map with Int32 keys',
+        );
+      }
+    });
+
+    it("will accept plain objects for string-keyed map columns", async function () {
+      const mapOf = (keyType: unknown, valueType: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", keyType, false),
+              new Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const readMapEntries = (value: unknown): unknown =>
+        value == null
+          ? null
+          : Array.from(value as Iterable<[unknown, unknown]>);
+
+      const keyTypes: unknown[] = [
+        new Utf8(),
+        new arrow.LargeUtf8(),
+        new Dictionary(new Utf8(), new Int32()),
+        ...("Utf8View" in arrow && "Utf8View" in CurrentType
+          ? [new arrow.Utf8View()]
+          : []),
+      ];
+      const nullProto = Object.assign(Object.create(null), { c: 3 });
+      const emptyNullProto = Object.create(null);
+      const crossRealmObj = vm.runInNewContext("({ d: 4 })");
+      const crossRealmEmpty = vm.runInNewContext("({})");
+      const specialKeys = JSON.parse(
+        '{"__proto__": 7, "toString": 8, "constructor": 9}',
+      );
+
+      for (const keyType of keyTypes) {
+        const schema = new Schema([
+          new Field("m", mapOf(keyType, new Int32()), true),
+        ]);
+        const table = makeArrowTable(
+          [
+            { m: {} },
+            { m: { a: 1, b: 2 } },
+            { m: new Map([["e", 5]]) },
+            { m: null },
+            {},
+            { m: nullProto },
+            { m: emptyNullProto },
+            { m: crossRealmObj },
+            { m: crossRealmEmpty },
+            { m: specialKeys },
+            { m: { u: undefined } },
+          ],
+          { schema },
+        );
+        const rows = table.toArray().map((row) => readMapEntries(row.m));
+        expect(rows).toEqual([
+          [],
+          [
+            ["a", 1],
+            ["b", 2],
+          ],
+          [["e", 5]],
+          null,
+          null,
+          [["c", 3]],
+          [],
+          [["d", 4]],
+          [],
+          [
+            ["__proto__", 7],
+            ["toString", 8],
+            ["constructor", 9],
+          ],
+          [["u", null]],
+        ]);
+
+        const allEmpty = makeArrowTable([{ m: {} }, { m: {} }], { schema });
+        expect(allEmpty.toArray().map((row) => readMapEntries(row.m))).toEqual([
+          [],
+          [],
+        ]);
+      }
+
+      const nonNullSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), new Int32()), false),
+      ]);
+      const nonNullTable = makeArrowTable([{ m: {} }, { m: { a: 1 } }], {
+        schema: nonNullSchema,
+      });
+      expect(
+        nonNullTable.toArray().map((row) => readMapEntries(row.m)),
+      ).toEqual([[], [["a", 1]]]);
+
+      // Containers holding string-keyed maps and maps holding structs/maps.
+      const intMap = mapOf(new Utf8(), new Int32());
+      const valueStruct = new Struct([
+        new Field("x", new Int32(), true),
+        new Field("y", new Utf8(), true),
+      ]);
+      const containerSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field("m", intMap, true),
+            new Field("x", new Int32(), true),
+          ]),
+          true,
+        ),
+        new Field("xs", new List(new Field("item", intMap, true)), true),
+        new Field("nested", mapOf(new Utf8(), intMap), true),
+        new Field("structs", mapOf(new Utf8(), valueStruct), true),
+      ]);
+      const containerTable = makeArrowTable(
+        [
+          {
+            s: { m: {}, x: 1 },
+            xs: [{ a: 1 }, {}],
+            nested: { outer: { inner: 1 }, empty: {} },
+            structs: { k: { x: 1 }, empty: {} },
+          },
+          { s: null, xs: [], nested: {}, structs: {} },
+          {
+            s: { m: { a: 2 }, x: 3 },
+            xs: [{ b: 4 }],
+            nested: { more: { z: 5 } },
+            structs: { m: { x: 6, y: "ok" } },
+          },
+          {
+            s: new Map<string, unknown>([["m", { a: 7 }]]),
+            xs: null,
+            nested: null,
+            structs: null,
+          },
+        ],
+        { schema: containerSchema },
+      );
+      const containerRows = containerTable.toArray();
+      expect(readMapEntries(containerRows[0].s.m)).toEqual([]);
+      expect(containerRows[0].s.x).toBe(1);
+      expect(
+        Array.from(containerRows[0].xs, (item) => readMapEntries(item)),
+      ).toEqual([[["a", 1]], []]);
+      expect(
+        Array.from(
+          containerRows[0].nested as Iterable<[string, unknown]>,
+          ([k, v]) => [k, readMapEntries(v)],
+        ),
+      ).toEqual([
+        ["outer", [["inner", 1]]],
+        ["empty", []],
+      ]);
+      expect(
+        Array.from(
+          containerRows[0].structs as Iterable<
+            [string, Record<string, unknown>]
+          >,
+          ([k, v]) => [k, { x: v.x, y: v.y }],
+        ),
+      ).toEqual([
+        ["k", { x: 1, y: null }],
+        ["empty", { x: null, y: null }],
+      ]);
+      expect(containerRows[1].s).toBeNull();
+      expect(readMapEntries(containerRows[2].s.m)).toEqual([["a", 2]]);
+      expect(readMapEntries(containerRows[3].s.m)).toEqual([["a", 7]]);
+
+      // Converted value types inside plain-object maps.
+      const bytes = [104, 0, 255];
+      const buffer = new Uint8Array(bytes).buffer;
+      const shared = new SharedArrayBuffer(3);
+      new Uint8Array(shared).set(bytes);
+      const sec = new Date(1_700_000_000_000);
+      const day = new Date("2024-01-02T00:00:00Z");
+      const valueSchema = new Schema([
+        new Field("i64", mapOf(new Utf8(), new Int64()), true),
+        new Field("f16", mapOf(new Utf8(), new Float16()), true),
+        new Field(
+          "dec",
+          mapOf(new Utf8(), new arrow.Decimal(2, 10, 128)),
+          true,
+        ),
+        new Field(
+          "ts",
+          mapOf(new Utf8(), new Timestamp(TimeUnit.SECOND)),
+          true,
+        ),
+        new Field("day", mapOf(new Utf8(), new DateDay()), true),
+        new Field("bin", mapOf(new Utf8(), new Binary()), true),
+        new Field(
+          "fbin",
+          mapOf(new Utf8(), new arrow.FixedSizeBinary(3)),
+          true,
+        ),
+        new Field(
+          "fsl",
+          mapOf(
+            new Utf8(),
+            new FixedSizeList(2, new Field("item", new Float32(), true)),
+          ),
+          true,
+        ),
+      ]);
+      const valueTable = tableFromIPC(
+        await fromTableToBuffer(
+          makeArrowTable(
+            [
+              {
+                i64: { n: 42 },
+                f16: { h: 1.5 },
+                dec: { d: "12.34" },
+                ts: { t: sec },
+                day: { d: day },
+                bin: { buf: buffer, sab: shared },
+                fbin: { fixed: buffer },
+                fsl: { v: [1, 2], z: null },
+              },
+              {
+                i64: {},
+                f16: {},
+                dec: {},
+                ts: {},
+                day: {},
+                bin: {},
+                fbin: {},
+                fsl: {},
+              },
+            ],
+            { schema: valueSchema },
+          ),
+        ),
+      );
+      const vRow = valueTable.toArray()[0];
+      expect(readMapEntries(vRow.i64)).toEqual([["n", 42n]]);
+      expect(readMapEntries(vRow.f16)).toEqual([["h", 1.5]]);
+      expect(
+        new Map(vRow.dec as Iterable<[string, Uint32Array]>).get("d")![0],
+      ).toBe(1234);
+      expect(readMapEntries(vRow.ts)).toEqual([["t", sec.getTime()]]);
+      // Arrow 15-16 return Date objects for DateDay map values; 17+ return ms.
+      expect(
+        Array.from(vRow.day as Iterable<[string, number | Date]>, ([k, v]) => [
+          k,
+          v instanceof Date ? v.getTime() : v,
+        ]),
+      ).toEqual([["d", day.getTime()]]);
+      expect(
+        Array.from(vRow.bin as Iterable<[string, Uint8Array]>, ([k, v]) => [
+          k,
+          [...v],
+        ]),
+      ).toEqual([
+        ["buf", bytes],
+        ["sab", bytes],
+      ]);
+      expect(
+        Array.from(vRow.fbin as Iterable<[string, Uint8Array]>, ([k, v]) => [
+          k,
+          [...v],
+        ]),
+      ).toEqual([["fixed", bytes]]);
+      expect(
+        Array.from(
+          vRow.fsl as Iterable<[string, ArrayLike<number> | null]>,
+          ([k, v]) => [k, v === null ? null : Array.from(v)],
+        ),
+      ).toEqual([
+        ["v", [1, 2]],
+        ["z", null],
+      ]);
+
+      expect(() =>
+        makeArrowTable([{ fbin: { bad: new Uint8Array([1, 2]).buffer } }], {
+          schema: new Schema([
+            new Field(
+              "fbin",
+              mapOf(new Utf8(), new arrow.FixedSizeBinary(3)),
+              true,
+            ),
+          ]),
+        }),
+      ).toThrow(
+        "Expected a binary value of 3 bytes for column 'fbin' but found 2 bytes at row 0",
+      );
+      expect(() =>
+        makeArrowTable([{ fsl: { bad: [1, 2, 3] } }], {
+          schema: new Schema([
+            new Field(
+              "fsl",
+              mapOf(
+                new Utf8(),
+                new FixedSizeList(2, new Field("item", new Float32(), true)),
+              ),
+              true,
+            ),
+          ]),
+        }),
+      ).toThrow(
+        "Expected a vector of length 2 for column 'fsl' but found length 3 at row 0",
+      );
+    });
+
+    it("will reject plain objects for non-string-keyed maps and mismatched nested values", async function () {
+      const mapOf = (keyType: unknown, valueType: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", keyType, false),
+              new Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const intKeyMap = mapOf(new Int32(), new Utf8());
+
+      for (const [schema, row, message] of [
+        [
+          new Schema([new Field("m", intKeyMap, true)]),
+          { m: { foo: "a" } },
+          "Found field not in schema: m.foo at row 0",
+        ],
+        [
+          new Schema([new Field("m", intKeyMap, true)]),
+          { m: {} },
+          "Unsupported object value for field m at row 0.",
+        ],
+        [
+          new Schema([
+            new Field("s", new Struct([new Field("m", intKeyMap, true)]), true),
+          ]),
+          { s: { m: { foo: "a" } } },
+          "Found field not in schema: s.m.foo at row 0",
+        ],
+        [
+          new Schema([
+            new Field("s", new Struct([new Field("m", intKeyMap, true)]), true),
+          ]),
+          { s: { m: {} } },
+          "Unsupported object value for field s.m at row 0.",
+        ],
+        [
+          new Schema([
+            new Field("xs", new List(new Field("item", intKeyMap, true)), true),
+          ]),
+          { xs: [{}] },
+          "Unsupported object value for field xs[0] at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), intKeyMap), true)]),
+          { m: { outer: { foo: "a" } } },
+          "Unsupported object value for field m.outer at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), intKeyMap), true)]),
+          { m: { outer: {} } },
+          "Unsupported object value for field m.outer at row 0.",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(new Utf8(), new List(new Field("item", intKeyMap, true))),
+              true,
+            ),
+          ]),
+          { m: { outer: [{ foo: "a" }] } },
+          "Unsupported object value for field m.outer[0] at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), new Int32()), true)]),
+          { m: { a: { b: 1 } } },
+          "Unsupported object value for field m.a at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), new Int32()), true)]),
+          { m: { a: {} } },
+          "Unsupported object value for field m.a at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), new Int32()), true)]),
+          { m: { a: new ArrayBuffer(3) } },
+          "Unsupported object value for field m.a at row 0.",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(
+                new Utf8(),
+                new Struct([new Field("id", new Int32(), true)]),
+              ),
+              true,
+            ),
+          ]),
+          { m: { k: { id: 1, extra: 2 } } },
+          "Found field not in schema: m[k].extra at row 0",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(
+                new Utf8(),
+                new Struct([new Field("id", new Int32(), true)]),
+              ),
+              true,
+            ),
+          ]),
+          { m: { k: { id: { bad: 1 } } } },
+          "Unsupported object value for field m.k.id at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), new Int32()), true)]),
+          { m: { a: new (class Foo {})() } },
+          "Unsupported object value for field m.a at row 0.",
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+
+      // A JS Map works inside a string-keyed map when the inner map has int keys.
+      const nestedIntKeySchema = new Schema([
+        new Field("m", mapOf(new Utf8(), intKeyMap), true),
+      ]);
+      const nestedTable = makeArrowTable(
+        [{ m: { outer: new Map([[1, "a"]]) } }],
+        { schema: nestedIntKeySchema },
+      );
+      const outer = nestedTable.toArray()[0].m as Iterable<
+        [string, Iterable<[number, string]>]
+      >;
+      expect(Array.from(outer, ([k, v]) => [k, Array.from(v)])).toEqual([
+        ["outer", [[1, "a"]]],
+      ]);
+
+      // Inside a list, plain objects already accepted on main stay accepted.
+      const listNestedSchema = new Schema([
+        new Field(
+          "m",
+          new List(new Field("item", mapOf(new Utf8(), intKeyMap), true)),
+          true,
+        ),
+        new Field(
+          "xs",
+          new List(
+            new Field(
+              "item",
+              new Struct([new Field("m", mapOf(new Utf8(), intKeyMap), true)]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const listNestedTable = makeArrowTable(
+        [{ m: [{ k: { 5: "a" } }], xs: [{ m: { k: { 5: "a" } } }] }],
+        { schema: listNestedSchema },
+      );
+      const listNestedRow = listNestedTable.toArray()[0];
+      expect(
+        Array.from(
+          listNestedRow.m as Iterable<
+            Iterable<[string, Iterable<[number, string]>]>
+          >,
+          (entry) => Array.from(entry, ([k, v]) => [k, Array.from(v)]),
+        ),
+      ).toEqual([[["k", [[5, "a"]]]]]);
+      expect(
+        Array.from(
+          listNestedRow.xs as Iterable<{
+            m: Iterable<[string, Iterable<[number, string]>]>;
+          }>,
+          (entry) => Array.from(entry.m, ([k, v]) => [k, Array.from(v)]),
+        ),
+      ).toEqual([[["k", [[5, "a"]]]]]);
+
+      // Nested structs/maps inside a string-keyed map still reject plain objects for int-keyed maps.
+      const structWithIntMap = new Struct([new Field("x", intKeyMap, true)]);
+      for (const [schema, row, message] of [
+        [
+          new Schema([
+            new Field("m", mapOf(new Utf8(), structWithIntMap), true),
+          ]),
+          { m: { a: [{ bad: "x" }] } },
+          "Unsupported object value for field m.a[0] at row 0.",
+        ],
+        [
+          new Schema([
+            new Field("m", mapOf(new Utf8(), structWithIntMap), true),
+          ]),
+          { m: { a: new Map([["x", { bad: "x" }]]) } },
+          "Unsupported object value for field m.a.x at row 0.",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(new Utf8(), mapOf(new Utf8(), intKeyMap)),
+              true,
+            ),
+          ]),
+          { m: { a: new Map([["b", { bad: "x" }]]) } },
+          "Unsupported object value for field m.a[b] at row 0.",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(new Utf8(), mapOf(new Utf8(), intKeyMap)),
+              true,
+            ),
+          ]),
+          { m: { outer: [{ bad: "x", alsoBad: "y" }] } },
+          "Unsupported object value for field m.outer at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), intKeyMap), true)]),
+          { m: { outer: Object.assign([], { bad: "x" }) } },
+          "Unsupported object value for field m.outer at row 0.",
+        ],
+        [
+          new Schema([new Field("m", mapOf(new Utf8(), intKeyMap), true)]),
+          { m: { outer: Object.assign(new Set(), { bad: "x" }) } },
+          "Unsupported object value for field m.outer at row 0.",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(
+                new Utf8(),
+                new Dictionary(
+                  new List(new Field("item", intKeyMap, true)),
+                  new Int32(),
+                ),
+              ),
+              true,
+            ),
+          ]),
+          { m: { a: [{ bad: "x" }] } },
+          "Unsupported object value for field m.a[0] at row 0.",
+        ],
+        [
+          new Schema([
+            new Field(
+              "m",
+              mapOf(new Utf8(), new Dictionary(structWithIntMap, new Int32())),
+              true,
+            ),
+          ]),
+          { m: { a: new Map([["x", { bad: "x" }]]) } },
+          "Unsupported object value for field m.a.x at row 0.",
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+
+      // TypedArray values still work for FixedSizeList<Float32> inside a plain-object map.
+      const fslMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new FixedSizeList(2, new Field("item", new Float32(), true)),
+          ),
+          true,
+        ),
+      ]);
+      const fslMapTable = makeArrowTable(
+        [{ m: { a: Float32Array.of(1, 2) } }],
+        { schema: fslMapSchema },
+      );
+      expect(
+        Array.from(
+          fslMapTable.toArray()[0].m as Iterable<[string, ArrayLike<number>]>,
+          ([k, v]) => [k, Array.from(v)],
+        ),
+      ).toEqual([["a", [1, 2]]]);
+
+      // Valid JS Maps inside a positional or Map-form struct in a string-keyed map.
+      const nestedStructMapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), structWithIntMap), true),
+      ]);
+
+      // Dynamic getters, Proxies, and overridden Map iterators are read once
+      // so validation and conversion observe the same snapshot.
+      const nestedIntMapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), intKeyMap), true),
+      ]);
+      const readNested = (table: ReturnType<typeof makeArrowTable>) =>
+        Array.from(
+          table.toArray()[0].m as Iterable<
+            [string, Iterable<[number, string]>]
+          >,
+          ([k, v]) => [k, Array.from(v)],
+        );
+
+      let goodReads = 0;
+      const goodGetterObj = {
+        get a() {
+          goodReads += 1;
+          return goodReads === 1 ? new Map([[7, "ok"]]) : { bad: "x" };
+        },
+      };
+      expect(
+        readNested(
+          makeArrowTable([{ m: goodGetterObj }], {
+            schema: nestedIntMapSchema,
+          }),
+        ),
+      ).toEqual([["a", [[7, "ok"]]]]);
+      expect(goodReads).toBe(1);
+
+      let badReads = 0;
+      const badGetterObj = {
+        get a() {
+          badReads += 1;
+          return badReads === 1 ? { bad: "x" } : new Map([[7, "ok"]]);
+        },
+      };
+      expect(() =>
+        makeArrowTable([{ m: badGetterObj }], { schema: nestedIntMapSchema }),
+      ).toThrow("Unsupported object value for field m.a at row 0.");
+      expect(badReads).toBe(1);
+
+      const realmState = vm.runInNewContext(
+        "({ reads: 0, make() { const self = this; return { get a() { self.reads += 1; return self.reads === 1 ? new Map([[9, 'xr']]) : { bad: 'x' }; } }; } })",
+      );
+      expect(
+        readNested(
+          makeArrowTable([{ m: realmState.make() }], {
+            schema: nestedIntMapSchema,
+          }),
+        ),
+      ).toEqual([["a", [[9, "xr"]]]]);
+      expect(realmState.reads).toBe(1);
+
+      let proxyReads = 0;
+      const proxyObj = new Proxy(
+        { a: new Map([[11, "px"]]) },
+        {
+          get(target, prop, receiver) {
+            if (prop === "a") {
+              proxyReads += 1;
+              return proxyReads === 1 ? target.a : { bad: "x" };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      );
+      expect(
+        readNested(
+          makeArrowTable([{ m: proxyObj }], { schema: nestedIntMapSchema }),
+        ),
+      ).toEqual([["a", [[11, "px"]]]]);
+      expect(proxyReads).toBe(1);
+
+      let rowReads = 0;
+      const rowGetter = {
+        get m() {
+          rowReads += 1;
+          return rowReads === 1
+            ? { a: new Map([[12, "row"]]) }
+            : { a: { bad: "x" } };
+        },
+      };
+      expect(
+        readNested(makeArrowTable([rowGetter], { schema: nestedIntMapSchema })),
+      ).toEqual([["a", [[12, "row"]]]]);
+      expect(rowReads).toBe(1);
+
+      let mapRowReads = 0;
+      const mapRowGetter = {
+        get a() {
+          mapRowReads += 1;
+          return mapRowReads === 1 ? new Map([[13, "mr"]]) : { bad: "x" };
+        },
+      };
+      expect(
+        readNested(
+          makeArrowTable(
+            [
+              new Map([["m", mapRowGetter]]) as unknown as Record<
+                string,
+                unknown
+              >,
+            ],
+            {
+              schema: nestedIntMapSchema,
+            },
+          ),
+        ),
+      ).toEqual([["a", [[13, "mr"]]]]);
+      expect(mapRowReads).toBe(1);
+
+      let structReads = 0;
+      const structGetter = {
+        a: {
+          get x() {
+            structReads += 1;
+            return structReads === 1 ? new Map([[14, "st"]]) : { bad: "x" };
+          },
+        },
+      };
+      const structGetterTable = makeArrowTable([{ m: structGetter }], {
+        schema: nestedStructMapSchema,
+      });
+      expect(
+        Array.from(
+          structGetterTable.toArray()[0].m as Iterable<
+            [string, { x: Iterable<[number, string]> }]
+          >,
+          ([k, v]) => [k, Array.from(v.x)],
+        ),
+      ).toEqual([["a", [[14, "st"]]]]);
+      expect(structReads).toBe(1);
+
+      let arrayReads = 0;
+      const arrWithGetter: unknown[] = [];
+      Object.defineProperty(arrWithGetter, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          arrayReads += 1;
+          return arrayReads === 1 ? new Map([[15, "ar"]]) : { bad: "x" };
+        },
+      });
+      const arrayMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(new Utf8(), new List(new Field("item", intKeyMap, true))),
+          true,
+        ),
+      ]);
+      const arrayGetterTable = makeArrowTable([{ m: { a: arrWithGetter } }], {
+        schema: arrayMapSchema,
+      });
+      expect(
+        Array.from(
+          arrayGetterTable.toArray()[0].m as Iterable<
+            [string, Iterable<Iterable<[number, string]>>]
+          >,
+          ([k, v]) => [k, Array.from(v, (inner) => Array.from(inner))],
+        ),
+      ).toEqual([["a", [[[15, "ar"]]]]]);
+      expect(arrayReads).toBe(1);
+
+      let iterCalls = 0;
+      const customIterMap = new Map<number, string>([[16, "it"]]);
+      Object.defineProperty(customIterMap, Symbol.iterator, {
+        value() {
+          iterCalls += 1;
+          const entries: [number, string][] =
+            iterCalls === 1
+              ? [[16, "it"]]
+              : [["bad" as unknown as number, "x"]];
+          return entries[Symbol.iterator]();
+        },
+      });
+      expect(
+        readNested(
+          makeArrowTable([{ m: { a: customIterMap } }], {
+            schema: nestedIntMapSchema,
+          }),
+        ),
+      ).toEqual([["a", [[16, "it"]]]]);
+      expect(iterCalls).toBe(1);
+
+      // Plain objects with a length getter or strict Proxy are snapshotted
+      // before any vector or row probe can read length or Symbol.toStringTag.
+      const readMapEntries = (value: unknown): unknown =>
+        value == null
+          ? null
+          : Array.from(value as Iterable<[unknown, unknown]>);
+      const simpleIntMapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), new Int32()), true),
+      ]);
+      let lenReads = 0;
+      const lenGetterObj = {
+        get length() {
+          lenReads += 1;
+          return lenReads;
+        },
+      };
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: lenGetterObj }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([["length", 1]]);
+      expect(lenReads).toBe(1);
+
+      const selfDeletingLenObj: Record<string, unknown> = {};
+      Object.defineProperty(selfDeletingLenObj, "length", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          delete selfDeletingLenObj.length;
+          return 1;
+        },
+      });
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: selfDeletingLenObj }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([["length", 1]]);
+
+      const strictProxy = new Proxy(
+        { a: 1 },
+        {
+          get(target, prop, receiver) {
+            if (typeof prop === "symbol" || !Object.hasOwn(target, prop)) {
+              throw new Error(`Unexpected read: ${String(prop)}`);
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      );
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: strictProxy }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([["a", 1]]);
+
+      // Iterators that reuse one mutable [key, value] tuple keep every entry.
+      const reusedTupleMap = new Map<number, string>();
+      Object.defineProperty(reusedTupleMap, Symbol.iterator, {
+        value() {
+          const pair: [number, string] = [0, ""];
+          let step = 0;
+          return {
+            next() {
+              if (step === 0) {
+                step += 1;
+                pair[0] = 1;
+                pair[1] = "one";
+                return { done: false, value: pair };
+              }
+              if (step === 1) {
+                step += 1;
+                pair[0] = 2;
+                pair[1] = "two";
+                return { done: false, value: pair };
+              }
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      });
+      expect(
+        readNested(
+          makeArrowTable([{ m: { a: reusedTupleMap } }], {
+            schema: nestedIntMapSchema,
+          }),
+        ),
+      ).toEqual([
+        [
+          "a",
+          [
+            [1, "one"],
+            [2, "two"],
+          ],
+        ],
+      ]);
+
+      // Single-use Symbol.iterator on a Map row or Map struct still preserves
+      // repeated rows because Map.prototype.entries reads [[MapData]] directly.
+      const singleUseRow = new Map<string, unknown>([
+        ["id", 42],
+        ["m", new Map([["a", 1]])],
+      ]);
+      const singleUseRowIter = singleUseRow.entries();
+      Object.defineProperty(singleUseRow, Symbol.iterator, {
+        value: () => singleUseRowIter,
+      });
+      const singleUseRowSchema = new Schema([
+        new Field("id", new Int32(), true),
+        new Field("m", mapOf(new Utf8(), new Int32()), true),
+      ]);
+      const singleUseRowTable = makeArrowTable(
+        [
+          singleUseRow as unknown as Record<string, unknown>,
+          singleUseRow as unknown as Record<string, unknown>,
+        ],
+        { schema: singleUseRowSchema },
+      );
+      expect(
+        singleUseRowTable.toArray().map((row) => ({
+          id: row.id,
+          m: readMapEntries(row.m),
+        })),
+      ).toEqual([
+        { id: 42, m: [["a", 1]] },
+        { id: 42, m: [["a", 1]] },
+      ]);
+
+      const singleUseStruct = new Map<string, unknown>([
+        ["x", 42],
+        ["m", new Map([["a", 1]])],
+      ]);
+      const singleUseStructIter = singleUseStruct.entries();
+      Object.defineProperty(singleUseStruct, Symbol.iterator, {
+        value: () => singleUseStructIter,
+      });
+      const singleUseStructSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field("x", new Int32(), true),
+            new Field("m", mapOf(new Utf8(), new Int32()), true),
+          ]),
+          true,
+        ),
+      ]);
+      const singleUseStructTable = makeArrowTable(
+        [{ s: singleUseStruct }, { s: singleUseStruct }],
+        { schema: singleUseStructSchema },
+      );
+      expect(
+        singleUseStructTable.toArray().map((row) => {
+          const s = row.s as { x: number; m: unknown };
+          return { x: s.x, m: readMapEntries(s.m) };
+        }),
+      ).toEqual([
+        { x: 42, m: [["a", 1]] },
+        { x: 42, m: [["a", 1]] },
+      ]);
+
+      // Snapshotting a row or struct with an enumerable getter preserves
+      // unrelated non-enumerable own fields and non-Object.prototype fields.
+      const rowWithProto = Object.create({ y: 99 }) as Record<string, unknown>;
+      Object.defineProperty(rowWithProto, "x", {
+        value: 42,
+        enumerable: false,
+      });
+      Object.defineProperty(rowWithProto, "m", {
+        enumerable: true,
+        get() {
+          return new Map([["a", 1]]);
+        },
+      });
+      const rowPreserveSchema = new Schema([
+        new Field("x", new Int32(), true),
+        new Field("y", new Int32(), true),
+        new Field("m", mapOf(new Utf8(), new Int32()), true),
+      ]);
+      const rowPreserveTable = makeArrowTable(
+        [rowWithProto, { x: 1, y: 2, m: new Map() }],
+        { schema: rowPreserveSchema },
+      );
+      expect(rowPreserveTable.toArray()[0].x).toBe(42);
+      expect(rowPreserveTable.toArray()[0].y).toBe(99);
+      expect(readMapEntries(rowPreserveTable.toArray()[0].m)).toEqual([
+        ["a", 1],
+      ]);
+
+      const nestedStructWithHidden = Object.create(null) as Record<
+        string,
+        unknown
+      >;
+      Object.defineProperty(nestedStructWithHidden, "x", {
+        value: 42,
+        enumerable: false,
+      });
+      Object.defineProperty(nestedStructWithHidden, "m", {
+        enumerable: true,
+        get() {
+          return new Map([["a", 1]]);
+        },
+      });
+      const nestedStructPreserveSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field("x", new Int32(), true),
+            new Field("m", mapOf(new Utf8(), new Int32()), true),
+          ]),
+          true,
+        ),
+      ]);
+      const nestedStructPreserveTable = makeArrowTable(
+        [{ s: nestedStructWithHidden }, { s: { x: 1, m: new Map() } }],
+        { schema: nestedStructPreserveSchema },
+      );
+      const sRow0 = nestedStructPreserveTable.toArray()[0].s as {
+        x: number;
+        m: unknown;
+      };
+      expect(sRow0.x).toBe(42);
+      expect(readMapEntries(sRow0.m)).toEqual([["a", 1]]);
+
+      // Transparent Proxy around a row or struct preserves non-enumerable
+      // fields for both existing JS Maps and plain-object maps.
+      for (const mapVal of [new Map([["a", 1]]), { a: 1 }]) {
+        const hiddenRow = {} as Record<string, unknown>;
+        Object.defineProperty(hiddenRow, "x", {
+          value: 42,
+          enumerable: false,
+        });
+        hiddenRow.m = mapVal;
+        const proxiedRow = new Proxy(hiddenRow, {});
+        const proxiedRowTbl = makeArrowTable(
+          [proxiedRow, { x: 1, m: new Map() }],
+          {
+            schema: new Schema([
+              new Field("x", new Int32(), true),
+              new Field("m", mapOf(new Utf8(), new Int32()), true),
+            ]),
+          },
+        );
+        expect(proxiedRowTbl.toArray()[0].x).toBe(42);
+        expect(readMapEntries(proxiedRowTbl.toArray()[0].m)).toEqual([
+          ["a", 1],
+        ]);
+
+        const hiddenStruct = {} as Record<string, unknown>;
+        Object.defineProperty(hiddenStruct, "x", {
+          value: 42,
+          enumerable: false,
+        });
+        hiddenStruct.m = mapVal;
+        const proxiedStructTbl = makeArrowTable(
+          [{ s: new Proxy(hiddenStruct, {}) }, { s: { x: 1, m: new Map() } }],
+          { schema: nestedStructPreserveSchema },
+        );
+        const ps0 = proxiedStructTbl.toArray()[0].s as {
+          x: number;
+          m: unknown;
+        };
+        expect(ps0.x).toBe(42);
+        expect(readMapEntries(ps0.m)).toEqual([["a", 1]]);
+      }
+
+      // Own enumerable fields shadowing an inherited setter or getter-only
+      // prototype keep their own values without invoking prototype accessors.
+      let setterCalls = 0;
+      const setterProto = Object.defineProperties(Object.create(null), {
+        x: {
+          set(_v: number) {
+            setterCalls += 1;
+          },
+          get(): number {
+            return 88;
+          },
+          enumerable: true,
+          configurable: true,
+        },
+      });
+      const getterOnlyProto = Object.defineProperties(Object.create(null), {
+        x: {
+          get(): number {
+            return 88;
+          },
+          enumerable: true,
+          configurable: true,
+        },
+      });
+      for (const proto of [setterProto, getterOnlyProto]) {
+        for (const mapVal of [new Map([["a", 1]]), { a: 1 }]) {
+          const shadowRow = Object.create(proto) as Record<string, unknown>;
+          Object.defineProperty(shadowRow, "x", {
+            value: 42,
+            enumerable: true,
+            configurable: true,
+          });
+          shadowRow.m = mapVal;
+          const shadowRowTbl = makeArrowTable(
+            [shadowRow, { x: 1, m: new Map() }],
+            {
+              schema: new Schema([
+                new Field("x", new Int32(), true),
+                new Field("m", mapOf(new Utf8(), new Int32()), true),
+              ]),
+            },
+          );
+          expect(shadowRowTbl.toArray()[0].x).toBe(42);
+          expect(readMapEntries(shadowRowTbl.toArray()[0].m)).toEqual([
+            ["a", 1],
+          ]);
+
+          const shadowStruct = Object.create(proto) as Record<string, unknown>;
+          Object.defineProperty(shadowStruct, "x", {
+            value: 42,
+            enumerable: true,
+            configurable: true,
+          });
+          shadowStruct.m = mapVal;
+          const shadowStructTbl = makeArrowTable(
+            [{ s: shadowStruct }, { s: { x: 1, m: new Map() } }],
+            { schema: nestedStructPreserveSchema },
+          );
+          const ss0 = shadowStructTbl.toArray()[0].s as {
+            x: number;
+            m: unknown;
+          };
+          expect(ss0.x).toBe(42);
+          expect(readMapEntries(ss0.m)).toEqual([["a", 1]]);
+        }
+      }
+      expect(setterCalls).toBe(0);
+
+      // Cross-realm strict Proxy rejecting symbol and absent-key reads.
+      const strictCrossProxy = new Proxy(vm.runInNewContext("({ a: 1 })"), {
+        get(target, prop, receiver) {
+          if (typeof prop === "symbol" || !Object.hasOwn(target, prop)) {
+            throw new Error(`Unexpected read: ${String(prop)}`);
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: strictCrossProxy }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([["a", 1]]);
+
+      // Proxy with custom ownKeys order preserves insertion order in the Map.
+      const orderedProxy = new Proxy(
+        { x: 1, "2": 2, "1": 3 },
+        {
+          ownKeys() {
+            return ["x", "2", "1"];
+          },
+        },
+      );
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: orderedProxy }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([
+        ["x", 1],
+        ["2", 2],
+        ["1", 3],
+      ]);
+
+      // Existing non-map positional List<Struct> validation stays unchanged.
+      const listStructSchema = new Schema([
+        new Field(
+          "xs",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field(
+                  "s",
+                  new Struct([new Field("id", new Int32(), true)]),
+                  true,
+                ),
+                new Field("b", new Binary(), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      expect(() =>
+        makeArrowTable([{ xs: [[{}, null]] }], { schema: listStructSchema }),
+      ).toThrow("Unsupported object value for field xs[0][0] at row 0.");
+      expect(() =>
+        makeArrowTable([{ xs: [[null, new ArrayBuffer(2)]] }], {
+          schema: listStructSchema,
+        }),
+      ).toThrow("Unsupported object value for field xs[0][1] at row 0.");
+
+      // JS Map rows holding a Map with a single-use iterator keep all entries.
+      const makeSingleUseMap = () => {
+        const inner = new Map<string, number>([["a", 1]]);
+        const single = inner.entries();
+        Object.defineProperty(inner, Symbol.iterator, {
+          value: () => single,
+        });
+        return inner;
+      };
+      expect(
+        readMapEntries(
+          makeArrowTable(
+            [
+              new Map([["m", makeSingleUseMap()]]) as unknown as Record<
+                string,
+                unknown
+              >,
+            ],
+            { schema: simpleIntMapSchema },
+          ).toArray()[0].m,
+        ),
+      ).toEqual([["a", 1]]);
+      const twoMapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), new Int32()), true),
+        new Field("m2", mapOf(new Utf8(), new Int32()), true),
+      ]);
+      const twoMapRow = makeArrowTable(
+        [
+          new Map<string, unknown>([
+            ["m", makeSingleUseMap()],
+            ["m2", { b: 2 }],
+          ]) as unknown as Record<string, unknown>,
+        ],
+        { schema: twoMapSchema },
+      ).toArray()[0];
+      expect(readMapEntries(twoMapRow.m)).toEqual([["a", 1]]);
+      expect(readMapEntries(twoMapRow.m2)).toEqual([["b", 2]]);
+
+      // Cross-realm objects with Symbol.toStringTag stay rejected as structs,
+      // including a transparent Proxy with an inherited Symbol.toStringTag.
+      const taggedPlain = vm.runInNewContext(
+        "({ [Symbol.toStringTag]: 'Tag', a: 1 })",
+      );
+      const taggedProxy = new Proxy(taggedPlain, {});
+      const inheritedTaggedProxy = new Proxy(
+        vm.runInNewContext(
+          "Object.create(Object.assign(Object.create(null), { [Symbol.toStringTag]: 'Tag' }), { a: { value: 1, enumerable: true } })",
+        ),
+        {},
+      );
+      const protoTaggedProxy = new Proxy(
+        vm.runInNewContext(
+          "Object.prototype[Symbol.toStringTag] = 'Tag'; ({ a: 1 })",
+        ),
+        {},
+      );
+      const taggedSchema = new Schema([
+        new Field("s", new Struct([new Field("a", new Int32(), true)]), true),
+      ]);
+      for (const tagged of [
+        taggedPlain,
+        taggedProxy,
+        inheritedTaggedProxy,
+        protoTaggedProxy,
+      ]) {
+        expect(() =>
+          makeArrowTable([{ s: tagged }], { schema: taggedSchema }),
+        ).toThrow("Unsupported object value for field s at row 0.");
+        expect(() => makeArrowTable([{ s: tagged }])).toThrow(
+          "Unsupported object value for field s at row 0.",
+        );
+      }
+
+      // Cross-realm Proxy rejecting getOwnPropertyDescriptor on symbols still
+      // works as a struct and as a plain-object string-keyed map.
+      const strictDescProxy = new Proxy(vm.runInNewContext("({ a: 1 })"), {
+        getOwnPropertyDescriptor(target, prop) {
+          if (typeof prop === "symbol") {
+            throw new Error(`Unexpected descriptor read: ${String(prop)}`);
+          }
+          return Reflect.getOwnPropertyDescriptor(target, prop);
+        },
+      });
+      expect(
+        makeArrowTable([{ s: strictDescProxy }], {
+          schema: taggedSchema,
+        }).toArray()[0].s.a,
+      ).toBe(1);
+      expect(makeArrowTable([{ s: strictDescProxy }]).toArray()[0].s.a).toBe(1);
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: strictDescProxy }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([["a", 1]]);
+
+      // Struct getters inside a Map row are not read during map conversion.
+      let mapRowStructReads = 0;
+      const mapRowStruct = {
+        get m() {
+          mapRowStructReads += 1;
+          if (mapRowStructReads > 2) {
+            throw new Error("too many reads");
+          }
+          return new Map([["a", mapRowStructReads]]);
+        },
+      };
+      const mapRowStructTable = makeArrowTable(
+        [new Map([["s", mapRowStruct]]) as unknown as Record<string, unknown>],
+        {
+          schema: new Schema([
+            new Field(
+              "s",
+              new Struct([
+                new Field("m", mapOf(new Utf8(), new Int32()), true),
+              ]),
+              true,
+            ),
+          ]),
+        },
+      );
+      expect(
+        readMapEntries((mapRowStructTable.toArray()[0].s as { m: unknown }).m),
+      ).toEqual([["a", 2]]);
+      expect(mapRowStructReads).toBe(2);
+
+      // Plain-object maps inside getter or proxied structs in Map rows are
+      // converted and validated once, including strict cross-realm Proxies.
+      const mapRowNestedSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field(
+              "m",
+              mapOf(new Utf8(), mapOf(new Int32(), new Utf8())),
+              true,
+            ),
+          ]),
+          true,
+        ),
+      ]);
+      const mapRowSimpleSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([new Field("m", mapOf(new Utf8(), new Int32()), true)]),
+          true,
+        ),
+      ]);
+      const makeSingleReadMapObj = () => {
+        let reads = 0;
+        const obj = {
+          get a() {
+            reads += 1;
+            return reads === 1 ? new Map([[7, "first"]]) : { bad: "second" };
+          },
+        };
+        return { obj, getReads: () => reads };
+      };
+      for (const wrap of [
+        (m: unknown) => ({
+          get m() {
+            return m;
+          },
+        }),
+        (m: unknown) => new Proxy({ m }, {}),
+      ]) {
+        const single = makeSingleReadMapObj();
+        const nestedRowTable = makeArrowTable(
+          [
+            new Map([["s", wrap(single.obj)]]) as unknown as Record<
+              string,
+              unknown
+            >,
+          ],
+          { schema: mapRowNestedSchema },
+        );
+        const nestedEntries = Array.from(
+          (nestedRowTable.toArray()[0].s as { m: Iterable<[string, unknown]> })
+            .m,
+          ([k, v]) => [k, readMapEntries(v)],
+        );
+        expect(nestedEntries).toEqual([["a", [[7, "first"]]]]);
+        expect(single.getReads()).toBe(1);
+
+        const proxyRowTable = makeArrowTable(
+          [
+            new Map([["s", wrap(strictCrossProxy)]]) as unknown as Record<
+              string,
+              unknown
+            >,
+          ],
+          { schema: mapRowSimpleSchema },
+        );
+        expect(
+          readMapEntries((proxyRowTable.toArray()[0].s as { m: unknown }).m),
+        ).toEqual([["a", 1]]);
+      }
+
+      let mapRowUnknownReads = 0;
+      const mapRowUnknownSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field(
+              "m",
+              mapOf(
+                new Utf8(),
+                new Struct([new Field("id", new Int32(), true)]),
+              ),
+              true,
+            ),
+          ]),
+          true,
+        ),
+      ]);
+      expect(() =>
+        makeArrowTable(
+          [
+            new Map([
+              [
+                "s",
+                {
+                  get m() {
+                    mapRowUnknownReads += 1;
+                    return { k: { id: 1, extra: 2 } };
+                  },
+                },
+              ],
+            ]) as unknown as Record<string, unknown>,
+          ],
+          { schema: mapRowUnknownSchema },
+        ),
+      ).toThrow("Found field not in schema: s.m[k].extra at row 0");
+      expect(mapRowUnknownReads).toBe(1);
+
+      // Nested nullable parent getters in Map rows are read once and keep
+      // their siblings and child maps consistent.
+      const nestedParentSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field(
+              "t",
+              new Struct([
+                new Field("m", mapOf(new Utf8(), new Int32()), true),
+              ]),
+              true,
+            ),
+          ]),
+          true,
+        ),
+      ]);
+      let nestedParentReads = 0;
+      const nestedParentTable = makeArrowTable(
+        [
+          new Map([
+            [
+              "s",
+              {
+                get t() {
+                  nestedParentReads += 1;
+                  return nestedParentReads === 1 ? { m: { a: 7 } } : null;
+                },
+              },
+            ],
+          ]) as unknown as Record<string, unknown>,
+        ],
+        { schema: nestedParentSchema },
+      );
+      expect(nestedParentReads).toBe(1);
+      expect(
+        readMapEntries(
+          (nestedParentTable.toArray()[0].s as { t: { m: unknown } }).t.m,
+        ),
+      ).toEqual([["a", 7]]);
+
+      const nestedSiblingSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field(
+              "t",
+              new Struct([
+                new Field("id", new Int32(), true),
+                new Field("m", mapOf(new Utf8(), new Int32()), true),
+              ]),
+              true,
+            ),
+          ]),
+          true,
+        ),
+      ]);
+      let nestedSiblingReads = 0;
+      const nestedSiblingTable = makeArrowTable(
+        [
+          new Map([
+            [
+              "s",
+              {
+                get t() {
+                  nestedSiblingReads += 1;
+                  return nestedSiblingReads === 1
+                    ? { id: 1, m: { a: 1 } }
+                    : { id: 3, m: { a: 2 } };
+                },
+              },
+            ],
+          ]) as unknown as Record<string, unknown>,
+        ],
+        { schema: nestedSiblingSchema },
+      );
+      expect(nestedSiblingReads).toBe(1);
+      const siblingRow = nestedSiblingTable.toArray()[0].s as {
+        t: { id: number; m: unknown };
+      };
+      expect(siblingRow.t.id).toBe(1);
+      expect(readMapEntries(siblingRow.t.m)).toEqual([["a", 1]]);
+
+      // Hidden and inherited struct fields inside plain-object maps are
+      // materialized onto the snapshot so validation and unknown-field checks
+      // see every field Arrow reads, without leaking Object.prototype builtins.
+      const hiddenMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([
+              new Field("id", new Int32(), true),
+              new Field("inner", mapOf(new Int32(), new Utf8()), true),
+            ]),
+          ),
+          true,
+        ),
+      ]);
+      const hiddenInner = { id: 1 };
+      Object.defineProperty(hiddenInner, "inner", { value: { bad: "abc" } });
+      const emptyHiddenInner = {};
+      Object.defineProperty(emptyHiddenInner, "inner", {
+        value: { bad: "abc" },
+      });
+      const inheritedInner = Object.create(
+        Object.assign(Object.create(null), { inner: { bad: "abc" } }),
+      );
+      inheritedInner.id = 1;
+      const crossProtoInner = vm.runInNewContext(
+        "Object.prototype.inner = { bad: 'abc' }; ({ id: 1 })",
+      );
+      for (const badValue of [
+        hiddenInner,
+        emptyHiddenInner,
+        inheritedInner,
+        crossProtoInner,
+      ]) {
+        for (const row of [
+          { m: { a: badValue } },
+          new Map([["m", { a: badValue }]]) as unknown as Record<
+            string,
+            unknown
+          >,
+        ]) {
+          expect(() =>
+            makeArrowTable([row], { schema: hiddenMapSchema }),
+          ).toThrow("Unsupported object value for field m.a.inner at row 0.");
+        }
+      }
+
+      const hiddenUnknownSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([
+              new Field("id", new Int32(), true),
+              new Field(
+                "inner",
+                mapOf(
+                  new Utf8(),
+                  new Struct([new Field("x", new Int32(), true)]),
+                ),
+                true,
+              ),
+            ]),
+          ),
+          true,
+        ),
+      ]);
+      const hiddenUnknown = { id: 1 };
+      Object.defineProperty(hiddenUnknown, "inner", {
+        value: { k: { x: 1, extra: 2 } },
+      });
+      const inheritedUnknown = Object.create(
+        Object.assign(Object.create(null), {
+          inner: { k: { x: 1, extra: 2 } },
+        }),
+      );
+      inheritedUnknown.id = 1;
+      for (const badUnknown of [hiddenUnknown, inheritedUnknown]) {
+        for (const row of [
+          { m: { a: badUnknown } },
+          new Map([["m", { a: badUnknown }]]) as unknown as Record<
+            string,
+            unknown
+          >,
+        ]) {
+          expect(() =>
+            makeArrowTable([row], { schema: hiddenUnknownSchema }),
+          ).toThrow("Found field not in schema: m[a].inner[k].extra at row 0");
+        }
+      }
+
+      for (const wrapRow of [
+        (m: unknown) => ({ m }),
+        (m: unknown) =>
+          new Map([["m", m]]) as unknown as Record<string, unknown>,
+      ]) {
+        let hiddenGetterReads = 0;
+        const validHidden: Record<string, unknown> = {};
+        Object.defineProperty(validHidden, "id", {
+          get() {
+            hiddenGetterReads += 1;
+            return 42;
+          },
+        });
+        Object.defineProperty(validHidden, "inner", {
+          value: { k: { x: 1 } },
+        });
+        const validHiddenTable = makeArrowTable([wrapRow({ a: validHidden })], {
+          schema: hiddenUnknownSchema,
+        });
+        const validHiddenEntries = Array.from(
+          validHiddenTable.toArray()[0].m as Iterable<
+            [string, { id: number; inner: Iterable<[string, { x: number }]> }]
+          >,
+          ([k, v]) => [k, v.id, Array.from(v.inner, ([ik, iv]) => [ik, iv.x])],
+        );
+        expect(validHiddenEntries).toEqual([["a", 42, [["k", 1]]]]);
+        expect(hiddenGetterReads).toBe(1);
+      }
+
+      const toStringSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([new Field("toString", new Utf8(), true)]),
+          ),
+          true,
+        ),
+      ]);
+      for (const row of [
+        { m: { a: vm.runInNewContext("({})") } },
+        new Map([
+          ["m", { a: vm.runInNewContext("({})") }],
+        ]) as unknown as Record<string, unknown>,
+      ]) {
+        const toStringTable = makeArrowTable([row], { schema: toStringSchema });
+        const toStringEntries = Array.from(
+          toStringTable.toArray()[0].m as Iterable<
+            [string, Iterable<[string, unknown]>]
+          >,
+          ([k, v]) => [k, new Map(v).get("toString")],
+        );
+        expect(toStringEntries).toEqual([["a", null]]);
+      }
+
+      // Hidden and inherited getters keep their original `this` receiver when
+      // a sibling plain-object map triggers snapshotting, without running if
+      // the field is never observed.
+      const receiverSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field("id", new Int32(), true),
+            new Field("m", mapOf(new Utf8(), new Int32()), true),
+          ]),
+          true,
+        ),
+      ]);
+      const makeOwnGetterStruct = () => {
+        const s: Record<string, unknown> = { m: { a: 7 } };
+        const ids = new WeakMap<object, number>([[s, 42]]);
+        Object.defineProperty(s, "id", {
+          get() {
+            return ids.get(this);
+          },
+        });
+        return s;
+      };
+      const makeInheritedGetterStruct = () => {
+        const ids = new WeakMap<object, number>();
+        const proto = Object.create(null);
+        Object.defineProperty(proto, "id", {
+          get() {
+            return ids.get(this);
+          },
+        });
+        const s: Record<string, unknown> = Object.assign(Object.create(proto), {
+          m: { a: 7 },
+        });
+        ids.set(s, 42);
+        return s;
+      };
+      for (const makeStruct of [
+        makeOwnGetterStruct,
+        makeInheritedGetterStruct,
+      ]) {
+        for (const row of [
+          new Map([["s", makeStruct()]]) as unknown as Record<string, unknown>,
+          { s: makeStruct() },
+        ]) {
+          const receiverTable = makeArrowTable([row, { s: { id: 1 } }], {
+            schema: receiverSchema,
+          });
+          const first = receiverTable.toArray()[0].s as {
+            id: number;
+            m: unknown;
+          };
+          expect(first.id).toBe(42);
+          expect(readMapEntries(first.m)).toEqual([["a", 7]]);
+        }
+      }
+      const lazyStruct: Record<string, unknown> = { m: { a: 7 } };
+      Object.defineProperty(lazyStruct, "id", {
+        get() {
+          throw new Error("should not run");
+        },
+      });
+      for (const row of [
+        { s: lazyStruct },
+        new Map([["s", lazyStruct]]) as unknown as Record<string, unknown>,
+      ]) {
+        expect(() =>
+          makeArrowTable([row], { schema: receiverSchema }),
+        ).not.toThrow();
+      }
+
+      // Null-prototype user records with `hasOwnProperty` and `toString` are
+      // not mistaken for cross-realm Object.prototype.
+      const ownSpoofed = Object.create(null);
+      Object.defineProperty(ownSpoofed, "hasOwnProperty", { value: 1 });
+      Object.defineProperty(ownSpoofed, "toString", { value: "mine" });
+      const inheritedSpoofedProto = Object.create(null);
+      Object.defineProperty(inheritedSpoofedProto, "hasOwnProperty", {
+        value: 1,
+      });
+      Object.defineProperty(inheritedSpoofedProto, "toString", {
+        value: "mine",
+      });
+      const inheritedSpoofed = Object.create(inheritedSpoofedProto);
+      for (const value of [ownSpoofed, inheritedSpoofed]) {
+        for (const row of [
+          { m: { a: value } },
+          new Map([["m", { a: value }]]) as unknown as Record<string, unknown>,
+        ]) {
+          const spoofedTable = makeArrowTable([row], {
+            schema: toStringSchema,
+          });
+          const entries = Array.from(
+            spoofedTable.toArray()[0].m as Iterable<
+              [string, Iterable<[string, unknown]>]
+            >,
+            ([k, v]) => [k, new Map(v).get("toString")],
+          );
+          expect(entries).toEqual([["a", "mine"]]);
+        }
+      }
+
+      const toStringMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([
+              new Field("toString", mapOf(new Int32(), new Utf8()), true),
+            ]),
+          ),
+          true,
+        ),
+      ]);
+      const ownSpoofedBadMap = Object.create(null);
+      Object.defineProperty(ownSpoofedBadMap, "hasOwnProperty", { value: 1 });
+      Object.defineProperty(ownSpoofedBadMap, "toString", {
+        value: { bad: "abc" },
+      });
+      const inheritedSpoofedBadProto = Object.create(null);
+      Object.defineProperty(inheritedSpoofedBadProto, "hasOwnProperty", {
+        value: 1,
+      });
+      Object.defineProperty(inheritedSpoofedBadProto, "toString", {
+        value: { bad: "abc" },
+      });
+      const inheritedSpoofedBadMap = Object.create(inheritedSpoofedBadProto);
+      const crossProtoBadMap = vm.runInNewContext(
+        "Object.prototype.toString = { bad: 'abc' }; ({})",
+      );
+      for (const value of [
+        ownSpoofedBadMap,
+        inheritedSpoofedBadMap,
+        crossProtoBadMap,
+      ]) {
+        for (const row of [
+          { m: { a: value } },
+          new Map([["m", { a: value }]]) as unknown as Record<string, unknown>,
+        ]) {
+          expect(() =>
+            makeArrowTable([row], { schema: toStringMapSchema }),
+          ).toThrow(
+            "Unsupported object value for field m.a.toString at row 0.",
+          );
+        }
+      }
+
+      // Proxy-backed own and inherited getters route through the Proxy's get
+      // trap rather than invoking target getters directly.
+      const makeProxyOwnGetter = () => {
+        const target: Record<string, unknown> = { m: { a: 7 } };
+        const ids = new WeakMap<object, number>([[target, 42]]);
+        Object.defineProperty(target, "id", {
+          get() {
+            return ids.get(this);
+          },
+        });
+        return new Proxy(target, {
+          get(t, key) {
+            return Reflect.get(t, key, t);
+          },
+        });
+      };
+      const makeProxyInheritedGetter = () => {
+        const ids = new WeakMap<object, number>();
+        const proto = Object.create(null);
+        Object.defineProperty(proto, "id", {
+          get() {
+            return ids.get(this);
+          },
+        });
+        const target: Record<string, unknown> = Object.assign(
+          Object.create(proto),
+          { m: { a: 7 } },
+        );
+        ids.set(target, 42);
+        return new Proxy(target, {
+          get(t, key) {
+            return Reflect.get(t, key, t);
+          },
+        });
+      };
+      for (const makeProxy of [makeProxyOwnGetter, makeProxyInheritedGetter]) {
+        for (const row of [
+          { s: makeProxy() },
+          new Map([["s", makeProxy()]]) as unknown as Record<string, unknown>,
+        ]) {
+          const proxyReceiverTable = makeArrowTable([row, { s: { id: 1 } }], {
+            schema: receiverSchema,
+          });
+          const first = proxyReceiverTable.toArray()[0].s as {
+            id: number;
+            m: unknown;
+          };
+          expect(first.id).toBe(42);
+          expect(readMapEntries(first.m)).toEqual([["a", 7]]);
+        }
+      }
+      const makeBlockedIdProxy = () => {
+        const target: Record<string, unknown> = { m: { a: 7 } };
+        Object.defineProperty(target, "id", { value: 1 });
+        return new Proxy(target, {
+          get(t, key, r) {
+            if (key === "id") {
+              throw new Error("blocked id");
+            }
+            return Reflect.get(t, key, r);
+          },
+        });
+      };
+      for (const row of [
+        { s: makeBlockedIdProxy() },
+        new Map([["s", makeBlockedIdProxy()]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        expect(() =>
+          makeArrowTable([row, { s: { id: 1 } }], { schema: receiverSchema }),
+        ).toThrow("blocked id");
+      }
+
+      // Replaced cross-realm Object.prototype.__proto__ and toString getters
+      // stay preserved and validated rather than skipped as native builtins.
+      const protoFieldSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([new Field("__proto__", new Utf8(), true)]),
+          ),
+          true,
+        ),
+      ]);
+      const crossProtoVal = vm.runInNewContext(
+        "Object.defineProperty(Object.prototype, '__proto__', { value: 'mine' }); ({})",
+      );
+      for (const row of [
+        { m: { a: crossProtoVal } },
+        new Map([["m", { a: crossProtoVal }]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        const tbl = makeArrowTable([row], { schema: protoFieldSchema });
+        const entries = Array.from(
+          tbl.toArray()[0].m as Iterable<[string, Iterable<[string, unknown]>]>,
+          ([k, v]) => [k, new Map(v).get("__proto__")],
+        );
+        expect(entries).toEqual([["a", "mine"]]);
+      }
+
+      const protoMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([
+              new Field("__proto__", mapOf(new Int32(), new Utf8()), true),
+            ]),
+          ),
+          true,
+        ),
+      ]);
+      const crossProtoBadProtoMap = vm.runInNewContext(
+        "Object.defineProperty(Object.prototype, '__proto__', { value: { bad: 'abc' } }); ({})",
+      );
+      for (const row of [
+        { m: { a: crossProtoBadProtoMap } },
+        new Map([["m", { a: crossProtoBadProtoMap }]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        expect(() => makeArrowTable([row], { schema: protoMapSchema })).toThrow(
+          "Unsupported object value for field m.a.__proto__ at row 0.",
+        );
+      }
+
+      const toStringReceiverSchema = new Schema([
+        new Field(
+          "s",
+          new Struct([
+            new Field("toString", new Int32(), true),
+            new Field("m", mapOf(new Utf8(), new Int32()), true),
+          ]),
+          true,
+        ),
+      ]);
+      const makeCrossToStringGetter = () => {
+        const ids = new WeakMap<object, number>();
+        const ctx = vm.createContext({ ids });
+        const s = vm.runInNewContext(
+          "Object.defineProperty(Object.prototype, 'toString', { get() { return ids.get(this); } }); ({ m: { a: 7 } })",
+          ctx,
+        );
+        ids.set(s, 42);
+        return s;
+      };
+      for (const row of [
+        { s: makeCrossToStringGetter() },
+        new Map([["s", makeCrossToStringGetter()]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        const tbl = makeArrowTable([row, { s: { toString: 1 } }], {
+          schema: toStringReceiverSchema,
+        });
+        const first = tbl.toArray()[0].s as Iterable<[string, unknown]>;
+        const firstMap = new Map(first);
+        expect(firstMap.get("toString")).toBe(42);
+        expect(readMapEntries(firstMap.get("m"))).toEqual([["a", 7]]);
+      }
+
+      // Cross-realm Object.prototype remains recognized when one builtin such
+      // as valueOf is replaced.
+      const modifiedCrossProxy = new Proxy(
+        vm.runInNewContext("Object.prototype.valueOf = 1; ({ a: 1 })"),
+        {
+          get(target, key, receiver) {
+            if (typeof key === "symbol") {
+              throw new Error(String(key));
+            }
+            return Reflect.get(target, key, receiver);
+          },
+        },
+      );
+      expect(
+        readMapEntries(
+          makeArrowTable([{ m: modifiedCrossProxy }], {
+            schema: simpleIntMapSchema,
+          }).toArray()[0].m,
+        ),
+      ).toEqual([["a", 1]]);
+      const modifiedCrossEmpty = vm.runInNewContext(
+        "Object.prototype.valueOf = 1; ({})",
+      );
+      for (const row of [
+        { m: { a: modifiedCrossEmpty } },
+        new Map([["m", { a: modifiedCrossEmpty }]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        const tbl = makeArrowTable([row], { schema: toStringSchema });
+        const entries = Array.from(
+          tbl.toArray()[0].m as Iterable<[string, Iterable<[string, unknown]>]>,
+          ([k, v]) => [k, new Map(v).get("toString")],
+        );
+        expect(entries).toEqual([["a", null]]);
+      }
+
+      // Proxy overlay preserves inherited shadowing, prototype Proxy traps,
+      // hidden configurable keys omitted by ownKeys, getters with overridden
+      // `.call`, and tolerates revoked/throwing callable Proxies on prototypes.
+      const shadowBase = Object.defineProperty(Object.create(null), "id", {
+        get() {
+          return 5;
+        },
+      });
+      const nearData = Object.defineProperty(Object.create(shadowBase), "id", {
+        value: 42,
+      });
+      const nearSetter = Object.defineProperty(
+        Object.create(shadowBase),
+        "id",
+        {
+          set() {
+            // setter-only descriptor shadows deeper getter
+          },
+        },
+      );
+      const protoOverride = new Proxy(shadowBase, {
+        get(t, k, rec) {
+          if (k === "id") {
+            return 42;
+          }
+          return Reflect.get(t, k, rec);
+        },
+      });
+      const protoThrow = new Proxy(shadowBase, {
+        get(t, k, rec) {
+          if (k === "id") {
+            throw new Error("blocked proto id");
+          }
+          return Reflect.get(t, k, rec);
+        },
+      });
+      const makeOmittedHidden = () => {
+        const target: Record<string, unknown> = { m: { a: 7 } };
+        Object.defineProperty(target, "id", { value: 42, configurable: true });
+        return new Proxy(target, { ownKeys: () => ["m"] });
+      };
+      const makeOverriddenCallGetter = () => {
+        const getter = () => 42;
+        (getter as unknown as Record<string, unknown>).call = () => 5;
+        const r: Record<string, unknown> = { m: { a: 7 } };
+        Object.defineProperty(r, "id", { get: getter });
+        return r;
+      };
+      const { proxy: revokedFn, revoke: revokeFn } = Proxy.revocable(
+        Object.prototype.hasOwnProperty,
+        {},
+      );
+      revokeFn();
+      const throwingProtoFn = new Proxy(Object.prototype.hasOwnProperty, {
+        getPrototypeOf() {
+          throw new Error("blocked proto");
+        },
+      });
+      const idAndMapSchema = new Schema([
+        new Field("id", new Int32(), true),
+        new Field("m", mapOf(new Utf8(), new Int32()), true),
+      ]);
+      for (const [makeRow, expectedId, testNested] of [
+        [
+          () => Object.assign(Object.create(nearData), { m: { a: 7 } }),
+          42,
+          false,
+        ],
+        [
+          () => Object.assign(Object.create(nearSetter), { m: { a: 7 } }),
+          null,
+          false,
+        ],
+        [
+          () => Object.assign(Object.create(protoOverride), { m: { a: 7 } }),
+          42,
+          true,
+        ],
+        [makeOmittedHidden, 42, true],
+        [makeOverriddenCallGetter, 42, true],
+        [
+          () =>
+            Object.assign(
+              Object.create(
+                Object.defineProperty(Object.create(null), "hasOwnProperty", {
+                  value: revokedFn,
+                }),
+              ),
+              { id: 42, m: { a: 7 } },
+            ),
+          42,
+          true,
+        ],
+      ] as const) {
+        const topTable = makeArrowTable([makeRow(), { id: 1 }], {
+          schema: idAndMapSchema,
+        });
+        const topRow = topTable.toArray()[0];
+        expect(topRow.id).toBe(expectedId);
+        expect(readMapEntries(topRow.m)).toEqual([["a", 7]]);
+
+        if (testNested) {
+          const nestedTable = makeArrowTable(
+            [
+              new Map([["s", makeRow()]]) as unknown as Record<string, unknown>,
+              { s: { id: 1 } },
+            ],
+            { schema: receiverSchema },
+          );
+          const nestedRow = nestedTable.toArray()[0].s as {
+            id: number | null;
+            m: unknown;
+          };
+          expect(nestedRow.id).toBe(expectedId);
+          expect(readMapEntries(nestedRow.m)).toEqual([["a", 7]]);
+        }
+      }
+      expect(() =>
+        makeArrowTable(
+          [
+            Object.assign(Object.create(protoThrow), { m: { a: 7 } }),
+            { id: 1 },
+          ],
+          { schema: idAndMapSchema },
+        ),
+      ).toThrow("blocked proto id");
+      expect(() =>
+        makeArrowTable(
+          [
+            new Map([
+              ["s", Object.assign(Object.create(protoThrow), { m: { a: 7 } })],
+            ]) as unknown as Record<string, unknown>,
+            { s: { id: 1 } },
+          ],
+          { schema: receiverSchema },
+        ),
+      ).toThrow("blocked proto id");
+      const mapIdStructSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(new Utf8(), new Struct([new Field("id", new Int32(), true)])),
+          true,
+        ),
+      ]);
+      for (const fn of [revokedFn, throwingProtoFn]) {
+        const protoWithFn = Object.create(null);
+        Object.defineProperty(protoWithFn, "hasOwnProperty", { value: fn });
+        Object.defineProperty(protoWithFn, "id", { value: 42 });
+        const structVal = Object.create(protoWithFn);
+        for (const row of [
+          { m: { a: structVal } },
+          new Map([["m", { a: structVal }]]) as unknown as Record<
+            string,
+            unknown
+          >,
+        ]) {
+          const tbl = makeArrowTable([row], { schema: mapIdStructSchema });
+          const entries = Array.from(
+            tbl.toArray()[0].m as Iterable<[string, { id: number }]>,
+            ([k, v]) => [k, v.id],
+          );
+          expect(entries).toEqual([["a", 42]]);
+        }
+      }
+
+      // Proxy-provided virtual struct fields inside plain-object maps are read
+      // once and validated without leaking untouched Object.prototype builtins.
+      const virtualIdSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(new Utf8(), new Struct([new Field("id", new Utf8(), true)])),
+          true,
+        ),
+      ]);
+      const virtualWithHas = new Proxy(
+        {},
+        {
+          get(t, k, r) {
+            return k === "id" ? "hello" : Reflect.get(t, k, r);
+          },
+          has(t, k) {
+            return k === "id" || Reflect.has(t, k);
+          },
+        },
+      );
+      const virtualGetOnly = new Proxy(
+        {},
+        {
+          get(t, k, r) {
+            return k === "id" ? "hello" : Reflect.get(t, k, r);
+          },
+        },
+      );
+      const virtualProtoProxy = Object.create(
+        new Proxy(Object.create(null), {
+          get(t, k, r) {
+            return k === "id" ? "hello" : Reflect.get(t, k, r);
+          },
+        }),
+      );
+      for (const item of [virtualWithHas, virtualGetOnly, virtualProtoProxy]) {
+        for (const row of [
+          { m: { a: item } },
+          new Map([["m", { a: item }]]) as unknown as Record<string, unknown>,
+        ]) {
+          const tbl = makeArrowTable([row], { schema: virtualIdSchema });
+          const entries = Array.from(
+            tbl.toArray()[0].m as Iterable<[string, { id: string }]>,
+            ([k, v]) => [k, v.id],
+          );
+          expect(entries).toEqual([["a", "hello"]]);
+        }
+      }
+
+      const virtualBuiltinsSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([
+              new Field("toString", new Utf8(), true),
+              new Field("__proto__", new Utf8(), true),
+            ]),
+          ),
+          true,
+        ),
+      ]);
+      for (const item of [
+        new Proxy({}, {}),
+        new Proxy(vm.runInNewContext("({})"), {}),
+      ]) {
+        for (const row of [
+          { m: { a: item } },
+          new Map([["m", { a: item }]]) as unknown as Record<string, unknown>,
+        ]) {
+          const tbl = makeArrowTable([row], { schema: virtualBuiltinsSchema });
+          const entries = Array.from(
+            tbl.toArray()[0].m as Iterable<
+              [string, Iterable<[string, unknown]>]
+            >,
+            ([k, v]) => {
+              const fm = new Map(v);
+              return [k, fm.get("toString"), fm.get("__proto__")];
+            },
+          );
+          expect(entries).toEqual([["a", null, null]]);
+        }
+      }
+      const virtualOverriddenBuiltins = new Proxy(
+        {},
+        {
+          get(t, k, r) {
+            if (k === "toString" || k === "__proto__") {
+              return "mine";
+            }
+            return Reflect.get(t, k, r);
+          },
+        },
+      );
+      for (const row of [
+        { m: { a: virtualOverriddenBuiltins } },
+        new Map([["m", { a: virtualOverriddenBuiltins }]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        const tbl = makeArrowTable([row], { schema: virtualBuiltinsSchema });
+        const entries = Array.from(
+          tbl.toArray()[0].m as Iterable<[string, Iterable<[string, unknown]>]>,
+          ([k, v]) => {
+            const fm = new Map(v);
+            return [k, fm.get("toString"), fm.get("__proto__")];
+          },
+        );
+        expect(entries).toEqual([["a", "mine", "mine"]]);
+      }
+
+      const virtualInnerMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([
+              new Field("inner", mapOf(new Int32(), new Utf8()), true),
+            ]),
+          ),
+          true,
+        ),
+      ]);
+      const virtualBadInner = new Proxy(
+        {},
+        {
+          get(t, k, r) {
+            return k === "inner" ? { bad: "abc" } : Reflect.get(t, k, r);
+          },
+        },
+      );
+      for (const row of [
+        { m: { a: virtualBadInner } },
+        new Map([["m", { a: virtualBadInner }]]) as unknown as Record<
+          string,
+          unknown
+        >,
+      ]) {
+        expect(() =>
+          makeArrowTable([row], { schema: virtualInnerMapSchema }),
+        ).toThrow("Unsupported object value for field m.a.inner at row 0.");
+      }
+      for (const wrapRow of [
+        (m: unknown) => ({ m }),
+        (m: unknown) =>
+          new Map([["m", m]]) as unknown as Record<string, unknown>,
+      ]) {
+        let innerReads = 0;
+        const virtualSingleRead = new Proxy(
+          {},
+          {
+            get(t, k, r) {
+              if (k === "inner") {
+                innerReads += 1;
+                return innerReads === 1
+                  ? new Map([[7, "first"]])
+                  : { bad: "second" };
+              }
+              return Reflect.get(t, k, r);
+            },
+          },
+        );
+        const tbl = makeArrowTable([wrapRow({ a: virtualSingleRead })], {
+          schema: virtualInnerMapSchema,
+        });
+        const entries = Array.from(
+          tbl.toArray()[0].m as Iterable<[string, { inner: unknown }]>,
+          ([k, v]) => [k, readMapEntries(v.inner)],
+        );
+        expect(entries).toEqual([["a", [[7, "first"]]]]);
+        expect(innerReads).toBe(1);
+      }
+
+      // Inherited array getters inside plain-object maps are snapshotted and
+      // read once so dynamic elements cannot bypass nested map validation.
+      const inheritedArrayGetterSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(
+            new Utf8(),
+            new Struct([new Field("n", mapOf(new Int32(), new Utf8()), true)]),
+          ),
+          true,
+        ),
+      ]);
+      for (const wrapRow of [
+        (m: unknown) => ({ m }),
+        (m: unknown) =>
+          new Map([["m", m]]) as unknown as Record<string, unknown>,
+      ]) {
+        let reads = 0;
+        const arr = new Array(1);
+        Object.setPrototypeOf(
+          arr,
+          Object.create(Array.prototype, {
+            0: {
+              get() {
+                reads += 1;
+                return reads <= 2 ? null : { bad: "x" };
+              },
+            },
+          }),
+        );
+        const tbl = makeArrowTable([wrapRow({ a: arr })], {
+          schema: inheritedArrayGetterSchema,
+        });
+        const entries = Array.from(
+          tbl.toArray()[0].m as Iterable<[string, { n: unknown }]>,
+          ([k, v]) => [k, v.n],
+        );
+        expect(entries).toEqual([["a", null]]);
+        expect(reads).toBe(1);
+      }
+      for (const value of [
+        { m: { a: [new Map([[1, "ok"]])] } },
+        { m: { a: new Map([["x", new Map([[1, "ok"]])]]) } },
+      ]) {
+        const tbl = makeArrowTable([value], { schema: nestedStructMapSchema });
+        const entries = Array.from(
+          tbl.toArray()[0].m as Iterable<
+            [string, { x: Iterable<[number, string]> }]
+          >,
+          ([k, v]) => [k, Array.from(v.x)],
+        );
+        expect(entries).toEqual([["a", [[1, "ok"]]]]);
+      }
+
+      // Reject map keys that collide after type conversion instead of dropping
+      // an earlier entry during Map reconstruction.
+      const nestedInt64MapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), mapOf(new Int64(), new Utf8())), true),
+      ]);
+      const topInt64MapSchema = new Schema([
+        new Field("m", mapOf(new Int64(), new Utf8()), true),
+      ]);
+      for (const innerEntries of [
+        [
+          [1, "first"],
+          [1n, "second"],
+        ],
+        [
+          [1n, "first"],
+          [1, "second"],
+        ],
+      ] as [number | bigint, string][][]) {
+        const inner = new Map<number | bigint, string>(innerEntries);
+        for (const row of [
+          { m: { outer: inner } },
+          { m: new Map([["outer", inner]]) },
+        ]) {
+          expect(() =>
+            makeArrowTable([row], { schema: nestedInt64MapSchema }),
+          ).toThrow(
+            "Cannot convert a map whose keys collide after type conversion",
+          );
+        }
+        expect(() =>
+          makeArrowTable([{ m: inner }], { schema: topInt64MapSchema }),
+        ).toThrow(
+          "Cannot convert a map whose keys collide after type conversion",
+        );
+      }
+
+      const distinctInner = new Map<number | bigint, string>([
+        [1, "first"],
+        [2n, "second"],
+      ]);
+      const distinctTable = tableFromIPC(
+        await fromTableToBuffer(
+          makeArrowTable([{ m: { outer: distinctInner } }], {
+            schema: nestedInt64MapSchema,
+          }),
+        ),
+      );
+      expect(
+        Array.from(
+          distinctTable.toArray()[0].m as Iterable<
+            [string, Iterable<[bigint, string]>]
+          >,
+          ([k, v]) => [k, Array.from(v)],
+        ),
+      ).toEqual([
+        [
+          "outer",
+          [
+            [1n, "first"],
+            [2n, "second"],
+          ],
+        ],
+      ]);
+
+      for (const { keyType, entries } of [
+        {
+          keyType: new Int32(),
+          entries: [
+            [1, "first"],
+            [1n, "second"],
+          ],
+        },
+        {
+          keyType: new Float64(),
+          entries: [
+            [1, "first"],
+            [1n, "second"],
+          ],
+        },
+        {
+          keyType: new Float64(),
+          entries: [
+            [9007199254740992n, "first"],
+            [9007199254740993n, "second"],
+          ],
+        },
+        {
+          keyType: new Float16(),
+          entries: [
+            [1.0, "first"],
+            [1.0001, "second"],
+          ],
+        },
+        {
+          keyType: new Dictionary(new Int64(), new Int32()),
+          entries: [
+            [1, "first"],
+            [1n, "second"],
+          ],
+        },
+      ]) {
+        const collisionSchema = new Schema([
+          new Field("m", mapOf(new Utf8(), mapOf(keyType, new Utf8())), true),
+        ]);
+        expect(() =>
+          makeArrowTable(
+            [
+              {
+                m: {
+                  outer: new Map<unknown, unknown>(
+                    entries as [unknown, unknown][],
+                  ),
+                },
+              },
+            ],
+            { schema: collisionSchema },
+          ),
+        ).toThrow(
+          "Cannot convert a map whose keys collide after type conversion",
+        );
+      }
+
+      const crossRealmColliding = vm.runInNewContext(
+        "new Map([[1, 'first'], [1n, 'second']])",
+      );
+      expect(() =>
+        makeArrowTable([{ m: { outer: crossRealmColliding } }], {
+          schema: nestedInt64MapSchema,
+        }),
+      ).toThrow(
+        "Cannot convert a map whose keys collide after type conversion",
+      );
+
+      // Custom iterator yielding duplicate keys on a nested Map inside a plain-object
+      // outer map is rejected during conversion instead of overwriting.
+      const nestedUtf8MapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), mapOf(new Utf8(), new Int32())), true),
+      ]);
+      const dupIterMap = new Map<string, number>();
+      Object.defineProperty(dupIterMap, Symbol.iterator, {
+        value: function* () {
+          yield ["k", 1];
+          yield ["k", 2];
+        },
+      });
+      expect(() =>
+        makeArrowTable([{ m: { outer: dupIterMap } }], {
+          schema: nestedUtf8MapSchema,
+        }),
+      ).toThrow("Cannot convert a map with a duplicate key to a Map");
+
+      // Cross-realm Map with no key/value converter whose custom iterator yields
+      // duplicate keys is rejected during numberConverter copying.
+      const topUtf8MapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), new Utf8()), true),
+      ]);
+      const crossRealmDupUtf8Map = vm.runInNewContext(`(() => {
+        const m = new Map();
+        Object.defineProperty(m, Symbol.iterator, {
+          value: function* () {
+            yield ["k", "first"];
+            yield ["k", "second"];
+          },
+        });
+        return m;
+      })()`);
+      expect(() =>
+        makeArrowTable([{ m: crossRealmDupUtf8Map }], {
+          schema: topUtf8MapSchema,
+        }),
+      ).toThrow("Cannot convert a map with a duplicate key to a Map");
+
+      // Timestamp maps bypass numberConverter and preserve both entries directly.
+      const tsMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(new Utf8(), mapOf(new Int64(), new TimestampMillisecond())),
+          true,
+        ),
+      ]);
+      const tsInner = new Map<number | bigint, Date>([
+        [1, new Date(1000)],
+        [1n, new Date(2000)],
+      ]);
+      const tsTable = makeArrowTable([{ m: { outer: tsInner } }], {
+        schema: tsMapSchema,
+      });
+      expect(
+        Array.from(
+          tsTable.toArray()[0].m as Iterable<
+            [string, Iterable<[bigint, unknown]>]
+          >,
+          ([k, v]) => [k, Array.from(v)],
+        ),
+      ).toEqual([
+        [
+          "outer",
+          [
+            [1n, 1000],
+            [1n, 2000],
+          ],
+        ],
+      ]);
+
+      // Without a schema, plain objects still infer Struct rather than Map.
+      const inferred = makeArrowTable([{ m: { a: 1 } }]);
+      expect(DataType.isStruct(inferred.schema.fields[0].type)).toBe(true);
     });
 
     it("will accept an ArrayBuffer for a binary field", async function () {

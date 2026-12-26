@@ -31,11 +31,27 @@ A write on a handle that is behind can fail with a commit conflict. Before you
 retry, call `checkout_latest()` (`checkoutLatest()` in TypeScript). Then compute
 again any input that you read from the table, such as values for `add_columns()`.
 
+If a table is dropped and created again at the same path, a handle that is
+already open on the main branch can move to the new table when it refreshes.
+`version()` can then return a lower number than before, because the new table
+starts again at version 1. The refresh compares commit times, so it can miss the
+new table, for example when the clocks of the writers differ. Open the table
+again before you write to it: a write through a handle that still follows the old
+table can damage the new one.
+
 In **LanceDB Enterprise**, readers use the service's configured freshness
 policy.
 A connection can request fresher data. When a read must include a completed
 write, use a zero interval or call `checkout_latest()` after the write, with a
 client and server that support these freshness controls.
+
+The handle that `create_table()`, `clone_table()` or `branches.create()`
+(`create_branch()` in Rust) returns asks for data no older than that call, so it
+does not read an earlier table or branch of the same name from a cache. This
+applies to that handle only. A table that you open again follows the configured
+policy, and so does a handle that you pass to a Python worker process. The
+request carries the time on the client, so keep the clocks of client and server
+in step.
 
 ## Configure read freshness {#configure-consistency-parameters}
 

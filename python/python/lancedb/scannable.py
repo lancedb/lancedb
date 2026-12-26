@@ -19,6 +19,7 @@ from ._lancedb import (
 )
 from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
+from ._blob_cast import _cast_table_with_blobs
 from .schema import is_blob_like_field
 
 
@@ -237,24 +238,17 @@ def _localized_model_type(
                 for f in source_type
             ]
         )
-    if pa.types.is_list(source_type) and pa.types.is_list(target_type):
+    if _is_list_like(source_type) and _is_list_like(target_type):
+        # Preserve the model's container until the destination cast. Its
+        # timestamps already hold UTC instants even when the list sizes differ.
         vf = source_type.value_field
-        return pa.list_(
-            vf.with_type(_localized_model_type(vf.type, target_type.value_type))
-        )
-    if pa.types.is_large_list(source_type) and pa.types.is_large_list(target_type):
-        vf = source_type.value_field
-        return pa.large_list(
-            vf.with_type(_localized_model_type(vf.type, target_type.value_type))
-        )
-    if pa.types.is_fixed_size_list(source_type) and pa.types.is_fixed_size_list(
-        target_type
-    ):
-        vf = source_type.value_field
-        return pa.list_(
-            vf.with_type(_localized_model_type(vf.type, target_type.value_type)),
-            source_type.list_size,
-        )
+        child = vf.with_type(_localized_model_type(vf.type, target_type.value_type))
+        if pa.types.is_fixed_size_list(source_type):
+            return pa.list_(child, source_type.list_size)
+        if pa.types.is_large_list(source_type):
+            return pa.large_list(child)
+        if pa.types.is_list(source_type):
+            return pa.list_(child)
     if pa.types.is_map(source_type) and pa.types.is_map(target_type):
         kf = source_type.key_field
         itf = source_type.item_field
@@ -556,7 +550,12 @@ def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schem
                     if nk is not k or nv is not v:
                         changed = True
                     new_pairs.append((nk, nv))
-                return dict(new_pairs) if changed else val
+                if not changed:
+                    return val
+                localized = dict(new_pairs)
+                if len(localized) != len(new_pairs):
+                    raise ValueError("Timezone conversion produced a duplicate map key")
+                return localized
             if isinstance(val, (list, tuple)) or _is_object_ndarray(val):
                 new_entries = []
                 changed = False
@@ -862,7 +861,8 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     """
     data_type = array.type
     if not _has_list_view(data_type):
-        return array
+        # Lance can't import an empty slice of strings that starts after row 0.
+        return array if len(array) else pa.concat_arrays([array])
     target = _type_without_list_views(data_type)
     mask = array.is_null() if array.null_count else None
     if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
@@ -963,28 +963,81 @@ def _table_from_batches(
     batches: list[pa.RecordBatch], target_schema: Optional[pa.Schema]
 ) -> pa.Table:
     schema = batches[0].schema
-    return pa.Table.from_batches(
-        [
-            _align_batch_columns(batch, schema)
-            for batch in _checked_batches(batches, schema, target_schema)
-        ],
-        schema=schema,
+    if target_schema is not None:
+        schema = _resolve_null_types(schema, target_schema)
+    aligned = []
+    for batch in _checked_batches(batches, schema, target_schema):
+        batch = _align_batch_columns(batch, schema)
+        if batch.schema.equals(schema) or not _differs_only_in_nulls(
+            batch.schema, schema
+        ):
+            aligned.append(batch)
+        else:
+            table = _cast_table_with_blobs(pa.Table.from_batches([batch]), schema)
+            aligned.extend(table.to_batches())
+    return pa.Table.from_batches(aligned, schema=schema)
+
+
+def _differs_only_in_nulls(schema: pa.Schema, target_schema: pa.Schema) -> bool:
+    """Whether a cast to ``target_schema`` only gives a type to values that are None.
+
+    A column, or a nested field, without any value is inferred as ``null``.
+    """
+    return schema.names == target_schema.names and all(
+        _field_differs_only_in_nulls(field, target)
+        for field, target in zip(schema, target_schema)
     )
+
+
+def _field_differs_only_in_nulls(field: pa.Field, target: pa.Field) -> bool:
+    data_type, target_type = field.type, target.type
+    if pa.types.is_null(data_type):
+        return True
+    if field.nullable and not target.nullable:
+        return False
+    if data_type.equals(target_type):
+        return True
+    if pa.types.is_struct(data_type) and pa.types.is_struct(target_type):
+        children, targets = list(data_type), list(target_type)
+        if [f.name for f in children] != [f.name for f in targets]:
+            return False
+    elif (
+        pa.types.is_map(data_type)
+        and pa.types.is_map(target_type)
+        and data_type.keys_sorted == target_type.keys_sorted
+    ):
+        children = [data_type.key_field, data_type.item_field]
+        targets = [target_type.key_field, target_type.item_field]
+    elif any(
+        is_list(data_type) and is_list(target_type)
+        for is_list in (pa.types.is_list, pa.types.is_large_list)
+    ):
+        children, targets = [data_type.value_field], [target_type.value_field]
+    else:
+        return False
+    return all(map(_field_differs_only_in_nulls, children, targets))
 
 
 def _align_batch_columns(batch, schema: pa.Schema):
     names = batch.schema.names
-    if names != schema.names and sorted(names) == sorted(schema.names):
-        if len(set(names)) == len(names):
-            aligned = batch.select(schema.names)
-            # Reordering must not introduce a cast that can drop values.
-            if not aligned.schema.equals(schema):
-                raise ValueError(
-                    "Reordered append batch has different field types."
-                    f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
-                )
-            return aligned
-    return batch
+    target_names = schema.names
+    if names == target_names or len(names) != len(target_names):
+        return batch
+
+    unique_names = set(names)
+    if len(unique_names) != len(names) or unique_names != set(target_names):
+        return batch
+
+    aligned = batch.select(target_names)
+    # Reordering must not introduce a cast that can drop values.
+    if not aligned.schema.equals(schema) and not _differs_only_in_nulls(
+        aligned.schema, schema
+    ):
+        raise ValueError(
+            "Reordered append batch has different field types."
+            f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
+        )
+    return aligned
 
 
 # pyarrow's default scanner settings are tuned for narrow rows. For wide rows
@@ -1309,18 +1362,19 @@ def _from_iterable(
         raise ValueError("Cannot create table from empty iterator")
     if target_schema is not None:
         first_item = _localize_python_rows_naive_datetimes(first_item, target_schema)
-    first = _localize_table_naive_timestamps(to_arrow(first_item), target_schema)
+    first = to_arrow(first_item)
     first_schema = first.schema
     normalized_lists = (
         _iterator_list_schema(first_schema, target_schema) is not first_schema
     )
     if normalized_lists:
         first = _without_list_views(first)
+    first = _localize_table_naive_timestamps(first, target_schema)
     resolved_nulls = False
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
         if not resolved.equals(first.schema):
-            first = first.cast(resolved)
+            first = _cast_table_with_blobs(first, resolved)
             resolved_nulls = True
     schema = first.schema
 
@@ -1329,7 +1383,7 @@ def _from_iterable(
         for item in data:
             if target_schema is not None:
                 item = _localize_python_rows_naive_datetimes(item, target_schema)
-            batch = _localize_table_naive_timestamps(to_arrow(item), target_schema)
+            batch = to_arrow(item)
             _validate_batch_extensions(batch.schema, schema, target_schema)
             if target_schema is not None:
                 batch = _align_batch_columns(batch, schema)
@@ -1343,9 +1397,10 @@ def _from_iterable(
                 _check_no_added_children(batch.schema, schema)
             if resolved_nulls or batch.schema != schema:
                 batch = _without_list_views(batch)
+            batch = _localize_table_naive_timestamps(batch, target_schema)
             if batch.schema != schema:
                 try:
-                    batch = batch.cast(schema)
+                    batch = _cast_table_with_blobs(batch, schema)
                 except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "

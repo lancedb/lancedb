@@ -156,9 +156,10 @@ impl DatasetConsistencyWrapper {
 
         let (dataset, tracking_branch, tracking_branch_identifier, query_snapshot) = {
             let state = self.state.lock()?;
-            // A strong refresh returns the lower version of a recreated table
-            // but does not store it. Use it only if nothing replaced the stored
-            // dataset meanwhile: every checkout does, and its pin must match.
+            // A strong refresh can return a lower version that it does not store,
+            // such as a table restored from an older copy. Use it only if nothing
+            // replaced the stored dataset meanwhile: every checkout does, and its
+            // pin must match.
             let use_refreshed = matches!(self.consistency, ConsistencyMode::Strong)
                 && state.pinned_version.is_none()
                 && Arc::ptr_eq(&state.dataset, &before);
@@ -245,6 +246,11 @@ impl DatasetConsistencyWrapper {
                 Ok(state.dataset.clone())
             }
         }
+    }
+
+    /// The dataset this handle holds now, without a check for a newer version.
+    pub(crate) fn cached(&self) -> Result<Arc<Dataset>> {
+        Ok(self.state.lock()?.dataset.clone())
     }
 
     /// Store a new dataset version after a write operation.
@@ -954,9 +960,14 @@ async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>>
 
     {
         let mut state = state.lock()?;
+        let (stored, latest) = (state.dataset.manifest(), new_arc.manifest());
+        // A table that was dropped and created again starts over at version 1, but
+        // is committed later. An outdated listing gives an earlier commit.
+        let recreated =
+            latest.timestamp() > stored.timestamp() && Arc::ptr_eq(&state.dataset, &dataset);
         if state.pinned_version.is_none()
-            && new_arc.manifest().branch == state.tracking_branch
-            && new_arc.manifest().version >= state.dataset.manifest().version
+            && latest.branch == state.tracking_branch
+            && (latest.version >= stored.version || recreated)
         {
             state.dataset = new_arc.clone();
         }
@@ -1197,6 +1208,27 @@ mod tests {
         assert_eq!(dataset.version().version, 1);
         let rows = dataset.scan().try_into_batch().await.unwrap();
         assert_eq!(rows.num_rows(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_stores_recreated_table_but_not_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        create_test_dataset(uri).await;
+        let ds = append_to_dataset(uri).await;
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds.clone(), None);
+
+        // Without the manifest of version 2, a refresh finds version 1.
+        let manifest = ds.manifest_location().path.filename().unwrap();
+        std::fs::remove_file(dir.path().join("_versions").join(manifest)).unwrap();
+        wrapper.reload().await.unwrap();
+        assert_eq!(wrapper.get().await.unwrap().version().version, 2);
+
+        std::fs::remove_dir_all(uri).unwrap();
+        create_test_dataset(uri).await;
+        let capture = wrapper.capture_pinned_snapshot(true).await.unwrap();
+        assert_eq!(capture.version(), 1);
+        assert_eq!(wrapper.get().await.unwrap().version().version, 1);
     }
 
     #[test]

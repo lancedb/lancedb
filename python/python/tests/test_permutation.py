@@ -6,7 +6,14 @@ import pyarrow as pa
 import math
 import pytest
 
-from lancedb import DBConnection, Session, Table, connect, connect_namespace
+from lancedb import (
+    DBConnection,
+    Session,
+    Table,
+    blob,
+    connect,
+    connect_namespace,
+)
 from lancedb.background_loop import LOOP
 from lancedb.index import BTree
 from lancedb.permutation import (
@@ -511,6 +518,26 @@ def test_in_memory_permutations_pickle_keeps_planned_rows(mem_db):
 
     # A shallow copy shares the tables instead of rebuilding them.
     assert copy.copy(permutations).base_table is table
+
+
+def test_in_memory_permutation_pickle_with_blobs(mem_db):
+    import pickle
+
+    schema = pa.schema([pa.field("id", pa.int64()), blob("image")])
+    rows = [{"id": i, "image": bytes([i])} for i in range(4)]
+    table = mem_db.create_table("base", rows, schema=schema)
+    table.delete("id = 0")
+    plan = permutation_builder(table).filter("id != 2").execute()
+    permutation = Permutation.from_tables(table, plan).select_columns(["id"])
+
+    for source in (permutation, Permutations(table, plan)):
+        restored = pickle.loads(pickle.dumps(source))
+        images = restored.base_table.to_arrow(blob_mode="bytes")
+        assert images.to_pylist() == rows[1:]
+        assert restored.base_table.schema == table.schema
+
+    restored = pickle.loads(pickle.dumps(permutation))
+    assert restored.take_offsets([0, 1]) == [{"id": 1}, {"id": 3}]
 
 
 def test_on_disk_permutations_pickle_reopens_tables(tmp_path):

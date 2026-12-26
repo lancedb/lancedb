@@ -36,7 +36,7 @@ use lance::dataset::mem_wal::{
 };
 use lance::index::DatasetIndexExt;
 use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{Schema as LanceSchema, SchemaCompareOptions};
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use tokio::sync::RwLock;
@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::index::IndexConfig;
+use crate::table::dataset::DatasetConsistencyWrapper;
 use crate::table::delete::DeleteResult;
 use crate::table::merge::{MergeInsertBuilder, MergeResult};
 use crate::table::{BaseTable, NativeTable, RTEWriteSpec};
@@ -571,8 +572,12 @@ impl ShardWriterCache {
     ///
     /// A cached writer opened before the table's columns changed is closed and
     /// replaced too, because it would keep writing the old columns.
+    ///
+    /// `handle` is the table handle that owns this cache. A new writer is opened
+    /// on its current dataset if that has the same schema and MemWAL as `dataset`.
     async fn writer_for_shard(
         &self,
+        handle: &DatasetConsistencyWrapper,
         dataset: &Dataset,
         dir_id: &str,
         shard_id: Uuid,
@@ -604,7 +609,7 @@ impl ShardWriterCache {
             // that only the old one holds. So it runs in a task of its own, which
             // keeps the slot locked.
             let entry = entry.clone();
-            let dataset = dataset.clone();
+            let dataset = dataset_to_open(handle, dataset, dir_id).await?;
             let op = op.to_string();
             let swap = tokio::spawn(async move {
                 // Close it before opening the next one, which would fence it off
@@ -622,8 +627,9 @@ impl ShardWriterCache {
                 message: format!("replacing the RTE shard writer failed: {error}"),
             })?;
         }
+        let dataset = dataset_to_open(handle, dataset, dir_id).await?;
         let retired = guard.take();
-        let opened = open_shard_writer(dataset, shard_id, config, op).await;
+        let opened = open_shard_writer(&dataset, shard_id, config, op).await;
         if let Ok(entry) = &opened {
             *guard = Some((shard_id, entry.clone()));
         }
@@ -640,51 +646,58 @@ impl ShardWriterCache {
     }
 
     /// Install `dataset`'s maintained index set on the cached writer, if one is
-    /// open, so a change reaches a table that is already being written to.
+    /// open, and wait for the frozen memtable flush to land so indexed reads can
+    /// use the new indexes immediately.
     ///
-    /// Reported rather than propagated: the index is committed durably by the
-    /// time this runs, and the writer this process happens to hold may be fenced
-    /// or poisoned -- which is not a reason to fail creating an index. Any
-    /// writer opened afterwards reads the committed set.
-    ///
-    /// Holds the entry's read lock across the refresh, so a concurrent close
-    /// waits rather than retiring the writer mid-freeze. Writes take the same
-    /// lock first, so the order matches theirs.
+    /// Releases the entry lock before waiting on the flush fence so a
+    /// concurrent `close_rte_writers()` can still cancel a retrying flush.
     pub(crate) async fn refresh_maintained_indexes(&self, dataset: &Dataset) {
+        let Some(fence) = self.install_maintained_indexes(dataset).await else {
+            return;
+        };
+        if let Err(error) = fence.wait().await {
+            log::warn!(
+                "the shard writer took the new maintained index set, but the memtable \
+                 it froze was not flushed, so an indexed read stays refused until \
+                 it is: {error}"
+            );
+        }
+    }
+
+    /// Install `dataset`'s maintained index set on the cached writer without
+    /// waiting for the outgoing memtable flush. Used by `drop_index`, where the
+    /// frozen memtable still carries every surviving index.
+    pub(crate) async fn refresh_maintained_indexes_no_wait(&self, dataset: &Dataset) {
+        let _ = self.install_maintained_indexes(dataset).await;
+    }
+
+    /// Install `dataset`'s maintained index set while holding the entry's read
+    /// lock so a concurrent close waits rather than retiring the writer
+    /// mid-freeze. Returns the flush fence after releasing the lock.
+    async fn install_maintained_indexes(
+        &self,
+        dataset: &Dataset,
+    ) -> Option<lance::dataset::mem_wal::FreezeFence> {
         let entry = {
             let guard = self.slot.read().await;
             guard.as_ref().map(|(_, entry)| entry.clone())
         };
-        let Some(entry) = entry else {
-            return;
-        };
+        let entry = entry?;
         let guard = entry.inner.read().await;
-        let Some(writer) = guard.as_ref() else {
-            return;
-        };
+        let writer = guard.as_ref()?;
         // Replacing the configs freezes the active memtable so the next one carries
-        // the new indexes. The outgoing one keeps the set it was built with, so
-        // its flush has to land before a read: while it is still frozen, an
-        // indexed read sees a resident memtable that cannot answer and is
-        // refused.
-        let frozen = match dataset.refresh_mem_wal_index_configs(writer).await {
+        // the new indexes. Reported rather than propagated: the index change is
+        // already committed durably, and the cached writer may be fenced or
+        // poisoned. Any writer opened afterwards reads the committed set.
+        match dataset.refresh_mem_wal_index_configs(writer).await {
             Ok(frozen) => frozen,
             Err(error) => {
                 log::warn!(
                     "the maintained index set changed but the open shard writer could \
                      not be refreshed, so it keeps the set it opened with: {error}"
                 );
-                return;
+                None
             }
-        };
-        if let Some(fence) = frozen
-            && let Err(error) = fence.wait().await
-        {
-            log::warn!(
-                "the shard writer took the new maintained index set, but the memtable \
-                 it froze was not flushed, so an indexed read stays refused until \
-                 it is: {error}"
-            );
         }
     }
 
@@ -733,6 +746,41 @@ impl ShardWriterCache {
         }
         Ok(())
     }
+}
+
+/// The dataset to open a writer on for a write that was planned on `dataset`.
+///
+/// Reading the input can take long, and `drop_index` finds no writer to refresh
+/// before the first write opens one. So use the handle's current dataset, unless
+/// its schema or its MemWAL are no longer the ones the write was planned for.
+/// Field metadata counts too: the writer refuses rows whose nested fields differ
+/// from its schema in metadata only. Dictionary values do not: the handle that
+/// created a table keeps them in memory, and a manifest read from disk has none.
+///
+/// Call this with the cache slot locked. `drop_index` updates the handle before
+/// it looks in the slot, so it either is seen here or finds the new writer.
+async fn dataset_to_open(
+    handle: &DatasetConsistencyWrapper,
+    dataset: &Dataset,
+    dir_id: &str,
+) -> Result<Arc<Dataset>> {
+    let current = handle.cached()?;
+    let same_schema = SchemaCompareOptions {
+        compare_metadata: true,
+        compare_field_ids: true,
+        ..Default::default()
+    };
+    if current.version().version > dataset.version().version
+        && current.manifest().branch == dataset.manifest().branch
+        && current
+            .schema()
+            .compare_with_options(dataset.schema(), &same_schema)
+        && let Some(details) = current.mem_wal_index_details().await?
+        && details.dir_id == dir_id
+    {
+        return Ok(current);
+    }
+    Ok(Arc::new(dataset.clone()))
 }
 
 async fn open_shard_writer(
@@ -994,7 +1042,14 @@ pub(crate) async fn execute_lsm_merge_insert(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset, &plan.dir_id, shard_id, config, "merge_insert")
+        .writer_for_shard(
+            &table.dataset,
+            dataset,
+            &plan.dir_id,
+            shard_id,
+            config,
+            "merge_insert",
+        )
         .await?;
     writer.put(batches).await?;
 
@@ -1044,7 +1099,14 @@ pub(crate) async fn execute_lsm_delete(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset, &details.dir_id, shard_id, config, "delete")
+        .writer_for_shard(
+            &table.dataset,
+            dataset,
+            &details.dir_id,
+            shard_id,
+            config,
+            "delete",
+        )
         .await?;
 
     let _write_guard = writer.write_lock.write().await;

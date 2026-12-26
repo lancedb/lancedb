@@ -17,7 +17,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
-from typing import Tuple, Union, Optional, Any, List
+from typing import Callable, Tuple, Union, Optional, Any, List
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
 import pydantic
+from packaging.version import Version
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import (
@@ -224,10 +225,13 @@ def _format_field_path(path: List[str]) -> str:
 
 
 def _iter_vector_columns(
-    field: pa.Field, path: List[str], dim: Optional[int] = None
+    field: pa.Field,
+    path: List[str],
+    dim: Optional[int],
+    is_vector: Callable[[pa.DataType], bool],
 ) -> List[str]:
     field_path = [*path, field.name]
-    if is_vector_column(field.type):
+    if is_vector(field.type):
         vector_dim = infer_vector_column_dim(field.type)
         if dim is None or vector_dim == dim:
             return [_format_field_path(field_path)]
@@ -235,8 +239,22 @@ def _iter_vector_columns(
     if pa.types.is_struct(field.type):
         columns = []
         for idx in range(field.type.num_fields):
-            columns.extend(_iter_vector_columns(field.type.field(idx), field_path, dim))
+            columns.extend(
+                _iter_vector_columns(field.type.field(idx), field_path, dim, is_vector)
+            )
         return columns
+    return []
+
+
+def _find_vector_columns(schema: pa.Schema, dim: Optional[int] = None) -> List[str]:
+    # Int8 columns only count when nothing else matches, so that a table with both
+    # a float32 and an int8 column keeps searching the float32 one by default.
+    for is_vector in (is_vector_column, _is_int8_vector_column):
+        columns = []
+        for field in schema:
+            columns.extend(_iter_vector_columns(field, [], dim, is_vector))
+        if columns:
+            return columns
     return []
 
 
@@ -253,18 +271,14 @@ def inf_vector_column_query(schema: pa.Schema, dim: Optional[int] = None) -> str
     -------
     str: the vector column name.
     """
-    vector_col_names = []
-    for field in schema:
-        vector_col_names.extend(_iter_vector_columns(field, [], dim))
+    vector_col_names = _find_vector_columns(schema, dim)
 
     if len(vector_col_names) == 0 and dim is not None:
         # The query's dimension matched no column. If the schema is
         # unambiguous without that filter, the single vector column is still
         # the right one to search: a dimension mismatch is a query-execution
         # error, not a missing-column error.
-        unfiltered = []
-        for field in schema:
-            unfiltered.extend(_iter_vector_columns(field, []))
+        unfiltered = _find_vector_columns(schema)
         if len(unfiltered) == 1:
             return unfiltered[0]
         vector_col_names = unfiltered
@@ -307,6 +321,13 @@ def is_vector_column(data_type: pa.DataType) -> bool:
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
+
+
+def _is_int8_vector_column(data_type: pa.DataType) -> bool:
+    data_type = _unwrap_rank1_tensor_type(data_type)
+    return pa.types.is_fixed_size_list(data_type) and pa.types.is_int8(
+        data_type.value_type
+    )
 
 
 def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
@@ -518,11 +539,7 @@ def _has_embedding_vector_column(schema: pa.Schema) -> bool:
     for config in json.loads(serialized):
         name = _with_column_names(config)["vector_column"]
         embedding_paths.add(_format_field_path([name]) if name in field_names else name)
-    return any(
-        path in embedding_paths
-        for field in schema
-        for path in _iter_vector_columns(field, [])
-    )
+    return any(path in embedding_paths for path in _find_vector_columns(schema))
 
 
 def infer_vector_column_name(
@@ -619,12 +636,44 @@ def _(value: float):
     return str(float(value))
 
 
-@value_to_sql.register(Decimal)
-def _(value: Decimal):
+# The largest precision of an Arrow decimal type, Decimal256.
+_MAX_DECIMAL_PRECISION = 76
+
+
+def _decimal_text(value: Decimal) -> str:
     if not value.is_finite():
         raise ValueError("Non-finite Decimal values cannot be converted to SQL")
-    # Quote exact decimal text so the target-column cast avoids float rounding.
-    return value_to_sql(format(value, "f"))
+    return format(value, "f")
+
+
+def _nested_value_to_sql(value) -> str:
+    # A decimal inside a list or struct stays quoted text: the whole value is
+    # cast to the column type, and decimals of different types next to each
+    # other would need a common type wider than Decimal128.
+    if isinstance(value, Enum):
+        return _nested_value_to_sql(value.value)
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _nested_value_to_sql(value.value if value.is_valid else None)
+    if isinstance(value, pa.Scalar) and pa.types.is_decimal(value.type):
+        value = value.as_py()
+    if isinstance(value, Decimal):
+        return value_to_sql(_decimal_text(value))
+    return value_to_sql(value)
+
+
+@value_to_sql.register(Decimal)
+def _(value: Decimal):
+    # Exact decimal text avoids float rounding. A quoted literal alone is a
+    # string, which a filter cannot compare with a decimal column, so it is cast
+    # to a decimal type that holds it exactly. An update still casts it to the
+    # type of the target column.
+    text = _decimal_text(value)
+    scale = max(-value.as_tuple().exponent, 0)
+    whole = text.lstrip("-").split(".")[0].lstrip("0")
+    precision = max(len(whole) + scale, 1)
+    if precision > _MAX_DECIMAL_PRECISION:
+        return value_to_sql(text)
+    return f"CAST({value_to_sql(text)} AS DECIMAL({precision}, {scale}))"
 
 
 @value_to_sql.register(bool)
@@ -723,7 +772,7 @@ def _array_element_to_sql(value) -> str:
     if isinstance(value, pa.StructScalar) and value.is_valid:
         # Give the fields the types a Python dict next to it gets.
         value = value.cast(_as_python_field_types(value.type))
-    return value_to_sql(value)
+    return _nested_value_to_sql(value)
 
 
 def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
@@ -797,7 +846,8 @@ def _(value: dict):
     return (
         "named_struct("
         + ", ".join(
-            f"{value_to_sql(str(k))}, {value_to_sql(v)}" for k, v in value.items()
+            f"{value_to_sql(str(k))}, {_nested_value_to_sql(v)}"
+            for k, v in value.items()
         )
         + ")"
     )
@@ -1211,6 +1261,129 @@ def _plain_dictionaries(array: pa.Array) -> pa.Array:
     return array
 
 
+def _without_polars_enum(field: pa.Field) -> pa.Field:
+    """Remove the categories that a Polars Enum adds to the metadata of a field."""
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_without_polars_enum(child) for child in data_type])
+    elif pa.types.is_fixed_size_list(data_type):
+        child = _without_polars_enum(data_type.value_field)
+        data_type = pa.list_(child, data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_without_polars_enum(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_without_polars_enum(data_type.value_field))
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"_PL_ENUM_VALUES")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def _polars_null_count(series: "pl.Series") -> int:
+    """Count the nulls of a series at every depth."""
+    import polars
+
+    count = series.null_count()
+    if series.dtype == polars.Struct:
+        fields = series.struct.unnest().get_columns()
+        count += sum(_polars_null_count(field) for field in fields)
+    elif series.dtype in (polars.List, polars.Array):
+        count += _polars_null_count(series.explode())
+    return count
+
+
+def polars_enums_to_widen(
+    data: Union[pa.Table, pa.RecordBatch], frame: Optional["pl.DataFrame"] = None
+) -> List["pl.Series"]:
+    """Read the Enum columns with other values than their categories as Categorical.
+
+    A table keeps the categories of a Polars Enum, but accepts any string. Polars
+    1.32 and later reads a string outside the categories as null. ``frame`` is the
+    data as Polars reads it, if the caller has it.
+    """
+    import polars
+
+    if Version(polars.__version__) < Version("1.32"):
+        return []
+
+    def read(column, field):
+        if not column.type.equals(field.type, check_metadata=True):
+            column = column.cast(field.type)
+        table = pa.Table.from_arrays([column], schema=pa.schema([field]))
+        return polars.from_arrow(table).to_series()
+
+    widened = []
+    for index, (column, field) in enumerate(zip(data.columns, data.schema)):
+        plain_field = _without_polars_enum(field)
+        if plain_field.equals(field, check_metadata=True):
+            continue
+        enum = read(column, field) if frame is None else frame.to_series(index)
+        plain = read(column, plain_field)
+        if _polars_null_count(enum) > _polars_null_count(plain):
+            # Polars names a column without a name after its position.
+            widened.append(plain.alias(enum.name))
+    return widened
+
+
+def _contains_fixed_size_list(data_type: pa.DataType) -> bool:
+    return pa.types.is_fixed_size_list(data_type) or any(
+        _contains_fixed_size_list(data_type.field(i).type)
+        for i in range(data_type.num_fields)
+    )
+
+
+def _has_spare_values(array: pa.Array) -> bool:
+    """Whether a fixed-size list at any depth holds values of other rows."""
+    from .table import _is_list_like
+
+    if pa.types.is_struct(array.type):
+        children = (array.field(i) for i in range(array.type.num_fields))
+        return any(_has_spare_values(child) for child in children)
+    if not _is_list_like(array.type):
+        return False
+    if pa.types.is_fixed_size_list(array.type):
+        if len(array.values) != len(array) * array.type.list_size:
+            return True
+    return _has_spare_values(array.values)
+
+
+def _without_spare_values(
+    data: Union[pa.Table, pa.RecordBatch],
+) -> Union[pa.Table, pa.RecordBatch]:
+    """Copy the columns with fixed-size lists that hold values of other rows.
+
+    Polars before 2.2 fails on them if the rows contain a null, and versions before
+    1.0 can read the values of the wrong rows. A slice of a table has such columns,
+    and a cast of a sliced struct or list column gives its children such values.
+    """
+    is_table = isinstance(data, pa.Table)
+    batches = None
+    for i, field in enumerate(data.schema):
+        if not _contains_fixed_size_list(field.type):
+            continue
+        if not is_table:
+            chunks = [data.column(i)]
+        elif pa.types.is_fixed_size_list(field.type):
+            # Polars reads batches, which slice a column whose chunks are longer.
+            batches = data.to_batches() if batches is None else batches
+            chunks = [batch.column(i) for batch in batches]
+        else:
+            # Older Polars versions lose a dictionary column next to a struct column
+            # with several chunks, so don't add any here.
+            chunks = data.column(i).chunks
+        spare = [_has_spare_values(chunk) for chunk in chunks]
+        if any(spare):
+            chunks = [
+                pa.concat_arrays([chunk]) if copy else chunk
+                for chunk, copy in zip(chunks, spare)
+            ]
+            column = pa.chunked_array(chunks, field.type) if is_table else chunks[0]
+            data = data.set_column(i, field, column)
+    return data
+
+
 def polars_schema(schema: pa.Schema) -> pa.Schema:
     """Replace the types in a schema that Polars does not have."""
     return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
@@ -1236,7 +1409,7 @@ def to_polars_arrow(data: Any) -> Any:
         )
     schema = polars_schema(data.schema)
     if schema.equals(data.schema, check_metadata=True):
-        return data
+        return _without_spare_values(data)
     columns = [
         # Nested extension types can be declared by field metadata alone.
         column
@@ -1244,14 +1417,18 @@ def to_polars_arrow(data: Any) -> Any:
         else column.cast(field.type)
         for column, field in zip(data.columns, schema)
     ]
-    return type(data).from_arrays(columns, schema=schema)
+    return _without_spare_values(type(data).from_arrays(columns, schema=schema))
 
 
 def arrow_to_polars(data: Any) -> "pl.DataFrame":
     """Convert Arrow data to a Polars DataFrame."""
     import polars
 
-    return polars.from_arrow(to_polars_arrow(data))
+    data = to_polars_arrow(data)
+    frame = polars.from_arrow(data)
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        frame = frame.with_columns(polars_enums_to_widen(data, frame))
+    return frame
 
 
 def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):

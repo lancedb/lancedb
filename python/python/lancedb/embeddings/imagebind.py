@@ -26,6 +26,18 @@ class ImageBindEmbeddings(EmbeddingFunction):
 
     to download package, run :
         `pip install imagebind-packaged==0.1.2`
+
+    Parameters
+    ----------
+    name : str, default "imagebind_huge"
+        ImageBind model identifier.
+    device : str, default "cpu"
+        Device used for inference.
+    normalize : bool, default False
+        L2-normalize each embedding row after inference without mutating the
+        model output tensor. Rows are scaled by their maximum absolute value
+        before computing the norm so extreme float32 magnitudes stay accurate,
+        and all-zero rows stay zero instead of producing NaN or infinity.
     """
 
     name: str = "imagebind_huge"
@@ -101,6 +113,32 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         return self.compute_source_embeddings(query)
 
+    @staticmethod
+    def _normalize_features(features: np.ndarray) -> np.ndarray:
+        if (
+            np.ma.is_masked(features)
+            or features.dtype.kind not in "iuf"
+            or features.ndim == 0
+            or features.shape[-1] == 0
+        ):
+            return features
+        values = features if features.dtype.kind == "f" else features.astype(np.float64)
+        one = values.dtype.type(1)
+        # Scale each row before squaring to avoid overflow and underflow in the norm,
+        # and keep zero rows as zeros instead of dividing by zero.
+        with np.errstate(divide="ignore", invalid="ignore", under="ignore"):
+            scale = np.max(np.abs(values), axis=-1, keepdims=True)
+            safe_scale = np.where(scale == 0, one, scale)
+            scaled = values / safe_scale
+            norm_input = (
+                scaled.astype(np.float32) if values.dtype.itemsize < 4 else scaled
+            )
+            norm = np.linalg.norm(norm_input, axis=-1, keepdims=True).astype(
+                values.dtype, copy=False
+            )
+            safe_norm = np.where(norm == 0, one, norm)
+            return scaled / safe_norm
+
     def generate_image_embeddings(self, image: IMAGES) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
         inputs = {
@@ -110,9 +148,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         }
         with torch.no_grad():
             image_features = self.embedding_model(inputs)[self._ModalityType.VISION]
+            features = image_features.cpu().numpy()
             if self.normalize:
-                image_features /= image_features.norm(dim=-1, keepdim=True)
-            return image_features.cpu().numpy().squeeze()
+                features = self._normalize_features(features)
+            return features.squeeze()
 
     def generate_audio_embeddings(self, audio: AUDIO) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -123,9 +162,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         }
         with torch.no_grad():
             audio_features = self.embedding_model(inputs)[self._ModalityType.AUDIO]
+            features = audio_features.cpu().numpy()
             if self.normalize:
-                audio_features /= audio_features.norm(dim=-1, keepdim=True)
-            return audio_features.cpu().numpy().squeeze()
+                features = self._normalize_features(features)
+            return features.squeeze()
 
     def generate_text_embeddings(self, text: TEXT) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -136,9 +176,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         }
         with torch.no_grad():
             text_features = self.embedding_model(inputs)[self._ModalityType.TEXT]
+            features = text_features.cpu().numpy()
             if self.normalize:
-                text_features /= text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().numpy().squeeze()
+                features = self._normalize_features(features)
+            return features.squeeze()
 
     def compute_source_embeddings(
         self, source: Union[IMAGES, AUDIO], *args, **kwargs

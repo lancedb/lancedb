@@ -52,7 +52,7 @@ from lancedb._lancedb import (
 )
 from lancedb.background_loop import LOOP
 from . import __version__
-from .arrow import AsyncRecordBatchReader
+from .arrow import AsyncRecordBatchReader, _empty_table_for_schema
 from .dependencies import pandas as pd
 from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
@@ -1811,32 +1811,68 @@ async def _finish_plain_scan_pandas_async(
     return df
 
 
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(
+        val, (bool, np.bool_, np.timedelta64)
+    )
+
+
 # Pydantic validation function for vector queries
 def ensure_vector_query(
     val: Any,
 ) -> Union[List[float], List[List[float]], pa.Array, List[pa.Array]]:
+    if isinstance(val, pa.Array):
+        return val
+    if isinstance(val, np.ndarray):
+        if val.size == 0:
+            raise ValueError("Vector query must be a non-empty array")
+        if val.dtype.kind not in ("i", "u", "f") or val.ndim not in (1, 2):
+            raise ValueError(
+                "Vector query numpy array must be a 1D or 2D numeric array"
+            )
+        if np.ma.is_masked(val):
+            raise ValueError("Vector query numpy array must not contain masked values")
+        return val.astype(float).tolist()
     if isinstance(val, list):
         if len(val) == 0:
             raise ValueError("Vector query must be a non-empty list")
         sample = val[0]
-    else:
-        if isinstance(val, float):
-            raise ValueError(
-                "Vector query must be a list of floats or a list of lists of floats"
-            )
-        sample = val
-    if isinstance(sample, pa.Array):
-        # val is array or list of array
-        return val
-    if isinstance(sample, list):
-        if len(sample) == 0:
-            raise ValueError("Vector query must be a non-empty list")
-        if isinstance(sample[0], float):
-            # val is list of list of floats
+        if isinstance(sample, pa.Array):
+            if not all(isinstance(item, pa.Array) for item in val):
+                raise ValueError("Vector query list entries must all be pyarrow Arrays")
             return val
-    if isinstance(sample, float):
-        # val is a list of floats
-        return val
+        if isinstance(sample, list):
+            normalized: List[List[float]] = []
+            for row in val:
+                if not isinstance(row, list) or len(row) == 0:
+                    raise ValueError("Vector query must be a non-empty list")
+                if not all(_is_real_number(item) for item in row):
+                    raise ValueError(
+                        "Vector query must be a list of floats or a list of lists of "
+                        "floats"
+                    )
+                normalized.append(
+                    row
+                    if all(type(item) is float for item in row)
+                    else [float(item) for item in row]
+                )
+            return (
+                val
+                if all(orig is norm for orig, norm in zip(val, normalized))
+                else normalized
+            )
+        if _is_real_number(sample):
+            if not all(_is_real_number(item) for item in val):
+                raise ValueError(
+                    "Vector query must be a list of floats or a list of lists of floats"
+                )
+            if all(type(item) is float for item in val):
+                return val
+            return [float(item) for item in val]
+    raise ValueError(
+        "Vector query must be a list of floats, list of lists of floats, numpy array, "
+        "or pyarrow Array"
+    )
 
 
 def _validate_query_vector_field(
@@ -3128,7 +3164,7 @@ class LanceQueryBuilder(ABC):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
@@ -3146,6 +3182,9 @@ class LanceQueryBuilder(ABC):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        if flatten is False:
+            # The same as None. The checks below compare with None.
+            flatten = None
         self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
@@ -3477,7 +3516,11 @@ class LanceQueryBuilder(ABC):
         return self.to_arrow(timeout=timeout, blob_mode=blob_mode)
 
     def to_pydantic(
-        self, model: type[T], *, timeout: Optional[timedelta] = None
+        self,
+        model: type[T],
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
     ) -> list[T]:
         """Return the table as a list of pydantic models.
 
@@ -3493,6 +3536,15 @@ class LanceQueryBuilder(ABC):
         to dictionaries. Resolve duplicate keys before converting to models,
         or use ``to_arrow()`` to preserve every map entry.
 
+        Models with [Blob][lancedb.pydantic.Blob] fields require
+        ``blob_mode="bytes"`` for top-level and struct-nested blob columns.
+        Calling ``to_pydantic()`` with ``blob_mode="lazy"`` (the default) or
+        ``blob_mode="descriptions"`` raises ``ValueError`` (``ValidationError``)
+        when returned rows contain blob descriptors for a ``Blob`` field on
+        ``model`` (empty results return ``[]``). Blobs inside lists cannot be
+        materialized with ``blob_mode="bytes"``; use ``to_arrow()`` or
+        ``to_list()`` to read their descriptors.
+
         Parameters
         ----------
         model: Type[LanceModel]
@@ -3500,14 +3552,21 @@ class LanceQueryBuilder(ABC):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
+        blob_mode: str, default "lazy"
+            Controls how blob columns are read before building models. Pass
+            ``"bytes"`` to materialize top-level and struct-nested blob columns
+            into ``Blob`` fields. ``"lazy"`` and ``"descriptions"`` return blob
+            descriptors and raise ``ValueError`` if ``model`` maps them to
+            ``Blob`` fields.
 
         Returns
         -------
         List[LanceModel]
         """
         self._reject_paginated_terminal()
+        validate_blob_mode(blob_mode)
         self = self._on_read_snapshot()
-        tbl = self.to_arrow(timeout=timeout)
+        tbl = self._to_arrow_in_mode(timeout, blob_mode)
         generated = _unread_generated_columns(model, tbl.column_names)
         if generated:
             # A table may store its own column under one of these names.
@@ -3525,6 +3584,7 @@ class LanceQueryBuilder(ABC):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        An Enum column with values outside its categories becomes categorical.
 
         Parameters
         ----------
@@ -5913,7 +5973,7 @@ def _empty_hybrid_results(
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
-    empty = combined_schema.empty_table()
+    empty = _empty_table_for_schema(combined_schema)
     empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:
         empty = empty.drop(["_rowid"])
@@ -6404,7 +6464,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             if payload["_rowid"].to_pylist() != row_ids:
                 raise RuntimeError("Hybrid search could not fetch the ranked rows")
         else:
-            payload = take.output_schema().empty_table()
+            payload = _empty_table_for_schema(take.output_schema())
 
         result = payload.drop(["_rowid"])
         for field, column in zip(ranked.schema, ranked.columns):
@@ -6438,28 +6498,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 ["_rowid"]
             )
         return self._apply_arrow_blob_mode(results, blob_mode, blob_sources)
-
-    @staticmethod
-    def _distance_indices(
-        original_row_ids: pa.ChunkedArray,
-        original_query_indices: Optional[pa.ChunkedArray],
-        results: pa.Table,
-    ):
-        if original_query_indices is None or "query_index" not in results.column_names:
-            return pc.index_in(results["_rowid"], original_row_ids, skip_nulls=True)
-
-        # A row can have a different distance to each vector in a batch.
-        positions: dict[tuple[Any, Any], int] = {}
-        for i, key in enumerate(
-            zip(original_row_ids.to_pylist(), original_query_indices.to_pylist())
-        ):
-            if key[0] is not None and key[1] is not None:
-                positions.setdefault(key, i)
-
-        result_keys = zip(
-            results["_rowid"].to_pylist(), results["query_index"].to_pylist()
-        )
-        return pa.array([positions.get(key) for key in result_keys], pa.int64())
 
     @staticmethod
     def _combine_hybrid_results(
@@ -6598,10 +6636,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             and original_distance_row_ids is not None
         ):
             # restore the original distances
-            indices = LanceHybridQueryBuilder._distance_indices(
-                original_distance_row_ids,
-                None,
-                results,
+            indices = pc.index_in(
+                results["_rowid"], original_distance_row_ids, skip_nulls=True
             )
             original_distances = pc.take(original_distances, indices)
             distance_i = results.column_names.index("_distance")
@@ -6684,6 +6720,23 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         return results.set_column(results.column_names.index(column), column, ranked)
 
     @staticmethod
+    def _bound_infinite_scores(scores: pa.Array) -> pa.Array:
+        """Scale scores between 0 and 1 when their range is not finite.
+
+        Distances between large vectors can overflow to infinity. Those scores are
+        placed just outside the range of the finite ones, so they keep their order.
+        """
+        values = pc.cast(scores, pa.float64())
+        finite = pc.filter(values, pc.is_finite(values))
+        low, high = (v.as_py() or 0.0 for v in pc.min_max(finite).values())
+        step = (high - low) or max(abs(high), 1.0)
+        low, high = low - step, high + step
+        values = pc.if_else(pc.equal(values, float("inf")), high, values)
+        values = pc.if_else(pc.equal(values, float("-inf")), low, values)
+        scaled = pc.divide(pc.subtract(values, low), high - low)
+        return pc.cast(scaled, scores.type, safe=False)
+
+    @staticmethod
     def _normalize_scores(
         scores: pa.Array, invert=False, tie_value: float = 0.0
     ) -> pa.Array:
@@ -6692,6 +6745,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # normalize the scores by subtracting the min and dividing by the max
         min, max = pc.min_max(scores).values()
         rng = pc.subtract(max, min)
+        if rng.is_valid and not math.isfinite(rng.as_py()):
+            scores = LanceHybridQueryBuilder._bound_infinite_scores(scores)
+            min, max = pc.min_max(scores).values()
+            rng = pc.subtract(max, min)
 
         if not pc.equal(rng, pa.scalar(0.0)).as_py():
             scores = pc.divide(pc.subtract(scores, min), rng)
@@ -8399,7 +8456,7 @@ class AsyncQueryBase(object):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
@@ -8418,6 +8475,9 @@ class AsyncQueryBase(object):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        if flatten is False:
+            # The same as None. The checks below compare with None.
+            flatten = None
         self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
@@ -8601,6 +8661,7 @@ class AsyncQueryBase(object):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        An Enum column with values outside its categories becomes categorical.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -8630,7 +8691,11 @@ class AsyncQueryBase(object):
         return arrow_to_polars(await self.to_arrow(timeout=timeout))
 
     async def to_pydantic(
-        self, model: Type[LanceModel], *, timeout: Optional[timedelta] = None
+        self,
+        model: Type[LanceModel],
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
     ) -> List[LanceModel]:
         """
         Convert results to a list of pydantic models.
@@ -8647,6 +8712,15 @@ class AsyncQueryBase(object):
         to dictionaries. Resolve duplicate keys before converting to models,
         or use ``to_arrow()`` to preserve every map entry.
 
+        Models with [Blob][lancedb.pydantic.Blob] fields require
+        ``blob_mode="bytes"`` for top-level and struct-nested blob columns.
+        Calling ``to_pydantic()`` with ``blob_mode="lazy"`` (the default) or
+        ``blob_mode="descriptions"`` raises ``ValueError`` (``ValidationError``)
+        when returned rows contain blob descriptors for a ``Blob`` field on
+        ``model`` (empty results return ``[]``). Blobs inside lists cannot be
+        materialized with ``blob_mode="bytes"``; use ``to_arrow()`` or
+        ``to_list()`` to read their descriptors.
+
         Parameters
         ----------
         model : Type[LanceModel]
@@ -8654,15 +8728,26 @@ class AsyncQueryBase(object):
         timeout : timedelta, optional
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
+        blob_mode : str, default "lazy"
+            Controls how blob columns are read before building models. Pass
+            ``"bytes"`` to materialize top-level and struct-nested blob columns
+            into ``Blob`` fields. ``"lazy"`` and ``"descriptions"`` return blob
+            descriptors and raise ``ValueError`` if ``model`` maps them to
+            ``Blob`` fields.
 
         Returns
         -------
         list[LanceModel]
         """
         self._reject_paginated_terminal()
-        if self._needs_query_snapshot("lazy"):
+        validate_blob_mode(blob_mode)
+        if self._needs_query_snapshot(blob_mode):
             self = await self._with_query_snapshot()
-        tbl = await self.to_arrow(timeout=timeout)
+        tbl = (
+            await self.to_arrow(timeout=timeout)
+            if blob_mode == "lazy"
+            else await self.to_arrow(timeout=timeout, blob_mode=blob_mode)
+        )
         generated = _unread_generated_columns(model, tbl.column_names)
         if generated and self._table is not None:
             # A table may store its own column under one of these names.
@@ -9337,8 +9422,8 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             # width (mirrors the Rust FTS count projection).
             query.columns = ["_score"]
             query.with_row_id = False
-            if self._table._uses_python_query_pushdown(query):
-                reader = await self._table._execute_query(query)
+            if await self._table._uses_python_query_pushdown(query):
+                reader = await self._table._execute_python_query_pushdown(query)
                 return sum(batch.num_rows for batch in reader)
         try:
             return await self._inner.count_rows()
@@ -11047,7 +11132,7 @@ class BaseQueryBuilder(object):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
@@ -11073,6 +11158,7 @@ class BaseQueryBuilder(object):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        An Enum column with values outside its categories becomes categorical.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -11102,13 +11188,17 @@ class BaseQueryBuilder(object):
         return LOOP.run(self._inner.to_polars(timeout))
 
     def to_pydantic(
-        self, model: type[T], *, timeout: Optional[timedelta] = None
+        self,
+        model: type[T],
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
     ) -> list[T]:
         """
         Execute the query and convert the results to a list of pydantic models.
 
         See [AsyncQueryBase.to_pydantic][lancedb.query.AsyncQueryBase.to_pydantic]
-        for how extra columns, aliases and Arrow maps are handled.
+        for how extra columns, aliases, Arrow maps, and ``blob_mode`` are handled.
 
         Parameters
         ----------
@@ -11118,6 +11208,10 @@ class BaseQueryBuilder(object):
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
             complete within the specified time, an error will be raised.
+        blob_mode: str, default "lazy"
+            Controls how blob columns are read before building models. Pass
+            ``"bytes"`` to materialize top-level and struct-nested blob columns
+            into ``Blob`` fields.
 
         Returns
         -------
@@ -11137,7 +11231,9 @@ class BaseQueryBuilder(object):
         >>> table.take_offsets([1]).to_pydantic(Item)
         [Item(id=2, name='bar')]
         """
-        return LOOP.run(self._inner.to_pydantic(model, timeout=timeout))
+        return LOOP.run(
+            self._inner.to_pydantic(model, timeout=timeout, blob_mode=blob_mode)
+        )
 
     def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.

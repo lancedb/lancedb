@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import warnings
 
 import lancedb
+from lancedb.background_loop import LOOP
 from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection
@@ -908,6 +909,28 @@ async def test_async_vector_query_to_pandas_nested_blob_bytes(tmp_db_async):
         {"label": "one", "blob": b"one"},
         {"label": "two", "blob": b"two"},
     ]
+
+
+def test_to_pandas_without_flatten_keeps_blob_handles(tmp_db):
+    pytest.importorskip("lance")
+    table = _create_blob_v2_query_table(tmp_db, "flatten_false")
+    query = table.search().where("id = 1")
+
+    async def to_pandas_async(flatten):
+        return await table._table.query().where("id = 1").to_pandas(flatten=flatten)
+
+    for flatten in (None, False):
+        for df in (
+            query.to_pandas(flatten=flatten),
+            LOOP.run(to_pandas_async(flatten)),
+        ):
+            _assert_lazy_blob(df["blob"][0], b"one")
+
+    # 0 equals False, but it is not a valid depth.
+    with pytest.raises(ValueError, match="positive integer for flatten"):
+        query.to_pandas(flatten=0)
+    with pytest.raises(ValueError, match="positive integer for flatten"):
+        LOOP.run(to_pandas_async(0))
 
 
 def test_blob_v2_vector_projection_and_plain_scan_options(tmp_db, monkeypatch):
@@ -4427,6 +4450,32 @@ def test_ensure_vector_query_nested_empty_list():
         ensure_vector_query([[]])
 
 
+def test_ensure_vector_query_normalizes_ints_and_numpy_and_rejects_invalid():
+    assert ensure_vector_query([1, 2]) == [1.0, 2.0]
+    assert ensure_vector_query([[1, 2], [3, 4]]) == [[1.0, 2.0], [3.0, 4.0]]
+    assert ensure_vector_query(np.array([1, 2], dtype=np.int32)) == [1.0, 2.0]
+    assert ensure_vector_query(np.array([[1.0, 2.0]], dtype=np.float32)) == [[1.0, 2.0]]
+
+    for invalid in (
+        None,
+        "bad",
+        1,
+        1.5,
+        True,
+        [True],
+        [1.0, "bad"],
+        [[1.0], [2.0, "bad"]],
+        np.array([], dtype=np.float32),
+        np.array([[[1.0]]], dtype=np.float32),
+        np.array(["a", "b"]),
+        np.ma.array([1, 2], mask=[False, True]),
+        [np.timedelta64(3, "ns")],
+        [np.timedelta64(3, "D")],
+    ):
+        with pytest.raises(ValueError):
+            ensure_vector_query(invalid)
+
+
 @pytest.mark.parametrize("query", [[], np.array([], dtype=np.float32)])
 def test_vector_query_builder_empty_vector(table, query):
     with pytest.raises(ValueError, match="^Query vector must not be empty$"):
@@ -6070,6 +6119,56 @@ async def test_vector_dispatch_dtypes_and_shapes(
             }
         else:
             assert res["id"].to_pylist() == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", [None, "vector"])
+async def test_int8_vector_search(mem_db, mem_db_async, column):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[1, 2, 3, 4], [-128, 127, 0, -7]], pa.list_(pa.int8(), 4)
+            ),
+        }
+    )
+    table = mem_db.create_table("int8", data)
+    async_table = await mem_db_async.create_table("int8", data)
+
+    async def search(query):
+        async_query = async_table.query().nearest_to(query)
+        if column is not None:
+            async_query = async_query.column(column)
+        return (
+            table.search(query, vector_column_name=column).limit(1).to_arrow(),
+            await async_query.limit(1).to_arrow(),
+        )
+
+    vector = [-128, 127, 0, -7]
+    for query in (vector, np.array(vector, np.int8), pa.array(vector, pa.int8())):
+        for result in await search(query):
+            assert result["id"].to_pylist() == [2]
+            assert result["_distance"].to_pylist() == [0.0]
+
+    for result in await search(np.array([vector, [1, 2, 3, 4]], np.int8)):
+        ids = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert dict(ids) == {0: 2, 1: 1}
+
+    with pytest.raises(ValueError, match="whole numbers from -128 to 127, got 0.5"):
+        await search([0.5, 0.0, 0.0, 0.0])
+
+
+def test_search_defaults_to_float_column_next_to_int8(mem_db):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "small": pa.array([[1, 2], [3, 4]], pa.list_(pa.int8(), 2)),
+            "vector": pa.array([[3.0, 4.0], [1.0, 2.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = mem_db.create_table("mixed", data)
+
+    assert table.search([1.0, 2.0]).limit(1).to_arrow()["id"].to_pylist() == [2]
 
 
 @pytest.mark.asyncio

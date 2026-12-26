@@ -1487,5 +1487,109 @@ describe.each([...LEGACY, ...FIXED_STRIDE])(
         expect(toPlain(column)).toEqual(toPlain(values));
       }
     });
+
+    it("keeps plain objects in string-keyed map columns", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      const mapOf = (valueType: ArrowNs.DataType) =>
+        new arrow.Map_(
+          new arrow.Field(
+            "entries",
+            new arrow.Struct<{ key: ArrowNs.Utf8; value: ArrowNs.DataType }>([
+              new arrow.Field("key", new arrow.Utf8(), false),
+              new arrow.Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const sec = new Date(1_700_000_000_000);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "vecs",
+          mapOf(
+            new arrow.FixedSizeList(
+              listSize,
+              new arrow.Field<ArrowNs.DataType>(
+                "item",
+                new arrow.Float32(),
+                true,
+              ),
+            ),
+          ),
+          true,
+        ),
+        new arrow.Field(
+          "times",
+          mapOf(new arrow.Timestamp(arrow.TimeUnit.SECOND)),
+          true,
+        ),
+      ]);
+      const table = arrow.tableFromIPC(
+        arrow.tableToIPC(
+          sdk.makeArrowTable(
+            [
+              { vecs: { a: vector(1) }, times: { t: sec } },
+              { vecs: { b: null }, times: {} },
+              { vecs: {}, times: { u: null } },
+              { vecs: null, times: null },
+            ],
+            { schema },
+          ),
+        ),
+      );
+      const vecs = table.getChild("vecs")!;
+      expectAllChildValues(vecs.data[0], arrow);
+      expect(toPlain(vecs)).toEqual([{ a: vector(1) }, { b: null }, {}, null]);
+      const times = table.getChild("times")!;
+      expect(toPlain(times)).toEqual([
+        { t: sec.getTime() },
+        {},
+        { u: null },
+        null,
+      ]);
+    });
+  },
+);
+
+it.each(["15", "16", "17", "21"])(
+  "treats decimal timestamp object keys like Arrow %s",
+  (major) => {
+    const { arrow, sdk } = loadRuntime(major);
+    const map = new arrow.Map_(
+      new arrow.Field(
+        "entries",
+        new arrow.Struct<{
+          key: ArrowNs.TimestampMillisecond;
+          value: ArrowNs.Utf8;
+        }>([
+          new arrow.Field("key", new arrow.TimestampMillisecond(), false),
+          new arrow.Field("value", new arrow.Utf8(), true),
+        ]),
+        false,
+      ),
+    );
+    const list = new arrow.List<ArrowNs.DataType>(
+      new arrow.Field("item", map, true),
+    );
+    const schema = new arrow.Schema([new arrow.Field("m", list, true)]);
+    const convert = (item: Record<string, string>) =>
+      sdk
+        .makeArrowTable([{ m: [item] }], { schema })
+        .toArray()[0]
+        .m.get(0);
+
+    const decimals = { "1e3": "a", "1.0": "b" };
+    if (Number(major) < 17) {
+      expect([...convert(decimals)]).toEqual([
+        [1000, "a"],
+        [1, "b"],
+      ]);
+    } else {
+      expect(() => convert(decimals)).toThrow(SyntaxError);
+    }
+    for (const name of ["foo", "1.5", "1e30"]) {
+      expect(() => convert({ [name]: "a" })).toThrow(
+        `Cannot use the object key "${name}"`,
+      );
+    }
   },
 );

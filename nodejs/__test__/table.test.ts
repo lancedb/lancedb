@@ -1283,6 +1283,24 @@ describe.each(arrowVersions)(
       expect(await found()).toBe(2);
     });
 
+    it("finds the same timestamp in mixed and separate writes", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("at", new arrow.TimestampNanosecond(), true),
+      ]);
+      const whole = { at: 1_700_000_000_123 };
+      const fractional = { at: whole.at + 0.5 };
+      const mixed = await db.createTable("mixed", [whole, fractional], {
+        schema,
+      });
+      const separate = await db.createTable("separate", [whole], { schema });
+      await separate.add([fractional]);
+
+      const filter = "at = timestamp '2023-11-14 22:13:20.123'";
+      expect(await separate.countRows(filter)).toBe(1);
+      expect(await mixed.countRows(filter)).toBe(1);
+    });
+
     it("rejects timestamp overflow in map values during createTable", async () => {
       const db = await connect(tmpDir.name);
       const schema = new arrow.Schema([
@@ -2161,6 +2179,78 @@ describe.each(arrowVersions)(
         [null, null, null],
         [5, 5, "five"],
       ]);
+    });
+
+    it("round-trips plain objects for string-keyed map columns", async () => {
+      const intMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", new arrow.Int32(), true),
+          ]),
+          false,
+        ),
+      );
+      const structMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field(
+              "value",
+              new arrow.Struct([
+                new arrow.Field("id", new arrow.Int32(), true),
+              ]),
+              true,
+            ),
+          ]),
+          false,
+        ),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), false),
+        new arrow.Field("m", intMap, true),
+        new arrow.Field("ms", structMap, true),
+      ]);
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createEmptyTable("plain_obj_map", schema);
+      await tbl.add([
+        { id: 1, m: { a: 1 }, ms: { k: { id: 10 } } },
+        { id: 2, m: {}, ms: {} },
+      ]);
+      await tbl
+        .mergeInsert("id")
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 3, m: { b: 2 }, ms: { k: {} } }]);
+
+      const jsonRows = JSON.parse(JSON.stringify(await tbl.query().toArray()));
+      const created = await db.createTable("plain_obj_map_create", jsonRows, {
+        schema,
+      });
+      await created.add([{ id: 4, m: { c: 3 }, ms: { z: { id: 40 } } }]);
+
+      const read = (rows: Record<string, unknown>[]) =>
+        rows
+          .sort((a, b) => Number(a.id) - Number(b.id))
+          .map((row) => ({
+            id: row.id,
+            m: Array.from(row.m as Iterable<[string, number]>),
+            ms: Array.from(
+              row.ms as Iterable<[string, Record<string, unknown>]>,
+              ([k, v]) => [k, { id: v.id }],
+            ),
+          }));
+      expect(read(await created.query().toArray())).toEqual([
+        { id: 1, m: [["a", 1]], ms: [["k", { id: 10 }]] },
+        { id: 2, m: [], ms: [] },
+        { id: 3, m: [["b", 2]], ms: [["k", { id: null }]] },
+        { id: 4, m: [["c", 3]], ms: [["z", { id: 40 }]] },
+      ]);
+
+      await expect(
+        tbl.add([{ id: 5, m: {}, ms: { k: { id: 1, extra: 2 } } }]),
+      ).rejects.toThrow("Found field not in schema: ms[k].extra at row 0");
     });
 
     it("should support take queries", async () => {

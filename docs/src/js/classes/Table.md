@@ -324,6 +324,11 @@ Checkout the latest version of the table. _This is an in-place operation._
 The table will be set back into standard mode, and will track the latest
 version of the table.
 
+In LanceDB Embedded, if the table was dropped and created again at the same
+path, the handle can move to the new table, whose version can be lower. It
+can also miss the new table, because this compares commit times. Open the
+table again before writing to it.
+
 #### Returns
 
 `Promise`&lt;`void`&gt;
@@ -2431,9 +2436,13 @@ abstract vectorSearch(vector): VectorQuery
 
 Search the table with a given query vector.
 
-This is a convenience method for preparing a vector query and
-is the same thing as calling `nearestTo` on the builder returned
-by `query`.
+This is a convenience method for preparing a vector query. For a single
+vector, it is the same thing as calling `nearestTo` on the builder
+returned by `query`.
+
+The vector can come from a row that a query returned, such as
+`row.vector`. A multivector row and an array of row vectors work too.
+A multivector row that mixes vectors and nulls is refused.
 
 #### Parameters
 

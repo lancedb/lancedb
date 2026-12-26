@@ -31,10 +31,12 @@ import {
   Struct,
   Table,
   TimestampMicrosecond,
+  Type,
   Uint8,
   Utf8,
   convertToTable,
   fromDataToBuffer,
+  fromTableToStreamBuffer,
   makeArrowTable,
   tableFromIPC,
   tableToIPC,
@@ -44,6 +46,7 @@ import { embedNonNullTexts } from "../lancedb/embedding/embedding_function";
 import { getRegistry, register } from "../lancedb/embedding/registry";
 import type { VectorQuery } from "../lancedb/query";
 import type { Table as LanceTable } from "../lancedb/table";
+import { latestArrow } from "./arrow_versions";
 
 const testOpenAIInteg = process.env.OPENAI_API_KEY == null ? test.skip : test;
 
@@ -532,6 +535,184 @@ describe("embedding functions", () => {
   );
 
   it.each([
+    "metadata",
+    "explicit with schema",
+    "explicit without schema",
+    "stream buffer",
+  ] as const)(
+    "casts mixed Arrow variable-size List vectors when creating with %s embeddings",
+    async (mode) => {
+      const calls: string[][] = [];
+      @register("mixed-list-create")
+      class ListCreateEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return mode === "explicit without schema" ? undefined : 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          calls.push(Array.from(texts));
+          return Array.from(texts, (text) => [text.length, 1]);
+        }
+      }
+
+      const func = new ListCreateEmbedding();
+      const schema =
+        mode === "explicit without schema"
+          ? undefined
+          : LanceSchema({
+              id: new Int32(),
+              text: func.sourceField(new Utf8()),
+              vector: func.vectorField(new Float32()),
+            });
+      const input = tableFromArrays({
+        id: Int32Array.from([1, 2]),
+        text: ["cached", "missing"],
+        vector: [[4.5, 1], null],
+      });
+
+      if (mode === "stream buffer") {
+        const metaDecoded = tableFromIPC(
+          await fromTableToStreamBuffer(input, undefined, schema),
+        );
+        const explicitDecoded = tableFromIPC(
+          await fromTableToStreamBuffer(input, {
+            function: func,
+            sourceColumn: "text",
+          }),
+        );
+        for (const decoded of [metaDecoded, explicitDecoded]) {
+          const vecType = decoded.schema.fields.find(
+            ({ name }) => name === "vector",
+          )?.type as FixedSizeList;
+          expect(vecType.valueType).toEqual(new Float32());
+          expect(vecType.listSize).toBe(2);
+          expect(
+            Array.from(decoded.getChild("vector")!, (v) => Array.from(v)),
+          ).toEqual([
+            [4.5, 1],
+            [7, 1],
+          ]);
+        }
+        expect(calls).toEqual([["missing"], ["missing"]]);
+        return;
+      }
+
+      const db = await connect(tmpDir.name);
+      const createOpts =
+        mode === "metadata"
+          ? { schema }
+          : mode === "explicit with schema"
+            ? {
+                schema: new Schema(schema!.fields),
+                embeddingFunction: { function: func, sourceColumn: "text" },
+              }
+            : { embeddingFunction: { function: func, sourceColumn: "text" } };
+
+      const table = await db.createTable("mixed_list", input, createOpts);
+      const vecType = (await table.schema()).fields.find(
+        ({ name }) => name === "vector",
+      )?.type as FixedSizeList;
+      expect(vecType.valueType).toEqual(new Float32());
+      expect(vecType.listSize).toBe(2);
+      const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+      expect(rows.map(({ vector }) => Array.from(vector))).toEqual([
+        [4.5, 1],
+        [7, 1],
+      ]);
+      expect(calls).toEqual([["missing"]]);
+
+      // Rejects a wrong-length vector in the variable-size list.
+      const invalidLength = tableFromArrays({
+        id: Int32Array.from([1, 2]),
+        text: ["bad", "missing"],
+        vector: [[1, 2, 3], null],
+      });
+      if (mode !== "explicit without schema") {
+        await expect(
+          db.createTable("mixed_list_bad", invalidLength, createOpts),
+        ).rejects.toThrow("Expected a vector of length 2 for column 'vector'");
+      } else {
+        const mismatched = tableFromArrays({
+          id: Int32Array.from([1, 2, 3]),
+          text: ["first", "bad", "missing"],
+          vector: [[1, 2], [1, 2, 3], null],
+        });
+        await expect(
+          db.createTable("mixed_list_bad", mismatched, createOpts),
+        ).rejects.toThrow("Expected a vector of length 2 for column 'vector'");
+      }
+
+      // Multi-batch and LargeList inputs work through the same cast path.
+      if (mode === "metadata") {
+        const listSchema = new Schema([
+          new Field("id", new Int32(), true),
+          new Field("text", new Utf8(), true),
+          new Field(
+            "vector",
+            new List(new Field("item", new Float64(), true)),
+            true,
+          ),
+        ]);
+        const b1 = makeArrowTable([{ id: 1, text: "cached", vector: [2, 3] }], {
+          schema: listSchema,
+        });
+        const b2 = makeArrowTable([{ id: 2, text: "embed", vector: null }], {
+          schema: listSchema,
+        });
+        const multiBatch = await db.createTable(
+          "mixed_list_batches",
+          new Table([...b1.batches, ...b2.batches]),
+          { schema },
+        );
+        const mbRows = (await multiBatch.query().toArray()).sort(
+          (a, b) => a.id - b.id,
+        );
+        expect(mbRows.map(({ vector }) => Array.from(vector))).toEqual([
+          [2, 3],
+          [5, 1],
+        ]);
+
+        if ("LargeList" in Type) {
+          const largeListSchema = new latestArrow.Schema([
+            new latestArrow.Field("id", new latestArrow.Int32(), true),
+            new latestArrow.Field("text", new latestArrow.Utf8(), true),
+            new latestArrow.Field(
+              "vector",
+              new latestArrow.LargeList(
+                new latestArrow.Field("item", new latestArrow.Float64(), true),
+              ),
+              true,
+            ),
+          ]);
+          const largeInput = makeArrowTable(
+            [
+              { id: 1, text: "cached", vector: [3, 4] },
+              { id: 2, text: "embed", vector: null },
+            ],
+            { schema: largeListSchema },
+          );
+          const largeTable = await db.createTable(
+            "mixed_large_list",
+            largeInput,
+            { schema },
+          );
+          const largeRows = (await largeTable.query().toArray()).sort(
+            (a, b) => a.id - b.id,
+          );
+          expect(largeRows.map(({ vector }) => Array.from(vector))).toEqual([
+            [3, 4],
+            [5, 1],
+          ]);
+        }
+      }
+    },
+  );
+
+  it.each([
     { operation: "add", inputType: "Float32 fixed-size list" },
     { operation: "add", inputType: "Float64 variable-size list" },
     { operation: "merge insert", inputType: "Float32 fixed-size list" },
@@ -686,8 +867,10 @@ describe("embedding functions", () => {
   it.each([
     { operation: "add", overflow: false },
     { operation: "mergeInsert", overflow: false },
+    { operation: "createTable", overflow: false },
     { operation: "add", overflow: true },
     { operation: "mergeInsert", overflow: true },
+    { operation: "createTable", overflow: true },
   ])(
     "applies strict casts to cached Arrow vectors on $operation (overflow=$overflow)",
     async ({ operation, overflow }) => {
@@ -737,6 +920,28 @@ describe("embedding functions", () => {
       ).slice(1);
 
       const db = await connect(tmpDir.name);
+      if (operation === "createTable") {
+        const create = db.createTable("strict_cast", input, { schema });
+        if (overflow) {
+          await expect(create).rejects.toThrow(
+            "Failed to cast supplied vectors",
+          );
+          expect(await db.tableNames()).toEqual([]);
+        } else {
+          const table = await create;
+          const rows = await table.query().toArray();
+          expect(
+            rows
+              .sort((a, b) => a.id - b.id)
+              .map(({ vector }) => Array.from(vector)),
+          ).toEqual([
+            [4, 1],
+            [1, 2],
+          ]);
+        }
+        return;
+      }
+
       const table = await db.createEmptyTable("strict_cast", schema);
       const write =
         operation === "mergeInsert"

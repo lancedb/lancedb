@@ -845,8 +845,12 @@ def _table_to_pickle_state(
     if not isinstance(table, LanceTable):
         raise ValueError(f"Cannot pickle table of type {type(table)!r}")
 
-    if table._conn.uri.startswith("memory://") and permutation_table is not None:
-        version, branch = _extract_plan_base_pin(permutation_table)
+    if table._conn.uri.startswith("memory://") and (
+        permutation_table is not None or preserve_memory_row_ids
+    ):
+        version, branch = None, None
+        if permutation_table is not None:
+            version, branch = _extract_plan_base_pin(permutation_table)
         if version is not None or preserve_memory_row_ids:
             # Export from an independent handle, so a concurrent RTE enable
             # or write cannot race the check.
@@ -866,14 +870,11 @@ def _table_to_pickle_state(
             if preserve_memory_row_ids:
                 # Arrow materialization omits deleted rows and repacks fragments.
                 # Keep the IDs matched to their rows in this one snapshot scan.
-                data = plan_base.search().with_row_id(True).use_rte(False).to_arrow()
+                query = plan_base.search().with_row_id(True).use_rte(False)
+                data = query.to_arrow(blob_mode="bytes")
                 return {
                     "kind": "memory",
-                    "state": {
-                        "kind": "memory",
-                        "name": table.name,
-                        "data": data.drop_columns(["_rowid"]),
-                    },
+                    "state": plan_base._memory_state(data.drop_columns(["_rowid"])),
                     "row_ids": data["_rowid"],
                 }
 
