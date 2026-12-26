@@ -20,6 +20,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
 use futures::future::try_join_all;
+use lance_core::datatypes::parse_field_path;
 use lance_datafusion::planner::Planner;
 use serde::{Deserialize, Serialize};
 
@@ -176,8 +177,11 @@ impl FieldWindows {
             return Ok(self.offsets.get(source).map(Vec::as_slice));
         }
         let inputs = Planner::column_names_in_expr(&planner.parse_expr(source)?);
-        let mut windows = inputs.iter().map(|input| {
-            let column = input.split('.').next().unwrap_or(input);
+        let columns = inputs
+            .iter()
+            .map(|input| Ok(parse_field_path(input)?.swap_remove(0)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut windows = columns.iter().map(|column| {
             let same_name = |(name, _): &(&String, &Vec<i64>)| name.eq_ignore_ascii_case(column);
             // SQL may write a column's name in another case.
             let offsets = match base.column_with_name(column) {

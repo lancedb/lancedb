@@ -518,6 +518,27 @@ def test_window_offsets_select_columns(frames):
         windows.select_columns({"mixed": "id + episode"})[0]
 
 
+def test_window_offsets_sql_on_a_name_with_a_backtick(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("frames", pa.table({"state`raw": [10, 20, 30]}))
+    with mock_remote_table(TableServer(table)) as remote:
+        for frames in (table, remote):
+            plan = permutation_builder(frames).windows(offsets={"state`raw": [-1, 0]})
+            windows = Permutation.from_tables(frames, plan.execute())
+            state = windows.select_columns({"state": "`state``raw`"})
+            assert state[1] == {"state": [10, 20]}
+            twice = windows.select_columns({"twice": "`state``raw` * 2"})
+            assert twice[0] == {"twice": [20, 20]}
+
+    # A field under such a name has the window of its top-level column.
+    data = pa.table({"obs`raw": [{"x": i} for i in range(3)]})
+    table = db.create_table("nested", data)
+    plan = permutation_builder(table).windows(offsets={"obs`raw": [0, 1]}).execute()
+    windows = Permutation.from_tables(table, plan)
+    nested = windows.select_columns({"x": "`obs``raw`.x"})
+    assert nested[1] == {"x": [1, 2]}
+
+
 def test_window_offsets_read_each_row_once(tmp_path):
     """One read for each list of offsets, without the rows that windows share."""
     table = lancedb.connect(tmp_path).create_table("frames", _frames())
