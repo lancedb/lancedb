@@ -14,10 +14,11 @@ use crate::arrow::{
 };
 use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
-    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch,
-    compute_output_schema,
+    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, cast_provided_embeddings,
+    compute_embeddings_for_batch_async, compute_output_schema, embedding_column_definitions,
+    provided_vector_type,
 };
-use crate::table::{ColumnDefinition, ColumnKind, TableDefinition};
+use crate::table::{ColumnKind, TableDefinition};
 use crate::{Error, Result};
 use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader,
@@ -26,6 +27,7 @@ use arrow_schema::{ArrowError, SchemaRef};
 use async_trait::async_trait;
 use futures::stream::once;
 use futures::{Stream, StreamExt};
+use lance_arrow::deepcopy::deep_copy_batch_payload_size;
 use lance_datafusion::utils::StreamingWriteSource;
 
 pub trait Scannable: Send {
@@ -58,6 +60,49 @@ pub trait Scannable: Send {
     fn rescannable(&self) -> bool {
         false
     }
+
+    /// Split this source into smaller sources with at most `max_rows` rows each.
+    ///
+    /// Implementations that support splitting preserve the input schema and row
+    /// order across the returned chunks using zero-copy slicing where possible.
+    ///
+    /// Returns [`Error::NotSupported`] if this source cannot be split, or
+    /// [`Error::InvalidInput`] if `max_rows` is `0`.
+    ///
+    /// # Example
+    ///
+    /// Scan the returned chunks in order, processing each batch as it arrives:
+    ///
+    /// ```rust
+    /// use futures::TryStreamExt;
+    /// use lancedb::data::scannable::Scannable;
+    ///
+    /// async fn count_rows(source: &dyn Scannable) -> lancedb::Result<usize> {
+    ///     let mut rows = 0;
+    ///     for mut chunk in source.split(1_024)? {
+    ///         let mut batches = chunk.scan_as_stream();
+    ///         while let Some(batch) = batches.try_next().await? {
+    ///             rows += batch.num_rows();
+    ///         }
+    ///     }
+    ///     Ok(rows)
+    /// }
+    /// ```
+    fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
+        validate_split_max_rows(max_rows)?;
+        Err(Error::NotSupported {
+            message: "Splitting this scannable is not supported".to_string(),
+        })
+    }
+}
+
+fn validate_split_max_rows(max_rows: usize) -> Result<()> {
+    if max_rows == 0 {
+        return Err(Error::InvalidInput {
+            message: "max_rows must be greater than 0".to_string(),
+        });
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for dyn Scannable {
@@ -90,6 +135,23 @@ impl Scannable for RecordBatch {
 
     fn rescannable(&self) -> bool {
         true
+    }
+
+    fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
+        validate_split_max_rows(max_rows)?;
+        let total_rows = Self::num_rows(self);
+        if total_rows <= max_rows {
+            return Ok(vec![Box::new(self.clone())]);
+        }
+
+        let mut splits: Vec<Box<dyn Scannable>> = Vec::with_capacity(total_rows.div_ceil(max_rows));
+        let mut offset = 0;
+        while offset < total_rows {
+            let len = (total_rows - offset).min(max_rows);
+            splits.push(Box::new(self.slice(offset, len)));
+            offset += len;
+        }
+        Ok(splits)
     }
 }
 
@@ -203,6 +265,50 @@ impl Scannable for Vec<RecordBatch> {
 
     fn rescannable(&self) -> bool {
         true
+    }
+
+    fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
+        validate_split_max_rows(max_rows)?;
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let schema = Scannable::schema(self);
+        let total_rows: usize = self.iter().map(|b| b.num_rows()).sum();
+        if total_rows <= max_rows {
+            let mut aligned = Self::with_capacity(self.len());
+            for (idx, batch) in self.iter().enumerate() {
+                aligned.push(align_batch_to_schema(batch.clone(), &schema, idx + 1)?);
+            }
+            return Ok(vec![Box::new(aligned)]);
+        }
+
+        let mut splits: Vec<Box<dyn Scannable>> = Vec::with_capacity(total_rows.div_ceil(max_rows));
+        let mut current: Self = Self::new();
+        let mut current_rows = 0;
+
+        for (idx, batch) in self.iter().enumerate() {
+            let batch = align_batch_to_schema(batch.clone(), &schema, idx + 1)?;
+            let batch_rows = batch.num_rows();
+            let mut offset = 0;
+            while offset < batch_rows {
+                let take = (batch_rows - offset).min(max_rows - current_rows);
+                current.push(batch.slice(offset, take));
+                offset += take;
+                current_rows += take;
+
+                if current_rows == max_rows {
+                    splits.push(Box::new(std::mem::take(&mut current)));
+                    current_rows = 0;
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            splits.push(Box::new(current));
+        }
+
+        Ok(splits)
     }
 }
 
@@ -481,6 +587,26 @@ impl Scannable for polars::frame::DataFrame {
     fn rescannable(&self) -> bool {
         true
     }
+
+    fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
+        validate_split_max_rows(max_rows)?;
+        let total_rows = self.height();
+        if total_rows <= max_rows {
+            return Ok(vec![Box::new(self.clone())]);
+        }
+
+        let mut splits: Vec<Box<dyn Scannable>> = Vec::with_capacity(total_rows.div_ceil(max_rows));
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let len = (total_rows - offset).min(max_rows);
+            let offset_i64 = i64::try_from(offset).map_err(|_| Error::InvalidInput {
+                message: format!("DataFrame split offset {offset} exceeds i64::MAX"),
+            })?;
+            splits.push(Box::new(self.slice(offset_i64, len)));
+            offset += len;
+        }
+        Ok(splits)
+    }
 }
 
 #[async_trait]
@@ -511,23 +637,14 @@ impl WithEmbeddingsScannable {
     /// Create a new WithEmbeddingsScannable.
     ///
     /// The embeddings are applied to the inner scannable's data as new columns.
+    /// Vectors that the data already has are kept.
     pub fn try_new(
         inner: Box<dyn Scannable>,
         embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     ) -> Result<Self> {
         let output_schema = compute_output_schema(&inner.schema(), &embeddings)?;
 
-        // Build column definitions: Physical for base columns, Embedding for new ones
-        let base_col_count = inner.schema().fields().len();
-        let column_definitions: Vec<ColumnDefinition> = (0..base_col_count)
-            .map(|_| ColumnDefinition {
-                kind: ColumnKind::Physical,
-            })
-            .chain(embeddings.iter().map(|(ed, _)| ColumnDefinition {
-                kind: ColumnKind::Embedding(ed.clone()),
-            }))
-            .collect();
-
+        let column_definitions = embedding_column_definitions(&output_schema, &embeddings);
         let table_definition = TableDefinition::new(output_schema, column_definitions);
         let output_schema = table_definition.into_rich_schema();
 
@@ -571,16 +688,8 @@ impl Scannable for WithEmbeddingsScannable {
             let embeddings = embeddings.clone();
             let output_schema = output_schema.clone();
             async move {
-                let batch = batch_result?;
-                let result = tokio::task::spawn_blocking(move || {
-                    BLOCKING_EMBEDDING_WRITE.sync_scope((), || {
-                        compute_embeddings_for_batch(batch, &embeddings)
-                    })
-                })
-                .await
-                .map_err(|e| Error::Runtime {
-                    message: format!("Task panicked during embedding computation: {}", e),
-                })??;
+                let batch = cast_provided_embeddings(batch_result?, &embeddings, &output_schema)?;
+                let result = compute_embeddings_for_batch_async(batch, embeddings).await?;
                 // Look up columns by name (not position) so the result matches
                 // the output schema even when columns appear in a different
                 // order — e.g. `add_columns` placed a new column after the
@@ -627,12 +736,38 @@ impl Scannable for WithEmbeddingsScannable {
     fn rescannable(&self) -> bool {
         self.inner.rescannable()
     }
+
+    fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
+        let inner_splits = self.inner.split(max_rows)?;
+        Ok(inner_splits
+            .into_iter()
+            .map(|child| {
+                Box::new(Self {
+                    inner: child,
+                    embeddings: self.embeddings.clone(),
+                    output_schema: self.output_schema.clone(),
+                    max_concurrent_batches: self.max_concurrent_batches,
+                }) as Box<dyn Scannable>
+            })
+            .collect())
+    }
 }
 
 pub fn scannable_with_embeddings(
     inner: Box<dyn Scannable>,
     table_definition: &TableDefinition,
     registry: Option<&Arc<dyn EmbeddingRegistry>>,
+) -> Result<Box<dyn Scannable>> {
+    scannable_with_embeddings_for_write(inner, table_definition, registry, false)
+}
+
+/// [`scannable_with_embeddings`] for an append, or for an overwrite, where the
+/// output schema replaces the table's.
+pub(crate) fn scannable_with_embeddings_for_write(
+    inner: Box<dyn Scannable>,
+    table_definition: &TableDefinition,
+    registry: Option<&Arc<dyn EmbeddingRegistry>>,
+    overwrite: bool,
 ) -> Result<Box<dyn Scannable>> {
     if let Some(registry) = registry {
         let mut embeddings = Vec::with_capacity(table_definition.column_definitions.len());
@@ -656,13 +791,34 @@ pub fn scannable_with_embeddings(
         }
 
         if !embeddings.is_empty() {
-            // Use the table's schema so embedding column types (including nested
-            // nullability) match what's stored, avoiding mismatches with the
-            // embedding function's declared dest_type.
+            // Preserve the input's physical column definitions so downstream
+            // preprocessing (e.g. bad vector dimension handling and casting)
+            // observes the original schemas, while using the table's schema
+            // definition for the computed embedding columns. Appended vectors
+            // that the input already has are preprocessed too, so they keep
+            // their shape.
+            let input_schema = inner.schema();
+            let embedding_dests: std::collections::HashSet<String> =
+                embeddings.iter().map(|(ed, _)| ed.dest_name()).collect();
+            let mut fields = Vec::with_capacity(table_definition.schema.fields().len());
+            for field in table_definition.schema.fields() {
+                let is_embedding = embedding_dests.contains(field.name());
+                fields.push(match input_schema.field_with_name(field.name()) {
+                    Ok(in_field) if !is_embedding => in_field.clone(),
+                    Ok(in_field) if !overwrite => in_field.clone().with_data_type(
+                        provided_vector_type(in_field.data_type(), field.data_type()),
+                    ),
+                    _ => field.as_ref().clone(),
+                });
+            }
+            let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                fields,
+                table_definition.schema.metadata().clone(),
+            ));
             return Ok(Box::new(WithEmbeddingsScannable::with_schema(
                 inner,
                 embeddings,
-                table_definition.schema.clone(),
+                output_schema,
             )?));
         }
     }
@@ -737,6 +893,16 @@ impl Scannable for PeekedScannable {
         self.inner.rescannable()
     }
 
+    fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
+        validate_split_max_rows(max_rows)?;
+        if self.peeked.is_some() || self.stream.is_some() || self.first_error.is_some() {
+            return Err(Error::NotSupported {
+                message: "Cannot split a PeekedScannable after peeking".to_string(),
+            });
+        }
+        self.inner.split(max_rows)
+    }
+
     fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
         let schema = self.inner.schema();
 
@@ -771,10 +937,21 @@ impl Scannable for PeekedScannable {
     }
 }
 
+/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`]
+/// and write progress.
+///
+/// [`RecordBatch::get_array_memory_size`] counts the whole allocation behind
+/// every buffer. Columns decoded from Arrow IPC share one allocation, and a
+/// slice keeps its parent's, so it can report many times the real size.
+pub(crate) fn sample_batch_bytes(batch: &RecordBatch) -> usize {
+    deep_copy_batch_payload_size(batch).unwrap_or_else(|_| batch.get_array_memory_size())
+}
+
 /// Compute the number of write partitions based on data size estimates.
 ///
 /// `sample_bytes` and `sample_rows` come from a representative batch and are
-/// used to estimate per-row size. `total_rows_hint` is the total row count
+/// used to estimate per-row size. Measure `sample_bytes` with
+/// [`sample_batch_bytes`]. `total_rows_hint` is the total row count
 /// when known; otherwise `sample_rows` row count is used as a lower bound
 /// estimate.
 ///
@@ -1573,6 +1750,199 @@ mod tests {
         }
     }
 
+    mod split_tests {
+        use super::*;
+        use crate::embeddings::{EmbeddingDefinition, EmbeddingFunction};
+        use crate::test_utils::embeddings::MockEmbed;
+        use arrow_array::{ArrayRef, Int64Array, StringArray, cast::AsArray, types::Int64Type};
+
+        async fn collect_ids(scannable: &mut dyn Scannable) -> Vec<i64> {
+            let batches: Vec<RecordBatch> = scannable.scan_as_stream().try_collect().await.unwrap();
+            batches
+                .into_iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn test_record_batch_split() {
+            let batch = record_batch!(("id", Int64, [0, 1, 2, 3, 4])).unwrap();
+
+            let err = batch.split(0).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }));
+
+            let single = batch.split(5).unwrap();
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].num_rows(), Some(5));
+
+            let mut splits = batch.split(2).unwrap();
+            assert_eq!(splits.len(), 3);
+            assert_eq!(splits[0].num_rows(), Some(2));
+            assert_eq!(splits[1].num_rows(), Some(2));
+            assert_eq!(splits[2].num_rows(), Some(1));
+            assert!(splits.iter().all(|s| s.rescannable()));
+            assert!(splits.iter().all(|s| s.schema() == batch.schema()));
+
+            let mut ids = Vec::new();
+            for split in &mut splits {
+                ids.extend(collect_ids(split.as_mut()).await);
+            }
+            assert_eq!(ids, vec![0, 1, 2, 3, 4]);
+
+            let empty = RecordBatch::new_empty(batch.schema());
+            let mut empty_splits = empty.split(2).unwrap();
+            assert_eq!(empty_splits.len(), 1);
+            assert_eq!(empty_splits[0].num_rows(), Some(0));
+            assert_eq!(empty_splits[0].schema(), batch.schema());
+            assert!(collect_ids(empty_splits[0].as_mut()).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_vec_record_batch_split() {
+            let empty: Vec<RecordBatch> = Vec::new();
+            assert!(empty.split(2).unwrap().is_empty());
+            assert!(matches!(
+                empty.split(0).unwrap_err(),
+                Error::InvalidInput { .. }
+            ));
+
+            let batches = vec![
+                record_batch!(("id", Int64, [0, 1])).unwrap(),
+                RecordBatch::new_empty(Arc::new(arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new("id", arrow_schema::DataType::Int64, true),
+                ]))),
+                record_batch!(("id", Int64, [2, 3, 4, 5, 6])).unwrap(),
+            ];
+
+            let mut splits = batches.split(3).unwrap();
+            assert_eq!(splits.len(), 3);
+            assert_eq!(splits[0].num_rows(), Some(3));
+            assert_eq!(splits[1].num_rows(), Some(3));
+            assert_eq!(splits[2].num_rows(), Some(1));
+
+            let mut ids = Vec::new();
+            for split in &mut splits {
+                assert_eq!(split.schema(), batches[0].schema());
+                ids.extend(collect_ids(split.as_mut()).await);
+            }
+            assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6]);
+        }
+
+        #[tokio::test]
+        async fn test_vec_record_batch_split_aligns_reordered_columns() {
+            let schema_ab = Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("a", arrow_schema::DataType::Int64, true),
+                arrow_schema::Field::new("b", arrow_schema::DataType::Int64, true),
+            ]));
+            let reordered_schema = Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("b", arrow_schema::DataType::Int64, true),
+                arrow_schema::Field::new("a", arrow_schema::DataType::Int64, true),
+            ]));
+
+            let b0 = RecordBatch::try_new(
+                schema_ab.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let b1 = RecordBatch::try_new(
+                reordered_schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![30, 40])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+
+            let mut splits = vec![b0, b1].split(2).unwrap();
+            assert_eq!(splits.len(), 2);
+            assert_eq!(splits[0].schema(), schema_ab);
+            assert_eq!(splits[1].schema(), schema_ab);
+
+            let chunk1: Vec<RecordBatch> = splits[1].scan_as_stream().try_collect().await.unwrap();
+            assert_eq!(
+                chunk1[0].column(0).as_primitive::<Int64Type>().values(),
+                &[3, 4]
+            );
+            assert_eq!(
+                chunk1[0].column(1).as_primitive::<Int64Type>().values(),
+                &[30, 40]
+            );
+        }
+
+        #[tokio::test]
+        async fn test_with_embeddings_scannable_split() {
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "text",
+                arrow_schema::DataType::Utf8,
+                false,
+            )]));
+            let text = StringArray::from(vec!["a", "b", "c", "d", "e"]);
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(text) as ArrayRef]).unwrap();
+
+            let mock_embedding: Arc<dyn EmbeddingFunction> = Arc::new(MockEmbed::new("mock", 4));
+            let embedding_def = EmbeddingDefinition::new("text", "mock", Some("text_embedding"));
+            let scannable = WithEmbeddingsScannable::try_new(
+                Box::new(batch),
+                vec![(embedding_def, mock_embedding)],
+            )
+            .unwrap();
+
+            let expected_schema = scannable.schema();
+            let mut splits = scannable.split(2).unwrap();
+            assert_eq!(splits.len(), 3);
+
+            let mut rows = 0;
+            for (idx, split) in splits.iter_mut().enumerate() {
+                assert_eq!(split.schema(), expected_schema);
+                let out: Vec<RecordBatch> = split.scan_as_stream().try_collect().await.unwrap();
+                let split_rows: usize = out.iter().map(|b| b.num_rows()).sum();
+                assert_eq!(split_rows, if idx < 2 { 2 } else { 1 });
+                assert_eq!(out[0].num_columns(), 2);
+                rows += split_rows;
+            }
+            assert_eq!(rows, 5);
+        }
+
+        #[tokio::test]
+        async fn test_peeked_and_streaming_scannable_split() {
+            let batch = record_batch!(("id", Int64, [1, 2, 3, 4])).unwrap();
+            let mut peeked = PeekedScannable::new(Box::new(batch.clone()));
+            let splits = peeked.split(2).unwrap();
+            assert_eq!(splits.len(), 2);
+
+            peeked.peek().await.unwrap();
+            assert!(matches!(
+                peeked.split(2).unwrap_err(),
+                Error::NotSupported { .. }
+            ));
+
+            let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                vec![Ok(batch.clone())],
+                batch.schema(),
+            ));
+            let reader_scannable = RecordBatchReaderScannable::new(reader);
+            assert!(matches!(
+                reader_scannable.split(2).unwrap_err(),
+                Error::NotSupported { .. }
+            ));
+
+            let stream = batch.clone().scan_as_stream();
+            assert!(matches!(
+                Scannable::split(&stream, 2).unwrap_err(),
+                Error::NotSupported { .. }
+            ));
+        }
+    }
+
     #[cfg(feature = "polars")]
     mod polars_tests {
         use super::*;
@@ -1662,6 +2032,40 @@ mod tests {
                 futures::executor::block_on(df.scan_as_stream().try_collect()).unwrap();
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].num_rows(), df.height());
+        }
+
+        #[tokio::test]
+        async fn test_dataframe_split() {
+            use arrow_array::{cast::AsArray, types::Int32Type};
+
+            let df = DataFrame::new(vec![
+                Series::new("id", &[1i32, 2, 3, 4, 5]),
+                Series::new("val", &[1.0f64, 2.0, 3.0, 4.0, 5.0]),
+            ])
+            .unwrap();
+
+            assert!(matches!(
+                df.split(0).unwrap_err(),
+                Error::InvalidInput { .. }
+            ));
+
+            let mut splits = df.split(2).unwrap();
+            assert_eq!(splits.len(), 3);
+            assert_eq!(splits[0].num_rows(), Some(2));
+            assert_eq!(splits[1].num_rows(), Some(2));
+            assert_eq!(splits[2].num_rows(), Some(1));
+
+            let expected_schema = Scannable::schema(&df);
+            let mut collected = Vec::new();
+            for split in &mut splits {
+                assert_eq!(split.schema(), expected_schema);
+                let batches: Vec<RecordBatch> = split.scan_as_stream().try_collect().await.unwrap();
+                for batch in batches {
+                    collected
+                        .extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+                }
+            }
+            assert_eq!(collected, vec![1, 2, 3, 4, 5]);
         }
     }
 }

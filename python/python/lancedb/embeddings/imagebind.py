@@ -2,18 +2,19 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import os
+import threading
 from collections import defaultdict
 from functools import cached_property
 from typing import List, Optional, Union
 
 import numpy as np
-import pyarrow as pa
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
-from .utils import AUDIO, IMAGES, TEXT
+from .utils import AUDIO, IMAGES, TEXT, _outside_float32_range
 
 
 @register("imagebind", safe_to_restore=True)
@@ -39,13 +40,33 @@ class ImageBindEmbeddings(EmbeddingFunction):
         self._audio_extensions = (".mp3", ".wav", ".flac", ".ogg", ".aac")
         self._image_extensions = (".jpg", ".jpeg", ".png", ".gif", ".bmp")
 
+    def __setattr__(self, name, value):
+        if name == "device" and value != self.device:
+            # A load already in progress must finish before we invalidate it.
+            with self._model_lock:
+                super().__setattr__(name, value)
+                self.__dict__.pop("embedding_model", None)
+            return
+        super().__setattr__(name, value)
+
     @cached_property
+    def _model_lock(self):
+        # Python 3.12+ can run this getter concurrently, so share the first lock.
+        return self.__dict__.setdefault("_model_lock", threading.Lock())
+
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "embedding_model")
+
+    # cached_property would write the model again after releasing the lock.
+    @property
     def embedding_model(self):
-        """
-        Get the embedding model. This is cached so that the model is only loaded
-        once per process.
-        """
-        return self.get_embedding_model()
+        """Load the model once per provider, even across concurrent batches."""
+        cache = self.__dict__
+        with self._model_lock:
+            if "embedding_model" not in cache:
+                cache["embedding_model"] = self.get_embedding_model()
+            return cache["embedding_model"]
 
     @cached_property
     def _data(self):
@@ -67,15 +88,16 @@ class ImageBindEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: TEXT, *args, **kwargs
+        self, query: Union[IMAGES, AUDIO], *args, **kwargs
     ) -> List[Optional[np.ndarray]]:
         """
         Compute one embedding per query in input order.
 
         Parameters
         ----------
-        query : TEXT
+        query : IMAGES or AUDIO
             A single query or a batch of text, image paths, and audio paths.
+            Bytes and path objects must represent a supported image or audio path.
         """
         return self.compute_source_embeddings(query)
 
@@ -125,19 +147,30 @@ class ImageBindEmbeddings(EmbeddingFunction):
         Get the embeddings for the given sourcefield column in the pydantic model.
         Batch inputs by modality and return embeddings in source order.
         Null rows get a null embedding.
+        Bytes and path objects must represent a supported image or audio path.
+        Raw media content is unsupported.
         """
-        source = self.sanitize_input(source)
+        source = list(self.sanitize_input(source))
         indices_by_modality: dict[str, list[int]] = defaultdict(list)
         for i, value in enumerate(source):
             if value is None:
                 continue
-            lower_value = value.lower()
+            if isinstance(value, (bytes, os.PathLike)):
+                source[i] = os.fsdecode(value)
+            lower_value = source[i].lower()
             if lower_value.endswith(self._audio_extensions):
                 modality = "audio"
             elif lower_value.endswith(self._image_extensions):
                 modality = "image"
             else:
                 modality = "text"
+            if isinstance(value, (bytes, os.PathLike)) and (
+                modality == "text" or "\x00" in source[i]
+            ):
+                raise ValueError(
+                    "ImageBind bytes and path objects must represent a supported "
+                    "image or audio path"
+                )
             indices_by_modality[modality].append(i)
 
         embeddings: List[Optional[np.ndarray]] = [None] * len(source)
@@ -150,7 +183,29 @@ class ImageBindEmbeddings(EmbeddingFunction):
             else:
                 vectors = self.generate_text_embeddings(values)
             # The encoder squeezes a single row into one flat vector.
-            for i, vector in zip(indices, vectors.reshape(len(indices), -1)):
+            expected_shape = (len(indices), self.ndims())
+            if len(indices) == 1 and vectors.shape == (expected_shape[1],):
+                vectors = vectors.reshape(expected_shape)
+            if vectors.shape != expected_shape:
+                raise ValueError(
+                    f"ImageBind returned embedding shape {vectors.shape} for "
+                    f"{modality} inputs; expected {expected_shape}"
+                )
+            if np.ma.is_masked(vectors) or vectors.dtype.kind not in "iuf":
+                raise ValueError(
+                    "ImageBind returned non-numeric or masked embeddings for "
+                    f"{modality} inputs"
+                )
+            if not np.isfinite(vectors).all():
+                raise ValueError(
+                    f"ImageBind returned non-finite embeddings for {modality} inputs"
+                )
+            if _outside_float32_range(vectors):
+                raise ValueError(
+                    "ImageBind returned embeddings outside the float32 range for "
+                    f"{modality} inputs"
+                )
+            for i, vector in zip(indices, vectors):
                 embeddings[i] = vector
         return embeddings
 
@@ -160,13 +215,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(input, (str, bytes)):
-            input = [input]
-        elif isinstance(input, pa.Array):
-            input = input.to_pylist()
-        elif isinstance(input, pa.ChunkedArray):
-            input = input.combine_chunks().to_pylist()
-        return input
+        if isinstance(input, (bytes, os.PathLike)):
+            return [input]
+        return super().sanitize_input(input)
 
     def get_embedding_model(self):
         """

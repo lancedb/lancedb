@@ -4,8 +4,6 @@
 import "reflect-metadata";
 import {
   DataType,
-  Field,
-  FixedSizeList,
   Float,
   Float32,
   type IntoVector,
@@ -121,9 +119,10 @@ export abstract class EmbeddingFunction<
    * returned by {@link getSensitiveKeys}.
    */
   protected resolveVariables(config: Partial<M>): Partial<M> {
-    this.#config = config;
+    // The caller may edit or reuse its options object after this.
+    this.#config = copyPlain(config);
     return getVariableRegistry().resolveVariables(
-      config,
+      this.#config as FunctionOptions,
       this.getSensitiveKeys(),
     ) as Partial<M>;
   }
@@ -173,50 +172,40 @@ export abstract class EmbeddingFunction<
   vectorField(
     optionsOrDatatype?: Partial<FieldOptions> | DataType,
   ): [DataType, Map<string, EmbeddingFunction>] {
-    let dtype: DataType | undefined;
+    let dtype: DataType;
     let vectorType: DataType;
-    let dims: number | undefined = this.ndims();
+    let dims: number | undefined;
 
     if (optionsOrDatatype === undefined) {
-      dtype = new Float32();
+      dtype = sanitizeType(this.embeddingDataType() ?? new Float32());
     } else if (isFieldOptions(optionsOrDatatype)) {
       // `func.vectorField({ datatype: new Float32(), dims: 10 })`
       // or `func.vectorField({ dims: 10 })`
-      dims = dims ?? optionsOrDatatype.dims;
-      dtype =
-        optionsOrDatatype.datatype !== undefined
-          ? sanitizeType(optionsOrDatatype.datatype)
-          : undefined;
+      dims = optionsOrDatatype.dims;
+      dtype = sanitizeType(
+        optionsOrDatatype.datatype ?? this.embeddingDataType() ?? new Float32(),
+      );
     } else {
       // `func.vectorField(new Float32())`
       dtype = sanitizeType(optionsOrDatatype);
     }
 
-    if (dtype !== undefined) {
-      // `func.vectorField(new FixedSizeList(dims, new Field("item", new Float32(), true)))`
-      // or `func.vectorField({datatype: new FixedSizeList(dims, new Field("item", new Float32(), true))})`
-      if (isFixedSizeList(dtype)) {
-        vectorType = dtype;
-        // `func.vectorField(new Float32())`
-        // or `func.vectorField({datatype: new Float32()})`
-      } else if (isFloat(dtype)) {
-        // No `ndims` impl and no `{dims: n}` provided;
-        if (dims === undefined) {
-          throw new Error("ndims is required for vector field");
-        }
-        vectorType = newVectorType(dims, dtype);
-      } else {
-        throw new Error(
-          "Expected FixedSizeList or Float as datatype for vector field",
-        );
-      }
-    } else {
-      if (dims === undefined) {
+    // `func.vectorField(new FixedSizeList(dims, new Field("item", new Float32(), true)))`
+    // or `func.vectorField({datatype: new FixedSizeList(dims, new Field("item", new Float32(), true))})`
+    if (isFixedSizeList(dtype)) {
+      vectorType = dtype;
+      // `func.vectorField(new Float32())`
+      // or `func.vectorField({datatype: new Float32()})`
+    } else if (isFloat(dtype)) {
+      const resolvedDims = dims ?? this.ndims();
+      // No `ndims` impl and no `{dims: n}` provided;
+      if (resolvedDims === undefined) {
         throw new Error("ndims is required for vector field");
       }
-      vectorType = new FixedSizeList(
-        dims,
-        new Field("item", new Float32(), true),
+      vectorType = newVectorType(resolvedDims, dtype);
+    } else {
+      throw new Error(
+        "Expected FixedSizeList or Float as datatype for vector field",
       );
     }
     const metadata = new Map<string, EmbeddingFunction>();
@@ -359,9 +348,180 @@ export async function embedNonNullTexts(
   ) as number[][];
 }
 
+const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
+
+/**
+ * Check whether a value is a finite IEEE-754 float32 coordinate.
+ * @internal
+ */
+export function isFloat32Coordinate(value: unknown): value is number {
+  return (
+    typeof value === "number" && value >= -FLOAT32_MAX && value <= FLOAT32_MAX
+  );
+}
+
+/**
+ * Validate that an embedding vector is non-empty and contains only finite
+ * IEEE-754 float32 coordinates.
+ * @internal
+ */
+export function validateFloat32Embedding(
+  providerName: string,
+  embedding: readonly unknown[],
+  index: number,
+): void {
+  if (embedding.length === 0) {
+    throw new Error(
+      `${providerName} returned an invalid embedding at index ${index}: embedding must not be empty`,
+    );
+  }
+  for (let i = 0; i < embedding.length; i++) {
+    if (!isFloat32Coordinate(embedding[i])) {
+      throw new Error(
+        `${providerName} returned an invalid embedding at index ${index}: expected finite float32 numbers`,
+      );
+    }
+  }
+}
+
+/**
+ * Item returned in an embedding provider response list.
+ * @internal
+ */
+export interface OrderedEmbeddingItem {
+  embedding?: number[] | null;
+  index?: unknown;
+}
+
+/**
+ * Validate and reorder provider embedding items into input order.
+ * @internal
+ */
+export function extractOrderedEmbeddings(
+  providerName: string,
+  data: readonly (OrderedEmbeddingItem | null | undefined)[] | undefined,
+  expectedCount: number,
+): number[][] {
+  if (!Array.isArray(data)) {
+    throw new Error(`${providerName} returned invalid embedding response data`);
+  }
+  if (data.length !== expectedCount) {
+    throw new Error(
+      `${providerName} returned ${data.length} embeddings for ${expectedCount} inputs`,
+    );
+  }
+  if (expectedCount === 0) {
+    return [];
+  }
+
+  const unindexed: number[][] = [];
+  let indexedCount = 0;
+  for (const item of data) {
+    if (item == null || !Array.isArray(item.embedding)) {
+      throw new Error(`${providerName} returned a missing embedding`);
+    }
+    if (item.index !== undefined) {
+      indexedCount++;
+    }
+    unindexed.push(item.embedding);
+  }
+
+  if (indexedCount === 0) {
+    for (let i = 0; i < unindexed.length; i++) {
+      validateFloat32Embedding(providerName, unindexed[i], i);
+    }
+    return unindexed;
+  }
+  if (indexedCount !== data.length) {
+    throw new Error(
+      `${providerName} returned a partially indexed embedding response`,
+    );
+  }
+
+  const ordered = new Array<number[] | undefined>(expectedCount);
+  for (let i = 0; i < data.length; i++) {
+    const index = data[i]?.index;
+    if (
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= expectedCount
+    ) {
+      throw new Error(
+        `${providerName} returned an invalid embedding index: ${String(index)}`,
+      );
+    }
+    if (ordered[index] !== undefined) {
+      throw new Error(
+        `${providerName} returned a duplicate embedding index: ${index}`,
+      );
+    }
+    ordered[index] = unindexed[i];
+  }
+
+  const result: number[][] = [];
+  for (let i = 0; i < expectedCount; i++) {
+    const embedding = ordered[i];
+    if (embedding === undefined) {
+      throw new Error(
+        `${providerName} returned a missing embedding for index: ${i}`,
+      );
+    }
+    validateFloat32Embedding(providerName, embedding, i);
+    result.push(embedding);
+  }
+  return result;
+}
+
+/**
+ * Partition texts into batches bounded by item count and estimated token budget.
+ * @internal
+ */
+export function* batchTextsByTokenBudget(
+  texts: string[],
+  maxInputsPerRequest: number,
+  maxTokensPerRequest: number,
+  maxTokensPerInput: number,
+): Generator<string[]> {
+  let batch: string[] = [];
+  let tokens = 0;
+  for (const text of texts) {
+    const upperBound = Math.min(Buffer.byteLength(text), maxTokensPerInput);
+    if (
+      batch.length > 0 &&
+      (batch.length >= maxInputsPerRequest ||
+        tokens + upperBound > maxTokensPerRequest)
+    ) {
+      yield batch;
+      batch = [];
+      tokens = 0;
+    }
+    batch.push(text);
+    tokens += upperBound;
+  }
+  if (batch.length > 0) {
+    yield batch;
+  }
+}
+
 export interface FieldOptions<T extends DataType = DataType> {
   datatype: T;
   dims?: number;
+}
+
+/** Copy plain objects and arrays, also nested ones. Return any other value as is. */
+function copyPlain<T>(value: T, seen = new Map<unknown, unknown>()): T {
+  if (typeof value !== "object" || value === null) return value;
+  if (seen.has(value)) return seen.get(value) as T;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== Array.prototype) return value;
+  const copy = Array.isArray(value) ? [] : {};
+  seen.set(value, copy);
+  const properties = Object.getOwnPropertyDescriptors(value);
+  for (const property of Object.values(properties)) {
+    if ("value" in property) property.value = copyPlain(property.value, seen);
+  }
+  return Object.defineProperties(copy, properties) as T;
 }
 
 function isFieldOptions(

@@ -22,7 +22,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use lance::dataset::ReadParams;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
@@ -170,9 +170,9 @@ impl CreateTableRequest {
 /// Request to clone a table from a source table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. This allows
-/// both the source and cloned tables to evolve independently while initially
-/// sharing the same data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 #[derive(Clone, Debug)]
 pub struct CloneTableRequest {
     /// Preserve an existing target rather than returning a duplicate-name error.
@@ -188,11 +188,26 @@ pub struct CloneTableRequest {
     /// Optional tag of the source table to clone.
     pub source_tag: Option<String>,
     /// Whether to perform a shallow clone (true) or deep clone (false). Defaults to true.
-    /// Currently only shallow clone is supported.
     pub is_shallow: bool,
     /// Optional namespace client for managed versioning support.
     /// When set, enables the commit handler to track table versions through the namespace.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
+}
+
+// The pinned Lance version copies MemWAL compaction progress but starts the
+// clone's writers at generation one. New writes could silently disappear.
+async fn checked_clone_version(source: &lance::Dataset) -> Result<lance::dataset::refs::Ref> {
+    use lance::dataset::mem_wal::DatasetMemWalExt;
+    if source.mem_wal_index_details().await?.is_some() {
+        return Err(crate::error::Error::NotSupported {
+            message: "Cloning an RTE-enabled source snapshot is not supported".into(),
+        });
+    }
+    // Do not resolve a mutable tag again after checking its snapshot.
+    Ok(lance::dataset::refs::Ref::Version(
+        source.manifest().branch.clone(),
+        Some(source.version().version),
+    ))
 }
 
 impl CloneTableRequest {
@@ -630,6 +645,7 @@ pub trait Database:
         }
         self.create_function_async(request, namespace_path).await
     }
+
     /// Submit a Function creation job with optional version settings.
     async fn create_function_async_with_options(
         &self,
@@ -646,6 +662,17 @@ pub trait Database:
             options.result_stability,
         )
         .await
+    }
+
+    #[doc(hidden)]
+    async fn create_checkout_function_async(
+        &self,
+        _request: crate::function::FunctionRegistrationRequest,
+        _namespace_path: &[String],
+        _options: crate::function::FunctionRegistrationOptions,
+        _checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        function_catalog_not_supported()
     }
 
     /// List the operator-configured GPU classes available to Function workers.
@@ -1000,7 +1027,7 @@ pub trait Database:
     async fn open_table_with_base_store_params(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !base_store_params.is_empty() {
             return Err(crate::Error::NotSupported {
@@ -1020,7 +1047,7 @@ pub trait Database:
     async fn open_table_at_snapshot(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
@@ -1098,6 +1125,16 @@ fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> 
     }
 }
 
+/// Whether a table with the `existing` schema can be reopened by an exist-ok request.
+///
+/// Lance doesn't store every Arrow detail (such as the name and nullability of a fixed-size
+/// list's child), so also accept a schema that it stores as the existing one.
+pub(crate) fn matches_existing_schema(requested: &Schema, existing: &Schema) -> bool {
+    requested == existing
+        || lance::datatypes::Schema::try_from(requested)
+            .is_ok_and(|schema| Schema::from(&schema) == *existing)
+}
+
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
 ///
 /// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
@@ -1107,7 +1144,7 @@ pub(crate) fn exist_ok_base_store_params(
     table_uri: &str,
     storage_options: Option<&HashMap<String, String>>,
     write_params: Option<&lance::dataset::WriteParams>,
-) -> HashMap<String, ObjectStoreParams> {
+) -> HashMap<String, StorageParams> {
     let Some(write_params) = write_params else {
         return HashMap::new();
     };
@@ -1121,7 +1158,7 @@ pub(crate) fn exist_ok_base_store_params(
         }
         if grants.contains_key(&base.path)
             || grants.keys().any(|prefix| {
-                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                lance_io::storage::storage_prefix_match(prefix, &base.path)
                     .ok()
                     .flatten()
                     .is_some()
@@ -1129,7 +1166,7 @@ pub(crate) fn exist_ok_base_store_params(
         {
             continue;
         }
-        if lance_io::object_store::is_same_registered_base_authority(
+        if lance_io::storage::is_same_registered_base_authority(
             table_uri,
             storage_options,
             &base.path,
@@ -1138,7 +1175,7 @@ pub(crate) fn exist_ok_base_store_params(
         {
             continue;
         }
-        grants.insert(base.path.clone(), ObjectStoreParams::default());
+        grants.insert(base.path.clone(), StorageParams::default());
     }
     grants
 }

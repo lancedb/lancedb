@@ -64,6 +64,16 @@ application code, load credentials from environment variables or a secrets manag
     </CodeBlock>
 </CodeGroup>
 
+For repeated text in Python, the OpenAI adapter accepts
+`get_registry().get("openai").create(deduplicate_source_texts=True)`. With
+this setting, `create_table` and `table.add` send each distinct text needing an
+embedding once per Arrow record batch for string and large-string source columns,
+then reuse that vector for the matching
+rows. The default is off. This doesn't cache across batches or writes, reuse
+caller-supplied vectors for other rows, or change queries or merge inserts.
+Use it only when your endpoint embeds each text independently and equal texts
+should receive the same vector.
+
 ### Using an embedding function {#using-an-embedding-function}
 
 Create an embedding function before you attach it to table or schema metadata. Python and TypeScript fetch
@@ -96,6 +106,13 @@ to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 | API key | `api_key="..."`, environment variables, or `$var:` | `apiKey: "..."`, environment variables, or `$var:` | Constructor argument or environment variable |
 | Device | Provider-specific, for example `device="cuda"` | Provider-specific | Provider-specific |
 
+Python can use a table whose embedding function was set in TypeScript, if it can compute the same vectors. For
+the built-in functions it uses the stored model, and for OpenAI also the stored API key. VoyageAI always reads
+`VOYAGE_API_KEY`. Text search and rows without vectors raise an error if the table uses `outputDimension`,
+`truncation`, `baseUrl`, a multimodal model or a `$var:` model for VoyageAI, or `tokenizer` or `tokenizerOptions`
+for Hugging Face. Pass vectors yourself for such a table, and for a Hugging Face model that has no PyTorch
+weights. Register a function of your own in Python under the same name.
+
 In Python, the source column is passed to the embedding function in slices of `batch_size` rows. Without
 `batch_size`, each incoming batch is one call; the OpenAI function defaults to 256 rows per request. Each slice
 is retried on its own, so a transient error does not repeat slices that already finished. Set `max_concurrency`
@@ -106,7 +123,15 @@ up to 96 texts per request, the Bedrock limit, which is also the default; a smal
 Bedrock Titan text and image models send one request per row, so `batch_size` does not apply to them. In all
 Bedrock cases, `max_concurrency` sets how many requests run at once. Cohere with a custom `base_url` sends at most
 96 texts per request, the API limit, which is also its default; a smaller `batch_size` sends fewer, and
-`max_concurrency` sets how many of those requests run at once.
+`max_concurrency` sets how many of those requests run at once. Cohere without a custom `base_url` (v1) follows the
+same 96-text cap and `max_concurrency` behavior when the installed `cohere` SDK does not batch `embed` calls on its
+own; when the SDK supports built-in batching, LanceDB passes the full input to the SDK instead of splitting it again.
+Gemini text and multimodal functions send up to 100 inputs per request, and OCI Generative AI sends up to 96 texts per
+request; in both cases the provider limit is the default, a smaller `batch_size` sends fewer, and `max_concurrency`
+sets how many requests run at once. VoyageAI sends up to 1,000 inputs per request (or fewer if `batch_size` is smaller)
+and also splits inputs into smaller chunks to stay within the model's per-request token limit (120,000 tokens by
+default for text models, and 320,000 estimated tokens for multimodal models), retrying each chunk independently with
+up to `max_concurrency` chunks in flight.
 
 In Python and TypeScript, appending data to a table with an embedding definition keeps any supplied
 vectors and generates embeddings for rows with missing or null vectors. When every row has a vector,
@@ -118,11 +143,13 @@ keeps supplied vectors while filling null rows.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
-are null, not as a null struct.
+are null, not as a null struct. If a field inside it that is not itself a struct cannot be null, a null struct is
+stored instead.
 
-In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
-a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
-embedding functions receive the null values and must handle them, for example by returning null for that row.
+In TypeScript, the built-in `openai`, `voyageai` and `huggingface` functions skip rows whose source text is null
+and store a null vector for them, so the vector column must be nullable if the source column can contain nulls. The
+`openai` and `voyageai` functions do the same for empty strings, which their APIs reject. Custom embedding functions
+receive the null values and must handle them, for example by returning null for that row.
 
 In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
 embedding definition. Remove extra columns such as `_distance` before you write search results back.
@@ -167,7 +194,7 @@ otherwise can't compute embeddings. Call `set_var("device", "cuda", secret=False
 every process that computes embeddings, as in the example above.
 </Note>
 
-Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
+Find the full list of arguments for each provider in the [integrations](/integrations/embedding/huggingface) section.
 
 ### Switch embedding models {#switch-embedding-models}
 
@@ -298,7 +325,7 @@ LanceDB supports most popular embedding providers.
 | ImageBind | `imagebind` | Text, Images, Audio, Video |
 | ... | ... | ... |
 
-You can find all supported embedding models in the [integrations](/integrations/embedding) section.
+You can find all supported embedding models in the [integrations](/integrations/embedding/huggingface) section.
 
 ## Embeddings in LanceDB Enterprise {#embeddings-in-lancedb-enterprise}
 <Badge color="red">Enterprise</Badge>
@@ -391,3 +418,5 @@ In TypeScript, anyone who can write a table controls the embedding options store
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
 If the function's options can't make it load an arbitrary model or send data to an arbitrary URL, register it with `register("my-embedder", { safeToRestore: true })` instead.
 A function that can should report those models from a static `loadedModels(options)` method, and those URLs from a static `endpoints(options)` method, so each one needs approval.
+
+In TypeScript, each table handle retains its restored embedding functions across writes and searches until schema or registry invalidation or `close()`. Custom implementations should support repeated and overlapping calls on the same instance.

@@ -7,6 +7,8 @@ import {
   isFloat32Array,
   isUint8Array,
 } from "node:util/types";
+import { DataType, DateUnit, TimeUnit, type Vector } from "apache-arrow";
+import { isArrowVector, isLargeList } from "./arrow_type";
 
 export type IntoSql =
   | string
@@ -21,16 +23,30 @@ export type IntoSql =
 
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
+const UINT64_MAX = (1n << 64n) - 1n;
 
-export function toSQL(value: IntoSql | bigint | Float32Array): string {
+/** Whether the update needs the destination type to serialize an extended date. */
+export function containsExtendedDate(value: unknown): boolean {
+  if (isDate(value)) {
+    const year = Date.prototype.getUTCFullYear.call(value);
+    return year < 0 || year > 9999;
+  }
+  return Array.isArray(value) && value.some(containsExtendedDate);
+}
+
+export function toSQL(
+  value: IntoSql | bigint | Float32Array | Vector,
+  type?: DataType,
+): string {
+  if (isArrowVector(value)) {
+    return arrowVectorToSql(value as Vector);
+  }
   if (typeof value === "bigint") {
-    if (value < INT64_MIN || value > INT64_MAX) {
-      throw new RangeError(
-        "bigint update value must fit in a signed 64-bit integer",
-      );
+    if (value < INT64_MIN || value > UINT64_MAX) {
+      throw new RangeError("bigint update value must fit in a 64-bit integer");
     }
     // Casting decimal text also keeps Int64's minimum out of the SQL float path.
-    return `CAST('${value}' AS BIGINT)`;
+    return `CAST('${value}' AS ${value > INT64_MAX ? "BIGINT UNSIGNED" : "BIGINT"})`;
   }
   if (isFloat32Array(value)) {
     const elements = Array.from(
@@ -41,16 +57,148 @@ export function toSQL(value: IntoSql | bigint | Float32Array): string {
             "Float32Array update values must contain only finite numbers",
           );
         }
-        // A float literal for every element keeps SQL array inference independent of magnitude.
-        return Object.is(element, -0) ? "-0.0" : element.toExponential();
+        return toFloatLiteral(element);
       },
     );
     return `[${elements.join(", ")}]`;
   }
-  return toSqlLiteral(value);
+  return toSqlLiteral(value, type);
 }
 
-function toSqlLiteral(value: IntoSql): string {
+/** A float literal for every element keeps SQL array inference independent of magnitude. */
+function toFloatLiteral(value: number): string {
+  return Object.is(value, -0) ? "-0.0" : value.toExponential();
+}
+
+/**
+ * Whether a SQL literal would lose the type of a value, at any depth.  Arrow
+ * returns dates, times, timestamps and durations as numbers without their unit.
+ */
+function losesTypeInSql(type: DataType): boolean {
+  if (DataType.isDictionary(type)) {
+    return losesTypeInSql(type.dictionary);
+  }
+  return (
+    DataType.isDate(type) ||
+    DataType.isTime(type) ||
+    DataType.isTimestamp(type) ||
+    DataType.isDuration(type) ||
+    DataType.isInterval(type) ||
+    DataType.isDecimal(type) ||
+    DataType.isStruct(type) ||
+    DataType.isMap(type) ||
+    DataType.isUnion(type) ||
+    // The item type of a list.
+    (type.children ?? []).some((child) => losesTypeInSql(child.type))
+  );
+}
+
+const HEX_LITERAL = /^X'[0-9a-f]*'$/;
+
+/**
+ * DataFusion's `make_array` cannot unify untyped `NULL` with `Binary`.
+ * Cast `NULL` elements when every non-null element is a binary literal.
+ */
+function typeBinaryNulls(elements: string[]): boolean {
+  let hasNull = false;
+  let hasBinary = false;
+  for (const element of elements) {
+    if (element === "NULL") {
+      hasNull = true;
+    } else if (HEX_LITERAL.test(element)) {
+      hasBinary = true;
+    } else {
+      return false;
+    }
+  }
+  if (!hasNull || !hasBinary) {
+    return false;
+  }
+  for (let i = 0; i < elements.length; i++) {
+    if (elements[i] === "NULL") {
+      elements[i] = "arrow_cast(NULL, 'Binary')";
+    }
+  }
+  return true;
+}
+
+/**
+ * Write a list value that a query returned, which is an Arrow vector.
+ *
+ * The type decides what is rejected, so that a list which is empty or holds only
+ * nulls is treated like any other list of the column.
+ */
+function arrowVectorToSql(vector: Vector): string {
+  const type = DataType.isDictionary(vector.type)
+    ? vector.type.dictionary
+    : vector.type;
+  const unsupported = () =>
+    new Error(
+      `Cannot update a column from an Arrow vector of ${type}. ` +
+        "Write the row with mergeInsert, or use valuesSql.",
+    );
+  if (losesTypeInSql(type)) {
+    throw unsupported();
+  }
+  // Lance only accepts literals inside brackets, see `toSqlLiteral`.
+  let hasExpression = false;
+  const elements = Array.from(vector as Iterable<unknown>, (item) => {
+    if (isArrowVector(item)) {
+      hasExpression = true;
+      return arrowVectorToSql(item as Vector);
+    }
+    if (typeof item === "bigint" && DataType.isInt(type)) {
+      hasExpression = true;
+      return `CAST('${item}' AS ${type.isSigned ? "BIGINT" : "BIGINT UNSIGNED"})`;
+    }
+    if (typeof item === "number" && DataType.isFloat(type)) {
+      if (Number.isFinite(item)) {
+        return toFloatLiteral(item);
+      }
+      hasExpression = true;
+      return toSqlLiteral(item);
+    }
+    if (
+      item === null ||
+      typeof item === "string" ||
+      typeof item === "boolean" ||
+      isUint8Array(item) ||
+      (typeof item === "number" && DataType.isInt(type))
+    ) {
+      return toSqlLiteral(item);
+    }
+    throw unsupported();
+  });
+  if (typeBinaryNulls(elements)) {
+    hasExpression = true;
+  }
+  const rendered = elements.join(", ");
+  return hasExpression ? `make_array(${rendered})` : `[${rendered}]`;
+}
+
+function isTemporalColumn(type: DataType | undefined): boolean {
+  return (
+    type !== undefined && (DataType.isDate(type) || DataType.isTimestamp(type))
+  );
+}
+
+function temporalCastType(type: DataType | undefined): string | undefined {
+  if (type === undefined) return undefined;
+  if (DataType.isDate(type)) {
+    return type.unit === DateUnit.DAY ? "Date32" : "Date64";
+  }
+  if (DataType.isTimestamp(type)) {
+    const unit = ["Second", "Millisecond", "Microsecond", "Nanosecond"][
+      type.unit
+    ];
+    const zone =
+      type.timezone == null ? "None" : `Some(${JSON.stringify(type.timezone)})`;
+    return `Timestamp(${unit}, ${zone})`;
+  }
+  return undefined;
+}
+
+function toSqlLiteral(value: IntoSql, type?: DataType): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
@@ -62,23 +210,56 @@ function toSqlLiteral(value: IntoSql): string {
         ? "CAST('Infinity' AS DOUBLE)"
         : "CAST('-Infinity' AS DOUBLE)";
     }
-    return value.toString();
+    return Object.is(value, -0) ? "-0.0" : value.toString();
   } else if (typeof value === "boolean") {
     return value ? "TRUE" : "FALSE";
   } else if (value === null) {
     return "NULL";
   } else if (isDate(value)) {
-    return `'${Date.prototype.toISOString.call(value)}'`;
+    const iso = Date.prototype.toISOString.call(value);
+    if (isTemporalColumn(type)) {
+      // Use a typed epoch literal to bypass Arrow's four-digit year parser.
+      const millis = Date.prototype.getTime.call(value);
+      if (
+        type !== undefined &&
+        DataType.isTimestamp(type) &&
+        type.unit === TimeUnit.SECOND
+      ) {
+        // Ingestion floors fractional seconds, including before the epoch.
+        return `arrow_cast(${Math.floor(millis / 1000)}, 'Timestamp(Second, Some("UTC"))')`;
+      }
+      return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
+    }
+    return `'${iso}'`;
   } else if (Array.isArray(value)) {
-    const elements = value.map(toSqlLiteral).join(", ");
+    const childType =
+      type !== undefined &&
+      (DataType.isList(type) ||
+        DataType.isFixedSizeList(type) ||
+        isLargeList(type))
+        ? type.children[0].type
+        : undefined;
+    const temporalType = temporalCastType(childType);
+    const elements = value.map((item) => {
+      const literal = toSqlLiteral(item, childType);
+      // make_array needs a common type even when a date list mixes typed
+      // Date expressions, ISO strings, and nulls.
+      return temporalType === undefined
+        ? literal
+        : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`;
+    });
     // Lance only accepts literals inside brackets. Nested arrays and casts
-    // for non-finite numbers are expressions.
-    const hasExpression = value.some(
-      (item) =>
-        Array.isArray(item) ||
-        (typeof item === "number" && !Number.isFinite(item)),
-    );
-    return hasExpression ? `make_array(${elements})` : `[${elements}]`;
+    // for non-finite numbers or binary nulls are expressions.
+    const hasExpression =
+      temporalType !== undefined ||
+      typeBinaryNulls(elements) ||
+      value.some(
+        (item) =>
+          Array.isArray(item) ||
+          (typeof item === "number" && !Number.isFinite(item)),
+      );
+    const rendered = elements.join(", ");
+    return hasExpression ? `make_array(${rendered})` : `[${rendered}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
   } else if (isUint8Array(value)) {

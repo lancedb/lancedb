@@ -23,6 +23,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(2);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer recovered-sync-token",
+      "x-lancedb-credential-type": "oidc",
     });
   });
 
@@ -46,6 +47,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(2);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer recovered-async-token",
+      "x-lancedb-credential-type": "oidc",
     });
   });
 
@@ -74,6 +76,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(3);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer recovered-missing-token",
+      "x-lancedb-credential-type": "oidc",
     });
   });
 
@@ -106,6 +109,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(1);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer first-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     const p3 = provider.refreshToken();
@@ -120,6 +124,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(3);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer final-token",
+      "x-lancedb-credential-type": "oidc",
     });
   });
 
@@ -141,6 +146,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(2);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer recovered-after-concurrent-sync",
+      "x-lancedb-credential-type": "oidc",
     });
   });
 
@@ -158,6 +164,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(2);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer test2",
+      "x-lancedb-credential-type": "oidc",
     });
   });
 
@@ -211,6 +218,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(1);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     // 1. Missing accessToken
@@ -220,6 +228,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(2);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
     resolveInFlight({ expiresIn: 3600 } as TokenResponse);
     await expect(missing1).rejects.toThrow(
@@ -230,6 +239,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     );
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     // 2. Empty accessToken
@@ -239,6 +249,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(3);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
     resolveInFlight({ accessToken: "", expiresIn: 3600 });
     await expect(empty1).rejects.toThrow(
@@ -249,6 +260,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     );
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     // 3. Non-string accessToken
@@ -258,6 +270,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(4);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
     resolveInFlight({
       accessToken: 123 as unknown as string,
@@ -271,6 +284,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     );
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     // 4. Async rejection
@@ -280,12 +294,14 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(5);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
     rejectInFlight(new Error("async replacement failure"));
     await expect(asyncErr1).rejects.toThrow("async replacement failure");
     await expect(asyncErr2).rejects.toThrow("async replacement failure");
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     // 5. Sync throw
@@ -297,6 +313,7 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(7);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
 
     // 6. Valid replacement preserves old token while in flight, then updates
@@ -306,11 +323,37 @@ describe("OAuthHeaderProvider refresh retry", () => {
     expect(attempts).toBe(8);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer old-token",
+      "x-lancedb-credential-type": "oidc",
     });
     resolveInFlight({ accessToken: "new-token", expiresIn: 3600 });
     await Promise.all([valid1, valid2]);
     expect(provider.getHeaders()).toEqual({
       authorization: "Bearer new-token",
+      "x-lancedb-credential-type": "oidc",
     });
+  });
+
+  it("refreshes on subsequent calls when expiresIn is 0", async () => {
+    let attempts = 0;
+    const provider = new OAuthHeaderProvider(() => {
+      attempts += 1;
+      return { accessToken: `token-${attempts}`, expiresIn: 0 };
+    });
+
+    await provider.refreshToken();
+    expect(provider.getHeaders()).toEqual({
+      authorization: "Bearer token-1",
+      "x-lancedb-credential-type": "oidc",
+    });
+    expect(attempts).toBe(1);
+
+    await (
+      provider as unknown as { _refreshTokenIfNeeded(): Promise<void> }
+    )._refreshTokenIfNeeded();
+    expect(provider.getHeaders()).toEqual({
+      authorization: "Bearer token-2",
+      "x-lancedb-credential-type": "oidc",
+    });
+    expect(attempts).toBe(2);
   });
 });

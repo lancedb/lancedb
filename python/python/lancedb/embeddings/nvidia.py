@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import math
 import os
 import threading
 from functools import cached_property
 from typing import List, Literal, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    MissingApiKeyError,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -79,6 +83,13 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     batch_size: int = Field(default=32, gt=0)
     truncate: Literal["END", "NONE"] = "END"
 
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
+
     @model_validator(mode="after")
     def _validate_dimensions(self):
         dimensions = MODEL_DIMENSIONS.get(self.name)
@@ -99,6 +110,18 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def endpoints(self) -> List[str]:
         return [] if self.base_url.rstrip("/") == NVIDIA_BASE_URL else [self.base_url]
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"base_url", "api_key"}:
+            self.__dict__.pop("_client", None)
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The cached client was built with the original connection settings.
+            copied.__dict__.pop("_client", None)
+        return copied
+
     def ndims(self) -> int:
         return self.dim if self.dim is not None else MODEL_DIMENSIONS[self.name][0]
 
@@ -116,11 +139,17 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(NvidiaEmbeddings, "compute_query_embeddings"):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed(query, input_type="query", max_retries=self.max_retries)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            NvidiaEmbeddings, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self._embed(texts, input_type="passage", max_retries=self.max_retries)
 
     def _embed(
@@ -160,10 +189,7 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(vector, list)
                     or len(vector) != self.ndims()
-                    or any(
-                        type(value) not in (int, float) or not math.isfinite(value)
-                        for value in vector
-                    )
+                    or not all(_is_float32_coordinate(value) for value in vector)
                 ):
                     raise ValueError(
                         "NVIDIA returned an invalid embedding: expected "

@@ -115,6 +115,36 @@ The result contains `duck` and `dragon`, in distance order. The search chooses
 two candidates before the join. An inner join can return fewer results when
 metadata is missing. Use a left join to keep those candidates.
 
+## Count and sum observations by animal {#count-and-sum-observations-by-animal}
+
+Use a left join to include every animal in `lance_duck`, even those with no
+observations. Group by animal to get one row per animal.
+
+<CodeGroup>
+```sql SQL icon="database"
+WITH observations(animal, quantity) AS (
+  VALUES ('duck', 3), ('duck', 5), ('horse', 2)
+)
+SELECT a.animal,
+       COUNT(o.animal) AS observation_count,
+       COALESCE(SUM(o.quantity), 0) AS total_quantity
+FROM lance_ns.main.lance_duck AS a
+LEFT JOIN observations AS o ON a.animal = o.animal
+GROUP BY a.animal
+ORDER BY a.animal;
+```
+</CodeGroup>
+
+| animal | observation_count | total_quantity |
+| --- | --- | --- |
+| dragon | 0 | 0 |
+| duck | 2 | 8 |
+| horse | 1 | 2 |
+
+For `dragon`, the left join keeps one row with `NULL` in the observation
+columns. `COUNT(o.animal)` ignores that null, while `COUNT(*)` would count
+the row. `COALESCE` turns the `NULL` sum into zero.
+
 ## Full-text search {#full-text-search}
 
 <CodeGroup>

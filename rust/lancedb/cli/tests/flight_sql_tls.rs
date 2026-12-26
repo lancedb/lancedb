@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use arrow_array::{Int32Array, RecordBatch};
+use arrow_array::{Int32Array, RecordBatch, StringArray};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::{Any, CommandStatementQuery};
@@ -687,23 +687,60 @@ async fn sql_input_without_a_terminal_runs_as_a_script() {
         succeeds,
     } in cases
     {
-        let mut args = args.to_vec();
-        args.extend(["--format", "json"]);
-        let (output, queries) =
-            run_sql_cli_with_input(&args, file, true, StubFlightService::default(), Some(stdin))
-                .await;
+        let has_dt = succeeds && (args.contains(&"script.sql") || stdin.contains("\\dt"));
+        let mut json_args = args.to_vec();
+        json_args.extend(["--format", "json"]);
+        let (output, queries) = run_sql_cli_with_input(
+            &json_args,
+            file,
+            true,
+            StubFlightService::default(),
+            Some(stdin),
+        )
+        .await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), succeeds, "{case}: {stderr}");
         assert_eq!(queries, expected, "{case}");
         assert!(!stdout.contains("LanceDB CLI v"), "{case}: {stdout}");
-        if succeeds && (args.contains(&"script.sql") || stdin.contains("\\dt")) {
+        if has_dt {
+            let values: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|err| panic!("{case}: invalid JSON output ({err}): {stdout}"));
+            assert_eq!(values.len(), 1 + expected.len(), "{case}: {stdout}");
+            assert_eq!(values[0], serde_json::json!([]), "{case}: {stdout}");
+            for value in &values[1..] {
+                assert_eq!(
+                    value,
+                    &serde_json::json!([{"answer": ANSWER}]),
+                    "{case}: {stdout}"
+                );
+            }
+
+            // Table mode still renders the human-readable empty-relations notice.
+            let mut table_args = args.to_vec();
+            table_args.extend(["--format", "table"]);
+            let (table_output, table_queries) = run_sql_cli_with_input(
+                &table_args,
+                file,
+                true,
+                StubFlightService::default(),
+                Some(stdin),
+            )
+            .await;
+            let table_stdout = String::from_utf8_lossy(&table_output.stdout);
+            let table_stderr = String::from_utf8_lossy(&table_output.stderr);
             assert!(
-                stdout.contains("Did not find any relations."),
-                "{case}: {stdout}"
+                table_output.status.success(),
+                "{case} (table): {table_stderr}"
             );
-        }
-        if !expected.is_empty() {
+            assert_eq!(table_queries, expected, "{case} (table)");
+            assert!(
+                table_stdout.contains("Did not find any relations."),
+                "{case} (table): {table_stdout}"
+            );
+        } else if !expected.is_empty() {
             // --format applies: the last statement prints a JSON array.
             let rows: serde_json::Value =
                 serde_json::from_str(stdout.trim().lines().last().unwrap()).unwrap();
@@ -740,6 +777,21 @@ async fn sql_options_work_with_and_without_the_subcommand() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(queries, ["SELECT 'semi;colon'"]);
+    }
+}
+
+#[tokio::test]
+async fn sql_commands_can_start_with_a_comment() {
+    let statement = "-- the answer\nSELECT 42";
+    for args in [
+        &["-c", statement, "--format", "json"][..],
+        &["sql", "--command", statement, "--format", "json"],
+    ] {
+        let (output, queries) = run_sql_cli(args, None).await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+        assert_eq!(queries, [statement]);
     }
 }
 
@@ -812,6 +864,51 @@ async fn nonempty_flight_sql_results_and_dml_keep_their_output() {
 }
 
 #[tokio::test]
+async fn only_explain_statements_print_a_query_plan() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plan_type", DataType::Utf8, true),
+        Field::new("plan", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![Some("monthly"), None])),
+            Arc::new(StringArray::from(vec![Some("pro"), Some("free")])),
+        ],
+    )
+    .unwrap();
+    let frames = batches_to_flight_data(&schema, vec![batch]).unwrap();
+    for (query, is_plan) in [
+        ("SELECT plan_type, plan FROM customers", false),
+        ("EXPLAIN SELECT 1", true),
+        ("-- note\nexplain(SELECT 1)", true),
+    ] {
+        let (output, _) = run_sql_cli_with_options(
+            &["sql", "--command", query],
+            None,
+            true,
+            Some(frames.iter().cloned().map(Ok).collect()),
+        )
+        .await;
+        assert!(output.status.success(), "{query}: {:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.contains("QUERY PLAN"), is_plan, "{stdout}");
+        if !is_plan {
+            assert_eq!(
+                stdout,
+                concat!(
+                    " plan_type | plan\n",
+                    "-----------+------\n",
+                    " monthly   | pro \n",
+                    " NULL      | free\n",
+                    "(2 rows)\n"
+                )
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn flight_sql_stream_errors_do_not_print_a_result() {
     let batch = StubFlightService::batch();
     let schema = batch.schema();
@@ -853,6 +950,32 @@ async fn sql_command_and_file_run_with_http_unreachable() {
         assert_eq!(queries, ["SELECT 42"]);
         let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+    }
+}
+
+#[tokio::test]
+async fn invalid_backslash_commands_stop_a_script() {
+    for (command, message) in [
+        (r"\describe widgets", r"Invalid command \describe"),
+        (r"\watch 0", r"\watch"),
+        (r"\watch \q", r"\watch: cannot watch '\q'"),
+    ] {
+        let script = format!("SELECT 1;\n{command}\nSELECT 2;");
+        for (output, queries, expected) in [
+            {
+                let (output, queries) = run_sql_file(&script).await;
+                (output, queries, vec!["SELECT 1"])
+            },
+            {
+                let (output, queries) = run_sql_cli(&["sql", "-c", command], None).await;
+                (output, queries, vec![])
+            },
+        ] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{command}: {stderr}");
+            assert!(stderr.contains(message), "{command}: {stderr}");
+            assert_eq!(queries, expected, "{command}");
+        }
     }
 }
 
@@ -943,6 +1066,131 @@ async fn sql_files_preserve_comments_and_quoted_semicolons() {
 }
 
 #[tokio::test]
+async fn ddl_after_a_comment_prints_its_command() {
+    let no_rows = batches_to_flight_data(&Schema::empty(), vec![]).unwrap();
+    for statement in [
+        "DROP TABLE t",
+        "-- old rows\nDROP TABLE t",
+        "/* old rows */ -- twice\n  drop table t",
+        "/* old /* nested */ rows */ DROP TABLE t",
+    ] {
+        let (output, queries) = run_sql_cli_with_options(
+            &["sql", "--file", "script.sql", "--format", "json"],
+            Some(statement),
+            true,
+            Some(no_rows.iter().cloned().map(Ok).collect()),
+        )
+        .await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"DROP TABLE\n", "{statement}");
+        assert_eq!(queries, [statement]);
+    }
+}
+
+/// A reader such as `head` can close the pipe while the CLI is still printing.
+#[tokio::test]
+async fn a_closed_stdout_does_not_stop_the_script() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (server, queries) = spawn_script_flight(listener, StubFlightService::default());
+    let dir = tempfile::tempdir().unwrap();
+    let script = "SELECT 1;\nDROP TABLE t;\n\\c other\nSELECT 2;\n";
+    std::fs::write(dir.path().join("script.sql"), script).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    // `output()` would replace the closed pipe with an open one.
+    let child = cli_command(
+        dir.path(),
+        &[
+            "--sql-server-url",
+            &endpoint,
+            "--api-key",
+            "test-key",
+            "--database",
+            "test",
+            "--file",
+            "script.sql",
+        ],
+    )
+    .stdin(std::process::Stdio::null())
+    .stdout(writer)
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *queries.lock().unwrap(),
+        ["SELECT 1", "DROP TABLE t", "SELECT 2"]
+    );
+}
+
+#[tokio::test]
+async fn ddl_prints_the_row_it_returns() {
+    let job_id = "7f0b1c52-3f0e-4c8e-9a53-0d6f2f1a9b10-drop-database-analytics";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("operation", DataType::Utf8, false),
+        Field::new("job_id", DataType::Utf8, false),
+        Field::new("status", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["drop_database"])),
+            Arc::new(StringArray::from(vec![job_id])),
+            Arc::new(StringArray::from(vec!["dropping"])),
+        ],
+    )
+    .unwrap();
+    let frames = batches_to_flight_data(&schema, vec![batch]).unwrap();
+    for format in ["table", "json"] {
+        let (output, _) = run_sql_cli_with_options(
+            &[
+                "sql",
+                "--command",
+                "DROP DATABASE analytics CASCADE",
+                "--format",
+                format,
+            ],
+            None,
+            true,
+            Some(frames.iter().cloned().map(Ok).collect()),
+        )
+        .await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if format == "json" {
+            let rows: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(
+                rows,
+                serde_json::json!([
+                    {"operation": "drop_database", "job_id": job_id, "status": "dropping"}
+                ])
+            );
+        } else {
+            assert!(stdout.contains(job_id), "{stdout}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ddl_inside_a_nested_comment_keeps_the_query_rows() {
+    let statement = "/* outer /* inner */ DROP TABLE t */ SELECT 42";
+    let (output, queries) = run_sql_file(statement).await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+    assert_eq!(queries, [statement]);
+}
+
+#[tokio::test]
 async fn sql_files_with_unterminated_tokens_submit_no_statements() {
     for script in [
         "SELECT 1; SELECT 'unterminated; DELETE FROM customers",
@@ -963,6 +1211,18 @@ async fn sql_files_with_unterminated_tokens_submit_no_statements() {
             "submitted SQL for {script:?}: {queries:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn sql_files_can_start_with_a_byte_order_mark() {
+    let (output, queries) = run_sql_file("\u{feff}SELECT 1;\nSELECT '\u{feff}';").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(queries, ["SELECT 1", "SELECT '\u{feff}'"]);
+
+    let (output, queries) = run_sql_file("\u{feff}\\d widgets").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("widget_id"));
+    assert!(queries.is_empty());
 }
 
 #[tokio::test]

@@ -185,6 +185,13 @@ fn buffer_to_record_batch(buffer: Buffer) -> lancedb::Result<RecordBatch> {
         .unwrap_or_else(|| RecordBatch::new_empty(reader.schema())))
 }
 
+fn buffer_to_concatenated_batch(buffer: Buffer) -> lancedb::Result<RecordBatch> {
+    let reader = ipc_file_to_batches(buffer.to_vec())?;
+    let schema = reader.schema();
+    let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(concat_batches(&schema, &batches)?)
+}
+
 /// Wrapper around rust RRFReranker
 #[napi]
 pub struct RRFReranker {
@@ -236,12 +243,7 @@ impl RRFReranker {
         // ranking, so a batch boundary must not restart its ranks.
         let lists = results
             .into_iter()
-            .map(|buffer| {
-                let reader = ipc_file_to_batches(buffer.to_vec())?;
-                let schema = reader.schema();
-                let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(concat_batches(&schema, &batches)?)
-            })
+            .map(buffer_to_concatenated_batch)
             .collect::<lancedb::Result<Vec<_>>>()
             .default_error()?;
         let result = self
@@ -275,6 +277,130 @@ impl RRFReranker {
             .inner
             .rerank_hybrid(&query, vec_results, fts_results)
             .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+}
+
+/// Wrapper around rust LinearCombinationReranker
+#[napi]
+pub struct LinearCombinationReranker {
+    inner: lancedb::rerankers::linear_combination::LinearCombinationReranker,
+}
+
+#[napi]
+impl LinearCombinationReranker {
+    #[napi]
+    pub async fn try_new(
+        weight: Option<f64>,
+        fill: Option<f64>,
+        return_score: Option<String>,
+    ) -> Result<Self> {
+        let weight = weight.unwrap_or(0.7);
+        let fill = fill.unwrap_or(1.0);
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(Error::InvalidInput {
+                message: format!("weight must be between 0 and 1, got {weight}"),
+            })
+            .default_error();
+        }
+        let fill_f32 = fill as f32;
+        if !fill.is_finite() || !fill_f32.is_finite() {
+            return Err(Error::InvalidInput {
+                message: format!("fill must be finite, got {fill}"),
+            })
+            .default_error();
+        }
+        let return_score = match return_score {
+            Some(value) => value.parse().default_error()?,
+            None => lancedb::rerankers::linear_combination::ReturnScore::Relevance,
+        };
+        let inner = lancedb::rerankers::linear_combination::LinearCombinationReranker::try_new(
+            weight as f32,
+            fill_f32,
+            return_score,
+        )
+        .default_error()?;
+        Ok(Self { inner })
+    }
+
+    #[napi]
+    pub async fn rerank_hybrid(
+        &self,
+        query: String,
+        vec_results: Buffer,
+        fts_results: Buffer,
+    ) -> Result<Buffer> {
+        let vec_results = buffer_to_record_batch(vec_results).default_error()?;
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_hybrid(&query, vec_results, fts_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+}
+
+/// Wrapper around rust MRRReranker
+#[napi]
+pub struct MRRReranker {
+    inner: lancedb::rerankers::mrr::MRRReranker,
+}
+
+#[napi]
+impl MRRReranker {
+    #[napi]
+    pub async fn try_new(
+        weight_vector: Option<f64>,
+        weight_fts: Option<f64>,
+        return_score: Option<String>,
+    ) -> Result<Self> {
+        let weight_vector = weight_vector.unwrap_or(0.5);
+        let weight_fts = weight_fts.unwrap_or(0.5);
+        let return_score = match return_score {
+            Some(value) => value.parse().default_error()?,
+            None => lancedb::rerankers::ReturnScore::Relevance,
+        };
+        let inner =
+            lancedb::rerankers::mrr::MRRReranker::try_new(weight_vector, weight_fts, return_score)
+                .default_error()?;
+        Ok(Self { inner })
+    }
+
+    #[napi]
+    pub async fn rerank_hybrid(
+        &self,
+        query: String,
+        vec_results: Buffer,
+        fts_results: Buffer,
+    ) -> Result<Buffer> {
+        let vec_results = buffer_to_record_batch(vec_results).default_error()?;
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_hybrid(&query, vec_results, fts_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_multivector(
+        &self,
+        results: Vec<Buffer>,
+        deduplicate: bool,
+    ) -> Result<Buffer> {
+        // An Arrow table can span many IPC batches. Each table is one
+        // ranking, so a batch boundary must not restart its ranks.
+        let lists = results
+            .into_iter()
+            .map(buffer_to_concatenated_batch)
+            .collect::<lancedb::Result<Vec<_>>>()
+            .default_error()?;
+        let result = self
+            .inner
+            .rerank_multivector(&lists, deduplicate)
             .default_error()?;
         record_batch_to_buffer(result).default_error()
     }

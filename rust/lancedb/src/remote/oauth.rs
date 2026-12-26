@@ -941,8 +941,18 @@ impl OidcClient {
         }
         match request.request_async(&self.http_client).await {
             Ok(response) => Ok(RefreshResult::Refreshed(response)),
+            // OpenID Connect defines the `*_required` codes for the authorization
+            // endpoint, but token endpoints can return them too. Microsoft Entra
+            // ID uses `interaction_required` when it wants another login step.
             Err(RequestTokenError::ServerResponse(response))
-                if matches!(response.error().as_ref(), "invalid_grant" | "invalid_token") =>
+                if matches!(
+                    response.error().as_ref(),
+                    "invalid_grant"
+                        | "invalid_token"
+                        | "interaction_required"
+                        | "login_required"
+                        | "consent_required"
+                ) =>
             {
                 Ok(RefreshResult::Reauthenticate)
             }
@@ -1827,6 +1837,7 @@ mod tests {
 
     use base64::Engine;
     use oauth2::TokenResponse as _;
+    use rstest::rstest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
@@ -2651,6 +2662,37 @@ mod tests {
 
         assert!(matches!(
             source.oidc.refresh_token("revoked").await.unwrap(),
+            RefreshResult::Reauthenticate
+        ));
+        server.await.unwrap();
+    }
+
+    #[rstest]
+    #[case::interaction(
+        r#"{"error":"interaction_required","error_description":"AADSTS50076: MFA required","error_codes":[50076]}"#
+    )]
+    #[case::login(r#"{"error":"login_required"}"#)]
+    #[case::consent(r#"{"error":"consent_required"}"#)]
+    #[tokio::test]
+    async fn test_refresh_interaction_error_requires_reauthentication(
+        #[case] response_body: &'static str,
+    ) {
+        let (issuer_url, server) =
+            spawn_refresh_error_server("400 Bad Request", response_body).await;
+        let source = AuthorizationCodeSource::new(
+            issuer_url,
+            "client-id".to_string(),
+            None,
+            ClientAuthMethod::None,
+            vec!["openid".to_string()],
+            None,
+            None,
+            AuthorizationCodeOptions::new(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            source.oidc.refresh_token("needs-mfa").await.unwrap(),
             RefreshResult::Reauthenticate
         ));
         server.await.unwrap();

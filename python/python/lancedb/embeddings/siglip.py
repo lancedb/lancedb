@@ -5,7 +5,6 @@ import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import urllib.parse as urlparse
-from urllib.request import url2pathname
 import warnings
 
 import numpy as np
@@ -15,7 +14,7 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES
+from .utils import IMAGES, _file_uri_to_path, _outside_float32_range
 
 if TYPE_CHECKING:
     import PIL
@@ -43,6 +42,18 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             DeprecationWarning,
             stacklevel=3,
         )
+        self._load_backend()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if any(
+            getattr(copied, name) != getattr(self, name)
+            for name in ("model_name", "device")
+        ):
+            copied._load_backend()
+        return copied
+
+    def _load_backend(self) -> None:
         transformers = attempt_import_or_raise("transformers")
         self._torch = attempt_import_or_raise("torch")
 
@@ -57,7 +68,10 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = self.generate_text_embeddings("foo").shape[0]
+            vector = self.generate_text_embeddings("foo")
+            if vector.ndim != 1 or not vector.size:
+                raise ValueError(f"SigLIP returned invalid probe shape {vector.shape}")
+            self._ndims = vector.shape[0]
         return self._ndims
 
     def compute_query_embeddings(
@@ -85,17 +99,24 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         with torch.no_grad():
             return self._feature_vector(self._model.get_text_features(**text_inputs))
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
-        if isinstance(images, (str, bytes)):
+    def sanitize_input(
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
+        if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
-        elif isinstance(images, pa.Array):
+        elif isinstance(images, (pa.Array, pa.ChunkedArray)):
             images = images.to_pylist()
-        elif isinstance(images, pa.ChunkedArray):
-            images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.ndarray]]:
         return self._embed_images_in_batches(
             images,
@@ -106,8 +127,13 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
 
     def compute_source_embeddings_with_retry(
-        self, images: IMAGES, *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.array]]:
+        if self._overrides(SigLipEmbeddings, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_images_in_batches(
             images,
             self.generate_image_embedding,
@@ -117,7 +143,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
 
     def generate_image_embedding(
-        self, image: Union[str, bytes, "PIL.Image.Image"]
+        self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]
     ) -> np.ndarray:
         image = self._to_pil(image)
         image = self._processor(images=image, return_tensors="pt")["pixel_values"]
@@ -137,11 +163,22 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             features = features[1]
         else:
             features = getattr(features, "pooler_output", features)
+        vector = features.cpu().detach().numpy()
+        if np.ma.is_masked(vector) or vector.dtype.kind not in "iuf":
+            raise ValueError("SigLIP returned a non-numeric or masked feature vector")
         if self.normalize:
-            features = features / features.norm(dim=-1, keepdim=True)
-        return features.cpu().detach().numpy().squeeze()
+            vector = self._normalize_features(vector)
+        if vector.ndim == 2 and vector.shape[0] == 1:
+            vector = vector[0]
+        if not np.isfinite(vector).all():
+            raise ValueError("SigLIP returned a non-finite feature vector")
+        if _outside_float32_range(vector):
+            raise ValueError(
+                "SigLIP returned a feature vector outside the float32 range"
+            )
+        return vector
 
-    def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
+    def _to_pil(self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, PIL_Image.Image):
             return image.convert("RGB") if image.mode != "RGB" else image
@@ -149,6 +186,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         source: Union[str, io.BytesIO]
         if isinstance(image, bytes):
             source = io.BytesIO(image)
+        elif isinstance(image, os.PathLike):
+            source = os.fsdecode(image)
         elif isinstance(image, str):
             # On Windows a drive prefix can look like a URI scheme.
             if os.path.splitdrive(image)[0]:
@@ -158,7 +197,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 if not parsed.scheme:
                     source = image
                 elif parsed.scheme == "file":
-                    source = url2pathname(parsed.path)
+                    source = _file_uri_to_path(parsed)
                 elif parsed.scheme in ("http", "https"):
                     source = io.BytesIO(self._fetch_image_url(image))
                 else:

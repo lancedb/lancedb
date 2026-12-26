@@ -58,9 +58,9 @@ abstract cloneTable(
 Clone a table from a source table.
 
 A shallow clone creates a new table that shares the underlying data files
-with the source table but has its own independent manifest. This allows
-both the source and cloned tables to evolve independently while initially
-sharing the same data, deletion, and index files.
+with the source table but has its own independent manifest. A deep clone
+copies the data, deletion, index, and managed blob files into an
+independent table.
 
 #### Parameters
 
@@ -70,20 +70,8 @@ sharing the same data, deletion, and index files.
 * **sourceUri**: `string`
     The URI of the source table to clone from.
 
-* **options?**
+* **options?**: [`CloneTableOptions`](../interfaces/CloneTableOptions.md)
     Clone options.
-
-* **options.isShallow?**: `boolean`
-    Whether to perform a shallow clone (defaults to true).
-
-* **options.sourceTag?**: `string`
-    The tag of the source table to clone.
-
-* **options.sourceVersion?**: `number`
-    The version of the source table to clone.
-
-* **options.targetNamespacePath?**: `string`[]
-    The namespace path for the target table (defaults to root namespace).
 
 #### Returns
 
@@ -101,7 +89,9 @@ Close the connection, releasing any underlying resources.
 
 It is safe to call this method multiple times.
 
-Any attempt to use the connection after it is closed will result in an error.
+Calls that are still running finish normally, and the resources are released
+after the last of them. Any attempt to use the connection after it is closed
+will result in an error.
 
 #### Returns
 
@@ -750,6 +740,14 @@ The returned [Job](Job.md) answers for its own state, specification,
 result, failure and event history, so there is no separate
 connection-level call for any of them.
 
+For a column refresh, including one started through SQL, `wait()` resolves
+to a [RefreshColumnJobResult](../interfaces/RefreshColumnJobResult.md). Pass that type explicitly: the default
+`void` hides the row counts.
+
+`wait()` rejects if a finished refresh has a missing or malformed result.
+Callers that only need completion can catch the rejection and check that
+[Job.status](Job.md#status) returns `"finished"`.
+
 #### Type Parameters
 
 • **T** = `void`
@@ -761,6 +759,16 @@ connection-level call for any of them.
 #### Returns
 
 `Promise`&lt;[`Job`](Job.md)&lt;`T`&gt;&gt;
+
+#### Example
+
+```ts
+const job = await db.openJob<RefreshColumnJobResult>(jobId);
+const result = await job.wait();
+if (result.rowsFailed > 0n) {
+  console.log(`${result.rowsFailed} rows failed to refresh`);
+}
+```
 
 ***
 

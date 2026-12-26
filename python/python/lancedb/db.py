@@ -49,11 +49,13 @@ from lancedb.listing import (
 )
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
+from lancedb._struct_offsets import importable_reader
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
 
 from . import __version__
 from .server_info import ServerInfo
+from ._function_checkout import CheckoutProject
 from ._lancedb import _append_doc_url, connect as lancedb_connect  # type: ignore
 from .functions import FunctionVersion, FunctionDefinition
 from .graph import (
@@ -592,7 +594,8 @@ class DBConnection(EnforceOverrides):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         data_storage_version: optional, str, default "stable"
             Deprecated.  Set `storage_options` when connecting to the database and set
             `new_table_data_storage_version` in the options.
@@ -1230,6 +1233,58 @@ class DBConnection(EnforceOverrides):
         if progress is False or progress is None:
             return job.wait()
         return job.wait(progress=progress)
+
+    def create_function_from_checkout(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+        progress: Any = False,
+    ) -> FunctionVersion:
+        """Build and register a Function exported by a committed uv project.
+
+        The named export must be a `FunctionDefinition.from_module` definition.
+        Dependencies come from the project's lock. The project and dependencies
+        are installed before the Function runs. Use a trusted project because
+        the authoring environment imports the selected module locally.
+
+        Optionally pass a full 40- or 64-digit hexadecimal Git object ID as
+        `git_commit`. This records provenance without selecting the checkout
+        or changing the Function version. Registering the same content again
+        updates the recorded commit. Omit it to clear the value or to use
+        older servers.
+        """
+        job = self.create_function_from_checkout_async(
+            project,
+            module,
+            export,
+            git_commit=git_commit,
+            namespace_path=namespace_path,
+        )
+        if progress is False or progress is None:
+            return job.wait()
+        return job.wait(progress=progress)
+
+    def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> Job[FunctionVersion]:
+        """Submit a checkout Function and return its registration job.
+
+        See [registration][lancedb.db.DBConnection.create_function_from_checkout]
+        for the optional `git_commit` provenance.
+        """
+        raise NotImplementedError(
+            "Checkout Function registration requires LanceDB Enterprise"
+        )
 
     def create_function_async(
         self,
@@ -2012,11 +2067,16 @@ class LanceDBConnection(DBConnection):
         # synchronous for debugger inspection.
         self._session = session
         if _inner is not None:
-            self._conn = _inner
+            self._conn = (
+                _inner
+                if isinstance(_inner, AsyncConnection)
+                else AsyncConnection(_inner, session=session)
+            )
             # Native-derived wrappers resolve this in their async reconstruction
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
             self._cached_namespace_client = None
+            self._uri = self._conn.uri
             return
 
         uri, local_dir = _normalize_local_uri(uri)
@@ -2053,6 +2113,8 @@ class LanceDBConnection(DBConnection):
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
         self._cached_namespace_client: Optional[LanceNamespace] = None
+        # Tables read this, and they stay usable after the connection closes.
+        self._uri = self._conn.uri
 
     @property
     def read_consistency_interval(self) -> Optional[timedelta]:
@@ -2067,10 +2129,6 @@ class LanceDBConnection(DBConnection):
         """
         return self._session
 
-    @property
-    def uri(self) -> str:
-        return self._conn.uri
-
     @classmethod
     def from_inner(
         cls,
@@ -2084,7 +2142,7 @@ class LanceDBConnection(DBConnection):
         )
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(uri={self._conn.uri!r})"
+        return f"{self.__class__.__name__}(uri={self.uri!r})"
 
     @override
     def is_open(self) -> bool:
@@ -2634,9 +2692,9 @@ class LanceDBConnection(DBConnection):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -2653,7 +2711,6 @@ class LanceDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -3632,7 +3689,8 @@ class AsyncConnection(object):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         initial_bases: list, optional
             Storage bases to register in the table's manifest in the same
             commit that creates it, so a create with data stays atomic. Each
@@ -3807,6 +3865,7 @@ class AsyncConnection(object):
             metadata,
             on_bad_vectors,
             fill_value,
+            allow_batch_text_reuse=True,
         )
         validate_schema(schema)
 
@@ -3829,7 +3888,7 @@ class AsyncConnection(object):
                 initial_bases=initial_bases,
             )
         else:
-            data = data_to_reader(data, schema)
+            data = importable_reader(data_to_reader(data, schema))
             new_table = await self._inner.create_table(
                 name,
                 mode,
@@ -3939,6 +3998,7 @@ class AsyncConnection(object):
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             session=self._session,
+            checkout_version=version,
         )
 
     async def _materialized_view_source(
@@ -4013,7 +4073,7 @@ class AsyncConnection(object):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return AsyncMaterializedView(AsyncTable(inner))
+        return AsyncMaterializedView(AsyncTable(inner, session=self._session))
 
     async def create_materialized_view_async(
         self,
@@ -4155,9 +4215,9 @@ class AsyncConnection(object):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -4174,7 +4234,6 @@ class AsyncConnection(object):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -4306,6 +4365,54 @@ class AsyncConnection(object):
         [DBConnection.list_gpu_classes][lancedb.db.DBConnection.list_gpu_classes].
         """
         return await self._inner.list_gpu_classes()
+
+    async def create_function_from_checkout(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> FunctionVersion:
+        """Build a checkout Function and wait for its registered version.
+
+        `git_commit` records a full hexadecimal Git object ID (40 or 64 digits)
+        without affecting version identity. Omit it for older servers.
+        """
+        job = await self.create_function_from_checkout_async(
+            project,
+            module,
+            export,
+            git_commit=git_commit,
+            namespace_path=namespace_path,
+        )
+        return await job.wait()
+
+    async def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> AsyncJob[FunctionVersion]:
+        """Submit an exported checkout Function through Flight SQL.
+
+        See [registration][lancedb.db.AsyncConnection.create_function_from_checkout]
+        for the optional `git_commit` provenance.
+        """
+        if not isinstance(project, CheckoutProject):
+            raise TypeError("project must be a CheckoutProject")
+        request, lock = await asyncio.to_thread(project._prepare, module, export)
+        inner = await self._inner.create_function_async(
+            request.to_canonical_json(),
+            namespace_path,
+            checkout_project=lock,
+            git_commit=git_commit,
+        )
+        return _typed_job(inner, _function_registration_decoder())
 
     async def create_function_async(
         self,

@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDate, isMap, isRegExp, isSet } from "node:util/types";
+import {
+  isAnyArrayBuffer,
+  isDataView,
+  isDate,
+  isMap,
+  isRegExp,
+  isSet,
+} from "node:util/types";
 import {
   Binary,
   Bool,
@@ -20,7 +27,7 @@ import {
   Utf8,
   util as arrowUtil,
 } from "apache-arrow";
-import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import { isBytesType, isLargeList, typedArrayToArrowType } from "./arrow_type";
 import { isBlobField } from "./blob";
 import { sanitizeType } from "./sanitize";
 
@@ -67,8 +74,8 @@ class SchemaInferrer {
       )) {
         this.observe(path, value, row);
       }
-      for (const { path, type } of this.structCollections) {
-        assertKnownFields(valueAtPath(record, path), type, path.join("."), row);
+      for (const { path, type, label } of this.structCollections) {
+        assertKnownFields(valueAtPath(record, path), type, label, row);
       }
     }
 
@@ -78,7 +85,13 @@ class SchemaInferrer {
   }
 
   private observe(path: string[], value: unknown, row: number): void {
-    assertSupportedValue(value, path.join("."), row);
+    const schema = this.providedSchema;
+    assertSupportedValue(
+      value,
+      path.join("."),
+      row,
+      schema && (() => fieldAtPath(schema, path)?.type),
+    );
 
     const current = this.fields.get(path);
     if (current === undefined) {
@@ -110,7 +123,7 @@ class SchemaInferrer {
       path,
       evidence,
       (existing) =>
-        existing instanceof DeferredTypeEvidence && existing.isOnlyNulls(),
+        existing instanceof DeferredTypeEvidence && existing.canBecomeStruct(),
     );
     if (conflict !== undefined) {
       throw branchConflictError(conflict, row, "Struct");
@@ -133,14 +146,22 @@ class SchemaInferrer {
       assertStructValue(path, value, row);
     }
 
-    // Nulls are kept as deferred evidence so that a struct field seen first as
-    // null can be replaced by a record in a later row, just as a record seen
-    // first already ignores later nulls.
+    // Nulls and empty records are kept as deferred evidence so that a struct
+    // field seen first as one of them can be replaced by a record in a later
+    // row, just as a record seen first already ignores them in later rows.
+    // An empty Map given for a struct counts as an empty record.
+    const evidence =
+      isPlainMap(value) &&
+      value.size === 0 &&
+      DataType.isStruct(field.type) &&
+      !isBlobField(field)
+        ? {}
+        : value;
     const conflict = this.fields.set(
       path,
-      DeferredTypeEvidence.from(value, row) ?? field.type,
+      DeferredTypeEvidence.from(evidence, row) ?? field.type,
       (existing) =>
-        existing instanceof DeferredTypeEvidence && existing.isOnlyNulls(),
+        existing instanceof DeferredTypeEvidence && existing.canBecomeStruct(),
     );
     if (conflict !== undefined) {
       throw branchConflictError(conflict, row, "Struct");
@@ -157,7 +178,7 @@ class SchemaInferrer {
     const deferred = DeferredTypeEvidence.from(value, row);
 
     if (current instanceof FieldTree) {
-      if (deferred?.isOnlyNulls()) {
+      if (deferred?.canBecomeStruct()) {
         return;
       }
       throw schemaInferenceError(
@@ -249,7 +270,7 @@ class SchemaInferrer {
     if (value instanceof Buffer) {
       return new Binary();
     }
-    if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    if (ArrayBuffer.isView(value) && !isDataView(value)) {
       const typedArray = typedArrayToArrowType(value);
       return typedArray === undefined
         ? undefined
@@ -263,7 +284,9 @@ class SchemaInferrer {
     }
 
     const configuredVector =
-      path.length === 1 ? this.options.vectorColumns[path[0]] : undefined;
+      path.length === 1 && Object.hasOwn(this.options.vectorColumns, path[0])
+        ? this.options.vectorColumns[path[0]]
+        : undefined;
     const itemType = this.inferArrayItemType(value, path);
     if (
       configuredVector !== undefined &&
@@ -350,11 +373,14 @@ function isShortcutKind(
   );
 }
 
-/** Nulls and empty/all-null lists that do not determine a type by themselves. */
+/**
+ * Nulls, empty records and empty/all-null lists that do not determine a type by
+ * themselves.
+ */
 class DeferredTypeEvidence {
   private constructor(
     private readonly row: number,
-    private readonly lists: unknown[],
+    private readonly values: unknown[],
   ) {}
 
   static from(value: unknown, row: number): DeferredTypeEvidence | undefined {
@@ -364,25 +390,29 @@ class DeferredTypeEvidence {
     return new DeferredTypeEvidence(row, value == null ? [] : [value]);
   }
 
-  isOnlyNulls(): boolean {
-    return this.lists.length === 0;
+  /** True if only nulls and empty records were seen. */
+  canBecomeStruct(): boolean {
+    return this.values.every(isEmptyRecord);
   }
 
   matches(type: DataType): boolean {
-    return this.lists.every((value) => deferredValueMatchesType(value, type));
+    return this.values.every((value) => deferredValueMatchesType(value, type));
   }
 
   /** Appends `other` into this evidence; each instance is owned by one FieldTree slot. */
   merge(other: DeferredTypeEvidence): DeferredTypeEvidence {
-    for (const value of other.lists) {
-      this.lists.push(value);
+    for (const value of other.values) {
+      this.values.push(value);
     }
     return this;
   }
 
   describe(): string {
-    const list = this.lists[0];
-    return list === undefined ? "null" : `List[${(list as unknown[]).length}]`;
+    const value = this.values[0];
+    if (value === undefined) {
+      return "null";
+    }
+    return Array.isArray(value) ? `List[${value.length}]` : "Struct";
   }
 
   firstRow(): number {
@@ -558,7 +588,8 @@ function isPlainObjectPrototype(prototype: unknown): boolean {
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+/** Whether a value is a plain object, with or without fields. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -567,9 +598,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     isPlainObjectPrototype(prototype) &&
     (prototype === Object.prototype ||
       prototype === null ||
-      Object.prototype.toString.call(value) === "[object Object]") &&
-    Object.keys(value).length > 0
+      Object.prototype.toString.call(value) === "[object Object]")
   );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return isPlainRecord(value) && Object.keys(value).length > 0;
+}
+
+/** Whether a value is `{}`, a struct that sets none of its fields. */
+function isEmptyRecord(value: unknown): boolean {
+  return isPlainRecord(value) && Object.keys(value).length === 0;
 }
 
 function isUnsupportedObject(value: unknown): boolean {
@@ -601,30 +640,74 @@ function isUnsupportedObject(value: unknown): boolean {
 const isPrimitive = (value: unknown): boolean =>
   value === null || (typeof value !== "object" && typeof value !== "function");
 
+/**
+ * Rejects objects that cannot be converted.  With a schema, `typeOf` looks up
+ * the type of the field, which `{}` and an ArrayBuffer need: they are only
+ * values for a struct and for a binary column.
+ */
 function assertSupportedValue(
   value: unknown,
   field: string,
   row: number,
+  typeOf?: () => DataType | undefined,
 ): void {
   if (Array.isArray(value)) {
     for (const [index, item] of value.entries()) {
       if (typeof index === "number" && isPrimitive(item)) {
         continue;
       }
-      assertSupportedValue(item, `${field}[${index}]`, row);
+      assertSupportedValue(
+        item,
+        `${field}[${index}]`,
+        row,
+        typeOf && (() => listItemType(typeOf())),
+      );
     }
   } else if (isRecord(value)) {
     for (const [name, child] of Object.entries(value)) {
       if (isPrimitive(child)) {
         continue;
       }
-      assertSupportedValue(child, `${field}.${name}`, row);
+      assertSupportedValue(
+        child,
+        `${field}.${name}`,
+        row,
+        typeOf && (() => structFieldType(typeOf(), name)),
+      );
     }
-  } else if (isUnsupportedObject(value)) {
+  } else if (
+    isEmptyRecord(value)
+      ? typeOf !== undefined && !DataType.isStruct(typeOf())
+      : isUnsupportedObject(value) &&
+        !(isAnyArrayBuffer(value) && takesBytes(typeOf?.()))
+  ) {
     throw new Error(
       `Unsupported object value for field ${field} at row ${row}.`,
     );
   }
+}
+
+/** Whether a column of this type stores bytes, as they are or in a dictionary. */
+function takesBytes(type: DataType | undefined): boolean {
+  return (
+    type !== undefined &&
+    isBytesType(DataType.isDictionary(type) ? type.dictionary : type)
+  );
+}
+
+function listItemType(type: DataType | undefined): DataType | undefined {
+  return type !== undefined && !DataType.isMap(type)
+    ? collectionFields(type)[0]?.type
+    : undefined;
+}
+
+function structFieldType(
+  type: DataType | undefined,
+  name: string,
+): DataType | undefined {
+  return DataType.isStruct(type)
+    ? type.children.find((child) => child.name === name)?.type
+    : undefined;
 }
 
 /**
@@ -664,7 +747,11 @@ function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
 }
 
 /** A list or map column, possibly inside a struct, that contains structs. */
-type StructCollection = { path: string[]; type: DataType };
+type StructCollection = {
+  path: string[];
+  type: DataType;
+  label: string;
+};
 
 /** The item field of a list, or the key and value fields of a map. */
 function collectionFields(type: DataType): Field[] {
@@ -698,7 +785,9 @@ function findStructCollections(
         ? []
         : findStructCollections(field.type.children, path);
     }
-    return containsStruct(field) ? [{ path, type: field.type }] : [];
+    return containsStruct(field)
+      ? [{ path, type: field.type, label: path.join(".") }]
+      : [];
   });
 }
 
@@ -793,7 +882,9 @@ function assertKnownFields(
 
 function isDeferredValue(value: unknown): boolean {
   return (
-    value == null || (Array.isArray(value) && value.every(isDeferredValue))
+    value == null ||
+    (Array.isArray(value) && value.every(isDeferredValue)) ||
+    isEmptyRecord(value)
   );
 }
 
@@ -802,7 +893,7 @@ function deferredValueMatchesType(value: unknown, type: DataType): boolean {
     return true;
   }
   if (!Array.isArray(value)) {
-    return false;
+    return isEmptyRecord(value) && DataType.isStruct(type);
   }
   if (DataType.isList(type)) {
     return value.every((item) =>

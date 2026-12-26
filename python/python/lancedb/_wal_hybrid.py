@@ -11,7 +11,7 @@ surrogate `_rowid` built from the table's primary key instead.
 This is a stopgap until RTE supports `_rowid`, and everything it needs lives
 here so it can be removed in one pass:
 
-1. Delete this file and `tests/test_wal_hybrid.py`.
+1. Delete this file and `tests/test_wal_hybrid*.py`.
 2. Run `grep -rn WAL-PK-FUSION python/ rust/` and follow the note at each
    marker; the Rust side has its own copy in
    `rust/lancedb/src/query/wal_fusion.rs`.
@@ -110,23 +110,64 @@ def _is_wal_row_id_refusal(error: BaseException) -> bool:
     return _WAL_ROW_ID_REFUSAL in str(error)
 
 
-def _with_pk_columns(columns, pk_columns: List[str]):
-    """Add the key columns a projection is missing.
+_INTERNAL_PK_PREFIX = "__lancedb_wal_pk_"
 
-    Returns the projection to use and the columns added, which the caller drops
-    from the output again so an injected key never reaches a caller who did not
-    select it.
+
+def _allocate_pk_alias(reserved: set[str]) -> str:
+    """Return an internal column alias not present in `reserved`."""
+    index = 0
+    while True:
+        candidate = f"{_INTERNAL_PK_PREFIX}{index}"
+        if candidate not in reserved:
+            reserved.add(candidate)
+            return candidate
+        index += 1
+
+
+def _with_pk_columns(columns, pk_columns: List[str]):
+    """Add the key columns a projection needs for surrogate row-id fusion.
+
+    Returns ``(projection, injected, stamp_columns)``:
+
+    - ``projection`` is the projection to send to both search legs.
+    - ``injected`` lists the output names added by this helper so the caller
+      drops only those columns and preserves caller aliases verbatim.
+    - ``stamp_columns`` lists the projected output names holding the real
+      primary key values, in key order, for `_stamp_surrogate_row_ids`.
     """
-    if not columns:
+    if columns is None:
         # Every non-system column, the key among them.
-        return columns, []
+        return columns, [], list(pk_columns)
     # `PyQueryRequest.select` reports a dynamic projection as (name, sql) pairs.
-    if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
+    if (
+        isinstance(columns, (list, tuple))
+        and columns
+        and isinstance(columns[0], (list, tuple))
+    ):
         columns = dict(columns)
-    missing = [c for c in pk_columns if c not in columns]
     if isinstance(columns, dict):
-        return {**columns, **{c: c for c in missing}}, missing
-    return list(columns) + missing, missing
+        reserved = set(columns) | set(pk_columns) | {"_rowid"}
+        result = dict(columns)
+        injected: List[str] = []
+        stamp_columns: List[str] = []
+        for c in pk_columns:
+            if c in columns:
+                alias = _allocate_pk_alias(reserved)
+            else:
+                alias = c
+                reserved.add(alias)
+            # Lance's planner checks literal field names against the schema
+            # before parsing SQL, so raw `c` unambiguously resolves even
+            # special names (keywords, hyphens, mixed case) without colliding
+            # with a sibling column literally named `` `c` `` (unlike backtick
+            # quoting or `col(c)` after SQL serialization).
+            result[alias] = c
+            injected.append(alias)
+            stamp_columns.append(alias)
+        return result, injected, stamp_columns
+    projected = set(columns)
+    missing = [c for c in pk_columns if c not in projected]
+    return list(columns) + missing, missing, list(pk_columns)
 
 
 def _stamp_surrogate_row_ids(
@@ -159,7 +200,8 @@ def _stamp_surrogate_row_ids(
             # row that would need one.
             row_ids = pa.array([], type=pa.uint64())
         else:
-            missing = [c for c in pk_columns if c not in table.column_names]
+            schema = table.schema
+            missing = [c for c in pk_columns if not schema.get_all_field_indices(c)]
             if missing:
                 raise ValueError(
                     "hybrid search could not deduplicate: primary key "
@@ -193,9 +235,13 @@ class PkFusion:
 
     def __init__(self, pk_columns: List[str]):
         self.pk_columns = pk_columns
-        # Key columns the caller did not select, added to the projection so the
-        # surrogate can be built and dropped again before returning.
+        # Key columns (or internal aliases for shadowed keys) added to the
+        # projection so the surrogate can be built and dropped again before
+        # returning.
         self.injected: List[str] = []
+        # Projected output names holding the real primary key values, in key
+        # order, hashed by `stamp`.
+        self.stamp_columns: List[str] = list(pk_columns)
 
     @classmethod
     def for_query(
@@ -223,7 +269,9 @@ class PkFusion:
     def inject(self, columns):
         """`columns` with the key columns it is missing, to project in place of
         the `_rowid` an RTE table would refuse."""
-        columns, self.injected = _with_pk_columns(columns, self.pk_columns)
+        columns, self.injected, self.stamp_columns = _with_pk_columns(
+            columns, self.pk_columns
+        )
         return columns
 
     def stamp(
@@ -233,7 +281,7 @@ class PkFusion:
         # Vector first: `merge_results` concatenates in that order and keeps
         # the first occurrence, so first-seen ids preserve its tie break.
         vector_results, fts_results = _stamp_surrogate_row_ids(
-            [vector_results, fts_results], self.pk_columns
+            [vector_results, fts_results], self.stamp_columns
         )
         return vector_results, fts_results
 
@@ -244,7 +292,10 @@ class PkFusion:
         The surrogate is an internal join key, never an answer, and a caller
         who asked for `_rowid` was refused in `for_query`.
         """
-        drop = [c for c in ["_rowid", *self.injected] if c in results.column_names]
+        schema = results.schema
+        drop = [
+            c for c in ["_rowid", *self.injected] if schema.get_all_field_indices(c)
+        ]
         return results.drop(drop) if drop else results
 
 

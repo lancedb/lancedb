@@ -5,6 +5,7 @@ import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
+  LanceError,
   MetadataCancelledError,
   MetadataPendingError,
   type Table,
@@ -23,7 +24,9 @@ import {
   Utf8,
   makeArrowTable,
 } from "../lancedb/arrow";
+import { EmbeddingFunction, getRegistry } from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
+import type { VectorQuery } from "../lancedb/query";
 
 describe("Query column array snapshots", () => {
   let table: Table;
@@ -325,6 +328,95 @@ describe("Query outputSchema", () => {
   });
 });
 
+describe("nearestTo with a promised vector", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable(
+      "vectors",
+      ["a", "b", "c", "d", "e"].map((label, id) => ({
+        id,
+        label,
+        vector: [id + 1, 0],
+      })),
+    );
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("takes the parent configuration before an already-resolved vector is unwrapped", async () => {
+    const parent = table.query().where("id < 4").select(["label"]).limit(2);
+    const immediate = parent.nearestTo([1, 0]);
+    const promised = parent.nearestTo(Promise.resolve([1, 0]));
+
+    parent.where("id >= 2").select(["id"]).limit(1);
+    const later = parent.nearestTo(Promise.resolve(new Float32Array([1, 0])));
+
+    expect((await immediate.toArray()).map((row) => row.label)).toEqual([
+      "a",
+      "b",
+    ]);
+    expect(
+      (await later.outputSchema()).fields.map((field) => field.name),
+    ).toEqual(["id", "_distance"]);
+    expect((await later.toArray()).map((row) => Number(row.id))).toEqual([2]);
+
+    expect(
+      (await promised.outputSchema()).fields.map((field) => field.name),
+    ).toEqual(["label", "_distance"]);
+    expect((await promised.toArray()).map((row) => row.label)).toEqual([
+      "a",
+      "b",
+    ]);
+  });
+
+  it("keeps a pending vector branch and its sibling independent of parent changes", async () => {
+    let resolveVector!: (vector: Float32Array) => void;
+    const vector = new Promise<Float32Array>((resolve) => {
+      resolveVector = resolve;
+    });
+    const parent = table.query().where("id < 5").select(["label"]).limit(4);
+    const branch = parent
+      .nearestTo(vector)
+      .where("id >= 1")
+      .select(["id", "label"])
+      .limit(2)
+      .offset(1);
+    const sibling = parent.nearestTo(vector).limit(1);
+
+    const rows = branch.toArray();
+    parent.where("id = 3").select(["id"]).limit(1).offset(1);
+    resolveVector(new Float32Array([1, 0]));
+
+    expect((await rows).map((row) => [Number(row.id), row.label])).toEqual([
+      [2, "c"],
+      [3, "d"],
+    ]);
+    expect((await sibling.toArray()).map((row) => row.label)).toEqual(["a"]);
+    expect(await parent.toArray()).toEqual([]);
+  });
+
+  it("retains the inherited cursor page size at the time of branching", async () => {
+    const parent = table.query().select(["label"]).paginate(2);
+    const immediate = parent.nearestTo([1, 0]);
+    const promised = parent.nearestTo(Promise.resolve([1, 0]));
+    parent.paginate(1);
+
+    expect(
+      (await immediate.toPage()).toArray().map((row) => row.label),
+    ).toEqual(["a", "b"]);
+    expect((await parent.toPage()).toArray()).toHaveLength(1);
+    expect((await promised.toPage()).toArray().map((row) => row.label)).toEqual(
+      ["a", "b"],
+    );
+  });
+});
+
 describe("vectorSearch with promised additional vectors", () => {
   let tmpDir: tmp.DirResult;
   let table: Table;
@@ -341,6 +433,25 @@ describe("vectorSearch with promised additional vectors", () => {
   afterEach(() => {
     tmpDir.removeCallback();
   });
+
+  it.each([null, "2", false])(
+    "rejects non-numeric query vector components (%p)",
+    async (component) => {
+      const invalidVector = [1, component] as unknown as number[];
+      const error = /Query vector component at index 1 must be a number/;
+      const search = async () => table.vectorSearch(invalidVector).toArray();
+      const addVector = async () =>
+        table.query().nearestTo([1, 2]).addQueryVector(invalidVector).toArray();
+      const addPromisedVector = async () =>
+        table.vectorSearch([[1, 2], Promise.resolve(invalidVector)]).toArray();
+
+      await expect(search()).rejects.toThrow(error);
+      await expect(addVector()).rejects.toThrow(error);
+      await expect(addPromisedVector()).rejects.toThrow(error);
+      const [hit] = await table.vectorSearch([1, 2]).limit(1).toArray();
+      expect(hit.label).toBe("first");
+    },
+  );
 
   it("rejects with the original error when the promised vector fails", async () => {
     const failure = new Error("additional vector rejected");
@@ -418,6 +529,65 @@ describe("vectorSearch with promised additional vectors", () => {
 
     await new Promise<void>((resolve) => setImmediate(resolve));
     await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it.each([
+    ["number[]", [3, 4]],
+    ["Float32Array", new Float32Array([3, 4])],
+    ["Float64Array", new Float64Array([3, 4])],
+  ])(
+    "ignores edits to a promised %s after it resolves",
+    async (_type, vector) => {
+      const promise = Promise.resolve(vector);
+      const single = table.vectorSearch(promise).limit(1);
+      const batch = table.vectorSearch([[1, 2], promise]).limit(1);
+      await promise;
+      vector[0] = 1;
+      vector[1] = 2;
+
+      const [hit] = await single.toArray();
+      expect(hit.label).toBe("second");
+      const hits = await batch.toArray();
+      expect(hits.find((r) => r.query_index === 1).label).toBe("second");
+    },
+  );
+
+  it("ignores edits to a vector added to a text search", async () => {
+    class FirstRowEmbedding extends EmbeddingFunction<string> {
+      ndims = () => 2;
+      embeddingDataType = () => new Float32();
+      computeSourceEmbeddings = async (data: string[]) =>
+        data.map(() => [1, 2]);
+    }
+    getRegistry().register("first-row", { safeToRestore: true })(
+      FirstRowEmbedding,
+    );
+    try {
+      const db = await connect("memory://");
+      const embedded = await db.createTable(
+        "embedded",
+        [
+          { id: 1, text: "a", vector: [1, 2] },
+          { id: 2, text: "b", vector: [3, 4] },
+        ],
+        {
+          embeddingFunction: {
+            sourceColumn: "text",
+            function: new FirstRowEmbedding(),
+          },
+        },
+      );
+      const vector = new Float32Array([3, 4]);
+      const query = (embedded.search("a", "vector") as VectorQuery)
+        .addQueryVector(vector)
+        .limit(1);
+      vector.set([1, 2]);
+
+      const hits = await query.toArray();
+      expect(hits.find((r) => r.query_index === 1).id).toBe(2);
+    } finally {
+      getRegistry().reset();
+    }
   });
 });
 
@@ -1174,5 +1344,44 @@ describe("Query parseJson with wide schemas", () => {
       );
       expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
     }
+  });
+});
+
+describe("RecordBatchIterator structured errors", () => {
+  it("preserves LanceError subclass and code across toArray, toArrow, and async iteration", async () => {
+    const db = await connect("memory://");
+    const tbl = await db.createTable("stream_err", [
+      { id: 1, text: "not_int" },
+    ]);
+
+    const capture = async (fn: () => Promise<unknown>): Promise<unknown> => {
+      try {
+        await fn();
+        throw new Error("expected query to fail");
+      } catch (err) {
+        return err;
+      }
+    };
+
+    const arrayErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArray(),
+    );
+    const arrowErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArrow(),
+    );
+    const iterErr = await capture(async () => {
+      for await (const _ of tbl.query().select({ bad: "CAST(text AS INT)" })) {
+        // drain
+      }
+    });
+
+    for (const err of [arrayErr, arrowErr, iterErr]) {
+      expect(err).toBeInstanceOf(LanceError);
+      expect((err as LanceError).code).toBe("Lance");
+      expect((err as Error).cause).toBeInstanceOf(Error);
+    }
+
+    tbl.close();
+    db.close();
   });
 });

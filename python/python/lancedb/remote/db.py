@@ -38,6 +38,7 @@ from lancedb.remote import ClientConfig, RetryConfig, TimeoutConfig, TlsConfig
 import pyarrow as pa
 
 from ..common import DATA
+from .._function_checkout import CheckoutProject
 from lancedb.listing import Listing, NamespaceListing, TableListing
 from ..db import (
     DBConnection,
@@ -620,7 +621,7 @@ class RemoteDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
+            On LanceDB Enterprise, support depends on the deployment catalog.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -1068,6 +1069,27 @@ class RemoteDBConnection(DBConnection):
         [DBConnection.list_gpu_classes][lancedb.db.DBConnection.list_gpu_classes].
         """
         return LOOP.run(self._conn.list_gpu_classes())
+
+    @override
+    def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> Job[FunctionVersion]:
+        job = LOOP.run(
+            self._conn.create_function_from_checkout_async(
+                project,
+                module,
+                export,
+                git_commit=git_commit,
+                namespace_path=namespace_path,
+            )
+        )
+        return Job(job)
 
     @override
     def create_function_async(

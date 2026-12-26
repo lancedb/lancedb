@@ -7,8 +7,11 @@ import unittest.mock as mock
 from datetime import timedelta
 from decimal import Decimal
 from fractions import Fraction
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import random
+from threading import Thread
+from urllib.parse import parse_qsl, unquote, urlsplit
 import warnings
 
 import lancedb
@@ -2852,6 +2855,42 @@ async def test_query_search_auto(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_column", ["page text", "page-text"])
+async def test_async_search_auto_hybrid_quoted_source_column(
+    mem_db_async, source_column
+):
+    @register(f"test-quoted-source-{source_column}")
+    class LengthEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[float(len(text)), 0.0] for text in texts]
+
+    config = EmbeddingFunctionConfig(
+        source_column=source_column,
+        vector_column="vector",
+        function=LengthEmbedding.create(),
+    )
+    table = await mem_db_async.create_table(
+        "test",
+        [{source_column: "puppy", "other": "a"}, {source_column: "car", "other": "b"}],
+        embedding_functions=[config],
+    )
+
+    # An FTS index on another column does not make the search hybrid.
+    await table.create_index("other", config=FTS())
+    assert isinstance(await table.search("puppy"), AsyncVectorQuery)
+
+    # list_indices() reports the column as a quoted path.
+    await table.create_index(f"`{source_column}`", config=FTS())
+    query = await table.search("puppy")
+    assert isinstance(query, AsyncHybridQuery)
+    results = await query.to_list()
+    assert [row[source_column] for row in results] == ["puppy", "car"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("query_type", ["auto", "vector"])
 async def test_async_search_tuple_vector(table_async, query_type):
     query = await table_async.search((3.0, 4.0), query_type=query_type)
@@ -3576,6 +3615,341 @@ def test_sync_text_query_reuses_schema_for_embedding_lookup(tmp_path, monkeypatc
         assert results.to_list()[0]["text"] == "hello world"
 
 
+@pytest.fixture
+def s3_reads(tmp_path):
+    """Serve ``tmp_path`` as a read-only S3 bucket. Yields the storage options and
+    the list of version checks: requests that list a table's ``_versions``."""
+    checks = []
+
+    class Bucket(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def _reply(self, status, body, **headers):
+            self.send_response(status)
+            headers.setdefault("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name.replace("_", "-"), value)
+            self.send_header("Last-Modified", "Fri, 25 Dec 2026 00:00:00 GMT")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            args = dict(parse_qsl(url.query))
+            _, _, key = unquote(url.path).lstrip("/").partition("/")
+            if not key:
+                return self._list(args.get("prefix", ""), args.get("start-after", ""))
+            path = tmp_path / key
+            if not path.is_file():
+                return self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
+            data = path.read_bytes()
+            wanted = self.headers.get("Range")
+            if wanted is None:
+                return self._reply(200, data, ETag='"x"')
+            start, _, end = wanted.removeprefix("bytes=").partition("-")
+            first = int(start) if start else max(0, len(data) - int(end))
+            last = min(int(end), len(data) - 1) if start and end else len(data) - 1
+            self._reply(
+                206,
+                data[first : last + 1],
+                ETag='"x"',
+                Content_Range=f"bytes {first}-{last}/{len(data)}",
+            )
+
+        do_HEAD = do_GET
+
+        def _list(self, prefix, after):
+            if "/_versions" in prefix:
+                checks.append(prefix)
+            paths = (p for p in tmp_path.rglob("*") if p.is_file())
+            keys = sorted(p.relative_to(tmp_path).as_posix() for p in paths)
+            body = "".join(
+                f"<Contents><Key>{key}</Key><ETag>x</ETag>"
+                "<LastModified>2026-12-25T00:00:00.000Z</LastModified>"
+                f"<Size>{(tmp_path / key).stat().st_size}</Size></Contents>"
+                for key in keys
+                if key.startswith(prefix) and key > after
+            )
+            body = f"<ListBucketResult>{body}</ListBucketResult>"
+            self._reply(200, body.encode(), Content_Type="application/xml")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Bucket) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        options = {
+            "aws_access_key_id": "x",
+            "aws_secret_access_key": "x",
+            "aws_region": "us-east-1",
+            "aws_endpoint": f"http://127.0.0.1:{server.server_port}",
+            "allow_http": "true",
+            "aws_virtual_hosted_style_request": "false",
+        }
+        yield options, checks
+        server.shutdown()
+
+
+def _create_read_table(path):
+    data = pa.table(
+        {
+            "id": [1, 2, 3],
+            "text": ["alpha", "alpha beta", "gamma"],
+            "vector": pa.array([[1, 0], [0, 1], [1, 1]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = lancedb.connect(path).create_table("t", data)
+    table.create_index("text", config=FTS())
+    return table
+
+
+class _StrictId(LanceModel):
+    model_config = {"extra": "forbid"}
+
+    id: int
+
+
+@pytest.mark.parametrize(
+    "interval, checks_per_read",
+    [(timedelta(0), 1), (timedelta(hours=1), 0), (None, 0)],
+    ids=["strong", "interval", "lazy"],
+)
+@pytest.mark.asyncio
+async def test_read_checks_for_a_new_version_once(
+    tmp_path, s3_reads, interval, checks_per_read
+):
+    options, checks = s3_reads
+    _create_read_table(tmp_path)
+    args = {"storage_options": options, "read_consistency_interval": interval}
+    vec = [1.0, 0.0]
+    reads = {
+        "to_arrow": lambda t: t.to_arrow(),
+        "to_arrow descriptions": lambda t: t.to_arrow(blob_mode="descriptions"),
+        "to_pandas": lambda t: t.to_pandas(),
+        "head": lambda t: t.head(2),
+        "take_row_ids": lambda t: t.take_row_ids([1]).to_arrow(),
+        "take_offsets": lambda t: t.take_offsets([1]).to_arrow(),
+    }
+
+    def hybrid(t):
+        return t.search(query_type="hybrid", vector_column_name="vector")
+
+    sync_reads = {
+        "filter": lambda t: t.search().where("id = 2").to_list(),
+        "query to_pandas": lambda t: t.search().to_pandas(),
+        "to_batches": lambda t: t.search().to_batches().read_all(),
+        "to_result": lambda t: list(t.search().to_result()),
+        "vector": lambda t: t.search(vec, vector_column_name="vector").to_arrow(),
+        "to_pydantic": lambda t: (
+            t.search(vec, vector_column_name="vector")
+            .select(["id"])
+            .to_pydantic(_StrictId)
+        ),
+        "fts": lambda t: t.search("alpha", query_type="fts").to_arrow(),
+        "hybrid": lambda t: hybrid(t).vector(vec).text("alpha").to_arrow(),
+        "hybrid custom reranker": lambda t: (
+            hybrid(t)
+            .vector(vec)
+            .text("alpha")
+            .rerank(LinearCombinationReranker())
+            .to_pandas()
+        ),
+    }
+
+    async def drain(reader):
+        return [batch async for batch in await reader]
+
+    async_reads = {
+        "filter": lambda t: t.query().where("id = 2").to_list(),
+        "query to_pandas": lambda t: t.query().to_pandas(),
+        "to_batches": lambda t: drain(t.query().to_batches()),
+        "to_result": lambda t: drain(t.query().to_result()),
+        "vector": lambda t: t.query().nearest_to(vec).to_arrow(),
+        "to_pydantic": lambda t: (
+            t.query().nearest_to(vec).select(["id"]).to_pydantic(_StrictId)
+        ),
+        "fts": lambda t: t.query().nearest_to_text("alpha").to_arrow(),
+        "hybrid": lambda t: (
+            t.query().nearest_to(vec).nearest_to_text("alpha").to_arrow()
+        ),
+    }
+
+    table = lancedb.connect("s3://bucket", **args).open_table("t")
+    counts = {}
+    for name, read in {**reads, **sync_reads}.items():
+        checks.clear()
+        read(table)
+        counts[f"sync {name}"] = len(checks)
+    checks.clear()
+    table.search(vec).to_arrow()
+    inferred = len(checks)
+
+    db = await lancedb.connect_async("s3://bucket", **args)
+    async_table = await db.open_table("t")
+    for name, read in {**reads, **async_reads}.items():
+        checks.clear()
+        await read(async_table)
+        counts[f"async {name}"] = len(checks)
+
+    assert counts == dict.fromkeys(counts, checks_per_read)
+    # Inferring the vector column when the query is built needs one more.
+    assert inferred == 2 * checks_per_read
+
+    checks.clear()
+    with pytest.raises(ValueError, match="paginate"):
+        table.search().paginate(2).to_pydantic(_StrictId)
+    with pytest.raises(ValueError, match="paginate"):
+        await async_table.query().paginate(2).to_pydantic(_StrictId)
+    assert checks == []
+
+    if interval is not None:
+        table.checkout(table.version)
+        checks.clear()
+        table.to_pandas()
+        assert checks == []
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_strong_read_uses_one_version_for_schema_and_rows(
+    tmp_path, monkeypatch, use_async
+):
+    writer = _create_read_table(tmp_path)
+    args = {"read_consistency_interval": timedelta(0)}
+    if use_async:
+        table = await (await lancedb.connect_async(tmp_path, **args)).open_table("t")
+        query = table.query()
+    else:
+        query = lancedb.connect(tmp_path, **args).open_table("t").search()
+
+    def add_blob_column():
+        monkeypatch.undo()  # Write once, after the first schema read.
+        writer.add_columns(pa.schema([lancedb.blob("image")]))
+
+    schema, schema_sync = AsyncTable.schema, AsyncTable._schema_sync
+
+    async def schema_then_write(self):
+        result = await schema(self)
+        add_blob_column()
+        return result
+
+    def schema_sync_then_write(self):
+        result = schema_sync(self)
+        add_blob_column()
+        return result
+
+    monkeypatch.setattr(AsyncTable, "schema", schema_then_write)
+    monkeypatch.setattr(AsyncTable, "_schema_sync", schema_sync_then_write)
+
+    async def read():
+        return await query.to_arrow() if use_async else query.to_arrow()
+
+    # The column lands after the read looked at the schema.
+    assert "image" not in (await read()).column_names
+    assert "image" in writer.schema.names
+    # The builder is not pinned: the next execution sees the new column.
+    assert "_lance_row_id" in str((await read()).schema.field("image").type)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_strong_to_pydantic_uses_one_version_for_schema_and_rows(
+    tmp_path, monkeypatch, use_async
+):
+    writer = _create_read_table(tmp_path)
+    args = {"read_consistency_interval": timedelta(0)}
+    if use_async:
+        table = await (await lancedb.connect_async(tmp_path, **args)).open_table("t")
+        query = table.query().nearest_to([1.0, 0.0])
+    else:
+        table = lancedb.connect(tmp_path, **args).open_table("t")
+        query = table.search([1.0, 0.0], vector_column_name="vector")
+    query = query.select(["id"]).limit(1)
+    unread_columns = lancedb.query._unread_generated_columns
+
+    def store_distance_column(*args):
+        # The rows are here. The table schema is read next.
+        writer.add_columns({"_distance": "1.0"})
+        return unread_columns(*args)
+
+    monkeypatch.setattr(
+        lancedb.query, "_unread_generated_columns", store_distance_column
+    )
+    rows = query.to_pydantic(_StrictId)
+    assert (await rows if use_async else rows) == [_StrictId(id=1)]
+    assert "_distance" in writer.schema.names
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_strong_read_after_table_is_recreated_at_a_lower_version(
+    tmp_path, use_async
+):
+    _create_read_table(tmp_path).add([{"id": 4, "text": "delta", "vector": [0.0, 0.0]}])
+    args = {"read_consistency_interval": timedelta(0)}
+    if use_async:
+        table = await (await lancedb.connect_async(tmp_path, **args)).open_table("t")
+        reads = [table.to_arrow, table.query().to_arrow]
+    else:
+        table = lancedb.connect(tmp_path, **args).open_table("t")
+        reads = [table.to_arrow, table.search().to_arrow]
+
+    seen = await table.version() if use_async else table.version
+    writer = lancedb.connect(tmp_path)
+    writer.drop_table("t")
+    assert writer.create_table("t", pa.table({"id": [9]})).version < seen
+
+    for read in reads:
+        result = await read() if use_async else read()
+        assert result.to_pydict() == {"id": [9]}
+
+
+@pytest.mark.asyncio
+async def test_read_snapshot_only_for_tables_that_need_one(tmp_path):
+    _create_read_table(tmp_path)
+    strong = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    table = strong.open_table("t")
+    assert table._read_snapshot() is not table
+
+    class Slotted(LanceTable):
+        __slots__ = ("note",)
+
+    slotted = Slotted(strong, "t")
+    slotted.note = "kept"
+    assert slotted._read_snapshot().note == "kept"
+
+    # A snapshot would turn QueryTable pushdown off.
+    pushdown = strong.open_table("t")
+    pushdown._table._pushdown_operations = {"QueryTable"}
+    assert pushdown._read_snapshot() is pushdown
+
+    # A closed table has no version to check, and a query built earlier still runs.
+    closed = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    query = closed.query().with_row_id()
+    closed.close()
+    assert (await query.to_arrow()).num_rows == 3
+
+    # A test double has no native handle.
+    double = strong.open_table("t")
+    double._table = mock.MagicMock(spec=AsyncTable)
+    assert double._read_snapshot() is double
+
+    # A native handle without the check keeps reading the live table.
+    class OlderInner:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name == "_checks_version_on_read":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    table._table._inner = OlderInner(table._table._inner)
+    assert table._read_snapshot() is table
+    assert table.to_arrow().num_rows == 3
+
+
 @pytest.mark.asyncio
 async def test_query_schema_async(tmp_path):
     db = await lancedb.connect_async(tmp_path)
@@ -3684,6 +4058,31 @@ def test_take_queries(tmp_path):
 
     # Take by row id
     assert table.take_row_ids([5, 2, 17]).to_pandas()["idx"].to_list() == [5, 2, 17]
+
+
+@pytest.mark.parametrize("method", ["take_offsets", "take_row_ids"])
+def test_take_to_pydantic_sync(mem_db, method):
+    class Item(LanceModel):
+        model_config = {"extra": "forbid"}
+
+        id: int
+        name: str
+
+    class ItemId(LanceModel):
+        id: int
+
+    rows = [Item(id=i, name=str(i)) for i in range(4)]
+    take = getattr(mem_db.create_table("take_to_pydantic", rows), method)
+
+    assert take([2]).to_pydantic(Item) == [rows[2]]
+    assert take([1, 3]).to_pydantic(Item, timeout=timedelta(seconds=30)) == [
+        rows[1],
+        rows[3],
+    ]
+    # The model forbids extra fields, so the requested row id must be left out.
+    assert take([2], with_row_id=True).to_pydantic(Item) == [rows[2]]
+    assert take([2]).select(["id"]).to_pydantic(ItemId) == [ItemId(id=2)]
+    assert take([]).to_pydantic(Item) == []
 
 
 def test_take_offsets_preserve_order_sync(tmp_path):
@@ -3824,6 +4223,74 @@ async def test_take_queries_with_row_id_async(tmp_path):
     assert "_rowid" not in default.column_names
 
 
+@pytest.mark.asyncio
+async def test_take_offsets_and_row_ids_reject_bool_and_bytes_inputs(tmp_path):
+    db = lancedb.connect(tmp_path / "sync")
+    table = db.create_table("test", pa.table({"idx": [10, 20, 30]}))
+
+    for bad in (
+        b"",
+        b"\x00\x01",
+        bytearray(b"\x00\x01"),
+        memoryview(b"\x00\x01"),
+        "",
+        "01",
+        [True],
+        [False],
+        [np.bool_(True)],
+        np.array([True, False]),
+    ):
+        with pytest.raises(TypeError):
+            table.take_offsets(bad)
+        with pytest.raises(TypeError):
+            table.take_row_ids(bad)
+
+    # Negative and out-of-range ints keep OverflowError from native u64 extraction.
+    with pytest.raises(OverflowError):
+        table.take_offsets([-1])
+    with pytest.raises(OverflowError):
+        table.take_row_ids([-1])
+    with pytest.raises(OverflowError):
+        table.take_offsets([2**64])
+
+    # Positive regression: numpy integers, 1D integer ndarray, range, generator.
+    for make_valid in (
+        lambda: [np.int64(0), np.uint64(2)],
+        lambda: np.array([0, 2], dtype=np.int64),
+        lambda: range(0, 3, 2),
+        lambda: (i for i in (0, 2)),
+    ):
+        assert table.take_offsets(make_valid(), preserve_order=True).to_arrow()[
+            "idx"
+        ].to_pylist() == [10, 30]
+        assert table.take_row_ids(make_valid()).to_arrow()["idx"].to_pylist() == [
+            10,
+            30,
+        ]
+
+    # Async parity.
+    adb = await lancedb.connect_async(tmp_path / "async")
+    atable = await adb.create_table("test", pa.table({"idx": [10, 20, 30]}))
+    for bad in (
+        b"\x00",
+        bytearray(b"\x00"),
+        memoryview(b"\x00"),
+        "",
+        [True],
+        [np.bool_(False)],
+    ):
+        with pytest.raises(TypeError):
+            atable.take_offsets(bad)
+        with pytest.raises(TypeError):
+            atable.take_row_ids(bad)
+    assert (await atable.take_offsets(range(2), preserve_order=True).to_arrow())[
+        "idx"
+    ].to_pylist() == [10, 20]
+    assert (await atable.take_row_ids(np.array([1, 0], dtype=np.uint64)).to_arrow())[
+        "idx"
+    ].to_pylist() == [20, 10]
+
+
 def test_take_queries_to_batches(tmp_path):
     # Regression test for the sync take-query path: `to_batches` previously
     # raised ``AttributeError: 'AsyncTakeQuery' object has no attribute
@@ -3958,6 +4425,32 @@ def test_ensure_vector_query_nested_empty_list():
     """Regression: ensure_vector_query used to return instead of raise ValueError."""
     with pytest.raises(ValueError, match="non-empty"):
         ensure_vector_query([[]])
+
+
+def test_ensure_vector_query_normalizes_ints_and_numpy_and_rejects_invalid():
+    assert ensure_vector_query([1, 2]) == [1.0, 2.0]
+    assert ensure_vector_query([[1, 2], [3, 4]]) == [[1.0, 2.0], [3.0, 4.0]]
+    assert ensure_vector_query(np.array([1, 2], dtype=np.int32)) == [1.0, 2.0]
+    assert ensure_vector_query(np.array([[1.0, 2.0]], dtype=np.float32)) == [[1.0, 2.0]]
+
+    for invalid in (
+        None,
+        "bad",
+        1,
+        1.5,
+        True,
+        [True],
+        [1.0, "bad"],
+        [[1.0], [2.0, "bad"]],
+        np.array([], dtype=np.float32),
+        np.array([[[1.0]]], dtype=np.float32),
+        np.array(["a", "b"]),
+        np.ma.array([1, 2], mask=[False, True]),
+        [np.timedelta64(3, "ns")],
+        [np.timedelta64(3, "D")],
+    ):
+        with pytest.raises(ValueError):
+            ensure_vector_query(invalid)
 
 
 @pytest.mark.parametrize("query", [[], np.array([], dtype=np.float32)])
@@ -4837,19 +5330,22 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
     #    blob v2 to_pandas: 1 schema fetch (sync & async), and async calls
     #    _validated_blob_sources 1 time.
     sync_v2_fallbacks = [
-        lambda: v2_sync.search([1.0, 0.0], vector_column_name="vector")
-        .select(["id", "image"])
-        .limit(1)
-        .to_pandas(),
+        lambda: (
+            v2_sync.search([1.0, 0.0], vector_column_name="vector")
+            .select(["id", "image"])
+            .limit(1)
+            .to_pandas()
+        ),
         lambda: v2_sync.take_offsets([0]).select(["id", "image"]).to_pandas(),
-        lambda: v2_sync.search()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(flatten=True),
-        lambda: v2_mem_sync.search()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(),
+        lambda: (
+            v2_sync.search()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(flatten=True)
+        ),
+        lambda: (
+            v2_mem_sync.search().where("id = 1").select(["id", "image"]).to_pandas()
+        ),
     ]
     for run in sync_v2_fallbacks:
         schema_calls = 0
@@ -4858,19 +5354,22 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
         assert schema_calls == 1
 
     async_v2_fallbacks = [
-        lambda: v2_async.vector_search([1.0, 0.0])
-        .select(["id", "image"])
-        .limit(1)
-        .to_pandas(),
+        lambda: (
+            v2_async.vector_search([1.0, 0.0])
+            .select(["id", "image"])
+            .limit(1)
+            .to_pandas()
+        ),
         lambda: v2_async.take_offsets([0]).select(["id", "image"]).to_pandas(),
-        lambda: v2_async.query()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(flatten=True),
-        lambda: v2_mem_async.query()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(),
+        lambda: (
+            v2_async.query()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(flatten=True)
+        ),
+        lambda: (
+            v2_mem_async.query().where("id = 1").select(["id", "image"]).to_pandas()
+        ),
     ]
     for run in async_v2_fallbacks:
         schema_calls = 0
@@ -5600,6 +6099,56 @@ async def test_vector_dispatch_dtypes_and_shapes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("column", [None, "vector"])
+async def test_int8_vector_search(mem_db, mem_db_async, column):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[1, 2, 3, 4], [-128, 127, 0, -7]], pa.list_(pa.int8(), 4)
+            ),
+        }
+    )
+    table = mem_db.create_table("int8", data)
+    async_table = await mem_db_async.create_table("int8", data)
+
+    async def search(query):
+        async_query = async_table.query().nearest_to(query)
+        if column is not None:
+            async_query = async_query.column(column)
+        return (
+            table.search(query, vector_column_name=column).limit(1).to_arrow(),
+            await async_query.limit(1).to_arrow(),
+        )
+
+    vector = [-128, 127, 0, -7]
+    for query in (vector, np.array(vector, np.int8), pa.array(vector, pa.int8())):
+        for result in await search(query):
+            assert result["id"].to_pylist() == [2]
+            assert result["_distance"].to_pylist() == [0.0]
+
+    for result in await search(np.array([vector, [1, 2, 3, 4]], np.int8)):
+        ids = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert dict(ids) == {0: 2, 1: 1}
+
+    with pytest.raises(ValueError, match="whole numbers from -128 to 127, got 0.5"):
+        await search([0.5, 0.0, 0.0, 0.0])
+
+
+def test_search_defaults_to_float_column_next_to_int8(mem_db):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "small": pa.array([[1, 2], [3, 4]], pa.list_(pa.int8(), 2)),
+            "vector": pa.array([[3.0, 4.0], [1.0, 2.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = mem_db.create_table("mixed", data)
+
+    assert table.search([1.0, 2.0]).limit(1).to_arrow()["id"].to_pylist() == [2]
+
+
+@pytest.mark.asyncio
 async def test_vector_dispatch_binary_generator_and_column_inference(
     mem_db, mem_db_async
 ):
@@ -5962,6 +6511,38 @@ async def test_vector_dispatch_multivector_rrf_hybrid_fts_and_embeddings(tmp_pat
             .to_arrow()
         )
         assert len(res) >= 1
+
+
+def test_mixed_query_batch_infers_dimension_from_first_vector(mem_db):
+    from array import array
+    from collections import deque
+
+    import pandas as pd
+
+    table = mem_db.create_table(
+        "mixed_vectors",
+        pa.table(
+            {
+                "id": [1, 2],
+                "a": pa.array([[1, 0], [0, 1]], pa.list_(pa.float32(), 2)),
+                "b": pa.array([[1, 0, 0], [0, 1, 0]], pa.list_(pa.float32(), 3)),
+            }
+        ),
+    )
+    # Three queries, each with two components. The batch length is not the dimension.
+    values = array("f", [1, 0])
+    for first in (
+        values,
+        memoryview(values),
+        deque(values),
+        pd.Series(values),
+        pd.array(values),
+    ):
+        result = table.search([first, [0.0, 1.0], [1.0, 0.0]]).limit(1).to_arrow()
+        assert result.sort_by("query_index")["id"].to_pylist() == [1, 2, 1]
+
+    with pytest.raises(ValueError, match="Query vector must not be empty"):
+        table.search([memoryview(values)[:0], values])
 
 
 @pytest.mark.asyncio
@@ -6432,7 +7013,7 @@ async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
         assert hq1.limit(1).to_arrow()["id"].to_pylist() == [1]
         assert hq2.limit(1).to_arrow()["id"].to_pylist() == [2]
 
-    for bad_vec in (123, [], pd.Series([1.0, 0.0])):
+    for bad_vec in (123, [], pd.Series(["a", "b"])):
         hq_bad = tbl.search(query_type="hybrid").vector(bad_vec).text("alpha")
         with pytest.raises(ValueError):
             hq_bad.to_arrow()
@@ -7469,3 +8050,378 @@ def test_sync_vector_and_hybrid_queries_preserve_zero_ef_and_refine_factor():
         table.search(query_type="hybrid").vector([1.0, 1.0]).text(
             "hello"
         ).refine_factor(0).limit(2).to_arrow()
+
+
+@pytest.mark.parametrize("empty_projection", [[], {}])
+def test_sync_queries_preserve_empty_select_projection(mem_db, empty_projection):
+    from lancedb._wal_hybrid import _with_pk_columns
+
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "text": ["hello world", "goodbye world"],
+            "vector": pa.array(
+                [[1.0, 0.0], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    table = mem_db.create_table("empty_select", data)
+    table.create_index("text", config=FTS(with_position=False))
+
+    plain = table.search().select(empty_projection)
+    plain_result = plain.to_arrow()
+    assert plain.output_schema().names == []
+    assert plain_result.column_names == []
+    assert plain_result.num_rows == 2
+
+    vec = table.search([1.0, 0.0]).select(empty_projection)
+    vec_result = vec.to_arrow()
+    assert vec.output_schema().names == ["_distance"]
+    assert vec_result.column_names == ["_distance"]
+    assert vec_result.num_rows == 2
+
+    fts = table.search("world", query_type="fts").select(empty_projection)
+    fts_result = fts.to_arrow()
+    assert fts.output_schema().names == ["_score"]
+    assert fts_result.column_names == ["_score"]
+    assert fts_result.num_rows == 2
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("world")
+        .select(empty_projection)
+    )
+    hybrid_result = hybrid.to_arrow()
+    assert hybrid_result.column_names == ["_relevance_score"]
+    assert hybrid_result.num_rows == 2
+
+    # WAL/RTE primary-key fusion must still inject and strip PK columns
+    # when the caller requests an empty projection.
+    projection, injected, stamp_columns = _with_pk_columns(empty_projection, ["id"])
+    assert injected == ["id"]
+    assert stamp_columns == ["id"]
+    if isinstance(empty_projection, dict):
+        assert projection == {"id": "id"}
+    else:
+        assert projection == ["id"]
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_search_arrow_list_view_batch(mem_db, large, chunked):
+    vectors = pa.array([[1, 2], [3, 4], [5, 6]], type=pa.list_(pa.float32(), 2))
+    table = mem_db.create_table("items", pa.table({"id": [1, 2, 3], "vector": vectors}))
+    cls = pa.LargeListViewArray if large else pa.ListViewArray
+    queries = cls.from_arrays(
+        [2, 4, 0], [2, 2, 2], pa.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    ).slice(1)
+    if chunked:
+        queries = pa.chunked_array([queries.slice(0, 1), queries.slice(1)])
+    rows = table.search(queries).limit(1).to_list()
+    assert sorted((r["query_index"], r["id"]) for r in rows) == [(0, 3), (1, 1)]
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(cls.from_arrays([0], [0], pa.array([1.0]))).to_list()
+
+
+def _pandas_series(values):
+    return pytest.importorskip("pandas").Series(values)
+
+
+def _polars_series(values):
+    return pytest.importorskip("polars").Series(values)
+
+
+def _polars_cell(values):
+    # Indexing a List column returns a Series.
+    return pytest.importorskip("polars").DataFrame({"vector": [values]})["vector"][0]
+
+
+@pytest.mark.parametrize("to_series", [_pandas_series, _polars_series, _polars_cell])
+@pytest.mark.asyncio
+async def test_search_series_query_vector(
+    mem_db, mem_db_async: AsyncConnection, to_series
+):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    query = to_series([2.0, 0.0])
+    for query_type in ("auto", "vector"):
+        rows = table.search(query, query_type=query_type).limit(2).to_list()
+        assert [r["id"] for r in rows] == [2, 1]
+
+    table_async = await mem_db_async.create_table("items", data)
+    for query_type in ("auto", "vector"):
+        builder = await table_async.search(query, query_type=query_type)
+        assert [r["id"] for r in await builder.limit(2).to_list()] == [2, 1]
+
+
+@pytest.mark.parametrize("to_series", [_pandas_series, _polars_series])
+def test_search_series_query_batch(mem_db, to_series):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    rows = table.search(to_series([[2.0, 0.0], [0.0, 0.0]])).limit(1).to_list()
+    assert [(r["query_index"], r["id"]) for r in rows] == [(0, 2), (1, 0)]
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(to_series([]))
+
+
+@pytest.mark.parametrize("to_series", [_pandas_series, _polars_series])
+@pytest.mark.asyncio
+async def test_search_series_is_not_embedded(
+    mem_db, mem_db_async: AsyncConnection, to_series
+):
+    func = MockTextEmbeddingFunction.create(max_retries=0)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    data = [{"text": "hello world"}, {"text": "goodbye world"}]
+    table = mem_db.create_table("docs", data, embedding_functions=[config])
+    table_async = await mem_db_async.create_table(
+        "docs", data, embedding_functions=[config]
+    )
+    query = to_series(func.generate_embeddings(["goodbye world"])[0])
+    assert table.search(query).limit(1).to_list()[0]["text"] == "goodbye world"
+    builder = await table_async.search(query)
+    assert (await builder.limit(1).to_list())[0]["text"] == "goodbye world"
+
+
+@pytest.mark.asyncio
+async def test_search_object_numeric_series(mem_db, mem_db_async):
+    pd = pytest.importorskip("pandas")
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    async_table = await mem_db_async.create_table("items", data)
+    query = pd.Series([2.0, 0], dtype=object)
+    for kind in ("auto", "vector"):
+        assert table.search(query, query_type=kind).limit(1).to_list()[0]["id"] == 2
+        builder = await async_table.search(query, query_type=kind)
+        assert (await builder.limit(1).to_list())[0]["id"] == 2
+
+    from lancedb.util import _series_to_query_vector
+
+    text = pd.Series(["2", "0"], dtype=object)
+    assert _series_to_query_vector(text) is text
+
+
+def _arrow_fixed_size_list_cell(values):
+    # Indexing a vector column of an Arrow table returns a FixedSizeListScalar.
+    table = pa.table({"vector": pa.array([values], pa.list_(pa.float32(), 2))})
+    return table["vector"][0]
+
+
+def _arrow_list_cell(values):
+    return pa.array([values], pa.list_(pa.float64()))[0]
+
+
+def _arrow_large_list_cell(values):
+    return pa.array([values], pa.large_list(pa.float32()))[0]
+
+
+@pytest.mark.parametrize(
+    "to_scalar",
+    [_arrow_fixed_size_list_cell, _arrow_list_cell, _arrow_large_list_cell],
+)
+@pytest.mark.asyncio
+async def test_search_arrow_list_scalar_query_vector(
+    mem_db, mem_db_async: AsyncConnection, to_scalar
+):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    query = to_scalar([2.0, 0.0])
+    for query_type in ("auto", "vector"):
+        rows = table.search(query, query_type=query_type).limit(2).to_list()
+        assert [r["id"] for r in rows] == [2, 1]
+
+    table_async = await mem_db_async.create_table("items", data)
+    for query_type in ("auto", "vector"):
+        builder = await table_async.search(query, query_type=query_type)
+        assert [r["id"] for r in await builder.limit(2).to_list()] == [2, 1]
+
+
+def test_search_vector_from_table_row(mem_db):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    query = table.to_arrow()["vector"][2]
+    rows = table.search(query).limit(2).to_list()
+    assert [r["id"] for r in rows] == [2, 1]
+
+
+def test_search_arrow_list_scalar_query_batch(mem_db):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    batch = pa.array([[[2.0, 0.0], [0.0, 0.0]]], pa.list_(pa.list_(pa.float32(), 2)))[0]
+    rows = table.search(batch).limit(1).to_list()
+    assert [(r["query_index"], r["id"]) for r in rows] == [(0, 2), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_search_arrow_list_scalar_rejects_null_and_empty(
+    mem_db, mem_db_async: AsyncConnection
+):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    table_async = await mem_db_async.create_table("items", data)
+    null_vector = pa.scalar(None, pa.list_(pa.float32(), 2))
+    with pytest.raises(ValueError, match="must not be null"):
+        table.search(null_vector)
+    with pytest.raises(ValueError, match="must not be null"):
+        await table_async.search(null_vector)
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(pa.array([[]], pa.list_(pa.float32()))[0])
+
+
+@pytest.mark.asyncio
+async def test_search_arrow_list_scalar_is_not_embedded(
+    mem_db, mem_db_async: AsyncConnection
+):
+    func = MockTextEmbeddingFunction.create(max_retries=0)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    data = [{"text": "hello world"}, {"text": "goodbye world"}]
+    table = mem_db.create_table("docs", data, embedding_functions=[config])
+    table_async = await mem_db_async.create_table(
+        "docs", data, embedding_functions=[config]
+    )
+    query = table.to_arrow()["vector"][1]
+    assert table.search(query).limit(1).to_list()[0]["text"] == "goodbye world"
+    builder = await table_async.search(query)
+    assert (await builder.limit(1).to_list())[0]["text"] == "goodbye world"
+
+
+def test_hybrid_vector_accepts_arrow_list_scalars_and_series(mem_db):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+
+    data = [
+        {"id": 0, "text": "alpha hello", "vector": [0.0, 1.0]},
+        {"id": 1, "text": "beta hello", "vector": [1.0, 0.0]},
+    ]
+    table = mem_db.create_table("hybrid_vec_inputs", data)
+    table.create_fts_index("text")
+    reranker = LinearCombinationReranker(weight=0.9)
+
+    row_scalar = table.to_arrow()["vector"][1]
+    list_scalar = _arrow_list_cell([1.0, 0.0])
+    large_scalar = _arrow_large_list_cell([1.0, 0.0])
+    pd_series = pd.Series([1.0, 0.0])
+    pl_series = pl.Series([1.0, 0.0])
+
+    for vec in (row_scalar, list_scalar, large_scalar, pd_series, pl_series):
+        rows = (
+            table.search(query_type="hybrid")
+            .vector(vec)
+            .text("hello")
+            .rerank(reranker)
+            .limit(2)
+            .to_list()
+        )
+        assert [r["id"] for r in rows] == [1, 0]
+
+    # Mutating a pandas Series after .vector() must not affect deferred execution.
+    mutable = pd.Series([1.0, 0.0])
+    builder = (
+        table.search(query_type="hybrid")
+        .vector(mutable)
+        .text("hello")
+        .rerank(reranker)
+        .limit(2)
+    )
+    mutable.iloc[0] = 0.0
+    mutable.iloc[1] = 1.0
+    assert [r["id"] for r in builder.to_list()] == [1, 0]
+
+    null_vector = pa.scalar(None, pa.list_(pa.float32(), 2))
+    with pytest.raises(ValueError, match="must not be null"):
+        table.search(query_type="hybrid").vector(null_vector).text("hello").to_list()
+
+    empty_vector = pa.array([[]], pa.list_(pa.float32()))[0]
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(query_type="hybrid").vector(empty_vector).text("hello").to_list()
+
+
+@pytest.mark.asyncio
+async def test_async_vector_search_normalizes_2d_scalars_nulls_and_series_of_vectors(
+    mem_db_async: AsyncConnection,
+):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = await mem_db_async.create_table("async_vec_norm", data)
+
+    batch_scalar = pa.array(
+        [[[2.0, 0.0], [0.0, 0.0]]], pa.list_(pa.list_(pa.float32(), 2))
+    )[0]
+    pd_batch = pd.Series([[2.0, 0.0], [0.0, 0.0]])
+    pl_batch = pl.Series([[2.0, 0.0], [0.0, 0.0]])
+
+    for vec in (batch_scalar, pd_batch, pl_batch):
+        rows = await table.vector_search(vec).limit(1).to_list()
+        assert [(r["query_index"], r["id"]) for r in rows] == [(0, 2), (1, 0)]
+        rows_nearest = await table.query().nearest_to(vec).limit(1).to_list()
+        assert [(r["query_index"], r["id"]) for r in rows_nearest] == [(0, 2), (1, 0)]
+
+    null_vector = pa.scalar(None, pa.list_(pa.float32(), 2))
+    with pytest.raises(ValueError, match="must not be null"):
+        table.vector_search(null_vector)
+    with pytest.raises(ValueError, match="must not be null"):
+        table.query().nearest_to(null_vector)
+
+
+@pytest.mark.asyncio
+async def test_async_fts_and_vector_queries_validate_reranker_result(
+    mem_db_async: AsyncConnection,
+):
+    from lancedb.rerankers import Reranker
+
+    class _BadTypeReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return None
+
+        def rerank_fts(self, query, fts_results):
+            return None
+
+        def rerank_vector(self, query, vector_results):
+            return None
+
+    class _MissingScoreReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return vector_results
+
+        def rerank_fts(self, query, fts_results):
+            return fts_results
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    data = [
+        {"id": 0, "text": "hello world", "vector": [1.0, 0.0]},
+        {"id": 1, "text": "hello lancedb", "vector": [0.0, 1.0]},
+    ]
+    table = await mem_db_async.create_table("async_rerank_validate", data)
+    await table.create_index("text", config=FTS())
+
+    for reranker, exc_type in (
+        (_BadTypeReranker(), TypeError),
+        (_MissingScoreReranker(), ValueError),
+    ):
+        fts_query = table.query().nearest_to_text("hello").rerank(reranker)
+        with pytest.raises(exc_type):
+            await fts_query.to_arrow()
+        with pytest.raises(exc_type):
+            await fts_query.to_batches()
+        with pytest.raises(exc_type):
+            fts_query._execute_eager_sync()
+
+        vec_query = table.vector_search([1.0, 0.0]).rerank(
+            reranker, query_string="hello"
+        )
+        with pytest.raises(exc_type):
+            await vec_query.to_arrow()
+        with pytest.raises(exc_type):
+            await vec_query.to_batches()
+        with pytest.raises(exc_type):
+            vec_query._execute_eager_sync()

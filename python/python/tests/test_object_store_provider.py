@@ -91,10 +91,16 @@ def test_registry_lists_registered_schemes():
     assert lancedb.Session().store_registry.registered_schemes == []
 
 
-def test_connection_writes_and_reads_through_provider(db_path):
+@pytest.mark.parametrize("manifest_enabled", [False, True])
+def test_connection_writes_and_reads_through_provider(
+    db_path, monkeypatch, manifest_enabled
+):
+    monkeypatch.chdir(db_path.parent)
+    uri = _uri(db_path)
     session = _session()
-    db = lancedb.connect(_uri(db_path), session=session)
+    db = lancedb.connect(uri, session=session, manifest_enabled=manifest_enabled)
     assert db.uri.startswith(f"{SCHEME}://")
+    assert list(db_path.parent.iterdir()) == [db_path]
 
     table = db.create_table("t", pa.table({"id": list(range(NUM_ROWS))}))
     table.add(pa.table({"id": [NUM_ROWS]}))
@@ -104,7 +110,9 @@ def test_connection_writes_and_reads_through_provider(db_path):
     # The provider stored the table in the directory the URI names.
     assert (db_path / "t.lance").is_dir()
 
-    reopened = lancedb.connect(_uri(db_path), session=session).open_table("t")
+    reopened = lancedb.connect(
+        uri, session=session, manifest_enabled=manifest_enabled
+    ).open_table("t")
     assert sorted(reopened.to_arrow()["id"].to_pylist()) == list(range(NUM_ROWS + 1))
 
 

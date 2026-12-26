@@ -14,7 +14,7 @@ Add the following dependency to your `pom.xml`:
 <dependency>
     <groupId>com.lancedb</groupId>
     <artifactId>lancedb-core</artifactId>
-    <version>0.43.0-beta.15</version>
+    <version>0.43.0-beta.16</version>
 </dependency>
 ```
 
@@ -53,7 +53,7 @@ LanceNamespace namespaceClient = LanceDbNamespaceClientBuilder.newBuilder()
 | `database(String)` | Database name | Yes |
 | `endpoint(String)` | Custom endpoint URL for LanceDB Enterprise deployments | No |
 | `region(String)` | LanceDB Cloud (legacy) region (default: "us-east-1") | No |
-| `config(String, String)` | Additional configuration parameters | No |
+| `config(String, String)` | Additional configuration parameters. `header.<name>` adds an HTTP header to every request | No |
 
 The namespace client returned by `build()` retries typed namespace throttling
 (error code 21) on reads and writes. Reads also retry typed service unavailable
@@ -296,24 +296,20 @@ try (BufferAllocator allocator = new RootAllocator();
 
 ### Creating an Empty Table
 
-To create an empty table, send an Arrow IPC stream that contains the table schema and no record batches.
+To create an empty table, send an Arrow IPC stream built by `com.lancedb.ArrowIpc.emptyStream` that contains the table schema and one record batch with zero rows.
 The schema in the IPC stream becomes the table schema, and rows can be inserted later.
 
 ```java
+import com.lancedb.ArrowIpc;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableResponse;
-import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
-import org.apache.arrow.vector.VectorSchemaRoot;
-import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.channels.Channels;
 import java.util.Arrays;
 
 Schema schema = new Schema(Arrays.asList(
@@ -327,16 +323,8 @@ Schema schema = new Schema(Arrays.asList(
 ));
 
 byte[] emptyTableData;
-try (BufferAllocator allocator = new RootAllocator();
-     VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
-    root.setRowCount(0);
-
-    ByteArrayOutputStream out = new ByteArrayOutputStream();
-    try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, Channels.newChannel(out))) {
-        writer.start();
-        writer.end();
-    }
-    emptyTableData = out.toByteArray();
+try (RootAllocator allocator = new RootAllocator()) {
+    emptyTableData = ArrowIpc.emptyStream(schema, allocator);
 }
 
 CreateTableRequest request = new CreateTableRequest();

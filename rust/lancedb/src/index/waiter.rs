@@ -3,13 +3,17 @@
 
 use crate::Error;
 use crate::error::Result;
+use crate::index::IndexStatistics;
 use crate::table::BaseTable;
+use futures::{Stream, StreamExt, TryStreamExt, pin_mut, stream};
 use log::debug;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 const DEFAULT_SLEEP_MS: u64 = 1000;
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Maximum number of concurrent `index_stats` calls per polling operation.
+const INDEX_STATS_CONCURRENCY: usize = 4;
 
 fn validate_wait_timeout(timeout: Duration) -> Result<()> {
     if timeout > MAX_WAIT {
@@ -31,22 +35,35 @@ async fn sleep_until_next_poll(start: Instant, timeout: Duration) -> bool {
     true
 }
 
-async fn log_timeout_diagnostics(
-    table: &dyn BaseTable,
-    index_names: &[&str],
-    timeout: Duration,
-) -> Result<()> {
-    for &r in index_names {
-        let stats = table.index_stats(r).await?;
-        match stats {
-            Some(s) => debug!(
-                "index '{}' not fully indexed after {:?}. stats: {:?}",
-                r, timeout, s
-            ),
-            None => debug!("index '{}' not found after {:?}", r, timeout),
-        }
+// Bound in-flight stats reads while preserving caller order so the first failing
+// occurrence always wins over later errors or provisional successes.
+fn ordered_stats<'a, 'n>(
+    table: &'a dyn BaseTable,
+    names: impl Iterator<Item = &'n str> + Send + 'a,
+    limit: usize,
+) -> impl Stream<Item = Result<(&'n str, Option<IndexStatistics>)>> + Send + 'a
+where
+    'n: 'a,
+{
+    stream::iter(names)
+        .map(move |name| async move {
+            let stats = table.index_stats(name).await?;
+            Ok((name, stats))
+        })
+        .buffered(limit)
+}
+
+/// Whether an index is complete at the timeout. Logs the statistics if it is not.
+fn is_complete_at_timeout(name: &str, stats: Option<IndexStatistics>, timeout: Duration) -> bool {
+    match stats {
+        Some(s) if s.num_unindexed_rows == 0 => return true,
+        Some(s) => debug!(
+            "index '{}' not fully indexed after {:?}. stats: {:?}",
+            name, timeout, s
+        ),
+        None => debug!("index '{}' not found after {:?}", name, timeout),
     }
-    Ok(())
+    false
 }
 
 /// Poll the table using list_indices() and index_stats() until all of the indices have 0 un-indexed rows.
@@ -68,20 +85,23 @@ pub async fn wait_for_index(
         let mut completed = vec![];
         let indices = table.list_indices().await?;
 
-        for &idx in &remaining {
-            if !indices.iter().any(|i| i.name == *idx) {
-                debug!("still waiting for new index '{}'", idx);
-                continue;
-            }
-
-            let stats = table.index_stats(idx.as_ref()).await?;
-            match stats {
-                None => {
+        {
+            let visible_names = remaining.iter().copied().filter(|idx| {
+                if indices.iter().any(|i| i.name == *idx) {
+                    true
+                } else {
                     debug!("still waiting for new index '{}'", idx);
-                    continue;
+                    false
                 }
-                Some(s) => {
-                    if s.num_unindexed_rows == 0 {
+            });
+            let reads = ordered_stats(table, visible_names, INDEX_STATS_CONCURRENCY);
+            pin_mut!(reads);
+            while let Some((idx, stats)) = reads.try_next().await? {
+                match stats {
+                    None => {
+                        debug!("still waiting for new index '{}'", idx);
+                    }
+                    Some(s) if s.num_unindexed_rows == 0 => {
                         // note: this may never stabilize under constant writes.
                         // we should later replace this with a status/job model
                         completed.push(idx);
@@ -89,7 +109,8 @@ pub async fn wait_for_index(
                             "fully indexed '{}'. indexed rows: {}",
                             idx, s.num_indexed_rows
                         );
-                    } else {
+                    }
+                    Some(s) => {
                         debug!(
                             "still waiting for index '{}'. unindexed rows: {}",
                             idx, s.num_unindexed_rows
@@ -107,12 +128,25 @@ pub async fn wait_for_index(
         }
     }
 
-    log_timeout_diagnostics(table, &remaining, timeout).await?;
+    // Check one last time, since indices may have completed after the previous poll.
+    let mut incomplete = vec![];
+    {
+        let reads = ordered_stats(table, remaining.iter().copied(), INDEX_STATS_CONCURRENCY);
+        pin_mut!(reads);
+        while let Some((idx, stats)) = reads.try_next().await? {
+            if !is_complete_at_timeout(idx, stats, timeout) {
+                incomplete.push(idx);
+            }
+        }
+    }
+    if incomplete.is_empty() {
+        return Ok(());
+    }
 
     Err(Error::Timeout {
         message: format!(
             "timed out waiting for indices: {:?} after {:?}",
-            remaining, timeout
+            incomplete, timeout
         ),
     })
 }
@@ -170,7 +204,12 @@ pub(crate) async fn wait_for_any_index(
         }
     }
 
-    log_timeout_diagnostics(table, candidate_names, timeout).await?;
+    // Check one last time, in candidate order and only up to the first complete index.
+    for &idx in candidate_names {
+        if is_complete_at_timeout(idx, table.index_stats(idx).await?, timeout) {
+            return Ok(());
+        }
+    }
 
     Err(Error::Timeout {
         message: format!(
@@ -182,6 +221,9 @@ pub(crate) async fn wait_for_any_index(
 
 #[cfg(test)]
 mod tests {
+    mod concurrency;
+    mod embedded;
+
     use super::*;
     use crate::index::{IndexBuilder, IndexConfig, IndexStatistics, IndexType};
     use crate::job::Job;
@@ -200,12 +242,34 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    #[derive(Debug)]
+    type ListHandler = Arc<
+        dyn Fn() -> futures::future::BoxFuture<'static, Result<Vec<IndexConfig>>> + Send + Sync,
+    >;
+    type StatsHandler = Arc<
+        dyn Fn(&str) -> futures::future::BoxFuture<'static, Result<Option<IndexStatistics>>>
+            + Send
+            + Sync,
+    >;
+
     struct MockWaiterTable {
         indices: Vec<IndexConfig>,
         unindexed_counts: Mutex<VecDeque<Option<usize>>>,
         list_calls: AtomicUsize,
         stats_calls: AtomicUsize,
+        list_handler: Option<ListHandler>,
+        stats_handler: Option<StatsHandler>,
+    }
+
+    impl std::fmt::Debug for MockWaiterTable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockWaiterTable")
+                .field("indices", &self.indices)
+                .field("list_calls", &self.list_calls)
+                .field("stats_calls", &self.stats_calls)
+                .field("has_list_handler", &self.list_handler.is_some())
+                .field("has_stats_handler", &self.stats_handler.is_some())
+                .finish()
+        }
     }
 
     impl MockWaiterTable {
@@ -229,6 +293,23 @@ mod tests {
                 unindexed_counts: Mutex::new(counts.into()),
                 list_calls: AtomicUsize::new(0),
                 stats_calls: AtomicUsize::new(0),
+                list_handler: None,
+                stats_handler: None,
+            }
+        }
+
+        fn with_handlers(
+            indices: Vec<IndexConfig>,
+            list_handler: Option<ListHandler>,
+            stats_handler: Option<StatsHandler>,
+        ) -> Self {
+            Self {
+                indices,
+                unindexed_counts: Mutex::new(VecDeque::new()),
+                list_calls: AtomicUsize::new(0),
+                stats_calls: AtomicUsize::new(0),
+                list_handler,
+                stats_handler,
             }
         }
 
@@ -323,6 +404,9 @@ mod tests {
 
         async fn list_indices(&self) -> Result<Vec<IndexConfig>> {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(handler) = &self.list_handler {
+                return handler().await;
+            }
             Ok(self.indices.clone())
         }
 
@@ -338,8 +422,11 @@ mod tests {
             unreachable!("prewarm_data not used in waiter tests")
         }
 
-        async fn index_stats(&self, _index_name: &str) -> Result<Option<IndexStatistics>> {
+        async fn index_stats(&self, index_name: &str) -> Result<Option<IndexStatistics>> {
             self.stats_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(handler) = &self.stats_handler {
+                return handler(index_name).await;
+            }
             let mut counts = self.unindexed_counts.lock().unwrap();
             let count = if counts.len() > 1 {
                 counts.pop_front().flatten()
@@ -534,6 +621,45 @@ mod tests {
             .unwrap();
         assert_eq!(started.elapsed(), Duration::from_millis(DEFAULT_SLEEP_MS));
         assert_eq!(ready_table.list_call_count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_index_checks_again_at_the_timeout() {
+        // Already complete, with no time to wait.
+        let ready_table = MockWaiterTable::with_unindexed_counts(vec![Some(0)]);
+        wait_for_index(&ready_table, &["idx"], Duration::ZERO)
+            .await
+            .unwrap();
+
+        // Completes while sleeping until the timeout.
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(5), Some(0)]);
+        let started = Instant::now();
+        wait_for_index(&table, &["idx"], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert_eq!(table.stats_call_count(), 2);
+
+        // Only the indices that are still incomplete are reported.
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(0), Some(5)]);
+        let err = wait_for_index(&table, &["done", "pending"], Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Timeout error: timed out waiting for indices: [\"pending\"] after 0ns"
+        );
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_any_index_checks_again_at_the_timeout() {
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(5), None, Some(0)]);
+        let started = Instant::now();
+        wait_for_any_index(&table, &["other", "idx"], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
     }
 
     #[cfg(feature = "remote")]

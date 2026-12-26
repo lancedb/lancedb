@@ -17,13 +17,14 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use arrow_array::{Array, RecordBatch, RecordBatchReader};
-use arrow_schema::{DataType, Field, SchemaBuilder, SchemaRef};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader};
+use arrow_schema::{DataType, Field, FieldRef, SchemaBuilder, SchemaRef};
 // use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error,
+    data::list_cast::{cast_with_aligned_lists, strict_cast_with_aligned_lists},
     error::Result,
     table::{ColumnDefinition, ColumnKind, TableDefinition},
 };
@@ -99,6 +100,12 @@ impl EmbeddingDefinition {
             embedding_name: embedding_name.into(),
         }
     }
+
+    pub(crate) fn dest_name(&self) -> String {
+        self.dest_column
+            .clone()
+            .unwrap_or_else(|| format!("{}_embedding", self.source_column))
+    }
 }
 
 /// A registry of embedding
@@ -149,8 +156,14 @@ impl MemoryRegistry {
 /// when reading from the record batch.
 ///
 /// When multiple embedding functions are defined, they are computed in parallel using
-/// scoped threads to improve performance. For a single embedding function, computation
+/// scoped OS threads to improve performance. For a single embedding function, computation
 /// is done inline without threading overhead.
+///
+/// Synchronous `WithEmbeddings` reads intentionally do not propagate a Tokio runtime handle
+/// into those scoped threads (otherwise synchronous joins on a runtime worker or bounded
+/// blocking pool could deadlock). Async table writes (`create_table`, `add`) use the
+/// asynchronous embedding write pipeline, which preserves the active Tokio runtime handle
+/// and blocking-write context without holding Tokio runtime workers or blocking-pool slots.
 pub struct WithEmbeddings<R: RecordBatchReader> {
     inner: R,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
@@ -218,45 +231,83 @@ impl<R: RecordBatchReader> WithEmbeddings<R> {
     }
 }
 
+/// The rows of a batch to embed for one embedding column.
+struct EmbeddingInput<'a> {
+    definition: &'a EmbeddingDefinition,
+    function: &'a Arc<dyn EmbeddingFunction>,
+    source: ArrayRef,
+    /// The null rows of the embedding column, if the batch already has it.
+    missing: Option<BooleanArray>,
+}
+
+/// Find what is left to embed in a batch.
+///
+/// Vectors already in the batch are kept, so a column without nulls is skipped
+/// and otherwise only the source values of its null rows are returned.
+fn embedding_inputs<'a>(
+    batch: &RecordBatch,
+    embeddings: &'a [(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
+) -> Result<Vec<EmbeddingInput<'a>>> {
+    let mut inputs = Vec::with_capacity(embeddings.len());
+    for (definition, function) in embeddings {
+        let missing = match batch.column_by_name(&definition.dest_name()) {
+            Some(provided) if provided.logical_null_count() == 0 => continue,
+            Some(provided) => Some(arrow::compute::is_null(provided)?),
+            None => None,
+        };
+        let source = batch
+            .column_by_name(&definition.source_column)
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!("Source column '{}' not found", definition.source_column),
+            })?;
+        let source = match &missing {
+            Some(missing) => arrow::compute::filter(source, missing)?,
+            None => source.clone(),
+        };
+        inputs.push(EmbeddingInput {
+            definition,
+            function,
+            source,
+            missing,
+        });
+    }
+    Ok(inputs)
+}
+
 /// Compute embedding arrays for a batch.
 ///
 /// When multiple embedding functions are defined, they are computed in parallel using
 /// scoped threads. For a single embedding function, computation is done inline.
 fn compute_embedding_arrays(
     batch: &RecordBatch,
-    embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
-) -> Result<Vec<Arc<dyn Array>>> {
-    let input_columns = embeddings
-        .iter()
-        .map(|(fld, func)| {
-            let src_column =
-                batch
-                    .column_by_name(&fld.source_column)
-                    .ok_or_else(|| Error::InvalidInput {
-                        message: format!("Source column '{}' not found", fld.source_column),
-                    })?;
-            Ok((src_column.clone(), func))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
+    inputs: &[EmbeddingInput<'_>],
+) -> Result<Vec<ArrayRef>> {
     if batch.num_rows() == 0 {
-        return input_columns
+        return inputs
             .iter()
-            .map(|(_, func)| Ok(arrow_array::new_empty_array(func.dest_type()?.as_ref())))
+            .map(|input| {
+                Ok(arrow_array::new_empty_array(
+                    input.function.dest_type()?.as_ref(),
+                ))
+            })
             .collect();
     }
 
-    if input_columns.len() == 1 {
-        let (src_column, func) = &input_columns[0];
-        return Ok(vec![func.compute_source_embeddings(src_column.clone())?]);
+    if let [input] = inputs {
+        return Ok(vec![
+            input
+                .function
+                .compute_source_embeddings(input.source.clone())?,
+        ]);
     }
 
     // Parallel path: multiple embeddings
     std::thread::scope(|s| {
-        let handles: Vec<_> = input_columns
+        let handles: Vec<_> = inputs
             .iter()
-            .map(|(src_column, func)| {
-                let handle = s.spawn(move || func.compute_source_embeddings(src_column.clone()));
+            .map(|input| {
+                let (func, source) = (input.function, input.source.clone());
+                let handle = s.spawn(move || func.compute_source_embeddings(source));
 
                 Ok(handle)
             })
@@ -273,9 +324,69 @@ fn compute_embedding_arrays(
     })
 }
 
+/// The type for vectors provided in a column whose embeddings have type `dest`.
+///
+/// The input keeps its shape, so bad vector handling still sees vectors of the
+/// wrong length, except that it becomes a variable-size list if its fixed size
+/// can't hold computed vectors. Items that aren't floating point, or are
+/// narrower than those of `dest`, can't hold them either and take the item type
+/// of `dest`.
+pub(crate) fn provided_vector_type(input: &DataType, dest: &DataType) -> DataType {
+    let DataType::FixedSizeList(dest_item, dest_dim) = dest else {
+        return dest.clone();
+    };
+    let vector_item = |item: &FieldRef| {
+        let (input, dest) = (item.data_type(), dest_item.data_type());
+        if input.is_floating() && input.primitive_width() >= dest.primitive_width() {
+            item.clone()
+        } else {
+            dest_item.clone()
+        }
+    };
+    match input {
+        DataType::FixedSizeList(item, dim) if dim == dest_dim => {
+            DataType::FixedSizeList(vector_item(item), *dim)
+        }
+        DataType::FixedSizeList(item, _) | DataType::List(item) => {
+            DataType::List(vector_item(item))
+        }
+        DataType::LargeList(item) => DataType::LargeList(vector_item(item)),
+        _ => dest.clone(),
+    }
+}
+
+/// Cast the embedding columns that `batch` already has to their type in `schema`.
+///
+/// A vector that doesn't fit is an error, not a null that would be embedded as
+/// if it were missing.
+pub(crate) fn cast_provided_embeddings(
+    mut batch: RecordBatch,
+    embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
+    schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    for (definition, _) in embeddings {
+        let name = definition.dest_name();
+        if let (Some(provided), Ok(field)) =
+            (batch.column_by_name(&name), schema.field_with_name(&name))
+            && provided.data_type() != field.data_type()
+        {
+            let provided =
+                strict_cast_with_aligned_lists(provided, field.data_type()).map_err(|e| {
+                    Error::InvalidInput {
+                        message: format!("Invalid vectors for embedding column '{name}': {e}"),
+                    }
+                })?;
+            batch =
+                batch.replace_column_schema_by_name(&name, field.data_type().clone(), provided)?;
+        }
+    }
+    Ok(batch)
+}
+
 /// Compute the output schema when embeddings are applied to a base schema.
 ///
-/// This returns the schema with embedding columns appended.
+/// Embedding columns that the base schema already has stay in place and take the
+/// type of their embedding function. The others are appended.
 pub fn compute_output_schema(
     base_schema: &SchemaRef,
     embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
@@ -289,107 +400,184 @@ pub fn compute_output_schema(
                 message: format!("Source column '{}' not found in schema", ed.source_column),
             })?;
 
-        let field_name = ed
-            .dest_column
-            .clone()
-            .unwrap_or_else(|| format!("{}_embedding", ed.source_column));
-
-        sb.push(Field::new(
-            field_name,
-            func.dest_type()?.into_owned(),
-            src_field.is_nullable(),
-        ));
+        let field_name = ed.dest_name();
+        let dest_type = func.dest_type()?.into_owned();
+        match base_schema.index_of(&field_name) {
+            Ok(idx) => {
+                let field = base_schema.field(idx);
+                *sb.field_mut(idx) = Arc::new(
+                    field
+                        .clone()
+                        .with_data_type(dest_type)
+                        .with_nullable(field.is_nullable() || src_field.is_nullable()),
+                );
+            }
+            Err(_) => sb.push(Field::new(field_name, dest_type, src_field.is_nullable())),
+        }
     }
 
     Ok(Arc::new(sb.finish()))
 }
 
-/// Compute embeddings for a batch and append as new columns.
-///
-/// This function computes embeddings using the provided embedding functions and
-/// appends them as new columns to the batch.
-pub fn compute_embeddings_for_batch(
-    batch: RecordBatch,
+/// The column definitions for a schema returned by [`compute_output_schema`].
+pub(crate) fn embedding_column_definitions(
+    output_schema: &SchemaRef,
     embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
-) -> Result<RecordBatch> {
-    let embedding_arrays = compute_embedding_arrays(&batch, embeddings)?;
+) -> Vec<ColumnDefinition> {
+    output_schema
+        .fields()
+        .iter()
+        .map(|field| ColumnDefinition {
+            kind: embeddings
+                .iter()
+                .find(|(ed, _)| ed.dest_name() == *field.name())
+                .map_or(ColumnKind::Physical, |(ed, _)| {
+                    ColumnKind::Embedding(ed.clone())
+                }),
+        })
+        .collect()
+}
 
+/// Add computed embeddings to the batch their inputs came from.
+fn add_embeddings(
+    batch: RecordBatch,
+    inputs: &[EmbeddingInput<'_>],
+    embedding_arrays: Vec<ArrayRef>,
+) -> Result<RecordBatch> {
     let mut result = batch;
-    for ((fld, _), embedding) in embeddings.iter().zip(embedding_arrays.iter()) {
+    for (input, embedding) in inputs.iter().zip(embedding_arrays) {
+        let name = input.definition.dest_name();
+        if let Some(missing) = &input.missing {
+            result = fill_missing(result, &name, missing, &embedding)?;
+            continue;
+        }
+
         let src_nullable = result
             .schema_ref()
-            .field_with_name(&fld.source_column)
+            .field_with_name(&input.definition.source_column)
             .map(|f| f.is_nullable())
             .unwrap_or(false);
-        let dst_field_name = fld
-            .dest_column
-            .clone()
-            .unwrap_or_else(|| format!("{}_embedding", fld.source_column));
-
         let dst_field = Field::new(
-            dst_field_name,
+            name,
             embedding.data_type().clone(),
             src_nullable || embedding.nulls().is_some(),
         );
 
-        result = result.try_with_column(dst_field, embedding.clone())?;
+        result = result.try_with_column(dst_field, embedding)?;
     }
     Ok(result)
 }
 
+/// Put `computed`, which has one row per true value in `missing`, into the null
+/// rows of the embedding column `name`.
+fn fill_missing(
+    batch: RecordBatch,
+    name: &str,
+    missing: &BooleanArray,
+    computed: &ArrayRef,
+) -> Result<RecordBatch> {
+    if computed.len() != missing.true_count() {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "Embedding function for column '{name}' returned {} rows for {} inputs",
+                computed.len(),
+                missing.true_count()
+            ),
+        });
+    }
+    let provided = &batch[name];
+    let target = provided_vector_type(provided.data_type(), computed.data_type());
+    let provided = strict_cast_with_aligned_lists(provided, &target)?;
+    let computed = cast_with_aligned_lists(computed, &target)?;
+
+    let mut next = 0;
+    let indices: Vec<_> = missing
+        .values()
+        .iter()
+        .enumerate()
+        .map(|(row, missing)| {
+            if missing {
+                next += 1;
+                (1, next - 1)
+            } else {
+                (0, row)
+            }
+        })
+        .collect();
+    let filled = arrow::compute::interleave(&[provided.as_ref(), computed.as_ref()], &indices)?;
+    Ok(batch.replace_column_schema_by_name(name, target, filled)?)
+}
+
+/// Compute embeddings for a batch and append as new columns.
+///
+/// This function computes embeddings using the provided embedding functions and
+/// appends them as new columns to the batch. If the batch already has an
+/// embedding column, its vectors are kept and only its null rows are computed.
+pub fn compute_embeddings_for_batch(
+    batch: RecordBatch,
+    embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
+) -> Result<RecordBatch> {
+    let inputs = embedding_inputs(&batch, embeddings)?;
+    let embedding_arrays = compute_embedding_arrays(&batch, &inputs)?;
+    add_embeddings(batch, &inputs, embedding_arrays)
+}
+
+/// Async version of [`compute_embeddings_for_batch`] for write pipelines.
+///
+/// Runs each embedding column on a dedicated OS thread with the active Tokio
+/// runtime handle entered and `BLOCKING_EMBEDDING_WRITE` set, then awaits
+/// completion asynchronously without holding any slot in Tokio's bounded
+/// blocking pool. This prevents deadlocks under small `max_blocking_threads`
+/// when async-backed providers (e.g. `reqwest` DNS via `GaiResolver`) schedule
+/// `spawn_blocking` tasks on the same runtime.
+pub(crate) async fn compute_embeddings_for_batch_async(
+    batch: RecordBatch,
+    embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
+) -> Result<RecordBatch> {
+    let inputs = embedding_inputs(&batch, &embeddings)?;
+
+    let computed = if batch.num_rows() == 0 {
+        compute_embedding_arrays(&batch, &inputs)?
+    } else {
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let receivers: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                let (func, src_column) = (Arc::clone(input.function), input.source.clone());
+                let rt_handle = rt_handle.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("lancedb-embed".to_string())
+                    .spawn(move || {
+                        let _rt_guard = rt_handle.as_ref().map(tokio::runtime::Handle::enter);
+                        let res = crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                            .sync_scope((), || func.compute_source_embeddings(src_column));
+                        let _ = tx.send(res);
+                    })
+                    .map_err(|e| Error::Runtime {
+                        message: format!("Failed to spawn embedding worker thread: {e}"),
+                    })?;
+                Ok(rx)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut results = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            let col = rx.await.map_err(|_| Error::Runtime {
+                message: "Thread panicked during embedding computation".to_string(),
+            })??;
+            results.push(col);
+        }
+        results
+    };
+
+    add_embeddings(batch, &inputs, computed)
+}
+
 impl<R: RecordBatchReader> WithEmbeddings<R> {
-    fn dest_fields(&self) -> Result<Vec<Field>> {
-        let schema = self.inner.schema();
-        self.embeddings
-            .iter()
-            .map(|(ed, func)| {
-                let src_field =
-                    schema
-                        .field_with_name(&ed.source_column)
-                        .map_err(|_| Error::InvalidInput {
-                            message: format!(
-                                "Source column '{}' not found in schema",
-                                ed.source_column
-                            ),
-                        })?;
-
-                let field_name = ed
-                    .dest_column
-                    .clone()
-                    .unwrap_or_else(|| format!("{}_embedding", ed.source_column));
-                Ok(Field::new(
-                    field_name,
-                    func.dest_type()?.into_owned(),
-                    src_field.is_nullable(),
-                ))
-            })
-            .collect()
-    }
-
-    fn column_defs(&self) -> Vec<ColumnDefinition> {
-        let base_schema = self.inner.schema();
-        base_schema
-            .fields()
-            .iter()
-            .map(|_| ColumnDefinition {
-                kind: ColumnKind::Physical,
-            })
-            .chain(self.embeddings.iter().map(|(ed, _)| ColumnDefinition {
-                kind: ColumnKind::Embedding(ed.clone()),
-            }))
-            .collect::<Vec<_>>()
-    }
-
     pub fn table_definition(&self) -> Result<TableDefinition> {
-        let base_schema = self.inner.schema();
-
-        let output_fields = self.dest_fields()?;
-        let column_definitions = self.column_defs();
-
-        let mut sb: SchemaBuilder = base_schema.as_ref().into();
-        sb.extend(output_fields);
-
-        let schema = Arc::new(sb.finish());
+        let schema = compute_output_schema(&self.inner.schema(), &self.embeddings)?;
+        let column_definitions = embedding_column_definitions(&schema, &self.embeddings);
         Ok(TableDefinition {
             schema,
             column_definitions,
@@ -433,7 +621,9 @@ impl<R: RecordBatchReader> Iterator for WithEmbeddings<R> {
                     }
                 };
                 let batch_with_embeddings =
-                    match compute_embeddings_for_batch(batch, &self.embeddings) {
+                    match cast_provided_embeddings(batch, &self.embeddings, &output_schema)
+                        .and_then(|batch| compute_embeddings_for_batch(batch, &self.embeddings))
+                    {
                         Ok(batch) => batch,
                         Err(e) => {
                             return Some(Err(arrow_schema::ArrowError::ComputeError(format!(
@@ -453,7 +643,7 @@ impl<R: RecordBatchReader> Iterator for WithEmbeddings<R> {
                             if col.data_type() == target_type {
                                 Ok(col.clone())
                             } else {
-                                crate::data::list_cast::cast_with_aligned_lists(col, target_type)
+                                cast_with_aligned_lists(col, target_type)
                             }
                         })
                         .collect();
@@ -516,6 +706,46 @@ mod tests {
         fn compute_query_embeddings(&self, _input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
             unreachable!("query embeddings are not exercised by this test")
         }
+    }
+
+    #[test]
+    fn reader_keeps_provided_embeddings() {
+        use arrow_array::{ListArray, RecordBatchIterator, cast::AsArray, types};
+
+        let vectors = [Some(vec![Some(5); 4]), None];
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+                false,
+            ),
+            (
+                "text_embedding",
+                Arc::new(ListArray::from_iter_primitive::<types::Int64Type, _, _>(
+                    vectors,
+                )),
+                true,
+            ),
+        ])
+        .unwrap();
+        let func: Arc<dyn EmbeddingFunction> =
+            Arc::new(crate::test_utils::embeddings::MockEmbed::new("mock", 4));
+        let def = EmbeddingDefinition::new("text", "mock", None);
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut reader = WithEmbeddings::new(reader, vec![(def, func)]);
+
+        let definition = reader.table_definition().unwrap();
+        assert_eq!(definition.column_definitions.len(), 2);
+        let result = reader.next().unwrap().unwrap();
+        assert_eq!(result.schema(), reader.schema());
+        let values = result["text_embedding"].as_fixed_size_list().values();
+        assert_eq!(
+            values
+                .as_primitive::<types::Float32Type>()
+                .values()
+                .as_ref(),
+            [5.0, 5.0, 5.0, 5.0, 1.0, 1.0, 1.0, 1.0]
+        );
     }
 
     #[test]
@@ -823,5 +1053,87 @@ mod tests {
             writer.write(batch).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_parallel_embeddings_propagate_blocking_write_marker() {
+        #[derive(Debug)]
+        struct MarkerCheckingEmbed(&'static str);
+
+        impl EmbeddingFunction for MarkerCheckingEmbed {
+            fn name(&self) -> &str {
+                self.0
+            }
+
+            fn source_type(&self) -> Result<Cow<'_, DataType>> {
+                Ok(Cow::Owned(DataType::Utf8))
+            }
+
+            fn dest_type(&self) -> Result<Cow<'_, DataType>> {
+                Ok(Cow::Owned(DataType::new_fixed_size_list(
+                    DataType::Float32,
+                    2,
+                    true,
+                )))
+            }
+
+            fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+                let handle = tokio::runtime::Handle::try_current().map_err(|e| Error::Runtime {
+                    message: format!("missing Tokio runtime: {e}"),
+                })?;
+                if crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                    .try_with(|_| ())
+                    .is_err()
+                {
+                    return Err(Error::Runtime {
+                        message: "BLOCKING_EMBEDDING_WRITE not propagated to parallel worker"
+                            .to_string(),
+                    });
+                }
+                let val = tokio::task::block_in_place(|| handle.block_on(async { 1.0_f32 }));
+                let len = source.len();
+                let values = Arc::new(arrow_array::Float32Array::from(vec![val; len * 2]));
+                let list = arrow_array::FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, false)),
+                    2,
+                    values,
+                    None,
+                )?;
+                Ok(Arc::new(list))
+            }
+
+            fn compute_query_embeddings(&self, _input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+                unimplemented!()
+            }
+        }
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::StringArray::from(vec![
+                "hello", "world",
+            ]))],
+        )
+        .unwrap();
+        let embeddings = vec![
+            (
+                EmbeddingDefinition::new("text", "marker_1", Some("emb1")),
+                Arc::new(MarkerCheckingEmbed("marker_1")) as Arc<dyn EmbeddingFunction>,
+            ),
+            (
+                EmbeddingDefinition::new("text", "marker_2", Some("emb2")),
+                Arc::new(MarkerCheckingEmbed("marker_2")) as Arc<dyn EmbeddingFunction>,
+            ),
+        ];
+
+        let out = compute_embeddings_for_batch_async(batch, embeddings)
+            .await
+            .unwrap();
+        assert!(out.column_by_name("emb1").is_some());
+        assert!(out.column_by_name("emb2").is_some());
     }
 }

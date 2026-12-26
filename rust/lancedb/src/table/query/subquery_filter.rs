@@ -288,7 +288,7 @@ impl TableProvider for BoundedDatasetProvider {
 }
 
 /// Leave ordinary SQL filters to Lance, including literals containing SQL keywords.
-pub(super) fn predicate(filter: Option<&QueryFilter>) -> Option<Expr> {
+pub fn predicate(filter: Option<&QueryFilter>) -> Option<Expr> {
     let Some(QueryFilter::Sql(sql)) = filter else {
         return None;
     };

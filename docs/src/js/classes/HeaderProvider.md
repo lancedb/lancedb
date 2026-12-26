@@ -12,6 +12,11 @@ Users can implement this interface to provide dynamic headers for various purpos
 such as authentication (OAuth tokens, API keys), request tracking (correlation IDs),
 custom metadata, or any other header-based requirements. The provider is called
 before each request to ensure fresh header values are always used.
+Return a UUID as `x-request-id` to choose the request ID shown in errors and logs;
+LanceDB Enterprise replaces values that are not UUIDs. Retried reads and
+single-request adds keep the first request ID. On each add retry, the SDK
+calls the provider again to refresh other headers, including authorization.
+SQL queries generate their own request IDs.
 
 ## Examples
 
@@ -38,7 +43,7 @@ class RequestTrackingProvider extends HeaderProvider {
   getHeaders(): Record<string, string> {
     return {
       "X-Session-Id": this.sessionId,
-      "X-Request-Id": `req-${Date.now()}`
+      "X-Request-Id": crypto.randomUUID()
     };
   }
 }

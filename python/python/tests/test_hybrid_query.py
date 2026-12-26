@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import asyncio
+import importlib.util
+import math
 import random
 from unittest import mock
 
@@ -12,6 +15,7 @@ from lancedb.query import (
     LanceHybridQueryBuilder,
     LanceQueryBuilder,
     MatchQuery,
+    PhraseQuery,
     _hybrid_sub_query_limit,
     _hybrid_vector_ef,
     _partition_by_query_index,
@@ -19,6 +23,7 @@ from lancedb.query import (
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionConfig
+from lancedb.expr import col
 from lancedb.rerankers import LinearCombinationReranker, MRRReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
@@ -289,6 +294,42 @@ def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Tabl
     assert "_distance" in requested
     assert "_score" in requested
     assert "_relevance_score" in requested
+
+
+ROW_ID_PROJECTIONS = [
+    ["text", "_rowid"],
+    {"text": "text", "_rowid": "_rowid"},
+    {"text": col("text"), "_rowid": col("_rowid")},
+]
+
+
+@pytest.mark.parametrize("columns", ROW_ID_PROJECTIONS, ids=["list", "sql", "expr"])
+def test_hybrid_returns_selected_rowid(sync_table: Table, columns):
+    def hybrid():
+        return sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
+
+    result = hybrid().select(columns).to_arrow()
+    taken = sync_table.take_row_ids(result["_rowid"].to_pylist()).to_arrow()
+    assert taken["text"].to_pylist() == result["text"].to_pylist()
+
+    batches = hybrid().select(columns).to_batches().read_all()
+    assert batches["_rowid"].to_pylist() == result["_rowid"].to_pylist()
+
+    assert "_rowid" not in hybrid().select(["text"]).to_arrow().column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("columns", ROW_ID_PROJECTIONS, ids=["list", "sql", "expr"])
+async def test_async_hybrid_returns_selected_rowid(table: AsyncTable, columns):
+    def hybrid():
+        return table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+
+    result = await hybrid().select(columns).to_arrow()
+    taken = await table.take_row_ids(result["_rowid"].to_pylist()).to_arrow()
+    assert taken["text"].to_pylist() == result["text"].to_pylist()
+
+    without = await hybrid().select(["text"]).to_arrow()
+    assert "_rowid" not in without.column_names
 
 
 @pytest.mark.parametrize("method", ["distance_type", "metric"])
@@ -1178,7 +1219,7 @@ def test_hybrid_phrase_query_is_preserved_in_analyze_plan():
     )
 
     assert len(analyzed_queries) == 2
-    assert analyzed_queries[1].full_text_query.query == '"puppy runs"'
+    assert analyzed_queries[1].full_text_query.query == PhraseQuery("puppy runs")
     assert distributed_metric_modes == ["full", "full"]
 
 
@@ -1254,6 +1295,27 @@ def test_normalize_scores():
             assert pc.equal(result, expected), (
                 f"Expected {expected} but got {result} for invert={invert}"
             )
+
+
+@pytest.mark.parametrize(
+    "scores, tie_value, expected",
+    [
+        ([0.0, 0.25, 1.0, math.inf], 0.0, [0.0, 0.125, 0.5, 1.0]),
+        ([-math.inf, 0.0, 1.0], 0.0, [0.0, 0.5, 1.0]),
+        ([-math.inf, 1e20, math.inf], 0.0, [0.0, 0.5, 1.0]),
+        ([math.inf, math.inf], 0.0, [0.0, 0.0]),
+        ([-math.inf, -math.inf], 1.0, [1.0, 1.0]),
+        ([None, math.nan, 0.0, math.inf], 0.0, [None, math.nan, 0.0, 1.0]),
+        # The range of these finite scores overflows
+        ([-2.56e38, 0.0, 2.56e38], 0.0, [0.0, 0.5, 1.0]),
+    ],
+)
+def test_normalize_infinite_scores(scores, tie_value, expected):
+    scores = pa.array(scores, pa.float32())
+    for scores in [scores, pa.chunked_array([scores[:1], scores[1:]])]:
+        result = LanceHybridQueryBuilder._normalize_scores(scores, tie_value=tie_value)
+        assert result.type == pa.float32()
+        assert result.to_pylist() == pytest.approx(expected, nan_ok=True)
 
 
 @pytest.mark.parametrize("normalize", ["score", "rank"])
@@ -1455,6 +1517,37 @@ async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
 
     per_query = _hits_per_query(hits)
     assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
+class _DropVectorReranker(Reranker):
+    """Returns float64 scores and leaves out the vector column."""
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        merged = self.merge_results(vector_results, fts_results)
+        merged = merged.drop_columns(["vector", "_distance"])
+        return merged.append_column("_relevance_score", pa.array([1.0] * len(merged)))
+
+
+def test_hybrid_batch_ignores_columns_of_empty_queries(mem_db):
+    table = mem_db.create_table("docs", EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid")
+        # The second query vector finds nothing, and neither does the text.
+        .vector([[0.0, 0.0], [100.0, 100.0]])
+        .text("cherry")
+        .distance_range(upper_bound=1.0)
+        .rerank(_DropVectorReranker())
+    )
+    result = query.to_arrow()
+
+    assert _hits_per_query(result.to_pylist()) == {0: [0]}
+    assert result["_relevance_score"].to_pylist() == [1.0]
+    assert "vector" not in result.column_names
+
+    # The offset skips the only hit.
+    assert query.offset(1).to_arrow().schema == result.schema
 
 
 def test_partition_by_query_index_edge_cases():
@@ -1953,6 +2046,53 @@ def test_hybrid_tied_fts_matches_share_fts_weight(tmp_path, normalize):
     assert results["text"].to_pylist()[-1] == "cherry plum"
 
 
+@pytest.mark.parametrize(
+    "query, metric, expected",
+    [
+        ([1.0, 0.0], "l2", [2, 3, 0, 1]),
+        ([-1e20, 0.0], "l2", [0, 1, 2, 3]),
+        ([1e20, 0.0], "dot", [1, 2, 3, 0]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_hybrid_search_with_infinite_distances(tmp_path, query, metric, expected):
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table(
+            {
+                "id": range(4),
+                "text": ["apple a", "apple b", "apple c", "apple d"],
+                "vector": pa.array(
+                    [[0.0, 0.0], [1e20, 0.0], [1.0, 0.0], [1.0, 0.1]],
+                    pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    reranker = LinearCombinationReranker(return_score="all")
+    results = (
+        table.search(query_type="hybrid")
+        .vector(query)
+        .text("apple")
+        .distance_type(metric)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    async_results = await (
+        async_table.query()
+        .nearest_to(query)
+        .nearest_to_text("apple")
+        .distance_type(metric)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    for result in [results, async_results]:
+        assert result["id"].to_pylist() == expected
+        assert all(map(math.isfinite, result["_relevance_score"].to_pylist()))
+
+
 @pytest.mark.parametrize("column", ["_score", "_distance"])
 @pytest.mark.parametrize("ascending", [True, False])
 def test_rank_excludes_null_scores(column, ascending):
@@ -2334,6 +2474,36 @@ async def test_async_hybrid_query_custom_reranker_keeps_candidate_budget(
     assert reranker.calls == [(5, 5)]
 
 
+@pytest.mark.asyncio
+async def test_hybrid_failure_drains_other_leg(table: AsyncTable, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def vector(self, **kwargs):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            cleaned_up.set()
+            raise RuntimeError("vector cleanup failed")
+
+    async def fts(self, **kwargs):
+        await started.wait()
+        raise ValueError("FTS failed")
+
+    monkeypatch.setattr(AsyncVectorQuery, "to_arrow", vector)
+    monkeypatch.setattr(AsyncFTSQuery, "to_arrow", fts)
+    query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+    try:
+        with pytest.raises(ValueError, match="FTS failed"):
+            await asyncio.wait_for(query.to_arrow(), timeout=5)
+        assert cleaned_up.is_set()
+    finally:
+        release.set()
+
+
 def _counting_child_queries():
     # Count executions of the two hybrid sub-queries: a limit(0) page must
     # run neither retrieval, so both counters have to stay at zero.
@@ -2632,3 +2802,332 @@ def test_hybrid_query_fast_search(table_with_unindexed_rows: Table, use_kwarg: b
         fast = query().fast_search()
     ids = fast.to_arrow()["id"].to_pylist()
     assert sorted(ids) == list(range(1, 11))
+
+
+def test_hybrid_query_blob_mode_bytes_embeds_once(tmp_path, monkeypatch):
+    registry = get_registry()
+    calls = []
+    state = {"x": 0.0}
+
+    @registry.register("test-hybrid-blob-bytes-single-embed")
+    class CountingEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            calls.append(list(texts))
+            return [[state["x"], 0.0] for _ in texts]
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.utf8()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("b"),
+        ],
+        metadata=registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=CountingEmbedding.create(),
+                )
+            ]
+        ),
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "hybrid_blob",
+        [
+            {"id": 1, "text": "hello", "vector": [0.0, 0.0], "b": b"one"},
+            {"id": 2, "text": "hello", "vector": [10.0, 0.0], "b": b"two"},
+        ],
+        schema=schema,
+    )
+    table.create_index("text", config=FTS())
+
+    builder_calls = 0
+    orig_create = LanceHybridQueryBuilder._create_query_builders
+
+    def counting_create(self, *args, **kwargs):
+        nonlocal builder_calls
+        builder_calls += 1
+        return orig_create(self, *args, **kwargs)
+
+    schema_calls = 0
+    orig_blob_schema = LanceHybridQueryBuilder._blob_output_schema
+
+    def counting_blob_schema(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return orig_blob_schema(self)
+
+    run_hybrid_calls = 0
+    orig_run_hybrid = LanceHybridQueryBuilder._run_hybrid
+
+    def counting_run_hybrid(self, *args, **kwargs):
+        nonlocal run_hybrid_calls
+        run_hybrid_calls += 1
+        return orig_run_hybrid(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_create_query_builders", counting_create
+    )
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_blob_output_schema", counting_blob_schema
+    )
+    monkeypatch.setattr(LanceHybridQueryBuilder, "_run_hybrid", counting_run_hybrid)
+
+    def reset_counts():
+        nonlocal builder_calls, schema_calls, run_hybrid_calls
+        calls.clear()
+        builder_calls = 0
+        schema_calls = 0
+        run_hybrid_calls = 0
+
+    # All four terminals with blob_mode="bytes" embed and build once.
+    reset_counts()
+    arrow_result = (
+        table.search("hello", query_type="hybrid").limit(2).to_arrow(blob_mode="bytes")
+    )
+    assert arrow_result["b"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    if importlib.util.find_spec("pandas") is not None:
+        reset_counts()
+        df_result = (
+            table.search("hello", query_type="hybrid")
+            .limit(2)
+            .to_pandas(blob_mode="bytes")
+        )
+        assert df_result["b"].tolist() == [b"one", b"two"]
+        assert calls == [["hello"]]
+        assert builder_calls == 1
+
+    reset_counts()
+    list_result = (
+        table.search("hello", query_type="hybrid").limit(2).to_list(blob_mode="bytes")
+    )
+    assert [row["b"] for row in list_result] == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    reset_counts()
+    batch_result = (
+        table.search("hello", query_type="hybrid")
+        .limit(2)
+        .to_batches(blob_mode="bytes")
+        .read_all()
+    )
+    assert batch_result["b"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    # Plain list projection without a blob column skips _blob_output_schema.
+    reset_counts()
+    no_blob = (
+        table.search("hello", query_type="hybrid")
+        .select(["id", "text"])
+        .limit(2)
+        .to_arrow(blob_mode="bytes")
+    )
+    assert "b" not in no_blob.column_names
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+    assert schema_calls == 0
+
+    # Valid dict projection embeds and builds once on both arrow and batch paths.
+    reset_counts()
+    dict_arrow = (
+        table.search("hello", query_type="hybrid")
+        .select({"id": "id", "b2": "b"})
+        .limit(2)
+        .to_arrow(blob_mode="bytes")
+    )
+    assert dict_arrow["b2"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    reset_counts()
+    dict_batch = (
+        table.search("hello", query_type="hybrid")
+        .select({"id": "id", "b2": "b"})
+        .limit(2)
+        .to_batches(blob_mode="bytes")
+        .read_all()
+    )
+    assert dict_batch["b2"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    # Invalid unmatched blob outputs are still rejected before query execution.
+    class _DropMetadataReranker(Reranker):
+        def __init__(self):
+            super().__init__(return_score="all")
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            combined = self._merge_and_keep_scores(vector_results, fts_results)
+            scores = pa.array([1.0] * len(combined), type=pa.float32())
+            return combined.append_column("_relevance_score", scores)
+
+    for projection, pattern, reranker in (
+        ({"id": "id", "pic": "`b`"}, r"could not match result columns \['pic'\]", None),
+        (["id", "`b`"], r"could not match result columns \['`b`'\]", None),
+        (["*"], r"could not match result columns \['b'\]", None),
+        (
+            ["*"],
+            r"could not match result columns \['b'\]",
+            _DropMetadataReranker(),
+        ),
+    ):
+        reset_counts()
+        bad_query = (
+            table.search("hello", query_type="hybrid").select(projection).limit(2)
+        )
+        if reranker is not None:
+            bad_query = bad_query.rerank(reranker)
+        with pytest.raises(ValueError, match=pattern):
+            bad_query.to_arrow(blob_mode="bytes")
+        assert schema_calls == 1
+        assert run_hybrid_calls == 0
+        assert bad_query._hybrid_exec_cache is None
+
+    # Lazy and descriptions modes remain single-call.
+    for mode in ("lazy", "descriptions"):
+        reset_counts()
+        res = (
+            table.search("hello", query_type="hybrid").limit(2).to_arrow(blob_mode=mode)
+        )
+        assert len(res) == 2
+        assert calls == [["hello"]]
+        assert builder_calls == 1
+
+    # Re-executing the same builder re-runs a stateful embedding function once per call.
+    reusable = table.search("unmatched", query_type="hybrid").limit(2)
+    reset_counts()
+    state["x"] = 0.0
+    first = reusable.to_arrow(blob_mode="bytes")
+    assert calls == [["unmatched"]]
+    assert builder_calls == 1
+    assert first["id"].to_pylist()[0] == 1
+    assert reusable._hybrid_exec_cache is None
+
+    state["x"] = 10.0
+    second = reusable.to_arrow(blob_mode="bytes")
+    assert calls == [["unmatched"], ["unmatched"]]
+    assert builder_calls == 2
+    assert second["b"].to_pylist()[0] == b"two"
+    assert reusable._hybrid_exec_cache is None
+
+
+def test_hybrid_query_wal_pk_fusion_reuses_cached_vector(tmp_path, monkeypatch):
+    registry = get_registry()
+    calls = []
+
+    @registry.register("test-hybrid-blob-wal-pk-single-embed")
+    class CountingEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            calls.append(list(texts))
+            return [[0.0, 0.0] for _ in texts]
+
+    schema = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.int64(),
+                nullable=False,
+                metadata={b"lance-schema:unenforced-primary-key:position": b"1"},
+            ),
+            pa.field("text", pa.utf8()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("b"),
+        ],
+        metadata=registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=CountingEmbedding.create(),
+                )
+            ]
+        ),
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("hybrid_blob_wal_pk", schema=schema)
+    table.add(
+        [
+            {"id": 1, "text": "hello", "vector": [0.0, 0.0], "b": b"one"},
+            {"id": 2, "text": "hello", "vector": [10.0, 0.0], "b": b"two"},
+        ]
+    )
+    table.create_index("text", config=FTS())
+
+    builder_calls = 0
+    orig_create = LanceHybridQueryBuilder._create_query_builders
+
+    def counting_create(self, *args, **kwargs):
+        nonlocal builder_calls
+        builder_calls += 1
+        return orig_create(self, *args, **kwargs)
+
+    force_pk_flags = []
+    orig_run_hybrid = LanceHybridQueryBuilder._run_hybrid
+
+    def refusing_once_run_hybrid(self, *args, **kwargs):
+        force_pk = kwargs.get("force_pk_fusion", False)
+        force_pk_flags.append(force_pk)
+        if not force_pk:
+            raise RuntimeError("does not support with_row_id")
+        return orig_run_hybrid(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_create_query_builders", counting_create
+    )
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_run_hybrid", refusing_once_run_hybrid
+    )
+
+    query = (
+        table.search("hello", query_type="hybrid")
+        .select({"id": "id", "text_copy": "text"})
+        .limit(2)
+    )
+    result = query.to_arrow(blob_mode="bytes")
+    assert force_pk_flags == [False, True]
+    assert builder_calls == 2
+    assert calls == [["hello"]]
+    assert sorted(result["id"].to_pylist()) == [1, 2]
+    assert query._hybrid_exec_cache is None
+
+
+def test_hybrid_query_remote_scan_memory_bounds_before_schema():
+    schema_reads = 0
+
+    class _RemoteInner:
+        def _is_native(self):
+            return False
+
+    class _RemoteTable:
+        _inner = _RemoteInner()
+
+        @property
+        def schema(self):
+            nonlocal schema_reads
+            schema_reads += 1
+            raise AssertionError("schema must not be read before memory bounds check")
+
+    query = (
+        LanceHybridQueryBuilder(_RemoteTable())
+        .vector([0.0, 0.0])
+        .text("hello")
+        .batch_readahead(1)
+    )
+    query._hybrid_exec_cache = {}
+    with pytest.raises(NotImplementedError):
+        query._prepare_blob_execution("bytes")
+    assert schema_reads == 0
+    assert "schema" not in query._hybrid_exec_cache

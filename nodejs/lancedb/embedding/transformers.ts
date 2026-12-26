@@ -6,6 +6,7 @@ import {
   EmbeddingFunction,
   type FunctionOptions,
   embedNonNullTexts,
+  isFloat32Coordinate,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
@@ -180,11 +181,17 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const inputs = await tokenizer(data, this.#tokenizerOptions);
     const attentionMask = inputs.attention_mask;
     const [batchSize, tokenCount] = attentionMask.dims;
+    const mask = attentionMask.data;
     for (let index = 0; index < batchSize; index++) {
       const offset = index * tokenCount;
-      if (
-        !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
-      ) {
+      let hasToken = false;
+      for (let i = offset; i < offset + tokenCount; i++) {
+        if (mask[i]) {
+          hasToken = true;
+          break;
+        }
+      }
+      if (!hasToken) {
         throw new Error(
           `Transformers embedding input at index ${index} has no valid tokens`,
         );
@@ -227,12 +234,20 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
       );
     }
 
-    const embeddings = [];
+    const embeddings = new Array<number[]>(nItems);
     for (let i = 0; i < nItems; i++) {
       const start = i * stride;
-      const end = start + stride;
-      const slice = tokenData.slice(start, end);
-      embeddings.push(Array.from(slice) as number[]); // TODO: Avoid copy here
+      const vector = new Array<number>(stride);
+      for (let j = 0; j < stride; j++) {
+        const value = tokenData[start + j];
+        if (!isFloat32Coordinate(value)) {
+          throw new Error(
+            `Transformers returned an invalid embedding at index ${i}: expected finite float32 numbers`,
+          );
+        }
+        vector[j] = value;
+      }
+      embeddings[i] = vector;
     }
     return embeddings;
   }

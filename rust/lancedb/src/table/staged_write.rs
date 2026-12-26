@@ -7,7 +7,11 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::{AddDataBuilder, AddDataMode, AddResult, BaseTable, NaNVectorBehavior};
+#[allow(deprecated)]
+use super::{
+    AddDataBuilder, AddDataMode, AddResult, BadVectorDimensionHandling, BadVectorValueHandling,
+    BaseTable, NaNVectorBehavior,
+};
 use crate::data::scannable::Scannable;
 use crate::embeddings::EmbeddingRegistry;
 use crate::{Error, Result};
@@ -116,8 +120,23 @@ impl StagedAddBuilder {
     }
 
     /// Configure how NaN values and null elements in vector columns are handled.
+    #[deprecated(note = "Use `on_bad_vector_values` instead")]
+    #[allow(deprecated)]
     pub fn on_nan_vectors(mut self, behavior: NaNVectorBehavior) -> Self {
         self.add = self.add.on_nan_vectors(behavior);
+        self
+    }
+
+    /// Configure how NaN values and null elements inside vector columns are handled.
+    pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
+        self.add = self.add.on_bad_vector_values(handling);
+        self
+    }
+
+    /// Configure how vectors with lengths different from the table schema's fixed
+    /// vector dimension are handled.
+    pub fn on_bad_vector_dimensions(mut self, handling: BadVectorDimensionHandling) -> Self {
+        self.add = self.add.on_bad_vector_dimensions(handling);
         self
     }
 

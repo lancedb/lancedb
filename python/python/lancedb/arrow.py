@@ -74,6 +74,11 @@ class AsyncRecordBatchReader:
     async def __anext__(self) -> pa.RecordBatch:
         return await self._inner.__anext__()
 
+    async def _close(self) -> None:
+        close = getattr(self._inner, "aclose", None)
+        if close is not None:
+            await close()
+
     @staticmethod
     async def _async_iter_from_table(
         table: pa.Table, max_batch_length: Optional[int] = None
@@ -107,6 +112,12 @@ def peek_reader(
 @singledispatch
 def to_arrow(data) -> pa.Table:
     """Convert a single data object to a pa.Table."""
+    from .scannable import _register_optional_converters
+
+    _register_optional_converters()
+    converter = to_arrow.dispatch(type(data))
+    if converter is not to_arrow.dispatch(object):
+        return converter(data)
     raise NotImplementedError(f"to_arrow not implemented for type {type(data)}")
 
 
@@ -143,6 +154,31 @@ def is_columnar_mapping(data: Mapping[object, object]) -> bool:
     )
 
 
+def _without_unit_multiplier(col: np.ndarray, name: str) -> np.ndarray:
+    # A dtype such as datetime64[3ms] counts units of three milliseconds. Arrow
+    # has no such unit and pa.array reads each count as one millisecond, so
+    # convert to the plain unit first.
+    unit, step = np.datetime_data(col.dtype)
+    if step == 1:
+        return col
+    plain_dtype = np.dtype(f"{col.dtype.kind}8[{unit}]")
+    counts = np.asarray(col).view(np.int64)
+    skip = counts == np.iinfo(np.int64).min  # NaT
+    if isinstance(col, np.ma.MaskedArray):
+        skip = skip | np.ma.getmaskarray(col)
+    counts = np.where(skip, 0, counts)
+    if np.any(np.abs(counts) > np.iinfo(np.int64).max // step):
+        raise OverflowError(
+            f"Column '{name}' has {col.dtype} values that are out of range "
+            f"for {plain_dtype}"
+        )
+    plain = np.where(skip, np.iinfo(np.int64).min, counts * step)
+    plain = plain.view(plain_dtype)
+    if isinstance(col, np.ma.MaskedArray):
+        return np.ma.array(plain, mask=np.ma.getmaskarray(col))
+    return plain
+
+
 @to_arrow.register(Mapping)
 def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
     if not is_columnar_mapping(data):
@@ -157,6 +193,15 @@ def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
     for name, col in data.items():
         if not isinstance(name, str):
             raise TypeError(f"Column names must be strings, got {type(name).__name__}")
+        # Arrow requires native byte order, including for vector elements.
+        if (
+            isinstance(col, np.ndarray)
+            and col.ndim in (1, 2)
+            and not col.dtype.isnative
+        ):
+            col = col.astype(col.dtype.newbyteorder("="), order="C")
+        if isinstance(col, np.ndarray) and col.dtype.kind in "mM":
+            col = _without_unit_multiplier(col, name)
         if isinstance(col, (pa.Array, pa.ChunkedArray)):
             arr: Union[pa.Array, pa.ChunkedArray] = col
         elif isinstance(col, np.ndarray) and col.ndim == 1:

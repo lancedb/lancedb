@@ -49,9 +49,7 @@ class OpenaiReranker(Reranker):
         return f"OpenaiReranker(model_name={self.model_name})"
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # Response indices refer to the documents sent to the model.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -150,12 +148,21 @@ class OpenaiReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._keep_relevance_score(self._rerank(vector_results, query))
+        vector_results = self._drop_search_score(
+            self._rerank(vector_results, query), "_distance"
+        )
         return self._sort_by_relevance_score(vector_results)
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._keep_relevance_score(self._rerank(fts_results, query))
+        fts_results = self._drop_search_score(
+            self._rerank(fts_results, query), "_score"
+        )
         return self._sort_by_relevance_score(fts_results)
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
 
     @cached_property
     def _client(self):

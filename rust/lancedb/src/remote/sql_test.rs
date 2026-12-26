@@ -149,7 +149,7 @@ struct TestSqlService {
     optimize_error: Option<Status>,
     prewarm_error: Option<Status>,
     prewarm_azure_supported: bool,
-    /// How many exchange responses have been dropped, finished or not.
+    /// How many instrumented Flight responses have been dropped, finished or not.
     exchange_drops: Arc<AtomicUsize>,
     result: RecordBatch,
     result_tail: Vec<std::result::Result<RecordBatch, Status>>,
@@ -235,8 +235,9 @@ impl TestSqlService {
             }
             PollInfo {
                 info: Some(info),
-                flight_descriptor: Some(FlightDescriptor::new_cmd(format!("poll:1:{query}"))),
-                progress: Some(0.25),
+                flight_descriptor: (query != "SELECT ready")
+                    .then(|| FlightDescriptor::new_cmd(format!("poll:1:{query}"))),
+                progress: Some(if query == "SELECT ready" { 1.0 } else { 0.25 }),
                 expiration_time: None,
             }
         });
@@ -597,6 +598,18 @@ impl FlightService for TestSqlService {
             Some(frames) => futures::stream::iter(frames.clone()).map(Ok).boxed(),
             None => encoder.build(input).map_err(Status::from).boxed(),
         };
+        if ticket == b"SELECT ready" && initial.is_none() {
+            // Hold the result open after the first batch until the client drops DoGet.
+            let dropped = DropSignal(self.exchange_drops.clone());
+            return Ok(Response::new(
+                stream
+                    .chain(futures::stream::once(async move {
+                        let _dropped = dropped;
+                        std::future::pending().await
+                    }))
+                    .boxed(),
+            ));
+        }
         if let Some(initial) = initial {
             Ok(self.adaptive_response(&initial.query, stream))
         } else {
@@ -651,7 +664,7 @@ impl FlightService for TestSqlService {
         {
             return Err(Status::not_found("query cancellation completed"));
         }
-        let status = if query == "SELECT job cancel denied" {
+        let status = if matches!(query.as_str(), "SELECT job cancel denied" | "SELECT ready") {
             CancelStatus::NotCancellable
         } else if query == "SELECT cancel unspecified" {
             CancelStatus::Unspecified
@@ -2782,6 +2795,58 @@ async fn adaptive_handoffs_share_polling_and_survive_handle_drop() {
 }
 
 #[tokio::test]
+async fn cancelling_a_ready_result_closes_the_ticket_stream() {
+    let service = TestSqlService {
+        adaptive: true,
+        defer: true,
+        ..Default::default()
+    };
+    let drops = service.exchange_drops.clone();
+    let gets = service.do_get_count.clone();
+    let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
+
+    let unread = client
+        .execute(ExecuteQueryRequest::new("SELECT ready"))
+        .await
+        .unwrap();
+    assert_eq!(
+        unread.describe().await.unwrap().status,
+        QueryStatus::Finished
+    );
+    unread.cancel().await.unwrap();
+    assert!(matches!(
+        unread.reader().await,
+        Err(Error::JobCancelled { .. })
+    ));
+    assert_eq!(gets.load(Ordering::SeqCst), 1, "only the submission ran");
+
+    let query = client
+        .execute(ExecuteQueryRequest::new("SELECT ready"))
+        .await
+        .unwrap();
+    let mut rows = query.reader().await.unwrap();
+    assert!(rows.try_next().await.unwrap().is_some());
+    query.cancel().await.unwrap();
+    query.cancel().await.unwrap();
+    wait_for(
+        &drops,
+        1,
+        "cancellation must close DoGet with the reader alive",
+    )
+    .await;
+    assert_eq!(
+        client.describe(query.id()).await.unwrap().status,
+        QueryStatus::Cancelled
+    );
+    assert!(matches!(
+        rows.try_next().await,
+        Err(Error::JobCancelled { .. })
+    ));
+    assert!(rows.try_next().await.unwrap().is_none());
+    assert!(query.reader().await.is_err());
+}
+
+#[tokio::test]
 async fn adaptive_handoffs_use_server_cancellation_for_both_inputs() {
     for parameters in [None, Some(parameter_row())] {
         let service = TestSqlService {
@@ -3388,15 +3453,16 @@ async fn function_creation_and_description_use_sql_query_handles() {
     const REQUEST: &str = include_str!(
         "../../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
     );
-    for (defer, with_models, exist_ok) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-        (false, true, true),
-        (true, false, true),
-        (true, true, true),
+    for (defer, with_models, exist_ok, with_checkout) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, true, false, true),
     ] {
         let mut request_json: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
         request_json["batch_size"] = serde_json::json!(2);
@@ -3467,9 +3533,30 @@ async fn function_creation_and_description_use_sql_query_handles() {
                 "non_retryable": [{"exception_type": "builtins.ValueError"}],
             });
         }
+        let checkout = with_checkout.then(|| {
+            request_json["artifact"]["kind"] = serde_json::json!("python_checkout_bundle");
+            request_json["artifact"]["entrypoint"] = serde_json::json!("entry");
+            request_json["result_stability"] = serde_json::json!("input_and_context");
+            crate::function::FunctionCheckoutLock {
+                pyproject_toml: "[project]\nname = 'packaged_function'\n".into(),
+                uv_lock: "version = 1\n".into(),
+            }
+        });
+        let git_commit = with_checkout.then(|| "a".repeat(40));
+        if let Some(commit) = &git_commit {
+            request_json["git_commit"] = commit.to_uppercase().into();
+            version_json["git_commit"] = commit.clone().into();
+        }
         let expected_models = version_json["image"].get("models");
         let mut expected_request = request_json.clone();
         expected_request.as_object_mut().unwrap().remove("name");
+        if checkout.is_some() {
+            expected_request["git_commit"] = version_json["git_commit"].clone();
+            expected_request["checkout_project"] = serde_json::json!({
+                "pyproject_toml": "[project]\nname = 'packaged_function'\n",
+                "uv_lock": "version = 1\n",
+            });
+        }
         let (mut request, options) =
             crate::function::FunctionRegistrationRequest::from_json_with_options(
                 &request_json.to_string(),
@@ -3504,7 +3591,10 @@ async fn function_creation_and_description_use_sql_query_handles() {
             panic!("unexpected REST request: {}", request.url().path());
         })
         .with_sql_client(client.clone());
-        let job = if options.error_classification.is_some() {
+        let job = if let Some(checkout) = checkout {
+            db.create_checkout_function_async(request, &["team".into()], options, checkout)
+                .await
+        } else if options.error_classification.is_some() {
             db.create_function_async_with_options(request, &["team".into()], options)
                 .await
         } else {
@@ -3516,6 +3606,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         let created = job.wait().await.unwrap();
         assert_eq!(created.name(), "embed");
         assert_eq!(created.version(), "1");
+        assert_eq!(created.git_commit(), git_commit.as_deref());
         assert_eq!(created.batch_size(), Some(12));
         assert_eq!(created.total_cpu_millis(), Some(8000));
         assert_eq!(created.total_memory_bytes(), Some(17179869184));
@@ -3583,6 +3674,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
             .await
             .unwrap();
         assert_eq!(described.name(), "embed");
+        assert_eq!(described.git_commit(), git_commit.as_deref());
         assert_eq!(described.batch_size(), Some(12));
         assert_eq!(described.max_concurrency(), Some(4));
         assert_eq!(described.row_timeout_seconds(), Some(8.0));

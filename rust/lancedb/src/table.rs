@@ -69,14 +69,19 @@ mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
 mod tags;
+pub(crate) mod take_ranges;
 mod tokenize;
 pub mod update;
 mod versions;
 pub mod write_progress;
 pub use add_columns::AddColumnsBuilder;
+#[allow(deprecated)]
+pub use add_data::NaNVectorBehavior;
 #[cfg(feature = "remote")]
 pub(crate) use add_data::PreprocessingOutput;
-pub use add_data::{AddDataBuilder, AddDataMode, AddResult, NaNVectorBehavior};
+pub use add_data::{
+    AddDataBuilder, AddDataMode, AddResult, BadVectorDimensionHandling, BadVectorValueHandling,
+};
 pub use base::BaseTable;
 pub use cherry_pick::{
     BranchDiff, CherryPickError, CherryPickErrorCode, CherryPickPreview, CherryPickResult,
@@ -88,7 +93,7 @@ pub use computed_columns::{
 };
 pub use definition::{ColumnDefinition, ColumnKind, TableDefinition};
 pub use delete::DeleteResult;
-pub use delta::{DeltaRef, TableDelta};
+pub use delta::{DeltaRef, DeltaScanOptions, TableDelta};
 pub use function_column_status::{
     FunctionColumnAutoRefreshBlockedReason, FunctionColumnAutoRefreshState,
     FunctionColumnAutoRefreshStatus, FunctionColumnLastRefreshJob, FunctionColumnStatus,
@@ -111,7 +116,7 @@ pub use refresh::{
 pub use rte::RTEWriteSpec;
 pub use rte_stats::{MemtableStats, RTEStats, SsTableStats, TableShardStats};
 pub use schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 #[doc(hidden)]
@@ -119,6 +124,8 @@ pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
 pub use tags::{NativeTags, Tags};
+#[doc(hidden)]
+pub use take_ranges::TakeRangesRequest;
 pub use tokenize::{FtsToken, tokenize};
 pub use update::{UpdateBuilder, UpdateResult};
 
@@ -185,6 +192,37 @@ fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64
 /// A Table is a collection of strong typed Rows.
 ///
 /// The type of the each row is defined in Apache Arrow [arrow_schema::Schema].
+///
+/// # Cancellation
+///
+/// If you drop the future of a write before it completes, the outcome of the
+/// write is unknown. An in-flight commit can still succeed after you read an
+/// unchanged table version.
+///
+/// In LanceDB Embedded, this handle still moves to the new version when one of
+/// these writes commits after you dropped its future:
+///
+/// - [`Table::add`]
+/// - [`Table::add_columns`] with null columns, computed columns, or several kinds
+///   of columns in one call
+/// - [`Table::alter_columns`] that only renames columns or makes them nullable
+/// - [`Table::drop_columns`] and [`Table::set_unenforced_primary_key`]
+/// - [`Table::update_metadata`], [`Table::update_config`],
+///   [`Table::update_schema_metadata`] and [`Table::update_field_metadata`]
+///
+/// A background task does this, so the Tokio runtime must stay alive until the
+/// commit completes. For a table from [`connect_namespace`](crate::connect_namespace),
+/// the task also raises the freshness timestamp sent with later reads, so the
+/// namespace server is asked for a snapshot at least as new as that commit. A
+/// table opened through your own namespace client sends no such timestamp, so a
+/// server that caches table versions can still answer with an older one.
+///
+/// Call [`Table::checkout_latest`] to see what was committed after you cancel:
+///
+/// - any other write
+/// - any write in LanceDB Enterprise
+/// - any write that a namespace server executes, see
+///   [`NamespaceClientPushdownOperation`](crate::connection::NamespaceClientPushdownOperation)
 #[derive(Clone, Debug)]
 pub struct Table {
     inner: Arc<dyn BaseTable>,
@@ -193,6 +231,8 @@ pub struct Table {
     source_collect_threshold_bytes: usize,
 }
 
+#[cfg(test)]
+mod lsm_manifest_io_test_utils;
 #[cfg(all(test, feature = "remote"))]
 mod test_utils;
 
@@ -328,6 +368,24 @@ impl Table {
 
     /// Count the number of rows in this dataset.
     ///
+    /// On an Embedded RTE table, the count includes the rows that are not in
+    /// the base table yet, like a query does. A handle that is checked out to
+    /// a version counts the base table at that version.
+    ///
+    /// On a namespace connection with QueryTable pushdown, the count
+    /// runs on the namespace server: it uses the scalar
+    /// `count_table_rows` operation on the selected snapshot, falling
+    /// back to a bounded QueryTable count projecting only the
+    /// narrowest fixed-width scalar column (at most 32 bytes) when
+    /// the server does not implement the scalar operation, so the
+    /// fallback response does not scale with payload width. When the
+    /// schema has no eligible bounded column (for example only a
+    /// binary payload or an embedding vector), the fallback projects
+    /// the `_rowid` system column instead, whose fixed 8-byte width
+    /// is independent of user column types, so the count still
+    /// succeeds without transferring payloads. Authorization
+    /// failures never fall back: they propagate.
+    ///
     /// # Arguments
     ///
     /// * `filter` if present, only count rows matching the filter
@@ -347,8 +405,10 @@ impl Table {
         filter: Option<String>,
         use_scalar_index: Option<bool>,
     ) -> Result<usize> {
-        // Embedded already counts base fragments. Enterprise must explicitly
-        // bypass the WAL on the count endpoint, as on the accompanying scan.
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        // Enterprise must explicitly bypass the WAL on the count endpoint, as on
+        // the accompanying scan.
         #[cfg(feature = "remote")]
         {
             use crate::remote::table::RemoteTable;
@@ -381,6 +441,17 @@ impl Table {
                 .project::<String>(&[])?
                 .with_row_id();
             return Ok(scanner.count_rows().await? as usize);
+        }
+        // `count_rows` on an RTE table includes the rows that are not in the
+        // base table yet, so count the base dataset itself.
+        if let Some(native) = self.as_native() {
+            let dataset = native.dataset.get().await?;
+            if dataset.mem_wal_index_details().await?.is_some() {
+                let filter = filter
+                    .map(|predicate| crate::expr::canonicalize_sql_predicate(&predicate))
+                    .transpose()?;
+                return Ok(dataset.count_rows(filter).await?);
+            }
         }
         self.count_rows(filter).await
     }
@@ -466,6 +537,19 @@ impl Table {
     }
 
     /// Delete the rows from table that match the predicate.
+    ///
+    /// On a table with an [`RTEWriteSpec`] installed, deletes write tombstone
+    /// rows to the RTE tier so both base and fresh rows are hidden on
+    /// RTE-enabled reads. Only primary-key predicates (`pk = v`, `pk IN (...)`,
+    /// `(pk1, ...) IN ((...), ...)`, or `pk1 = v1 AND ...`) on integer, UTF-8,
+    /// or boolean primary keys are accepted (memtable mode required; for
+    /// sharded specs the sharding column must belong to the primary key). On
+    /// Embedded, `DeleteResult::version` is `0` (no base commit is produced)
+    /// and `num_deleted_rows` counts the live rows removed.
+    ///
+    /// Fails if this handle is checked out to a specific version, including when a
+    /// concurrent checkout lands before the delete captures its snapshot. The error
+    /// is [`Error::InvalidInput`] on Embedded and [`Error::NotSupported`] on Enterprise.
     ///
     /// # Arguments
     /// - `predicate` - A SQL string (`&str`) or DataFusion expression (`&Expr`)
@@ -838,6 +922,88 @@ impl Table {
         self.inner.update_field_metadata(updates).await
     }
 
+    /// Get the table's custom metadata map (stored in the Lance manifest).
+    ///
+    /// Unlike [`Table::config`] (which stores table-level settings such as
+    /// `lance.auto_cleanup.interval`) and [`Table::schema_metadata`] (which
+    /// returns metadata attached to the Arrow schema), this map holds
+    /// user-defined table-level key-value metadata.
+    pub async fn metadata(&self) -> Result<HashMap<String, String>> {
+        self.inner.metadata().await
+    }
+
+    /// Get the table's configuration map (table-level Lance settings).
+    pub async fn config(&self) -> Result<HashMap<String, String>> {
+        self.inner.config().await
+    }
+
+    /// Get the table's Arrow schema metadata map.
+    pub async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
+        self.inner.schema_metadata().await
+    }
+
+    /// Update the table's custom metadata map and return the updated map.
+    ///
+    /// Distinguishes table-level custom metadata from table configuration
+    /// ([`Table::update_config`]) and Arrow schema metadata
+    /// ([`Table::update_schema_metadata`]). By default, updates merge with
+    /// existing entries; use [`MetadataUpdate::remove`] to delete keys or
+    /// [`MetadataUpdate::replace`] to replace the entire map.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use lancedb::{Table, table::MetadataUpdate};
+    /// # async fn manage_metadata(table: &Table) -> lancedb::Result<()> {
+    /// // Merge new keys while removing an obsolete one; returns the resulting map
+    /// let meta = table
+    ///     .update_metadata(MetadataUpdate::new().set("owner", "ml").remove("legacy"))
+    ///     .await?;
+    /// assert_eq!(meta.get("owner").map(String::as_str), Some("ml"));
+    ///
+    /// // Replace the custom metadata map without changing table configuration.
+    /// let meta = table
+    ///     .update_metadata(MetadataUpdate::new().set("owner", "ml").replace())
+    ///     .await?;
+    /// assert_eq!(meta.len(), 1);
+    ///
+    /// // Set the cleanup interval in commits.
+    /// let cfg = table
+    ///     .update_config(MetadataUpdate::new().set("lance.auto_cleanup.interval", "20"))
+    ///     .await?;
+    /// assert_eq!(cfg.get("lance.auto_cleanup.interval").map(String::as_str), Some("20"));
+    ///
+    /// // Update Arrow schema metadata independently of table metadata and config
+    /// let schema_meta = table
+    ///     .update_schema_metadata(MetadataUpdate::new().set("schema_rev", "2"))
+    ///     .await?;
+    /// let _ = schema_meta;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.inner.update_metadata(update).await
+    }
+
+    /// Update the table's configuration map and return the updated map.
+    pub async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.inner.update_config(update).await
+    }
+
+    /// Update the table's Arrow schema metadata map and return the updated map.
+    ///
+    /// Reserved LanceDB schema metadata keys cannot be edited or removed.
+    /// [`MetadataUpdate::replace`] replaces custom entries and preserves reserved keys.
+    /// To preserve the `embedding_functions` entry used by Python and TypeScript
+    /// for automatic embedding discovery, merge your changes without
+    /// `replace()` or include that entry in the replacement map.
+    pub async fn update_schema_metadata(
+        &self,
+        update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.inner.update_schema_metadata(update).await
+    }
+
     /// Remove columns from the table.
     ///
     /// Local tables reject dropping source or vector columns referenced by
@@ -920,3 +1086,9 @@ impl Table {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests;
+
+#[cfg(test)]
+mod commit_conflict_tests;
+
+#[cfg(test)]
+mod writable_dataset_tests;

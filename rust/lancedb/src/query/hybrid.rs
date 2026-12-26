@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use arrow::compute::{
-    concat_batches, filter_record_batch,
-    kernels::numeric::{div, sub},
-    max, min,
-};
+use arrow::compute::{concat_batches, filter_record_batch, kernels::numeric::sub, max, min};
 use arrow_array::{
     Array, BooleanArray, Float32Array, Int32Array, RecordBatch,
     cast::{AsArray, downcast_array},
@@ -380,7 +376,36 @@ pub fn with_field_name_replaced(schema: &Schema, target: &str, replacement: &str
         fields[idx] = Arc::new(new_field);
     }
 
-    Schema::new(fields)
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// Scale scores between 0 and 1 when their range is not finite, and return their
+/// new minimum and maximum.
+///
+/// Distances between large vectors can overflow to infinity. Those scores are placed
+/// just outside the range of the finite ones, so they keep their order.
+fn bound_infinite_scores(scores: &Float32Array) -> (Float32Array, f32, f32) {
+    let bounds = |scores: &Float32Array, keep: fn(f32) -> bool| {
+        scores
+            .iter()
+            .flatten()
+            .filter(|score| keep(*score))
+            .map(|score| (score, score))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .unwrap_or_default()
+    };
+    let (low, high) = bounds(scores, f32::is_finite);
+    let (low, high) = (f64::from(low), f64::from(high));
+    let step = if high > low {
+        high - low
+    } else {
+        high.abs().max(1.0)
+    };
+    let (low, high) = (low - step, high + step);
+    let scores: Float32Array =
+        scores.unary(|score| ((f64::from(score).clamp(low, high) - low) / (high - low)) as f32);
+    let (min, max) = bounds(&scores, |score| !score.is_nan());
+    (scores, min, max)
 }
 
 /// Normalize the scores column to have values between 0 and 1, using 0 for ties.
@@ -396,8 +421,9 @@ pub fn normalize_scores(
 
 /// Normalize the scores column to have values between 0 and 1.
 ///
-/// When all non-null scores are equal, replaces them with `tie_value`. Nulls remain
-/// null. Inversion, when requested, is applied after normalization.
+/// When all non-null scores are equal, replaces them with `tie_value`. Nearly equal
+/// scores keep their order and end up close to `tie_value`. Nulls remain null.
+/// Inversion, when requested, is applied after normalization.
 ///
 /// Expects the `column` argument to be type Float32 and will panic if it's not
 pub fn normalize_scores_with_tie(
@@ -424,28 +450,27 @@ pub fn normalize_scores_with_tie(
     }
     let mut scores: Float32Array = downcast_array(scores);
 
-    let max = max(&scores).unwrap_or(0.0);
-    let min = min(&scores).unwrap_or(0.0);
+    let mut max = max(&scores).unwrap_or(0.0);
+    let mut min = min(&scores).unwrap_or(0.0);
+    if !(max - min).is_finite() {
+        (scores, min, max) = bound_infinite_scores(&scores);
+    }
 
     // Scale nearly equal scores by their magnitude to avoid amplifying rounding
     // errors. The denominator must cover the full span when scores cross zero.
     let span = max - min;
     if max == min {
-        scores = scores
-            .iter()
-            .map(|score| score.map(|_| tie_value))
-            .collect();
+        scores = scores.unary(|score| score - min + tie_value);
     } else {
-        let denominator = if span < 10e-5 {
-            span.max(min.abs()).max(max.abs())
+        let (denominator, offset) = if span < 10e-5 {
+            let denominator = span.max(min.abs()).max(max.abs());
+            // The scaled scores cover only `span / denominator` of the range from
+            // 0 to 1. Place that part next to `tie_value`, not always next to 0.
+            (denominator, tie_value * (1.0 - span / denominator))
         } else {
-            span
+            (span, 0.0)
         };
-        let tmp = div(
-            &sub(&scores, &Float32Array::new_scalar(min))?,
-            &Float32Array::new_scalar(denominator),
-        )?;
-        scores = downcast_array(&tmp);
+        scores = scores.unary(|score| (score - min) / denominator + offset);
     }
 
     if invert.unwrap_or(false) {
@@ -751,6 +776,64 @@ mod test {
     }
 
     #[test]
+    fn test_normalize_scores_with_tie_value_close_scores() {
+        for (input, expected) in [
+            // The gap keeps its size, but starts from the tie value.
+            (
+                vec![Some(5.0), None, Some(4.99995)],
+                vec![Some(1.0), None, Some(1.0 - (5.0 - 4.99995) / 5.0)],
+            ),
+            (
+                vec![Some(-5.0), Some(-4.99995)],
+                vec![Some(1.0 - (5.0 - 4.99995) / 5.0), Some(1.0)],
+            ),
+            // These gaps already fill the whole range.
+            (vec![Some(-2e-8), Some(1e-8)], vec![Some(0.0), Some(1.0)]),
+            (vec![Some(1.0), Some(1.5)], vec![Some(0.0), Some(1.0)]),
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "score",
+                Arc::new(Float32Array::from(input.clone())) as ArrayRef,
+            )])
+            .unwrap();
+            let result = normalize_scores_with_tie(batch, "score", None, 1.0).unwrap();
+            let scores: Float32Array = downcast_array(result.column(0));
+            assert_eq!(scores.iter().collect::<Vec<_>>(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_infinite_scores() {
+        const INF: f32 = f32::INFINITY;
+        const NAN: f32 = f32::NAN;
+        for (scores, tie_value, expected) in [
+            (vec![0.0, 0.25, 1.0, INF], 0.0, vec![0.0, 0.125, 0.5, 1.0]),
+            (vec![-INF, 0.0, 1.0], 0.0, vec![0.0, 0.5, 1.0]),
+            (vec![-INF, 1e20, INF], 0.0, vec![0.0, 0.5, 1.0]),
+            (vec![INF, INF], 0.0, vec![0.0, 0.0]),
+            (vec![-INF, -INF], 1.0, vec![1.0, 1.0]),
+            (vec![NAN, 0.0, INF], 0.0, vec![NAN, 0.0, 1.0]),
+            (vec![NAN, INF, INF], 0.0, vec![NAN, 0.0, 0.0]),
+            // The range of these finite scores overflows
+            (vec![-2.56e38, 0.0, 2.56e38], 0.0, vec![0.0, 0.5, 1.0]),
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "score",
+                Arc::new(Float32Array::from(scores.clone())) as ArrayRef,
+            )])
+            .unwrap();
+            let result = normalize_scores_with_tie(batch, "score", None, tie_value).unwrap();
+            let result: Float32Array = downcast_array(result.column(0));
+            for (actual, expected) in result.values().iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-6 || (actual.is_nan() && expected.is_nan()),
+                    "{scores:?} gave {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn concat_query_pages_rejects_pages_with_different_columns() {
         // A custom reranker can return the vector leg for one query vector and
         // the full-text leg for another.
@@ -856,5 +939,35 @@ mod test {
         let (fts_out, vec_out) = query_schemas(&[], &[]);
         assert!(fts_out.column_with_name(SCORE_COL).is_some());
         assert!(vec_out.column_with_name(DIST_COL).is_some());
+    }
+
+    #[test]
+    fn test_query_schemas_preserves_schema_metadata() {
+        let meta = std::collections::HashMap::from([("owner".to_string(), "search".to_string())]);
+        let vec_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("text", DataType::Utf8, false),
+                Field::new(DIST_COL, DataType::Float32, false),
+                Field::new(ROW_ID, DataType::UInt64, false),
+            ],
+            meta.clone(),
+        ));
+        let fts_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("text", DataType::Utf8, false),
+                Field::new(SCORE_COL, DataType::Float32, false),
+                Field::new(ROW_ID, DataType::UInt64, false),
+            ],
+            meta.clone(),
+        ));
+
+        let vec_batch = RecordBatch::new_empty(vec_schema);
+        let fts_batch = RecordBatch::new_empty(fts_schema);
+
+        let (synth_fts, _) = query_schemas(&[], std::slice::from_ref(&vec_batch));
+        assert_eq!(synth_fts.metadata(), &meta);
+
+        let (_, synth_vec) = query_schemas(std::slice::from_ref(&fts_batch), &[]);
+        assert_eq!(synth_vec.metadata(), &meta);
     }
 }

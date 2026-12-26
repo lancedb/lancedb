@@ -99,6 +99,12 @@ describe("built-in embedding provider overrides", () => {
       trigger: "getRegistry",
     },
     { provider: "huggingface", via: "register", trigger: "LanceSchema" },
+    {
+      provider: "voyageai",
+      via: "registry.register",
+      trigger: "getRegistry",
+    },
+    { provider: "voyageai", via: "register", trigger: "LanceSchema" },
   ] as const)(
     "preserves pre-registered $provider via $via before $trigger",
     ({ provider, via, trigger }) => {
@@ -176,6 +182,7 @@ describe("built-in embedding provider overrides", () => {
     embedding.getRegistry();
     expect(registry.get("openai")).toBeDefined();
     expect(registry.get("huggingface")).toBeDefined();
+    expect(registry.get("voyageai")).toBeDefined();
 
     registry.reset();
     expect(registry.length()).toBe(0);
@@ -219,15 +226,18 @@ describe("built-in embedding provider overrides", () => {
         expect(embedding.getRegistry()).toBe(registry);
         expect(registry.get("openai")).toBeDefined();
         expect(registry.get("huggingface")).toBeDefined();
+        expect(registry.get("voyageai")).toBeDefined();
 
         registry.reset();
         expect(registry.length()).toBe(0);
         expect(registry.get("openai")).toBeUndefined();
         expect(registry.get("huggingface")).toBeUndefined();
+        expect(registry.get("voyageai")).toBeUndefined();
 
         expect(embedding.getRegistry()).toBe(registry);
         expect(registry.get("openai")).toBeDefined();
         expect(registry.get("huggingface")).toBeDefined();
+        expect(registry.get("voyageai")).toBeDefined();
 
         openaiMod = require("../lancedb/embedding/openai") as OpenAIModule;
         openaiInstance = registry

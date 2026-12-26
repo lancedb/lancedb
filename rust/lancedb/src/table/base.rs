@@ -17,6 +17,7 @@ use lance::dataset::{
 };
 use lance_table::format::BasePath;
 
+use crate::arrow::SendableRecordBatchStream;
 use crate::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -40,12 +41,13 @@ use super::refresh::{RefreshColumnOptions, RefreshColumnResult};
 use super::rte::RTEWriteSpec;
 use super::rte_stats::RTEStats;
 use super::schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::Tags;
+use super::take_ranges::TakeRangesRequest;
 use super::update::{UpdateBuilder, UpdateResult};
 use super::{
     Filter, Predicate, TableOverrides, add_columns, computed_columns, optimize, staged_write,
@@ -205,6 +207,16 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     #[doc(hidden)]
     fn analyze_plan_is_remote(&self) -> bool {
         false
+    }
+
+    /// Read contiguous ranges of row offsets from one version of the table.
+    ///
+    /// Internal and experimental; see [`TakeRangesRequest`] for the contract.
+    #[doc(hidden)]
+    async fn take_ranges(&self, _request: TakeRangesRequest) -> Result<SendableRecordBatchStream> {
+        Err(Error::NotSupported {
+            message: "reads of row ranges are not supported on this table type".into(),
+        })
     }
 
     /// Add new records to the table.
@@ -874,6 +886,43 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<UpdateFieldMetadataResult> {
         Err(Error::NotSupported {
             message: "update_field_metadata is not supported on this table type".into(),
+        })
+    }
+    /// Retrieve the table's custom metadata map.
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "metadata is not supported on this table type".into(),
+        })
+    }
+    /// Retrieve the table's configuration map.
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "config is not supported on this table type".into(),
+        })
+    }
+    /// Retrieve the metadata attached to the table's Arrow schema.
+    async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
+        Ok(self.schema().await?.metadata().clone())
+    }
+    /// Update the table's custom metadata map.
+    async fn update_metadata(&self, _update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "update_metadata is not supported on this table type".into(),
+        })
+    }
+    /// Update the table's configuration map.
+    async fn update_config(&self, _update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "update_config is not supported on this table type".into(),
+        })
+    }
+    /// Update the table's schema metadata map.
+    async fn update_schema_metadata(
+        &self,
+        _update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "update_schema_metadata is not supported on this table type".into(),
         })
     }
 }
