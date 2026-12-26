@@ -1,0 +1,114 @@
+---
+title: DropRouter
+sidebarTitle: DropRouter
+description: Text embeddings through the DropRouter embeddings API in the LanceDB Python SDK.
+---
+
+The Python SDK registers `droprouter` for client-side text embedding with the
+[DropRouter](https://droprouter.com/docs) embeddings API, an OpenAI-compatible `/v1/embeddings`
+endpoint. The default model is `text-embedding-3-small`. Null and blank text values get a null
+vector without a request.
+
+DropRouter is a prepaid API. It passes each request to a third-party supplier that runs the model.
+
+Create an API key at [droprouter.com](https://droprouter.com/#api-keys), then install the optional
+client and set the key:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+pip install openai
+export DROPROUTER_API_KEY="your-api-key"
+```
+</CodeGroup>
+
+<CodeGroup>
+```python Python icon="python"
+import lancedb
+from lancedb.embeddings import get_registry
+from lancedb.pydantic import LanceModel, Vector
+
+func = get_registry().get("droprouter").create()
+
+class Document(LanceModel):
+    text: str = func.SourceField()
+    vector: Vector(func.ndims()) = func.VectorField()
+
+db = lancedb.connect("./droprouter-db")
+table = db.create_table("documents", schema=Document)
+table.add([{"text": "The ferry to the island leaves every hour."}])
+results = table.search("boat schedule").limit(3).to_list()
+```
+</CodeGroup>
+
+## Reopening a table
+
+Creating the function trusts its settings only in the current process. When a table that uses
+`droprouter` is opened in a new process, approve the function before adding rows or searching, or
+embedding raises `UntrustedEmbeddingConfigError`:
+
+<CodeGroup>
+```python Python icon="python"
+import lancedb
+from lancedb.embeddings import get_registry
+
+get_registry().allow_function("droprouter")
+
+db = lancedb.connect("./droprouter-db")
+table = db.open_table("documents")
+results = table.search("boat schedule").limit(3).to_list()
+```
+</CodeGroup>
+
+See [Trusting remote code and custom endpoints](/embedding#trusting-remote-code-and-custom-endpoints).
+
+## Null and blank text
+
+Null and blank text values get a null vector, and `table.add()` rejects a batch with a null
+vector under its default write policy. To keep those rows, make the text and vector columns
+nullable and pass `on_bad_vectors="null"`:
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+class NullableDocument(LanceModel):
+    text: Optional[str] = func.SourceField()
+    vector: Optional[Vector(func.ndims())] = func.VectorField()
+
+table = db.create_table("documents_nullable", schema=NullableDocument)
+table.add(
+    [{"text": "The ferry to the island leaves every hour."}, {"text": None}, {"text": ""}],
+    on_bad_vectors="null",
+)
+```
+</CodeGroup>
+
+Pass `on_bad_vectors="drop"` instead to skip those rows.
+
+## Models and configuration
+
+These model IDs have known output sizes, so `dim` can be left unset:
+
+| Model ID | Dimensions |
+|---|---|
+| `text-embedding-3-small` | 1536 |
+| `text-embedding-3-large` | 3072 |
+| `bge-m3` | 1024 |
+| `multilingual-e5-large` | 1024 |
+| `qwen3-embedding-8b` | 4096 |
+
+Other embedding models listed by `GET https://droprouter.com/v1/models` (entries with
+`"kind": "embedding"`, no key needed) also work; set `dim` to the model's output size. Vectors
+from different models can't be compared, so keep one model for a table.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `name` | `text-embedding-3-small` | Model ID. |
+| `dim` | the model's size | Output dimensions. Required for model IDs not in the table above. |
+| `api_key` | `DROPROUTER_API_KEY` | Alternatively, a registry reference such as `$var:droprouter-key`. |
+| `batch_size` | `32` | Maximum inputs per request, at most 32. |
+| `max_retries` | `7` | LanceDB's retry policy, applied to each request. |
+
+Requests go to `https://droprouter.com/v1/embeddings` in the OpenAI embeddings format. A request can
+hold at most 64 KiB of JSON. The function splits larger batches, but a single text over that size is
+rejected, so split long documents into chunks first.

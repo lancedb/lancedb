@@ -625,6 +625,7 @@
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
+              "integrations/embedding/droprouter",
               "integrations/embedding/gemini",
               "integrations/embedding/hopscotch",
               "integrations/embedding/ibm",
