@@ -263,6 +263,7 @@ Pass a list to fetch whole blobs. Pass a dictionary to read a byte range of each
 <CodeGroup>
 ```py Python icon=Python
 import io
+import pyarrow as pa
 from PIL import Image
 
 def decode(batch: pa.RecordBatch) -> list[dict]:
