@@ -355,6 +355,10 @@ class Reranker(ABC):
         deduplicate : bool, optional
             Whether to deduplicate the results based on the `_rowid` column,
             by default False. Requires `_rowid` to be present in the results.
+            When True, deduplication runs before `rerank_vector` and keeps the
+            first occurrence of each `_rowid`, matching `rerank_hybrid`. Custom
+            subclasses that need un-deduplicated rows can pass
+            `deduplicate=False` or override `rerank_multivector`.
 
         Returns
         -------
@@ -380,14 +384,12 @@ class Reranker(ABC):
             **self._concat_tables_args,
         )
 
-        reranked = self.rerank_vector(query, combined)
-
-        # TODO: Allow custom deduplicators here.
-        # currently, this'll just keep the first instance.
+        # Deduplicate before rerank_vector so model-backed rerankers do not
+        # consume top_n slots, request limits, or scoring calls on duplicate rows.
         if deduplicate:
-            reranked = self._deduplicate(reranked)
+            combined = self._deduplicate(combined)
 
-        return reranked
+        return self.rerank_vector(query, combined)
 
     @staticmethod
     def _rank_fusion_ranks(results: pa.Table) -> Iterator[tuple[int, int]]:

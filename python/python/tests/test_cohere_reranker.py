@@ -181,3 +181,34 @@ def test_cohere_preserves_valid_relevance_scores(
     assert ("_score" in result.column_names) == (
         return_score == "all" or method_name == "rerank_vector"
     )
+
+
+def test_cohere_rerank_multivector_deduplicates_before_top_n(mock_cohere):
+    scores_by_doc = {"doc-A": 1.0, "doc-B": 0.8, "doc-C": 0.5}
+
+    def fake_rerank(query, documents, top_n, model):
+        ranked = sorted(
+            (
+                SimpleNamespace(index=idx, relevance_score=scores_by_doc[doc])
+                for idx, doc in enumerate(documents)
+            ),
+            key=lambda item: item.relevance_score,
+            reverse=True,
+        )
+        return SimpleNamespace(results=ranked[:top_n])
+
+    mock_cohere.client.rerank.side_effect = fake_rerank
+    r1 = pa.table({"_rowid": [1, 2], "text": ["doc-A", "doc-B"]})
+    r2 = pa.table({"_rowid": [1, 3], "text": ["doc-A", "doc-C"]})
+
+    reranker = CohereReranker(api_key="test-key", top_n=2)
+    result = reranker.rerank_multivector([r1, r2], "query", deduplicate=True)
+
+    mock_cohere.client.rerank.assert_called_once_with(
+        query="query",
+        documents=["doc-A", "doc-B", "doc-C"],
+        top_n=2,
+        model="rerank-english-v3.0",
+    )
+    assert result["_rowid"].to_pylist() == [1, 2]
+    assert len(result) == 2
