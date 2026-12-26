@@ -246,6 +246,42 @@ def test_positional_parameters_keep_their_types():
     assert sent.tobytes() == vector.tobytes()
 
 
+def test_nested_masked_sql_parameters():
+    values = np.ma.array([1, 99], mask=[False, True], dtype=np.int16)
+    objects = np.empty(2, dtype=object)
+    objects[0] = values
+    objects[1] = np.ma.array([7, 8], mask=True, dtype=np.int16)
+    batch = to_parameter_batch(
+        {
+            "direct": values,
+            "record": {"values": values, "missing": np.ma.masked},
+            "rows": (values, np.array([2, 3], dtype=np.int16)),
+            "objects": objects,
+        }
+    )
+    assert batch.to_pylist() == [
+        {
+            "direct": [1, None],
+            "record": {"values": [1, None], "missing": None},
+            "rows": [[1, None], [2, 3]],
+            "objects": [[1, None], [None, None]],
+        }
+    ]
+    assert batch.schema.field("direct").type == pa.list_(pa.int16(), 2)
+    # PyArrow 16 infers struct fields in alphabetical order.
+    record_type = batch.schema.field("record").type
+    assert record_type.field("values").type == pa.list_(pa.int16())
+    assert record_type.field("missing").type == pa.null()
+    assert objects[0] is values
+    assert values.data.tolist() == [1, 99]
+
+
+def test_nested_masked_times_keep_nanoseconds():
+    times = np.ma.array([1, 2**62], dtype="timedelta64[3ns]", mask=[False, True])
+    batch = to_parameter_batch([[times]])
+    assert batch.column(0).values.values.cast(pa.int64()).to_pylist() == [3, None]
+
+
 def test_non_native_numpy_parameters():
     vector = np.ma.array(
         [1.5, 2.5], mask=[False, True], dtype=np.dtype("f4").newbyteorder("S")
