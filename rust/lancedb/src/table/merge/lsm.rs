@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
@@ -36,10 +37,11 @@ use lance::dataset::mem_wal::{
 };
 use lance::index::DatasetIndexExt;
 use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
+use lance_core::FenceReason;
 use lance_core::datatypes::{Schema as LanceSchema, SchemaCompareOptions};
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -219,7 +221,7 @@ pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
         });
     }
 
-    table.dataset.shard_writer().drain_and_close().await?;
+    close_rte_writers(table).await?;
 
     let mut dataset = (*table
         .dataset
@@ -421,9 +423,52 @@ fn sharding_column(field: &ShardingField, schema: &LanceSchema) -> Result<String
 // =============================================================================
 
 /// Drain and close every cached RTE shard writer for the table.
+///
+/// Until its rows are flushed, only the writer has them. So the slot stays
+/// locked until then, and reads wait. If the close fails, the closed writer
+/// stays in the slot, and reads fail rather than leave out rows. The next call
+/// or write opens a writer again, which replays the rows from the WAL.
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn close_rte_writers(table: &NativeTable) -> Result<()> {
-    table.dataset.shard_writer().drain_and_close().await
+    let mut guard = table.dataset.shard_writer().lock().await;
+    let Some((shard_id, entry)) = guard.clone() else {
+        return Ok(());
+    };
+    let mut reopen = None;
+    if entry.is_closed().await {
+        let dataset = table.dataset.writable_dataset().await?;
+        let details = dataset.mem_wal_index_details().await?;
+        let Some(details) = details.filter(|details| details.dir_id == entry.dir_id) else {
+            // The rows are gone, along with the MemWAL they were written to.
+            *guard = None;
+            return Ok(());
+        };
+        let mut config = shard_writer_config_from_defaults(&details.writer_config_defaults);
+        config.mem_index_registry = table.mem_index_registry();
+        reopen = Some((dataset, config));
+    }
+    // This runs in a task of its own, so that it finishes even if the caller
+    // times out or is cancelled.
+    let close = tokio::spawn(async move {
+        let entry = match reopen {
+            Some((dataset, config)) => {
+                let opened =
+                    open_shard_writer(&dataset, shard_id, config, "close_rte_writers").await?;
+                *guard = Some((shard_id, opened.clone()));
+                opened
+            }
+            None => entry,
+        };
+        let closed = entry.close().await;
+        // A writer in another process that fenced this one off has its rows.
+        if closed.is_ok() || entry.was_fenced() {
+            *guard = None;
+        }
+        closed
+    });
+    close.await.map_err(|error| Error::Runtime {
+        message: format!("closing the RTE shard writer failed: {error}"),
+    })?
 }
 
 // =============================================================================
@@ -455,7 +500,8 @@ impl std::fmt::Debug for ShardWriterCache {
     }
 }
 
-struct ShardWriterEntry {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) struct ShardWriterEntry {
     /// The `dir_id` of the MemWAL the writer was opened for. Another process
     /// can drop and re-initialize the MemWAL under this one, leaving the cached
     /// writer bound to a directory the index no longer names.
@@ -472,6 +518,9 @@ struct ShardWriterEntry {
     ///   live-row count and tombstone append so neither another delete nor a
     ///   concurrent `merge_insert` can interleave between them.
     write_lock: RwLock<()>,
+    /// Whether the close failed because another process opened a writer for
+    /// the shard. That one has replayed the rows of this one.
+    fenced: AtomicBool,
 }
 
 impl ShardWriterEntry {
@@ -482,6 +531,7 @@ impl ShardWriterEntry {
             version: dataset.version().version,
             inner: RwLock::new(Some(writer)),
             write_lock: RwLock::new(()),
+            fenced: AtomicBool::new(false),
         }
     }
 
@@ -526,11 +576,19 @@ impl ShardWriterEntry {
     async fn close(&self) -> Result<()> {
         let writer = { self.inner.write().await.take() };
         if let Some(writer) = writer {
-            writer.close().await.map_err(|e| Error::Runtime {
-                message: format!("merge_insert: shard writer close failed: {}", e),
+            writer.close().await.map_err(|e| {
+                let fenced = e.fence_reason() == Some(FenceReason::PeerClaimedEpoch);
+                self.fenced.store(fenced, Ordering::Relaxed);
+                Error::Runtime {
+                    message: format!("merge_insert: shard writer close failed: {}", e),
+                }
             })?;
         }
         Ok(())
+    }
+
+    fn was_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Relaxed)
     }
 
     async fn is_closed(&self) -> bool {
@@ -595,7 +653,7 @@ impl ShardWriterCache {
                 }
             }
         }
-        let mut guard = self.slot.clone().write_owned().await;
+        let mut guard = self.lock().await;
         // Re-check: another caller may have opened the writer meanwhile.
         if let Some((cached, entry)) = guard.as_ref()
             && entry.dir_id == dir_id
@@ -705,8 +763,8 @@ impl ShardWriterCache {
     /// authoritative in-memory manifest, and active + frozen memtable refs.
     /// Returns `None` when no writer is currently cached (e.g. nothing has been
     /// written this session, or the writer was closed), or when the cached
-    /// writer belongs to a MemWAL other than `dir_id`. Errors if replacing an
-    /// outdated writer failed, because rows may then be only in the WAL.
+    /// writer belongs to a MemWAL other than `dir_id`. Errors if closing or
+    /// replacing it failed, because rows may then be only in the WAL.
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) async fn read_snapshot(
         &self,
@@ -720,31 +778,29 @@ impl ShardWriterCache {
                 else {
                     return Ok(None);
                 };
-                check_replaced(entry, "read").await?;
+                check_flushed(entry).await?;
                 (*shard_id, entry.clone())
             };
             if let Some((memtables, manifest)) = entry.snapshot().await? {
                 return Ok(Some((shard_id, manifest, Some(memtables))));
             }
-            // It was closed in the meantime. If it is being replaced, the slot is
-            // locked until that is done, so look again.
+            // It was closed in the meantime. The slot is locked until its rows are
+            // flushed, so look again.
         }
     }
 
-    /// Close the cached writer, if any, and clear the slot.
+    /// The cached writer of the MemWAL `dir_id`, if any. Waits while it is being
+    /// closed or replaced.
     #[allow(clippy::redundant_pub_crate)]
-    pub(crate) async fn drain_and_close(&self) -> Result<()> {
-        let cached = {
-            let mut guard = self.slot.write().await;
-            if let Some((_, entry)) = guard.as_ref() {
-                check_replaced(entry, "close").await?;
-            }
-            guard.take()
-        };
-        if let Some((_, entry)) = cached {
-            entry.close().await?;
-        }
-        Ok(())
+    pub(crate) async fn cached(&self, dir_id: &str) -> Option<Arc<ShardWriterEntry>> {
+        let guard = self.slot.read().await;
+        let entry = guard.as_ref().map(|(_, entry)| entry.clone());
+        entry.filter(|entry| entry.dir_id == dir_id)
+    }
+
+    /// Lock the slot, which keeps reads and writes waiting.
+    async fn lock(&self) -> OwnedRwLockWriteGuard<Option<CachedShardWriter>> {
+        self.slot.clone().write_owned().await
     }
 }
 
@@ -804,15 +860,15 @@ async fn open_shard_writer(
 
 /// Error if a cached writer is closed.
 ///
-/// While a writer is replaced, the slot is locked. So a closed one in the slot
-/// means that no new writer could be opened, and rows may be only in the WAL.
-async fn check_replaced(entry: &ShardWriterEntry, op: &str) -> Result<()> {
+/// While a writer is closed or replaced, the slot is locked. So a closed one in
+/// the slot means that this failed, and rows may be only in the WAL.
+async fn check_flushed(entry: &ShardWriterEntry) -> Result<()> {
     if entry.is_closed().await {
         return Err(Error::Runtime {
-            message: format!(
-                "{op}: the RTE shard writer could not be reopened after a schema change, so \
-                 some rows may be only in the WAL; the next merge_insert or delete tries again"
-            ),
+            message: "read: the RTE shard writer was closed before its rows were flushed, so \
+                      some rows may be only in the WAL; call close_rte_writers or write to the \
+                      table again to recover them"
+                .to_string(),
         });
     }
     Ok(())
@@ -1503,7 +1559,7 @@ mod tests {
     use arrow_array::{ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray, UInt64Array};
     use arrow_array::{RecordBatchIterator, record_batch};
     use arrow_schema::Field;
-    use lance_index::mem_wal::ShardingField;
+    use lance_index::mem_wal::{ShardingField, mem_wal_dir_name};
 
     use crate::Table;
     use crate::query::ExecutableQuery;
@@ -2133,6 +2189,82 @@ mod tests {
         assert_eq!(rows(&table).await, expected);
     }
 
+    /// Until a writer that is being closed has flushed its rows, only it has
+    /// them, even if the caller stops waiting for the close.
+    #[tokio::test]
+    async fn cancelled_close_keeps_acknowledged_rows_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = tagged_rte_table(dir.path().to_str().unwrap(), RTEWriteSpec::unsharded()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        // A running upsert holds this lock until its rows are written.
+        let cache = table.as_native().unwrap().dataset.shard_writer().clone();
+        let entry = cache.slot.read().await.clone().unwrap().1;
+        let running = entry.inner.read().await;
+        let close = tokio::time::timeout(Duration::from_millis(200), table.close_rte_writers());
+        close.await.unwrap_err();
+
+        let query = tokio::spawn({
+            let table = table.clone();
+            async move { rows(&table).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(running);
+        let old = |id| (id, Some("old".to_string()));
+        assert_eq!(query.await.unwrap(), [old(1), old(2), old(3)]);
+        assert!(cache.slot.read().await.is_none());
+    }
+
+    /// If a writer can't flush its rows when it is closed, reads fail until they
+    /// are recovered, either by closing it again or by a write.
+    #[rstest::rstest]
+    #[case::close_again(false)]
+    #[case::write(true)]
+    #[tokio::test]
+    async fn failed_close_fails_reads_until_rows_are_recovered(#[case] write: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        tagged_rte_table(uri, RTEWriteSpec::unsharded()).await;
+        let db = crate::connect(uri).execute().await.unwrap();
+        let storage = ManifestIoTracker::new(String::new(), Duration::ZERO);
+        let table = open_table_with_tracker(&db, storage.clone(), None).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        storage.fail_writes(true);
+        for _ in 0..2 {
+            table.close_rte_writers().await.unwrap_err();
+            let error = table.query().execute().await.err().unwrap().to_string();
+            assert!(error.contains("only in the WAL"), "{error}");
+        }
+
+        storage.fail_writes(false);
+        if write {
+            upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+        } else {
+            table.close_rte_writers().await.unwrap();
+        }
+        let old = |id| (id, Some("old".to_string()));
+        assert_eq!(rows(&table).await, [old(1), old(2), old(3)]);
+    }
+
+    /// A writer that another process has fenced off can't be closed properly,
+    /// but the other writer has its rows, so reads go on.
+    #[tokio::test]
+    async fn closing_a_fenced_writer_keeps_the_table_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let table = tagged_rte_table(uri, RTEWriteSpec::unsharded()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let other = db.open_table("items").execute().await.unwrap();
+        upsert(&other, tagged(&[4], "old"), None).await.unwrap();
+
+        table.close_rte_writers().await.unwrap_err();
+        other.close_rte_writers().await.unwrap();
+        let old = |id| (id, Some("old".to_string()));
+        assert_eq!(rows(&table).await, [old(1), old(2), old(3), old(4)]);
+    }
+
     /// On a table with several shards, a query reads the manifests from storage
     /// before it looks at the open writer. If the writer is flushed and replaced
     /// in between, the query must not miss the flushed rows.
@@ -2175,6 +2307,37 @@ mod tests {
         assert_eq!(query.await.unwrap(), expected);
         replacement.await.unwrap().unwrap();
         assert_eq!(rows(&table).await, expected);
+    }
+
+    /// The same if the writer is closed while the query reads the manifests.
+    #[tokio::test]
+    async fn queries_see_rows_flushed_by_a_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let table = tagged_rte_table(uri, RTEWriteSpec::bucket("id", 2)).await;
+        // 5 is in another shard than 4.
+        upsert(&table, tagged(&[5], "old"), None).await.unwrap();
+        table.close_rte_writers().await.unwrap();
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
+
+        let db = crate::connect(uri).execute().await.unwrap();
+        let mem_wal_dir = mem_wal_dir_name(&details.dir_id);
+        let storage = ManifestIoTracker::new(mem_wal_dir, Duration::from_millis(100));
+        let table = open_table_with_tracker(&db, storage.clone(), None).await;
+        upsert(&table, tagged(&[4], "old"), None).await.unwrap();
+
+        storage.reset();
+        let query = tokio::spawn({
+            let table = table.clone();
+            async move { rows(&table).await }
+        });
+        while storage.manifest_reads() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        table.close_rte_writers().await.unwrap();
+        let old = |id| (id, Some("old".to_string()));
+        assert_eq!(query.await.unwrap(), [old(1), old(2), old(4), old(5)]);
     }
 }
 

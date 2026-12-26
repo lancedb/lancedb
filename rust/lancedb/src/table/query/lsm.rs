@@ -337,6 +337,28 @@ async fn build_read_context(
     details: &MemWalIndexDetails,
     index_names: &[String],
 ) -> Result<(Vec<ShardSnapshot>, HashMap<Uuid, InMemoryMemTables>)> {
+    let cache = table.dataset.shard_writer();
+    loop {
+        let writer = cache.cached(&details.dir_id).await;
+        let context = load_read_context(table, dataset, details, index_names).await?;
+        // If the writer was closed in the meantime, the manifests may be from
+        // before its rows were flushed, so load them again.
+        let Some(writer) = writer else {
+            return Ok(context);
+        };
+        let current = cache.cached(&details.dir_id).await;
+        if current.is_some_and(|current| Arc::ptr_eq(&current, &writer)) {
+            return Ok(context);
+        }
+    }
+}
+
+async fn load_read_context(
+    table: &NativeTable,
+    dataset: &Dataset,
+    details: &MemWalIndexDetails,
+    index_names: &[String],
+) -> Result<(Vec<ShardSnapshot>, HashMap<Uuid, InMemoryMemTables>)> {
     let exclude = exclusion_watermarks(details, index_names);
 
     let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
