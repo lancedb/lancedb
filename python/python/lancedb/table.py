@@ -4005,6 +4005,14 @@ def _infer_subschema(
     return fields
 
 
+def _with_vector_columns(
+    schema: pa.Schema, metadata: Optional[Mapping[Any, Any]]
+) -> pa.Schema:
+    """Add the vector columns that embedding functions fill and the schema lacks."""
+    reader = pa.RecordBatchReader.from_batches(schema, [])
+    return _append_vector_columns(reader, metadata=metadata).schema
+
+
 def sanitize_create_table(
     data,
     schema: Union[pa.Schema, LanceModel],
@@ -4021,6 +4029,8 @@ def sanitize_create_table(
         # note that it's possible this contains
         # embedding function metadata already
         schema: pa.Schema = schema.to_arrow_schema()
+    if schema is not None:
+        schema = _with_vector_columns(schema, metadata)
 
     if data is not None:
         if metadata is None and schema is not None:

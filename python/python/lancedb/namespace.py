@@ -626,7 +626,7 @@ def _data_to_arrow_ipc(
     Returns the serialized Arrow IPC bytes.
     """
     from lancedb.embeddings import EmbeddingFunctionRegistry
-    from lancedb.table import _sanitize_data
+    from lancedb.table import _sanitize_data, _with_vector_columns
 
     if isinstance(schema, type) and issubclass(schema, LanceModel):
         schema = schema.to_arrow_schema()
@@ -639,6 +639,8 @@ def _data_to_arrow_ipc(
         metadata = schema.metadata
     else:
         metadata = None
+    if schema is not None:
+        schema = _with_vector_columns(schema, metadata)
 
     # Handle schema-only table creation (no data)
     if data is None:
