@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections import Counter, UserDict
+from collections import Counter, UserDict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -1130,6 +1130,162 @@ def _write_rows(db: DBConnection, operation: str, schema: pa.Schema, rows):
     else:
         table.add(iter([rows[1:], rows[:1]]))
     return table
+
+
+@pytest.mark.parametrize(
+    "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
+)
+def test_rows_keep_numpy_time_unit_multipliers(mem_db: DBConnection, operation):
+    # datetime64[3ms] counts units of three milliseconds: 2 is 6 ms.
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("at", pa.timestamp("ms")),
+            ("spans", pa.list_(pa.duration("ms"))),
+            ("meta", pa.struct([("took", pa.duration("ms"))])),
+        ]
+    )
+    rows = [
+        {"id": 1, "at": stamp, "spans": [span, None], "meta": {"took": span}},
+        {
+            "id": 2,
+            "at": np.datetime64("NaT", "3ms"),
+            "spans": np.array([1, 2], dtype="timedelta64[2ms]"),
+            "meta": {"took": None},
+        },
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    result = table.to_arrow().sort_by("id")
+    assert result["at"].cast(pa.int64()).to_pylist() == [6, None]
+    assert result["spans"].to_pylist() == [
+        [timedelta(milliseconds=6), None],
+        [timedelta(milliseconds=2), timedelta(milliseconds=4)],
+    ]
+    assert result["meta"].to_pylist() == [
+        {"took": timedelta(milliseconds=6)},
+        {"took": None},
+    ]
+
+
+@pytest.mark.parametrize("with_schema", [False, True])
+def test_numpy_time_unit_multipliers_after_empty_and_null_values(
+    mem_db: DBConnection, with_schema
+):
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    schema = pa.schema(
+        [
+            ("spans", pa.list_(pa.duration("ms"))),
+            ("meta", pa.struct([("took", pa.duration("ms"))])),
+            ("items", pa.list_(pa.struct([("took", pa.duration("ms"))]))),
+            ("at", pa.timestamp("ns")),
+        ]
+    )
+    rows = [
+        {"spans": [], "meta": {"took": None}, "items": [{"took": None}], "at": None},
+        {
+            "spans": [span],
+            "meta": {"took": span},
+            "items": [{"took": None}, {"took": span}],
+            "at": np.datetime64(5, "ns"),
+        },
+    ]
+    table = mem_db.create_table("t", rows, schema=schema if with_schema else None)
+    six = timedelta(milliseconds=6)
+    assert table.to_arrow().select(["spans", "meta", "items"]).to_pylist() == [
+        {"spans": [], "meta": {"took": None}, "items": [{"took": None}]},
+        {
+            "spans": [six],
+            "meta": {"took": six},
+            "items": [{"took": None}, {"took": six}],
+        },
+    ]
+
+
+def test_numpy_time_unit_multipliers_in_map_entries(mem_db: DBConnection):
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    schema = pa.schema([("m", pa.map_(pa.string(), pa.duration("ms")))])
+    table = mem_db.create_table("t", [{"m": [("k", span)]}], schema=schema)
+    assert table.to_arrow()["m"].to_pylist() == [[("k", timedelta(milliseconds=6))]]
+
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    schema = pa.schema([("m", pa.map_(pa.timestamp("ms"), pa.string()))])
+    table = mem_db.create_table("keys", [{"m": {stamp: "x"}}], schema=schema)
+    [[(key, _)]] = table.to_arrow()["m"].to_pylist()
+    assert key == datetime(1970, 1, 1, 0, 0, 0, 6000)
+
+
+@pytest.mark.skipif(not _PANDAS_AVAILABLE, reason="needs pandas")
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_overwrite_with_a_new_numpy_time_column(mem_db: DBConnection, as_frame):
+    import pandas as pd
+
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    table = mem_db.create_table("t", [{"x": 1}])
+    data = [{"x": span}]
+    if as_frame:
+        data = pd.DataFrame({"x": pd.Series([span], dtype=object)})
+    table.add(data, mode="overwrite")
+    assert table.to_arrow()["x"].to_pylist() == [timedelta(milliseconds=6)]
+
+
+def test_numpy_time_unit_multipliers_in_other_sequences(mem_db: DBConnection):
+    Pair = namedtuple("Pair", ["start", "end"])
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    values = np.empty(1, dtype=object)
+    values[0] = stamp
+    rows = [{"pair": Pair(stamp, stamp), "spans": {span}}]
+    table = mem_db.create_table("rows", rows)
+    result = table.to_arrow()
+    assert result["pair"].combine_chunks().values.cast(pa.int64()).to_pylist() == [
+        6,
+        6,
+    ]
+    assert result["spans"].to_pylist() == [[timedelta(milliseconds=6)]]
+    table = mem_db.create_table("columns", {"at": values})
+    assert table.to_arrow()["at"].cast(pa.int64()).to_pylist() == [6]
+
+
+@pytest.mark.parametrize("cell", ["list", "tuple", "array", "big_endian"])
+def test_object_column_cells_keep_numpy_time_unit_multipliers(
+    mem_db: DBConnection, cell
+):
+    counts = [0, 2]
+    stamps = list(np.array(counts, dtype="datetime64[3ms]"))
+    values = {
+        "list": stamps,
+        "tuple": tuple(stamps),
+        "array": np.array(counts, dtype="datetime64[3ms]"),
+        "big_endian": np.array(counts, dtype=">M8[3ms]"),
+    }[cell]
+    events = np.empty(1, dtype=object)
+    events[0] = values
+    table = mem_db.create_table("t", {"events": events})
+    result = table.to_arrow()["events"].combine_chunks()
+    assert result.value_lengths().to_pylist() == [2]
+    assert result.values.cast(pa.int64()).to_pylist() == [0, 6]
+
+
+def test_rows_with_numpy_time_unit_multipliers_overflow(mem_db: DBConnection):
+    stamp = np.array([2**62], dtype="datetime64[3ms]")[0]
+    with pytest.raises(OverflowError, match="Column 'at'"):
+        mem_db.create_table("t", [{"at": stamp}])
+
+
+@pytest.mark.skipif(not _PANDAS_AVAILABLE, reason="needs pandas")
+def test_dataframe_object_column_keeps_numpy_time_unit_multipliers(
+    mem_db: DBConnection,
+):
+    import pandas as pd
+
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    frame = pd.DataFrame(
+        {"at": pd.Series([np.nan, pd.NA, pd.NaT, stamp], dtype=object)}
+    )
+    table = mem_db.create_table("t", frame)
+    assert table.to_arrow()["at"].cast(pa.int64()).to_pylist() == [None] * 3 + [6]
 
 
 @pytest.mark.parametrize(

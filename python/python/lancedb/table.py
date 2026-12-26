@@ -80,7 +80,12 @@ from ._blob import (
 )
 from ._struct_offsets import importable_reader
 from .types import BlobMode
-from lancedb.arrow import AsyncRecordBatchReader, is_columnar_mapping, to_arrow
+from lancedb.arrow import (
+    AsyncRecordBatchReader,
+    _rows_without_unit_multipliers,
+    is_columnar_mapping,
+    to_arrow,
+)
 from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
@@ -1766,21 +1771,30 @@ def _rows_to_reader(
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
     data = _serialize_json_values(data, input_hints)
-    table = _rows_to_arrow(
-        data,
-        input_hints,
-        allow_replacement=overwrite_schema is not None,
-        use_target_for_nulls=resolve_null_hints
-        if overwrite_schema is not None
-        else False,
-        partial_merge=partial_merge,
-        in_iterator=in_iterator,
-    )
-    if table is None:
+
+    def convert(data: Any) -> pa.Table:
+        table = _rows_to_arrow(
+            data,
+            input_hints,
+            allow_replacement=overwrite_schema is not None,
+            use_target_for_nulls=resolve_null_hints
+            if overwrite_schema is not None
+            else False,
+            partial_merge=partial_merge,
+            in_iterator=in_iterator,
+        )
+        if table is not None:
+            return table
         if isinstance(data, list):
-            table = pa.Table.from_pylist(data)
-        else:
-            table = pa.Table.from_pandas(data, preserve_index=False)
+            return pa.Table.from_pylist(data)
+        return pa.Table.from_pandas(data, preserve_index=False)
+
+    table = convert(data)
+    # The converted types tell which columns may hold NumPy times.
+    rows = _rows_without_unit_multipliers(data, table.schema)
+    if rows is not data:
+        data = rows
+        table = convert(data)
     if _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         metadata = {
             k: v for k, v in (table.schema.metadata or {}).items() if k != b"pandas"
@@ -2371,7 +2385,9 @@ def _typed_batches(
         if isinstance(batch, list) and not batch:
             continue
         saw_data = True
-        batch = _serialize_json_values(batch, schema)
+        batch = _serialize_json_values(
+            _rows_without_unit_multipliers(batch, schema), schema
+        )
         if _is_model_list(batch):
             table = _models_to_arrow(
                 batch, schema, serialize_json=serialize_models, in_iterator=True
@@ -2496,6 +2512,7 @@ async def _prepare_add_data(
             schema.metadata is not None and b"embedding_functions" in schema.metadata
         )
         needs_sanitizing = on_bad_vectors != "error" or has_embeddings
+        data = await asyncio.to_thread(_rows_without_unit_multipliers, data, schema)
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
