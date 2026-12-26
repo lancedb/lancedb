@@ -293,6 +293,7 @@ _GENERATED_COLUMNS = frozenset(
         "_rowoffset",
         "_distance",
         "_score",
+        "_doc_index",
         "_relevance_score",
         "query_index",
     }
@@ -3525,8 +3526,9 @@ class LanceQueryBuilder(ABC):
         """Return the table as a list of pydantic models.
 
         If ``model`` sets ``extra="forbid"``, columns the query adds, such as
-        ``_distance`` and ``_score``, are left out unless a field reads them, for
-        example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+        ``_distance``, ``_score``, and the list-element match position ``_doc_index``,
+        are left out unless a field reads them. For example, use
+        ``distance: float = Field(default=0.0, validation_alias="_distance")``.
 
         Nested models are stored under their field names. A nested model that
         uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
@@ -8701,8 +8703,9 @@ class AsyncQueryBase(object):
         Convert results to a list of pydantic models.
 
         If ``model`` sets ``extra="forbid"``, columns the query adds, such as
-        ``_distance`` and ``_score``, are left out unless a field reads them, for
-        example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+        ``_distance``, ``_score``, and the list-element match position ``_doc_index``,
+        are left out unless a field reads them. For example, use
+        ``distance: float = Field(default=0.0, validation_alias="_distance")``.
 
         Nested models are stored under their field names. A nested model that
         uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
