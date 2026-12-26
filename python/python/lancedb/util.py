@@ -1294,6 +1294,63 @@ def polars_enums_to_widen(
     return widened
 
 
+def _contains_fixed_size_list(data_type: pa.DataType) -> bool:
+    return pa.types.is_fixed_size_list(data_type) or any(
+        _contains_fixed_size_list(data_type.field(i).type)
+        for i in range(data_type.num_fields)
+    )
+
+
+def _has_spare_values(array: pa.Array) -> bool:
+    """Whether a fixed-size list at any depth holds values of other rows."""
+    from .table import _is_list_like
+
+    if pa.types.is_struct(array.type):
+        children = (array.field(i) for i in range(array.type.num_fields))
+        return any(_has_spare_values(child) for child in children)
+    if not _is_list_like(array.type):
+        return False
+    if pa.types.is_fixed_size_list(array.type):
+        if len(array.values) != len(array) * array.type.list_size:
+            return True
+    return _has_spare_values(array.values)
+
+
+def _without_spare_values(
+    data: Union[pa.Table, pa.RecordBatch],
+) -> Union[pa.Table, pa.RecordBatch]:
+    """Copy the columns with fixed-size lists that hold values of other rows.
+
+    Polars before 2.2 fails on them if the rows contain a null, and versions before
+    1.0 can read the values of the wrong rows. A slice of a table has such columns,
+    and a cast of a sliced struct or list column gives its children such values.
+    """
+    is_table = isinstance(data, pa.Table)
+    batches = None
+    for i, field in enumerate(data.schema):
+        if not _contains_fixed_size_list(field.type):
+            continue
+        if not is_table:
+            chunks = [data.column(i)]
+        elif pa.types.is_fixed_size_list(field.type):
+            # Polars reads batches, which slice a column whose chunks are longer.
+            batches = data.to_batches() if batches is None else batches
+            chunks = [batch.column(i) for batch in batches]
+        else:
+            # Older Polars versions lose a dictionary column next to a struct column
+            # with several chunks, so don't add any here.
+            chunks = data.column(i).chunks
+        spare = [_has_spare_values(chunk) for chunk in chunks]
+        if any(spare):
+            chunks = [
+                pa.concat_arrays([chunk]) if copy else chunk
+                for chunk, copy in zip(chunks, spare)
+            ]
+            column = pa.chunked_array(chunks, field.type) if is_table else chunks[0]
+            data = data.set_column(i, field, column)
+    return data
+
+
 def polars_schema(schema: pa.Schema) -> pa.Schema:
     """Replace the types in a schema that Polars does not have."""
     return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
@@ -1319,7 +1376,7 @@ def to_polars_arrow(data: Any) -> Any:
         )
     schema = polars_schema(data.schema)
     if schema.equals(data.schema, check_metadata=True):
-        return data
+        return _without_spare_values(data)
     columns = [
         # Nested extension types can be declared by field metadata alone.
         column
@@ -1327,7 +1384,7 @@ def to_polars_arrow(data: Any) -> Any:
         else column.cast(field.type)
         for column, field in zip(data.columns, schema)
     ]
-    return type(data).from_arrays(columns, schema=schema)
+    return _without_spare_values(type(data).from_arrays(columns, schema=schema))
 
 
 def arrow_to_polars(data: Any) -> "pl.DataFrame":
