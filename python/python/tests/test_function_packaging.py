@@ -3456,6 +3456,71 @@ def test_notebook_class_without_a_matching_cell_is_rejected(created, other):
     assert "requires inspectable Python source for 'Settings'" in result.stderr
 
 
+def test_main_class_comes_before_the_subclass_its_method_names(tmp_path):
+    script = tmp_path / "subclasses.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+
+            from lancedb import function
+            from pydantic import BaseModel, Field
+
+
+            def register(cls):
+                return mark(cls)
+
+
+            def mark(cls):
+                cls.marked = True
+                return cls
+
+
+            class Size(BaseModel):
+                value: int = 2
+
+
+            @register
+            class Shape(BaseModel):
+                size: Size = Size()
+                parts: list = Field(default_factory=lambda: [Square.__name__])
+
+                def grow(self):
+                    return Square(size={"value": self.size.value + 1})
+
+
+            class Square(Shape):
+                def area(self):
+                    return self.size.value**2
+
+
+            @function
+            def area(value: int) -> int:
+                return value + Shape().grow().area() + len(Shape().parts)
+
+
+            print(area(7))
+            content = area.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == "17"
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(area(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(
