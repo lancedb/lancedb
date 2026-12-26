@@ -14,7 +14,7 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES, _file_uri_to_path
+from .utils import IMAGES, _file_uri_to_path, _outside_float32_range
 
 if TYPE_CHECKING:
     import PIL
@@ -68,7 +68,10 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = self.generate_text_embeddings("foo").shape[0]
+            vector = self.generate_text_embeddings("foo")
+            if vector.ndim != 1 or not vector.size:
+                raise ValueError(f"SigLIP returned invalid probe shape {vector.shape}")
+            self._ndims = vector.shape[0]
         return self._ndims
 
     def compute_query_embeddings(
@@ -101,10 +104,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     ) -> Union[List[bytes], np.ndarray]:
         if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
-        elif isinstance(images, pa.Array):
+        elif isinstance(images, (pa.Array, pa.ChunkedArray)):
             images = images.to_pylist()
-        elif isinstance(images, pa.ChunkedArray):
-            images = images.combine_chunks().to_pylist()
         elif not isinstance(images, (list, tuple, np.ndarray)):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(images, PIL_Image.Image):
@@ -131,6 +132,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         *args,
         **kwargs,
     ) -> List[Optional[np.array]]:
+        if self._overrides(SigLipEmbeddings, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_images_in_batches(
             images,
             self.generate_image_embedding,
@@ -161,12 +164,18 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         else:
             features = getattr(features, "pooler_output", features)
         vector = features.cpu().detach().numpy()
+        if np.ma.is_masked(vector) or vector.dtype.kind not in "iuf":
+            raise ValueError("SigLIP returned a non-numeric or masked feature vector")
         if self.normalize:
             vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]
         if not np.isfinite(vector).all():
             raise ValueError("SigLIP returned a non-finite feature vector")
+        if _outside_float32_range(vector):
+            raise ValueError(
+                "SigLIP returned a feature vector outside the float32 range"
+            )
         return vector
 
     def _to_pil(self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]):

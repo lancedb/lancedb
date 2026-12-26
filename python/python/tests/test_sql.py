@@ -257,6 +257,33 @@ def test_non_native_numpy_parameters():
     assert batch.to_pylist() == [{"v": [1.5, None], "k": 7}]
 
 
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+def test_numpy_time_unit_multiplier_parameters(kind):
+    values = np.array([2, "NaT"], dtype=f"{kind}[3ms]")
+    batch = to_parameter_batch(
+        [values[0], values[:1].reshape(()), values, [values[0], values[1]]]
+    )
+
+    plain = values.astype(f"{kind}[ms]")
+    expected = pa.array(plain[:1])
+    assert batch.column(0) == expected
+    assert batch.column(1) == expected
+    assert batch.column(2) == pa.FixedSizeListArray.from_arrays(pa.array(plain), 2)
+    assert batch.column(3).to_pylist() == [pa.array(plain).to_pylist()]
+    assert expected[0].value == 6
+
+
+def test_numpy_time_unit_multiplier_parameter_overflow():
+    with pytest.raises(OverflowError, match="out of range"):
+        to_parameter_batch({"t": np.timedelta64(2**62, "3ms")})
+
+    # A masked value is sent as null, however large it is.
+    cells = np.empty(2, dtype=object)
+    cells[:] = [np.timedelta64(2**62, "3ms"), np.timedelta64(2, "3ms")]
+    batch = to_parameter_batch({"t": np.ma.array(cells, mask=[True, False])})
+    assert batch.to_pylist() == [{"t": [None, timedelta(milliseconds=6)]}]
+
+
 def test_named_parameters_and_batches():
     half = pa.array(np.array([1.0, 2.0], dtype=np.float16))
     batch = to_parameter_batch({"vector": half, "k": 3})
@@ -267,6 +294,13 @@ def test_named_parameters_and_batches():
     assert to_parameter_batch(row) is row
     assert to_parameter_batch(pa.table({"id": [1]})).equals(row)
     assert to_parameter_batch(None) is None
+
+    # Rust cannot import a struct that has an offset inside another struct.
+    points = pa.array([{"point": {"x": 1}}, {"point": {"x": 2}}])
+    row = pa.record_batch({"shape": points}).slice(1)
+    batch = to_parameter_batch(row)
+    assert batch.equals(row)
+    assert batch.column("shape").field("point").offset == 0
 
 
 @pytest.mark.parametrize(

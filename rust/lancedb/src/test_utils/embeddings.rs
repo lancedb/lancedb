@@ -57,3 +57,15 @@ impl EmbeddingFunction for MockEmbed {
         todo!()
     }
 }
+
+/// The first value of each vector, or `None` for a null vector.
+#[cfg(any(feature = "openai", feature = "bedrock"))]
+pub fn first_values(vectors: &dyn Array) -> Vec<Option<f32>> {
+    use arrow::{array::AsArray, datatypes::Float32Type};
+
+    vectors
+        .as_fixed_size_list()
+        .iter()
+        .map(|vector| vector.map(|vector| vector.as_primitive::<Float32Type>().value(0)))
+        .collect()
+}

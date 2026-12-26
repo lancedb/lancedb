@@ -16,11 +16,13 @@ import {
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromRecordBatchToBuffer,
+  readStructRow,
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
 import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
@@ -31,6 +33,7 @@ import {
   materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
+import { withHandle } from "./handle";
 import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
 import {
@@ -53,6 +56,23 @@ import {
   type Reranker,
 } from "./rerankers";
 
+/**
+ * Release a native stream and the files it holds open.
+ *
+ * It never throws, so that it cannot hide the error that ended the read.
+ *
+ * @hidden
+ */
+export async function closeNativeBatches(
+  native: Promise<NativeBatchIterator>,
+): Promise<void> {
+  try {
+    await (await native).close();
+  } catch {
+    // The stream never opened, or is already closed.
+  }
+}
+
 async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
@@ -62,14 +82,24 @@ async function* iterateRecordBatches(
     throw new Error("Invalid iterator state");
   }
 
-  for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
-    const { batches } = tableFromIPC(buffer);
+  let ended = false;
+  try {
+    for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
+      const { batches } = tableFromIPC(buffer);
 
-    if (batches.length !== 1) {
-      throw new Error("Expected only one batch");
+      if (batches.length !== 1) {
+        throw new Error("Expected only one batch");
+      }
+
+      yield batches[0];
     }
-
-    yield batches[0];
+    ended = true;
+  } finally {
+    // The caller can stop early. Without this, the stream keeps its files open
+    // until garbage collection.
+    if (!ended) {
+      await closeNativeBatches(promisedInner);
+    }
   }
 }
 
@@ -79,7 +109,34 @@ export function RecordBatchIterator(
   // Attach a rejection handler eagerly because the async generator body does
   // not run until the caller begins iterating.
   void promisedInner.catch(() => undefined);
-  return iterateRecordBatches(promisedInner);
+  const batches = iterateRecordBatches(promisedInner);
+
+  // Stopping a generator before its first `next()` skips its `finally`, but the
+  // native stream is already open.
+  const next = batches.next.bind(batches);
+  const stop = batches.return.bind(batches);
+  const fail = batches.throw.bind(batches);
+  let started = false;
+  let closed: Promise<void> | undefined;
+  const closeUnstarted = () => {
+    if (!started) {
+      started = true;
+      closed = closeNativeBatches(promisedInner);
+    }
+  };
+  batches.next = () => {
+    started = true;
+    return next();
+  };
+  batches.return = (value) => {
+    closeUnstarted();
+    return stop(value).finally(() => closed);
+  };
+  batches.throw = (error) => {
+    closeUnstarted();
+    return fail(error).finally(() => closed);
+  };
+  return batches;
 }
 
 /**
@@ -218,10 +275,18 @@ function projectedBlobSources(
   schema: Schema,
   projection: [string, string][] | undefined,
 ): BlobSource[] {
+  let projectionSources: Map<string, string> | undefined;
+  if (projection !== undefined) {
+    projectionSources = new Map();
+    for (const [output, source] of projection) {
+      if (!projectionSources.has(output)) {
+        projectionSources.set(output, source);
+      }
+    }
+  }
   const sources: BlobSource[] = [];
   for (const field of schema.fields) {
-    const source =
-      projection?.find(([output]) => output === field.name)?.[1] ?? field.name;
+    const source = projectionSources?.get(field.name) ?? field.name;
     const visit = (child: Field, path: string[]) => {
       if (isBlobField(child) || isBlobDescriptorField(child)) {
         sources.push({
@@ -495,7 +560,7 @@ function parseJsonValue(value: unknown, field: Field): unknown {
       (type.children ?? []).map((child) => [child.name, child]),
     );
     return Object.fromEntries(
-      Object.entries(value).map(([name, childValue]) => [
+      Object.entries(readStructRow(value)).map(([name, childValue]) => [
         name,
         children.has(name)
           ? parseJsonValue(childValue, children.get(name)!)
@@ -517,7 +582,7 @@ function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
   }
   return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
     Object.fromEntries(
-      Object.entries(row).map(([name, value]) => {
+      Object.entries(readStructRow(row)).map(([name, value]) => {
         const field = fields.get(name);
         return [name, field ? parseJsonValue(value, field) : value];
       }),
@@ -601,6 +666,27 @@ function addQueryVectorToNative(
   } else {
     inner.addQueryVector(toFloat32QueryVector(vector));
   }
+}
+
+// `Buffer.slice` shares memory, so use the slice of plain typed arrays.
+const typedArraySlice = Object.getPrototypeOf(Uint8Array.prototype).slice;
+
+/** Copy a query vector, so that the caller can reuse its array before the query runs. */
+function copyQueryVector(vector: Awaited<IntoVector>): Awaited<IntoVector> {
+  try {
+    if (Array.isArray(vector)) {
+      return Array.from(vector);
+    }
+    if (ArrayBuffer.isView(vector)) {
+      return typedArraySlice.call(vector);
+    }
+    if (typeof vector === "object" && vector !== null) {
+      return Float32Array.from(vector);
+    }
+  } catch {
+    // An invalid vector raises its error when the query uses it.
+  }
+  return vector;
 }
 
 function parseQueryDeadline(timeoutMs?: number): number | undefined {
@@ -814,7 +900,7 @@ export class QueryBase<
   protected async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
-    checkScanMemoryBounds = true,
+    checkEnterpriseOptions = true,
     targetVectorColumn?: string,
     snapshot?: NativeTable,
   ): Promise<NativeQueryType> {
@@ -822,7 +908,7 @@ export class QueryBase<
       // Rust rejects scan memory bounds on Enterprise tables, but preparing a
       // deferred query reads the table schema first. Reject before that request.
       if (
-        checkScanMemoryBounds &&
+        checkEnterpriseOptions &&
         this.activeScanMemoryBounds().size > 0 &&
         this.blobContext?.table.isNative() === false
       ) {
@@ -830,14 +916,17 @@ export class QueryBase<
           "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
         );
       }
-      const calls = [...this.deferred.calls];
+      const deferred = this.deferred;
+      const calls = [...deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(
-          trackTotalHits,
-          this.getPaginationContext(),
-          deadlineMs,
-          targetVectorColumn ?? this.getTargetVectorColumn(),
-          snapshot,
+        await withHandle(this.blobContext?.table, () =>
+          deferred.prepare(
+            trackTotalHits,
+            this.getPaginationContext(),
+            deadlineMs,
+            targetVectorColumn ?? this.getTargetVectorColumn(),
+            snapshot,
+          ),
         ),
       );
       for (const call of calls) call(inner);
@@ -1178,6 +1267,15 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    return await withHandle(context.table, () =>
+      this.collectWithBlobs(context, options),
+    );
+  }
+
+  private async collectWithBlobs(
+    context: QueryBlobContext,
+    options?: Partial<QueryExecutionOptions>,
+  ): Promise<ArrowTable> {
     const keepRowId = context.withRowId || selectsRowId(context.projection);
     const timeoutMs = options?.timeoutMs;
     const deadlineMs = parseQueryDeadline(timeoutMs);
@@ -1283,6 +1381,9 @@ export class QueryBase<
   /**
    * Generates an explanation of the query execution plan.
    *
+   * For a hybrid query it returns the plan of the vector search and the plan of the
+   * full-text search. Combining and reranking their results is not part of either plan.
+   *
    * @example
    * import * as lancedb from "@lancedb/lancedb"
    * const db = await lancedb.connect("./.lancedb");
@@ -1304,6 +1405,9 @@ export class QueryBase<
    *
    * This is useful for debugging and performance analysis, as it shows how the query was executed
    * and includes metrics such as elapsed time, rows processed, and I/O statistics.
+   *
+   * For a hybrid query it runs the vector search and the full-text search and returns the
+   * plan of each. It does not run the reranker.
    *
    * @example
    * import * as lancedb from "@lancedb/lancedb"
@@ -1352,6 +1456,34 @@ export class QueryBase<
     const schema = tableFromIPC(schemaBuffer).schema;
     return schema;
   }
+}
+
+function validateRequiredU32Integer(
+  value: number,
+  name: string,
+  min = 0,
+): void {
+  if (value === undefined) {
+    throw new Error(`${name} must be an integer between ${min} and 4294967295`);
+  }
+  validateU32Integer(value, name);
+}
+
+function validatePageSize(pageSize: number): void {
+  validateRequiredU32Integer(pageSize, "pageSize", 1);
+  if (pageSize <= 0) {
+    throw new InvalidInputError("pageSize must be greater than 0");
+  }
+}
+
+function validatePageToken(token: string): void {
+  if (typeof token !== "string") {
+    throw new TypeError("pageToken must be a string");
+  }
+}
+
+function validateMaxResults(maxResults: number): void {
+  validateRequiredU32Integer(maxResults, "maxResults");
 }
 
 export class StandardQueryBase<
@@ -1447,6 +1579,14 @@ export class StandardQueryBase<
   /** @hidden */
   protected paginationConfigured = false;
 
+  /** @hidden */
+  protected copyPaginationStateTo<
+    Target extends NativeQuery | NativeVectorQuery,
+  >(target: StandardQueryBase<Target>): void {
+    target.paginationConfigured = this.paginationConfigured;
+    target.currentPageToken = this.currentPageToken;
+  }
+
   /**
    * @hidden
    */
@@ -1504,17 +1644,23 @@ export class StandardQueryBase<
     pageSize: number,
     options?: { pageToken?: string; maxResults?: number },
   ): this {
-    validateU32Integer(pageSize, "pageSize");
-    if (pageSize <= 0) {
-      throw new InvalidInputError("pageSize must be greater than 0");
+    validatePageSize(pageSize);
+    const pageToken = options?.pageToken;
+    const maxResults = options?.maxResults;
+    if (pageToken !== undefined) {
+      validatePageToken(pageToken);
     }
-    this.paginationConfigured = true;
+    if (maxResults !== undefined) {
+      validateMaxResults(maxResults);
+    }
     this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
-    if (options?.pageToken !== undefined) {
-      this.pageToken(options.pageToken);
+    this.paginationConfigured = true;
+    if (pageToken !== undefined) {
+      this.doCall((inner: NativeQueryType) => inner.pageToken(pageToken));
+      this.currentPageToken = pageToken.length > 0 ? pageToken : undefined;
     }
-    if (options?.maxResults !== undefined) {
-      this.maxResults(options.maxResults);
+    if (maxResults !== undefined) {
+      this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     }
     return this;
   }
@@ -1523,8 +1669,9 @@ export class StandardQueryBase<
    * Resume a cursor-paginated query from the previous page's opaque token.
    */
   pageToken(token: string): this {
-    this.currentPageToken = token.length > 0 ? token : undefined;
+    validatePageToken(token);
     this.doCall((inner: NativeQueryType) => inner.pageToken(token));
+    this.currentPageToken = token.length > 0 ? token : undefined;
     return this;
   }
 
@@ -1532,9 +1679,9 @@ export class StandardQueryBase<
    * Cap the total number of rows emitted across all pages.
    */
   maxResults(maxResults: number): this {
-    validateU32Integer(maxResults, "maxResults");
-    this.paginationConfigured = true;
+    validateMaxResults(maxResults);
     this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
+    this.paginationConfigured = true;
     return this;
   }
 
@@ -1703,6 +1850,10 @@ export interface ExecutableQuery {}
 export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   private targetVectorColumn?: string;
   private hasMultipleQueryVectors = false;
+  // Undefined until this builder calls queryParallelism.
+  private queryParallelismSet?: boolean;
+  // Reads the builder this one prepares from, at execution.
+  private sourceQueryParallelismSet?: () => boolean;
 
   /**
    * @hidden
@@ -1730,7 +1881,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   protected override async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
-    checkScanMemoryBounds = true,
+    checkEnterpriseOptions = true,
     targetVectorColumn?: string,
     snapshot?: NativeTable,
   ): Promise<NativeVectorQuery> {
@@ -1741,12 +1892,33 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         { code: "unsupported" },
       );
     }
+    // Rust rejects this on Enterprise tables, but only after a deferred query
+    // reads the table schema and computes embeddings. Reject before that work.
+    // Paginated queries fail with their own error before preparing.
+    if (
+      this.deferred &&
+      checkEnterpriseOptions &&
+      this.isQueryParallelismSet() &&
+      !this.getPaginationContext().isPaginated &&
+      this.blobContext?.table.isNative() === false
+    ) {
+      throw new NotSupportedError(
+        "Enterprise vector search does not support query_parallelism",
+      );
+    }
     return super.getInner(
       false,
       deadlineMs,
-      checkScanMemoryBounds,
+      checkEnterpriseOptions,
       targetVectorColumn,
       snapshot,
+    );
+  }
+
+  // This builder's own calls are replayed last, so they win over the source's.
+  private isQueryParallelismSet(): boolean {
+    return (
+      this.queryParallelismSet ?? this.sourceQueryParallelismSet?.() ?? false
     );
   }
 
@@ -1856,6 +2028,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         "queryParallelism must be null or an integer between -1 and 2147483647",
       );
     }
+    this.queryParallelismSet = parallelism !== null;
     this.doVectorCall((inner) => inner.queryParallelism(parallelism));
     return this;
   }
@@ -2060,7 +2233,10 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       // query may still be pending, and delaying observation until it resolves
       // can otherwise surface a fast rejection as unhandled.
       const settledVector = Promise.resolve(vector).then(
-        (value) => ({ status: "fulfilled" as const, value }),
+        (value) => ({
+          status: "fulfilled" as const,
+          value: copyQueryVector(value),
+        }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
       const prepare: PrepareQuery<NativeVectorQuery> = async (
@@ -2076,8 +2252,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
             { code: "unsupported" },
           );
         }
-        // The new query already checked the bounds, including ones set on
-        // this builder after this call, before it calls prepare.
+        // The new query already checked the Enterprise options, including ones
+        // set on this builder after this call, before it calls prepare.
         const inner = await this.getInner(
           false,
           deadlineMs,
@@ -2100,6 +2276,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       );
       if (this.deferred) {
         next.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+        next.sourceQueryParallelismSet = () => this.isQueryParallelismSet();
       }
       next.hasMultipleQueryVectors = true;
       next.paginationConfigured = this.paginationConfigured;
@@ -2107,7 +2284,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       return next;
     } else {
       this.hasMultipleQueryVectors = true;
-      this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
+      const copy = copyQueryVector(vector);
+      this.doVectorCall((inner) => addQueryVectorToNative(inner, copy));
       return this;
     }
   }
@@ -2279,6 +2457,15 @@ function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
   };
 }
 
+/** The schema's embedding functions as stored, or undefined if it has none. */
+function embeddingMetadataOf(schema: Schema): string | undefined {
+  const metadata = schema.metadata.get("embedding_functions");
+  // `LanceSchema` stores an empty list when no column has an embedding function.
+  return metadata !== undefined && parseEmbeddingMetadata(metadata).length === 0
+    ? undefined
+    : metadata;
+}
+
 async function snapshotEmbeddingRoute(
   table: NativeTable,
   checkDeadline: () => void,
@@ -2290,7 +2477,7 @@ async function snapshotEmbeddingRoute(
   checkDeadline();
   return {
     table: pinned,
-    embeddingMetadata: schema.metadata.get("embedding_functions"),
+    embeddingMetadata: embeddingMetadataOf(schema),
   };
 }
 
@@ -2345,7 +2532,7 @@ async function resolvePinnedEmbeddingMetadata(
   checkDeadline();
   const schema = tableFromIPC(schemaBuf).schema;
   checkDeadline();
-  return schema.metadata.get("embedding_functions");
+  return embeddingMetadataOf(schema);
 }
 
 export function createAutoQuery(
@@ -2601,6 +2788,44 @@ export class Query extends StandardQueryBase<NativeQuery> {
   }
 
   /**
+   * Control whether a plain scan must preserve storage order.
+   *
+   * Storage order is manifest order: fragments in manifest order, then rows in
+   * fragment order. This does not sort the results; see
+   * {@link Query#orderBy} for that.
+   *
+   * Without a call to this method the backend default applies. An unfiltered
+   * scan of an Embedded table, pinned to one version, returns manifest order.
+   * RTE tables, Enterprise tables and namespace pushdown do not guarantee it,
+   * and neither does a filtered scan that uses a scalar index.
+   *
+   * `true` requires manifest order. It also evaluates filters without scalar
+   * indexes, which can read more data. It returns the same rows with one
+   * exception: with `fastSearch()` on a table that is only partly indexed,
+   * turning off scalar indexes also includes matching unindexed rows (see
+   * `useScalarIndex(false)`). It cannot be combined with a nonempty `orderBy`
+   * or with vector, full-text, hybrid or reranked queries. Enterprise tables
+   * do not support it yet, and RTE tables need `useRTE(false)`. These cases
+   * raise an error when the query runs.
+   *
+   * `false` allows the backend to scan without preserving order. It cannot be
+   * combined with `paginate`.
+   *
+   * Compaction, updates or opening a newer version can change manifest order,
+   * so check out a version when row positions must stay the same across runs.
+   *
+   * @param ordered - Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const rows = await table.query().where("id > 10").scanInOrder().toArray();
+   * ```
+   */
+  scanInOrder(ordered: boolean = true): this {
+    this.doCall((inner) => inner.scanInOrder(ordered));
+    return this;
+  }
+
+  /**
    * Apply a reranker to the candidates from a full-text search.
    * Call `fullTextSearch` or `nearestToText` first. The reranker must implement
    * {@link Reranker.rerankFts}.
@@ -2662,6 +2887,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let next: VectorQuery;
     if (inner instanceof Promise || utilTypes.isPromise(vector)) {
       // Capture the parent before waiting for the vector. Subsequent changes to
       // the parent should not affect this branch, just as with an immediate vector.
@@ -2669,14 +2895,22 @@ export class Query extends StandardQueryBase<NativeQuery> {
         inner instanceof Promise
           ? inner.then((query) => query.cloneQuery())
           : inner.cloneQuery();
-      return new VectorQuery(
-        Promise.all([snapshot, vector]).then(([query, resolvedVector]) =>
+      next = new VectorQuery(
+        Promise.all([
+          snapshot,
+          utilTypes.isPromise(vector)
+            ? vector.then(copyQueryVector)
+            : copyQueryVector(vector),
+        ]).then(([query, resolvedVector]) =>
           nearestToNative(query, resolvedVector),
         ),
         this.blobContext,
       );
+    } else {
+      next = new VectorQuery(nearestToNative(inner, vector), this.blobContext);
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    this.copyPaginationStateTo(next);
+    return next;
   }
 
   /**

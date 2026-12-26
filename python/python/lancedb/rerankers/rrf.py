@@ -70,15 +70,15 @@ class RRFReranker(Reranker):
             [1 / (rank + self.K) for rank in range(1, len(results) + 1)],
             type=pa.float32(),
         )
-        return self._keep_relevance_score(self._set_relevance_scores(results, scores))
+        return self._set_relevance_scores(results, scores)
 
     def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
         """Score vector search results in rank order."""
-        return self._rerank_list(vector_results)
+        return self._drop_search_score(self._rerank_list(vector_results), "_distance")
 
     def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
         """Score full-text search results in rank order."""
-        return self._rerank_list(fts_results)
+        return self._drop_search_score(self._rerank_list(fts_results), "_score")
 
     def rerank_hybrid(
         self,
@@ -136,7 +136,4 @@ class RRFReranker(Reranker):
         )
         combined = self._sort_by_relevance_score(combined)
 
-        if self.score == "relevance":
-            combined = self._keep_relevance_score(combined)
-
-        return combined
+        return self._drop_search_score(combined, "_distance")

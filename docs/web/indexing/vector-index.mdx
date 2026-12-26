@@ -133,7 +133,7 @@ Learn how to configure, build, and search LanceDB vector indexes, including buil
 
 | Parameter | Description |
 | :--- | :--- |
-| `distance_type` | Default is `l2`, others available are `cosine` and `dot`. 
+| `distance_type` | When you choose the index type, the default is `l2`; `cosine` and `dot` are also available, and `IVF_FLAT` supports `hamming` for binary vectors. When you don't, LanceDB uses `l2` for float vectors, `cosine` for multivectors, and `hamming` for binary vectors. |
 | `num_partitions` | The number of IVF partitions constructed (corresponds to the $k$ in $k$-means clustering). This takes precedence over `target_partition_size` if both are set. |
 | `target_partition_size` | An alternative IVF sizing knob that derives the partition count by setting the number of rows per partition. `num_partitions` takes precedence over `target_partition_size` if both are set. If neither is set the number of partitions is automatically calculated based on the number of rows and the index type. |
 | `num_sub_vectors` | Applies to `IVF_PQ`; defaults to `dimension // 16` (or `dimension // 8` if not a multiple of 16). Larger values produce better recall and slower search. |

@@ -843,6 +843,15 @@ describe("Cursor pagination", () => {
         [...p1Ids, ...p2AfterAppend.toArray().map((r) => r.id)].sort(),
       ).toEqual([1, 2, 3]);
 
+      // Closing the table lets a page that is still being prepared finish.
+      const closing = await embDb.openTable(tName);
+      const p2WhileClosing = closing
+        .search("query", route)
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      closing.close();
+      expect((await p2WhileClosing).toArray()).toHaveLength(1);
+
       // Intervening overwrite with a plain Arrow table WITHOUT embedding_functions
       // metadata: verify metadata removal, then verify a fresh Page 2 builder
       // resolves the pinned snapshot schema and succeeds.
@@ -900,5 +909,213 @@ describe("Cursor pagination", () => {
     }
 
     void PagedEmbedding;
+  });
+});
+
+describe("pagination argument validation atomicity", () => {
+  it("validates paginate, pageToken, and maxResults before mutating query state", async () => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(dir.name);
+    const name = `pagination_validate_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 1, text: "alpha", vector: [1, 0] },
+      { id: 2, text: "beta", vector: [0.9, 0.1] },
+      { id: 3, text: "gamma", vector: [0, 1] },
+    ]);
+    try {
+      const builders = [
+        () => table.query(),
+        () => table.vectorSearch([1, 0]),
+        () => table.vectorSearch(Promise.resolve([1, 0])),
+        () => table.search([1, 0]),
+      ];
+
+      for (const make of builders) {
+        for (const badPageSize of [
+          0,
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          4294967296,
+          "2",
+          null,
+          undefined,
+        ]) {
+          const q = make();
+          expect(() => q.paginate(badPageSize as unknown as number)).toThrow(
+            badPageSize === 0 ? InvalidInputError : Error,
+          );
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        for (const badMax of [
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          Number.NEGATIVE_INFINITY,
+          4294967296,
+          "2",
+          null,
+        ]) {
+          const q = make();
+          expect(() =>
+            q.paginate(2, { maxResults: badMax as unknown as number }),
+          ).toThrow(Error);
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        for (const badToken of [null, 123, true, {}, ["tok"]]) {
+          const q = make();
+          expect(() =>
+            q.paginate(2, { pageToken: badToken as unknown as string }),
+          ).toThrow(TypeError);
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        const mixed = make();
+        expect(() =>
+          mixed.paginate(2, { pageToken: "tok", maxResults: -1 }),
+        ).toThrow(Error);
+        await expect(mixed.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await mixed.limit(1).toArray()).length).toBe(1);
+
+        const p1 = await make().paginate(1).toPage();
+        expect(p1.nextPageToken).toBeDefined();
+        const expectedPage2Ids = (
+          await make().paginate(1, { pageToken: p1.nextPageToken }).toPage()
+        )
+          .toArray()
+          .map((row) => row.id);
+
+        // Failed pageToken() must preserve an existing token and page size.
+        const resumed = make().paginate(1, { pageToken: p1.nextPageToken });
+        expect(() => resumed.pageToken(123 as unknown as string)).toThrow(
+          TypeError,
+        );
+        expect((await resumed.toPage()).toArray().map((row) => row.id)).toEqual(
+          expectedPage2Ids,
+        );
+
+        // Failed paginate() with valid pageToken + invalid maxResults must preserve
+        // pageSize, pageToken, and maxResults on an already-paginated builder.
+        const active = make().paginate(1, { pageToken: p1.nextPageToken });
+        expect(() =>
+          active.paginate(2, { pageToken: "other-tok", maxResults: -1 }),
+        ).toThrow(Error);
+        expect((await active.toPage()).toArray().map((row) => row.id)).toEqual(
+          expectedPage2Ids,
+        );
+
+        const directMax = make();
+        expect(() =>
+          directMax.maxResults(undefined as unknown as number),
+        ).toThrow(Error);
+        await expect(directMax.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await directMax.limit(1).toArray()).length).toBe(1);
+
+        const directTok = make();
+        expect(() =>
+          directTok.pageToken(undefined as unknown as string),
+        ).toThrow(TypeError);
+        await expect(directTok.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await directTok.limit(1).toArray()).length).toBe(1);
+
+        // Explicitly undefined optional fields behave as omitted.
+        const optUndef = await make()
+          .paginate(1, { pageToken: undefined, maxResults: undefined })
+          .toPage();
+        expect(optUndef.toArray().length).toBe(1);
+
+        const emptyTok = await make().paginate(1, { pageToken: "" }).toPage();
+        expect(emptyTok.toArray().length).toBe(1);
+      }
+    } finally {
+      dir.removeCallback();
+    }
+  });
+
+  it("preserves pagination state across Query.nearestTo", async () => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connect(dir.name);
+      const table = await db.createTable("nearest_to_pagination", [
+        { id: 1, vector: [1, 0] },
+        { id: 2, vector: [0.9, 0.1] },
+        { id: 3, vector: [0, 1] },
+      ]);
+
+      // Single-vector pagination and continuation through Query.nearestTo
+      const p1 = await table.query().paginate(1).nearestTo([1, 0]).toPage();
+      expect(p1.toArray().map((row) => row.id)).toEqual([1]);
+      expect(p1.nextPageToken).toBeDefined();
+
+      const p2 = await table
+        .query()
+        .paginate(1)
+        .pageToken(p1.nextPageToken!)
+        .nearestTo(Promise.resolve([1, 0]))
+        .toPage();
+      expect(p2.toArray().map((row) => row.id)).toEqual([2]);
+
+      // Multi-vector batch queries after paginate()/maxResults().nearestTo()
+      // must fail with PaginationError("unsupported") rather than InvalidInputError
+      // or waiting on a rejecting/pending vector promise.
+      for (const build of [
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo([1, 0])
+            .addQueryVector([0, 1])
+            .toArrow(),
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo(Promise.resolve([1, 0]))
+            .addQueryVector([0, 1])
+            .toPage(),
+        () =>
+          table
+            .query()
+            .maxResults(1)
+            .nearestTo([1, 0])
+            .addQueryVector([0, 1])
+            .toArrow(),
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo([1, 0])
+            .addQueryVector(Promise.reject(new Error("vec boom")))
+            .toPage(),
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo([1, 0])
+            .addQueryVector(
+              new Promise<number[]>(() => {
+                // Intentionally never settles; pagination guard must reject first.
+              }),
+            )
+            .toPage(),
+      ]) {
+        try {
+          await build();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("unsupported");
+        }
+      }
+    } finally {
+      dir.removeCallback();
+    }
   });
 });

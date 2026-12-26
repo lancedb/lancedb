@@ -14,7 +14,7 @@ from pydantic import ConfigDict
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
-from .utils import AUDIO, IMAGES, TEXT
+from .utils import AUDIO, IMAGES, TEXT, _outside_float32_range
 
 
 @register("imagebind", safe_to_restore=True)
@@ -26,6 +26,18 @@ class ImageBindEmbeddings(EmbeddingFunction):
 
     to download package, run :
         `pip install imagebind-packaged==0.1.2`
+
+    Parameters
+    ----------
+    name : str, default "imagebind_huge"
+        ImageBind model identifier.
+    device : str, default "cpu"
+        Device used for inference.
+    normalize : bool, default False
+        L2-normalize each embedding row after inference without mutating the
+        model output tensor. Rows are scaled by their maximum absolute value
+        before computing the norm so extreme float32 magnitudes stay accurate,
+        and all-zero rows stay zero instead of producing NaN or infinity.
     """
 
     name: str = "imagebind_huge"
@@ -40,12 +52,26 @@ class ImageBindEmbeddings(EmbeddingFunction):
         self._audio_extensions = (".mp3", ".wav", ".flac", ".ogg", ".aac")
         self._image_extensions = (".jpg", ".jpeg", ".png", ".gif", ".bmp")
 
+    def __setattr__(self, name, value):
+        if name == "device" and value != self.device:
+            # A load already in progress must finish before we invalidate it.
+            with self._model_lock:
+                super().__setattr__(name, value)
+                self.__dict__.pop("embedding_model", None)
+            return
+        super().__setattr__(name, value)
+
     @cached_property
     def _model_lock(self):
         # Python 3.12+ can run this getter concurrently, so share the first lock.
         return self.__dict__.setdefault("_model_lock", threading.Lock())
 
-    @cached_property
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "embedding_model")
+
+    # cached_property would write the model again after releasing the lock.
+    @property
     def embedding_model(self):
         """Load the model once per provider, even across concurrent batches."""
         cache = self.__dict__
@@ -83,9 +109,35 @@ class ImageBindEmbeddings(EmbeddingFunction):
         ----------
         query : IMAGES or AUDIO
             A single query or a batch of text, image paths, and audio paths.
-            Bytes must represent a supported image or audio path.
+            Bytes and path objects must represent a supported image or audio path.
         """
         return self.compute_source_embeddings(query)
+
+    @staticmethod
+    def _normalize_features(features: np.ndarray) -> np.ndarray:
+        if (
+            np.ma.is_masked(features)
+            or features.dtype.kind not in "iuf"
+            or features.ndim == 0
+            or features.shape[-1] == 0
+        ):
+            return features
+        values = features if features.dtype.kind == "f" else features.astype(np.float64)
+        one = values.dtype.type(1)
+        # Scale each row before squaring to avoid overflow and underflow in the norm,
+        # and keep zero rows as zeros instead of dividing by zero.
+        with np.errstate(divide="ignore", invalid="ignore", under="ignore"):
+            scale = np.max(np.abs(values), axis=-1, keepdims=True)
+            safe_scale = np.where(scale == 0, one, scale)
+            scaled = values / safe_scale
+            norm_input = (
+                scaled.astype(np.float32) if values.dtype.itemsize < 4 else scaled
+            )
+            norm = np.linalg.norm(norm_input, axis=-1, keepdims=True).astype(
+                values.dtype, copy=False
+            )
+            safe_norm = np.where(norm == 0, one, norm)
+            return scaled / safe_norm
 
     def generate_image_embeddings(self, image: IMAGES) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -96,9 +148,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         }
         with torch.no_grad():
             image_features = self.embedding_model(inputs)[self._ModalityType.VISION]
+            features = image_features.cpu().numpy()
             if self.normalize:
-                image_features /= image_features.norm(dim=-1, keepdim=True)
-            return image_features.cpu().numpy().squeeze()
+                features = self._normalize_features(features)
+            return features.squeeze()
 
     def generate_audio_embeddings(self, audio: AUDIO) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -109,9 +162,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         }
         with torch.no_grad():
             audio_features = self.embedding_model(inputs)[self._ModalityType.AUDIO]
+            features = audio_features.cpu().numpy()
             if self.normalize:
-                audio_features /= audio_features.norm(dim=-1, keepdim=True)
-            return audio_features.cpu().numpy().squeeze()
+                features = self._normalize_features(features)
+            return features.squeeze()
 
     def generate_text_embeddings(self, text: TEXT) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -122,9 +176,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         }
         with torch.no_grad():
             text_features = self.embedding_model(inputs)[self._ModalityType.TEXT]
+            features = text_features.cpu().numpy()
             if self.normalize:
-                text_features /= text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().numpy().squeeze()
+                features = self._normalize_features(features)
+            return features.squeeze()
 
     def compute_source_embeddings(
         self, source: Union[IMAGES, AUDIO], *args, **kwargs
@@ -133,8 +188,8 @@ class ImageBindEmbeddings(EmbeddingFunction):
         Get the embeddings for the given sourcefield column in the pydantic model.
         Batch inputs by modality and return embeddings in source order.
         Null rows get a null embedding.
-        Bytes must represent a supported image or audio path. Raw media
-        content is unsupported.
+        Bytes and path objects must represent a supported image or audio path.
+        Raw media content is unsupported.
         """
         source = list(self.sanitize_input(source))
         indices_by_modality: dict[str, list[int]] = defaultdict(list)
@@ -150,9 +205,12 @@ class ImageBindEmbeddings(EmbeddingFunction):
                 modality = "image"
             else:
                 modality = "text"
-            if isinstance(value, bytes) and (modality == "text" or b"\x00" in value):
+            if isinstance(value, (bytes, os.PathLike)) and (
+                modality == "text" or "\x00" in source[i]
+            ):
                 raise ValueError(
-                    "ImageBind bytes must represent a supported image or audio path"
+                    "ImageBind bytes and path objects must represent a supported "
+                    "image or audio path"
                 )
             indices_by_modality[modality].append(i)
 
@@ -174,9 +232,19 @@ class ImageBindEmbeddings(EmbeddingFunction):
                     f"ImageBind returned embedding shape {vectors.shape} for "
                     f"{modality} inputs; expected {expected_shape}"
                 )
+            if np.ma.is_masked(vectors) or vectors.dtype.kind not in "iuf":
+                raise ValueError(
+                    "ImageBind returned non-numeric or masked embeddings for "
+                    f"{modality} inputs"
+                )
             if not np.isfinite(vectors).all():
                 raise ValueError(
                     f"ImageBind returned non-finite embeddings for {modality} inputs"
+                )
+            if _outside_float32_range(vectors):
+                raise ValueError(
+                    "ImageBind returned embeddings outside the float32 range for "
+                    f"{modality} inputs"
                 )
             for i, vector in zip(indices, vectors):
                 embeddings[i] = vector

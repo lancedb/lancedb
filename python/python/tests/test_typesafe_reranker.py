@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -344,3 +345,110 @@ def test_sdk_transport_and_retries(batch_size, retry_once):
                 question["instructions"]["document"] == "document"
                 for question in payload["questions"].values()
             )
+
+
+@pytest.mark.parametrize("batch_size", [1, 40])
+def test_mutating_instructions_and_criteria_updates_requests(batch_size):
+    reranker = fake_reranker(batch_size=batch_size, criteria={})
+    table = vector_results(["doc"])
+
+    reranker.rerank_vector("q1", table)
+    reranker.instructions = "updated question"
+    reranker.criteria = {"true": "yes", "false": "no"}
+    reranker.rerank_vector("q2", table)
+
+    reranker.instructions = "second question"
+    reranker.criteria = {}
+    reranker.rerank_vector("q3", table)
+
+    calls = reranker._client.system_one.call_args_list
+    assert len(calls) == 3
+
+    q1 = next(iter(calls[0].kwargs["questions"].values()))
+    assert "criteria" not in q1
+
+    q2 = next(iter(calls[1].kwargs["questions"].values()))
+    assert q2["criteria"] == {"true": "yes", "false": "no"}
+    if batch_size == 1:
+        assert q2["instructions"] == "updated question"
+    else:
+        assert q2["instructions"]["question"] == "updated question"
+
+    q3 = next(iter(calls[2].kwargs["questions"].values()))
+    assert "criteria" not in q3
+    if batch_size == 1:
+        assert q3["instructions"] == "second question"
+    else:
+        assert q3["instructions"]["question"] == "second question"
+
+
+def test_default_criteria_is_copied_per_instance():
+    from lancedb.rerankers.typesafe import DEFAULT_CRITERIA
+
+    original_true = DEFAULT_CRITERIA["true"]
+    first = TypeSafeReranker()
+    first.criteria["true"] = "mutated"
+
+    second = TypeSafeReranker()
+    assert DEFAULT_CRITERIA["true"] == original_true
+    assert second.criteria["true"] == original_true
+    assert second.criteria is not first.criteria
+
+
+@pytest.mark.parametrize("concurrent_calls", [1, 2])
+def test_client_initialized_once_across_threads(monkeypatch, concurrent_calls):
+    import time
+    from types import SimpleNamespace
+    import lancedb.rerankers.typesafe as ts_mod
+
+    init_count = 0
+    count_lock = Lock()
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            nonlocal init_count
+            time.sleep(0.05)
+            with count_lock:
+                init_count += 1
+
+        def system_one(self, state, questions, model):
+            answers = {qid: SimpleNamespace(noul=0.5) for qid in questions}
+            return SimpleNamespace(answers=answers)
+
+    monkeypatch.setattr(
+        ts_mod,
+        "attempt_import_or_raise",
+        lambda *args, **kwargs: SimpleNamespace(TypeSafeClient=FakeClient),
+    )
+
+    reranker = TypeSafeReranker(batch_size=1, max_concurrency=4)
+    rows = vector_results(["a", "b", "c", "d"])
+    start = Barrier(concurrent_calls, timeout=5)
+
+    def rerank():
+        start.wait()
+        return reranker.rerank_vector("q", rows)
+
+    with ThreadPoolExecutor(max_workers=concurrent_calls) as pool:
+        calls = [pool.submit(rerank) for _ in range(concurrent_calls)]
+        for call in calls:
+            assert call.result(timeout=5)["_relevance_score"].to_pylist() == [0.5] * 4
+    assert init_count == 1
+
+
+def test_all_null_documents_skip_client_initialization(monkeypatch):
+    import lancedb.rerankers.typesafe as ts_mod
+
+    called = False
+
+    def fail_import(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("typesafe_sdk should not be imported for all-null docs")
+
+    monkeypatch.setattr(ts_mod, "attempt_import_or_raise", fail_import)
+
+    reranker = TypeSafeReranker(batch_size=1, max_concurrency=2)
+    result = reranker.rerank_vector("q", vector_results([None, None]))
+    assert result["_relevance_score"].to_pylist() == [0.0, 0.0]
+    assert not called

@@ -449,3 +449,79 @@ def test_clip_extreme_scale(provider, scale):
     with np.errstate(all="ignore"):
         result = func._feature_vector(features)
     np.testing.assert_allclose(result, [0.6, 0.8], rtol=1e-6)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("shape", [(2, 3), (0,), ()])
+def test_clip_probe_width(monkeypatch, provider, shape):
+    from lancedb.embeddings import get_registry
+
+    cls = get_registry().get(provider)
+    func = cls.model_construct()
+    func._ndims = None
+    responses = iter([np.ones(shape), np.ones(3)])
+    monkeypatch.setattr(
+        cls, "generate_text_embeddings", lambda self, text: next(responses)
+    )
+    with pytest.raises(ValueError, match="shape"):
+        func.ndims()
+    assert func.ndims() == func.ndims() == 3
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_clip_rejects_masked_and_bool_features(provider, normalize):
+    from lancedb.embeddings import get_registry
+
+    class _FakeArrayFeatures:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def cpu(self):
+            return self
+
+        def detach(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    func = get_registry().get(provider).model_construct(normalize=normalize)
+    for bad in (
+        np.ma.array([[np.nan, 1.0]], mask=[[True, False]]),
+        np.array([[True, False]], dtype=bool),
+    ):
+        with pytest.raises(ValueError, match="non-numeric or masked"):
+            func._feature_vector(_FakeArrayFeatures(bad))
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_clip_rejects_out_of_float32_range_and_accepts_float16(provider):
+    from lancedb.embeddings import get_registry
+
+    class _FakeArrayFeatures:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def cpu(self):
+            return self
+
+        def detach(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    func = get_registry().get(provider).model_construct(normalize=False)
+    for bad_val in (1e39, -1e39):
+        arr = np.array([[bad_val, 1.0]], dtype=np.float64)
+        with pytest.raises(ValueError, match="float32 range"):
+            func._feature_vector(_FakeArrayFeatures(arr))
+
+    ok_f16 = np.array([[1.0, 2.0]], dtype=np.float16)
+    out = func._feature_vector(_FakeArrayFeatures(ok_f16))
+    np.testing.assert_array_equal(out, np.array([1.0, 2.0], dtype=np.float16))
+
+    ok_unmasked = np.ma.array([[1.0, 2.0]], mask=[[False, False]])
+    out_unmasked = func._feature_vector(_FakeArrayFeatures(ok_unmasked))
+    np.testing.assert_array_equal(out_unmasked, [1.0, 2.0])

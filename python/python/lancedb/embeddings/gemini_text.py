@@ -63,6 +63,8 @@ def _response_embeddings(response, count: int, noun: str = "inputs") -> Sequence
 def _validate_finite_numeric_vector(
     values: object, *, expected_dim: int, index: int, cast_float32: bool
 ) -> np.ndarray:
+    if np.ma.is_masked(values):
+        raise ValueError(f"Gemini returned masked embedding values at index {index}")
     raw = np.asarray(values)
     if raw.shape != (expected_dim,):
         raise ValueError(
@@ -187,6 +189,10 @@ class GeminiText(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[np.array]:
+        if self._overrides(
+            GeminiText, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         texts = self.sanitize_input(texts)
         kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
         return self._generate_embeddings(texts, max_retries=self.max_retries, **kwargs)
@@ -369,6 +375,8 @@ class GeminiMultimodal(EmbeddingFunction):
         return self._compute_source_embeddings(inputs, max_retries=0)
 
     def compute_source_embeddings_with_retry(self, inputs) -> list[np.ndarray | None]:
+        if self._overrides(GeminiMultimodal, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(inputs)
         return self._compute_source_embeddings(inputs, max_retries=self.max_retries)
 
     def _compute_source_embeddings(

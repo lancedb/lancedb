@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use super::EmbeddingFunction;
+use super::{EmbeddingFunction, embed_present_texts};
 use arrow::{
     array::{AsArray, PrimitiveBuilder},
     datatypes::{
@@ -27,6 +27,8 @@ use hf_hub::{
 use tokenizers::{Encoding, PaddingParams, TruncationParams, tokenizer::Tokenizer};
 
 /// Compute embeddings using huggingface sentence-transformers.
+///
+/// Source rows with a null text get a null vector.
 ///
 /// Stable releases up to 0.43.0 and previews up to 0.43.0-beta.15 averaged in the padding that
 /// the tokenizer adds (the default model's tokenizer pads every text to 128 tokens) and ignored
@@ -106,13 +108,28 @@ impl SentenceTransformersEmbeddingsBuilder {
         }
     }
 
-    /// The sentence-transformers model to use.
+    /// Set the Hugging Face model to use, such as `intfloat/e5-small-v2`.
     /// Defaults to `all-MiniLM-L6-v2`
     ///
+    /// A name without an organization is looked up under `sentence-transformers/`.
+    ///
     /// Texts longer than the model's `max_seq_length` are cut off, as in the Python package.
+    ///
+    /// Note: the model has to be a BERT model that averages its token embeddings (mean pooling).
+    /// The pooling set in the model's repository is not read.
     pub fn model<S: Into<String>>(mut self, name: S) -> Self {
         self.model = Some(name.into());
         self
+    }
+
+    /// The Hugging Face repository to load the model from.
+    fn repo_id(&self) -> String {
+        let name = self.model.as_deref().unwrap_or("all-MiniLM-L6-v2");
+        if name.contains('/') {
+            name.to_string()
+        } else {
+            format!("sentence-transformers/{}", name)
+        }
     }
 
     pub fn device<D: Into<Device>>(mut self, device: D) -> Self {
@@ -170,8 +187,7 @@ impl SentenceTransformersEmbeddingsBuilder {
     }
 
     pub fn build(mut self) -> crate::Result<SentenceTransformersEmbeddings> {
-        let model_id = self.model.as_deref().unwrap_or("all-MiniLM-L6-v2");
-        let model_id = format!("sentence-transformers/{}", model_id);
+        let model_id = self.repo_id();
         let config = self.config_path.as_deref().unwrap_or("config.json");
         let tokenizer = self.tokenizer_path.as_deref().unwrap_or("tokenizer.json");
         let model_path = self.model_path.as_deref().unwrap_or("model.safetensors");
@@ -587,20 +603,22 @@ impl EmbeddingFunction for SentenceTransformersEmbeddings {
     }
 
     fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> crate::Result<Arc<dyn Array>> {
-        let len = source.len();
-        let n_dims = self.ndims()?;
-        let (inner, dtype) = self.compute_inner(source)?;
+        embed_present_texts(self, source, false, |source| {
+            let len = source.len();
+            let n_dims = self.ndims()?;
+            let (inner, dtype) = self.compute_inner(source)?;
 
-        let fsl = DataType::new_fixed_size_list(dtype, n_dims as i32, false);
+            let fsl = DataType::new_fixed_size_list(dtype, n_dims as i32, false);
 
-        // We can't use the FixedSizeListBuilder here because it always adds a null bitmap
-        // and we want to explicitly work with non-nullable arrays.
-        let array_data = ArrayData::builder(fsl)
-            .len(len)
-            .add_child_data(inner.into_data())
-            .build()?;
+            // We can't use the FixedSizeListBuilder here because it always adds a null bitmap
+            // and we want to explicitly work with non-nullable arrays.
+            let array_data = ArrayData::builder(fsl)
+                .len(len)
+                .add_child_data(inner.into_data())
+                .build()?;
 
-        Ok(Arc::new(FixedSizeListArray::from(array_data)))
+            Ok(Arc::new(FixedSizeListArray::from(array_data)))
+        })
     }
 
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> crate::Result<Arc<dyn Array>> {
@@ -707,6 +725,27 @@ mod tests {
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "{actual:?} != {expected:?}");
         }
+    }
+
+    #[test]
+    fn model_name_with_organization_is_used_as_is() {
+        for name in [
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "intfloat/e5-small-v2",
+        ] {
+            let builder = SentenceTransformersEmbeddings::builder().model(name);
+            assert_eq!(builder.repo_id(), name);
+        }
+    }
+
+    #[test]
+    fn model_name_without_organization_uses_sentence_transformers() {
+        let builder = SentenceTransformersEmbeddings::builder();
+        assert_eq!(builder.repo_id(), "sentence-transformers/all-MiniLM-L6-v2");
+        assert_eq!(
+            builder.model("paraphrase-MiniLM-L6-v2").repo_id(),
+            "sentence-transformers/paraphrase-MiniLM-L6-v2"
+        );
     }
 
     #[test]
@@ -890,5 +929,35 @@ mod tests {
         let query_out = model.compute_query_embeddings(empty).unwrap();
         assert_eq!(query_out.len(), 0);
         assert_eq!(query_out.data_type(), &DataType::Float32);
+    }
+
+    #[test]
+    fn null_texts_get_null_vectors() {
+        let model = test_model(&VarMap::new(), 2, false);
+        let source = Arc::new(StringArray::from(vec![
+            Some("red"),
+            None,
+            Some("red apple"),
+        ]));
+        let output = model.compute_source_embeddings(source.clone()).unwrap();
+        assert_eq!(output.data_type(), model.dest_type().unwrap().as_ref());
+        let vectors = output.as_fixed_size_list();
+        assert_eq!(vectors.len(), 3);
+        assert!(vectors.is_null(1));
+        for (row, text) in [(0, "red"), (2, "red apple")] {
+            assert!(vectors.is_valid(row));
+            let vector = vectors.value(row);
+            assert_close(
+                vector.as_primitive::<Float32Type>().values(),
+                &embed(&model, text),
+            );
+        }
+
+        let nulls = Arc::new(StringArray::new_null(2));
+        let output = model.compute_source_embeddings(nulls).unwrap();
+        assert_eq!(output.data_type(), model.dest_type().unwrap().as_ref());
+        assert_eq!(output.null_count(), 2);
+
+        assert!(model.compute_query_embeddings(source).is_err());
     }
 }

@@ -172,7 +172,7 @@ async fn cleanup_data_file(dataset: &Dataset, file: &DataFile) -> lance::Result<
         // Only Lance sidecars under this fresh data file's key belong to
         // the transaction. Never follow blob URIs from the input.
         let blob_dir = data_path.parent().unwrap_or_default().join(stem);
-        let mut blobs = store.inner.list(Some(&blob_dir));
+        let mut blobs = store.list_objects(Some(&blob_dir));
         while let Some(blob) = blobs.try_next().await? {
             if blob.location.parent().as_ref() == Some(&blob_dir)
                 && let Some(name) = blob.location.filename()
@@ -192,13 +192,13 @@ async fn cleanup_data_file(dataset: &Dataset, file: &DataFile) -> lance::Result<
 }
 
 async fn delete_if_present(
-    store: &lance_io::object_store::ObjectStore,
-    path: &object_store::path::Path,
+    store: &lance_io::storage::Storage,
+    path: &lance_io::storage::Path,
 ) -> lance::Result<()> {
     match store.delete(path).await {
         Ok(()) => Ok(()),
-        Err(error) if error.is_not_found() => Ok(()),
-        Err(error) => Err(error),
+        Err(lance_io::storage::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

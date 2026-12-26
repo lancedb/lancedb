@@ -12,6 +12,8 @@ const {
   TransformersEmbeddingFunction,
 } = require("../../dist/embedding/transformers");
 
+const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
+
 async function createMockTransformers(
   hiddenSize = 2,
   outputWidth = hiddenSize ?? 2,
@@ -303,6 +305,273 @@ async function main() {
       assert.deepEqual(await embedding.computeSourceEmbeddings([]), []);
       assert.equal(tokenizerCalls, 0);
       assert.equal(forwardCalls, 0);
+      return;
+    }
+    case "invalid-float32-values": {
+      const { transformers } = await createMockTransformers(2, 2);
+      const invalidCases = [
+        {
+          name: "Float32 NaN",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float32",
+              Float32Array.from(
+                Array.from({ length: dims[0] * dims[1] }, (_, i) =>
+                  i === 0 ? [Number.NaN, 1] : [1, 2],
+                ).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "Float32 +Infinity",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float32",
+              Float32Array.from(
+                Array.from({ length: dims[0] * dims[1] }, (_, i) =>
+                  i === 0 ? [Number.POSITIVE_INFINITY, 1] : [1, 2],
+                ).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "Float32 -Infinity",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float32",
+              Float32Array.from(
+                Array.from({ length: dims[0] * dims[1] }, (_, i) =>
+                  i === 0 ? [Number.NEGATIVE_INFINITY, 1] : [1, 2],
+                ).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "Float64 positive overflow (1e40)",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float64",
+              Float64Array.from(
+                Array.from({ length: dims[0] * dims[1] }, () => [
+                  1e40, 1,
+                ]).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "Float64 negative overflow (-1e40)",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float64",
+              Float64Array.from(
+                Array.from({ length: dims[0] * dims[1] }, () => [
+                  -1e40, 1,
+                ]).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "Float64 just above FLOAT32_MAX (3.4028235e38)",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float64",
+              Float64Array.from(
+                Array.from({ length: dims[0] * dims[1] }, () => [
+                  3.4028235e38, 1,
+                ]).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "Float64 rounding overflow (3.4028236e38)",
+          makeTensor: (dims) =>
+            new transformers.Tensor(
+              "float64",
+              Float64Array.from(
+                Array.from({ length: dims[0] * dims[1] }, () => [
+                  3.4028236e38, 1,
+                ]).flat(),
+              ),
+              [...dims, 2],
+            ),
+        },
+        {
+          name: "BigInt64Array pooled data",
+          makeTensor: (dims) => {
+            const data = Array.from({ length: dims[0] * dims[1] * 2 }, () => 1);
+            data.constructor = function bigIntArrayFactory(len) {
+              const target = new BigInt64Array(len);
+              return new Proxy(target, {
+                get(t, prop) {
+                  const val = Reflect.get(t, prop, t);
+                  return typeof val === "function" ? val.bind(t) : val;
+                },
+                set(t, prop, val) {
+                  if (typeof prop === "string" && /^\d+$/.test(prop)) {
+                    t[Number(prop)] = BigInt(Math.trunc(val));
+                    return true;
+                  }
+                  return Reflect.set(t, prop, val, t);
+                },
+              });
+            };
+            return { type: "int64", data, dims: [...dims, 2] };
+          },
+        },
+      ];
+
+      for (const { makeTensor } of invalidCases) {
+        transformers.AutoModel.from_pretrained = async () => ({
+          config: {
+            // biome-ignore lint/style/useNamingConvention: Transformers model config.
+            hidden_size: 2,
+          },
+          async forward({ input_ids: inputIds }) {
+            return {
+              // biome-ignore lint/style/useNamingConvention: Transformers model output.
+              last_hidden_state: makeTensor(inputIds.dims),
+            };
+          },
+        });
+        const embedding = new TransformersEmbeddingFunction();
+        await embedding.init();
+        const error = /Transformers returned an invalid embedding at index 0/i;
+        await assert.rejects(
+          embedding.computeSourceEmbeddings(["short"]),
+          error,
+        );
+        await assert.rejects(embedding.computeQueryEmbeddings("short"), error);
+      }
+
+      // Second item invalid reports index 1
+      transformers.AutoModel.from_pretrained = async () => ({
+        config: {
+          // biome-ignore lint/style/useNamingConvention: Transformers model config.
+          hidden_size: 2,
+        },
+        async forward({ input_ids: inputIds }) {
+          const [batch, seq] = inputIds.dims;
+          const values = [];
+          for (let b = 0; b < batch; b++) {
+            for (let s = 0; s < seq; s++) {
+              values.push(b === 1 ? Number.NaN : 1, 2);
+            }
+          }
+          return {
+            // biome-ignore lint/style/useNamingConvention: Transformers model output.
+            last_hidden_state: new transformers.Tensor(
+              "float32",
+              Float32Array.from(values),
+              [batch, seq, 2],
+            ),
+          };
+        },
+      });
+      const batchEmbedding = new TransformersEmbeddingFunction();
+      await batchEmbedding.init();
+      await assert.rejects(
+        batchEmbedding.computeSourceEmbeddings(["short", "long"]),
+        /Transformers returned an invalid embedding at index 1/i,
+      );
+      return;
+    }
+    case "valid-float32-boundaries": {
+      const { transformers } = await createMockTransformers(2, 2);
+      transformers.AutoModel.from_pretrained = async () => ({
+        config: {
+          // biome-ignore lint/style/useNamingConvention: Transformers model config.
+          hidden_size: 2,
+        },
+        async forward({ input_ids: inputIds }) {
+          return {
+            // biome-ignore lint/style/useNamingConvention: Transformers model output.
+            last_hidden_state: new transformers.Tensor(
+              "float32",
+              Float32Array.from([FLOAT32_MAX, -FLOAT32_MAX]),
+              [...inputIds.dims, 2],
+            ),
+          };
+        },
+      });
+      const embedding = new TransformersEmbeddingFunction();
+      await embedding.init();
+      assert.deepEqual(await embedding.computeQueryEmbeddings("short"), [
+        FLOAT32_MAX,
+        -FLOAT32_MAX,
+      ]);
+      assert.deepEqual(await embedding.computeSourceEmbeddings(["short"]), [
+        [FLOAT32_MAX, -FLOAT32_MAX],
+      ]);
+
+      // Zero, -0, and subnormals in Float64Array stay valid float32 coordinates
+      transformers.AutoModel.from_pretrained = async () => ({
+        config: {
+          // biome-ignore lint/style/useNamingConvention: Transformers model config.
+          hidden_size: 2,
+        },
+        async forward({ input_ids: inputIds }) {
+          return {
+            // biome-ignore lint/style/useNamingConvention: Transformers model output.
+            last_hidden_state: new transformers.Tensor(
+              "float64",
+              Float64Array.from([-0, 1.401298464324817e-45]),
+              [...inputIds.dims, 2],
+            ),
+          };
+        },
+      });
+      const subnormalEmbedding = new TransformersEmbeddingFunction();
+      await subnormalEmbedding.init();
+      assert.deepEqual(
+        await subnormalEmbedding.computeQueryEmbeddings("short"),
+        [0, 1.401298464324817e-45],
+      );
+      return;
+    }
+    case "invalid-float32-table-write": {
+      const { transformers } = await createMockTransformers(2, 2);
+      transformers.AutoModel.from_pretrained = async () => ({
+        config: {
+          // biome-ignore lint/style/useNamingConvention: Transformers model config.
+          hidden_size: 2,
+        },
+        async forward({ input_ids: inputIds }) {
+          return {
+            // biome-ignore lint/style/useNamingConvention: Transformers model output.
+            last_hidden_state: new transformers.Tensor(
+              "float64",
+              Float64Array.from([1e40, 0.5]),
+              [...inputIds.dims, 2],
+            ),
+          };
+        },
+      });
+      const embedding = new TransformersEmbeddingFunction();
+      await embedding.init();
+
+      const directory = mkdtempSync(join(tmpdir(), "lancedb-tf-float32-"));
+      const db = await connect(directory);
+      try {
+        const schema = LanceSchema({
+          text: embedding.sourceField(new Utf8()),
+          vector: embedding.vectorField(),
+        });
+        const table = await db.createEmptyTable("embeddings", schema);
+        await assert.rejects(
+          table.add([{ text: "short" }]),
+          /Transformers returned an invalid embedding at index 0/i,
+        );
+        assert.equal(await table.countRows(), 0);
+      } finally {
+        db.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
       return;
     }
     default:

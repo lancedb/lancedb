@@ -119,9 +119,10 @@ export abstract class EmbeddingFunction<
    * returned by {@link getSensitiveKeys}.
    */
   protected resolveVariables(config: Partial<M>): Partial<M> {
-    this.#config = config;
+    // The caller may edit or reuse its options object after this.
+    this.#config = copyPlain(config);
     return getVariableRegistry().resolveVariables(
-      config,
+      this.#config as FunctionOptions,
       this.getSensitiveKeys(),
     ) as Partial<M>;
   }
@@ -347,6 +348,42 @@ export async function embedNonNullTexts(
   ) as number[][];
 }
 
+const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
+
+/**
+ * Check whether a value is a finite IEEE-754 float32 coordinate.
+ * @internal
+ */
+export function isFloat32Coordinate(value: unknown): value is number {
+  return (
+    typeof value === "number" && value >= -FLOAT32_MAX && value <= FLOAT32_MAX
+  );
+}
+
+/**
+ * Validate that an embedding vector is non-empty and contains only finite
+ * IEEE-754 float32 coordinates.
+ * @internal
+ */
+export function validateFloat32Embedding(
+  providerName: string,
+  embedding: readonly unknown[],
+  index: number,
+): void {
+  if (embedding.length === 0) {
+    throw new Error(
+      `${providerName} returned an invalid embedding at index ${index}: embedding must not be empty`,
+    );
+  }
+  for (let i = 0; i < embedding.length; i++) {
+    if (!isFloat32Coordinate(embedding[i])) {
+      throw new Error(
+        `${providerName} returned an invalid embedding at index ${index}: expected finite float32 numbers`,
+      );
+    }
+  }
+}
+
 /**
  * Item returned in an embedding provider response list.
  * @internal
@@ -390,6 +427,9 @@ export function extractOrderedEmbeddings(
   }
 
   if (indexedCount === 0) {
+    for (let i = 0; i < unindexed.length; i++) {
+      validateFloat32Embedding(providerName, unindexed[i], i);
+    }
     return unindexed;
   }
   if (indexedCount !== data.length) {
@@ -427,6 +467,7 @@ export function extractOrderedEmbeddings(
         `${providerName} returned a missing embedding for index: ${i}`,
       );
     }
+    validateFloat32Embedding(providerName, embedding, i);
     result.push(embedding);
   }
   return result;
@@ -466,6 +507,21 @@ export function* batchTextsByTokenBudget(
 export interface FieldOptions<T extends DataType = DataType> {
   datatype: T;
   dims?: number;
+}
+
+/** Copy plain objects and arrays, also nested ones. Return any other value as is. */
+function copyPlain<T>(value: T, seen = new Map<unknown, unknown>()): T {
+  if (typeof value !== "object" || value === null) return value;
+  if (seen.has(value)) return seen.get(value) as T;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== Array.prototype) return value;
+  const copy = Array.isArray(value) ? [] : {};
+  seen.set(value, copy);
+  const properties = Object.getOwnPropertyDescriptors(value);
+  for (const property of Object.values(properties)) {
+    if ("value" in property) property.value = copyPlain(property.value, seen);
+  }
+  return Object.defineProperties(copy, properties) as T;
 }
 
 function isFieldOptions(

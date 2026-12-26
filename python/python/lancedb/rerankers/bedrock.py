@@ -120,7 +120,9 @@ class BedrockReranker(Reranker):
             raise ValueError("Bedrock returned a non-finite relevance score") from exc
         if not pc.all(pc.is_finite(relevance)).as_py():
             raise ValueError("Bedrock returned a non-finite relevance score")
-        result_set = self._set_relevance_scores(result_set.take(indices), relevance)
+        result_set = self._set_relevance_scores(
+            self._take_rows(result_set, indices), relevance
+        )
         return self._sort_by_relevance_score(result_set)
 
     def rerank_hybrid(
@@ -133,7 +135,7 @@ class BedrockReranker(Reranker):
         return self._keep_relevance_score(self._rerank(combined, query))
 
     def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
-        return self._keep_relevance_score(self._rerank(vector_results, query))
+        return self._drop_search_score(self._rerank(vector_results, query), "_distance")
 
     def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
-        return self._keep_relevance_score(self._rerank(fts_results, query))
+        return self._drop_search_score(self._rerank(fts_results, query), "_score")

@@ -106,6 +106,11 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             update=update, deep=deep
         )
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"region", "profile_name", "assumed_role", "role_session_name"}:
+            self.__dict__.pop("client", None)
+
     def _invoke_model(
         self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
     ) -> object:
@@ -318,6 +323,10 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[List[float]]:
+        if self._overrides(
+            BedRockText, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self.compute_source_embeddings(
             texts, *args, max_retries=self.max_retries, **kwargs
         )
@@ -325,6 +334,13 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[List[float]]:
+        if self._overrides(
+            BedRockText,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self.compute_source_embeddings(
             query, input_type=self.query_input_type, max_retries=self.max_retries
         )
@@ -521,11 +537,15 @@ class BedrockImage(_BedrockEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, images: Union[IMAGES, os.PathLike, List[os.PathLike]], *args, **kwargs
     ) -> list[list[float] | None]:
+        if self._overrides(BedrockImage, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_sources(images, max_retries=self.max_retries)
 
     def compute_query_embeddings_with_retry(
         self, query: "str | Image", *args, **kwargs
     ) -> list[list[float]]:
+        if self._overrides(BedrockImage, "compute_query_embeddings"):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_query(query, max_retries=self.max_retries)
 
     def _embed_sources(

@@ -15,6 +15,7 @@ package com.lancedb;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -219,6 +220,57 @@ public class LanceDbRestClientTest {
   }
 
   @Test
+  public void testSendsConfiguredHeaders() throws IOException {
+    List<Headers> requests = Collections.synchronizedList(new ArrayList<Headers>());
+    HttpServer server = startServer();
+    server.createContext(
+        "/",
+        exchange -> {
+          requests.add(exchange.getRequestHeaders());
+          // On Java 11, an unread body breaks the next request on this connection.
+          byte[] buffer = new byte[1024];
+          while (exchange.getRequestBody().read(buffer) != -1) {
+            // Discard request body.
+          }
+          exchange.sendResponseHeaders(200, -1);
+          exchange.close();
+        });
+
+    try (LanceDbRestClient client =
+        LanceDbNamespaceClientBuilder.newBuilder()
+            .apiKey("test-key")
+            .database("test-db")
+            .endpoint("http://127.0.0.1:" + server.getAddress().getPort())
+            .config("header.x-tenant", "tenant-1")
+            .config("headers.x-region", "west")
+            .config("header.X-Api-Key", "other-key")
+            .config("header.X-LanceDb-Database", "other-db")
+            .config("header.content-type", "text/plain")
+            .config("header.content-length", "0")
+            .config("header.transfer-encoding", "chunked")
+            .config("header.", "no name")
+            .config("header. x-space", "bad name")
+            .config("header.x-api-key:x", "bad name")
+            .config("header.x-line", "bad\nvalue")
+            .config("delimiter", "not a header")
+            .buildRestClient()) {
+      client.post("/v1/table/my_table/enable_rte/", Collections.singletonMap("a", 1));
+      client.post("/v1/table/my_table/get_rte_stats/", null);
+    }
+
+    assertEquals(2, requests.size());
+    for (Headers headers : requests) {
+      assertEquals(Collections.singletonList("tenant-1"), headers.get("x-tenant"));
+      assertEquals(Collections.singletonList("west"), headers.get("x-region"));
+      assertEquals(Collections.singletonList("test-key"), headers.get("x-api-key"));
+      assertEquals(Collections.singletonList("test-db"), headers.get("x-lancedb-database"));
+      assertFalse(headers.containsKey("x-line"));
+      assertFalse(headers.containsKey("delimiter"));
+    }
+    assertTrue(requests.get(0).getFirst("content-type").startsWith("application/json"));
+  }
+
+  @Test
   public void testRejectsBaseUriWithMissingHostQueryOrFragment() {
     List<String> invalidBaseUris =
         Arrays.asList(
@@ -231,7 +283,8 @@ public class LanceDbRestClientTest {
     for (String invalidBaseUri : invalidBaseUris) {
       assertThrows(
           IllegalArgumentException.class,
-          () -> new LanceDbRestClient(invalidBaseUri, "test-key", "test-db"),
+          () ->
+              new LanceDbRestClient(invalidBaseUri, "test-key", "test-db", Collections.emptyMap()),
           "Expected IllegalArgumentException for baseUri: " + invalidBaseUri);
     }
   }

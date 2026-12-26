@@ -114,6 +114,28 @@ def test_jina_reranker_resolves_api_key(monkeypatch, api_key, env_key, expected)
     assert client.headers["Authorization"] == f"Bearer {expected}"
 
 
+@pytest.mark.parametrize("api_key", [None, "", "  "])
+def test_jina_reranker_does_not_persist_env_api_key(monkeypatch, api_key):
+    import copy
+    import pickle
+
+    monkeypatch.setenv("JINA_API_KEY", "env-secret-1")
+    reranker = JinaReranker(api_key=api_key)
+
+    assert reranker._client.headers["Authorization"] == "Bearer env-secret-1"
+    assert reranker.api_key == api_key
+    raw = pickle.dumps(reranker)
+    assert b"env-secret-1" not in raw
+
+    monkeypatch.setenv("JINA_API_KEY", "env-secret-2")
+    restored = pickle.loads(raw)
+    copied = copy.deepcopy(reranker)
+    assert restored.api_key == api_key
+    assert restored._client.headers["Authorization"] == "Bearer env-secret-2"
+    assert copied.api_key == api_key
+    assert copied._client.headers["Authorization"] == "Bearer env-secret-2"
+
+
 @pytest.mark.parametrize(
     "body",
     [

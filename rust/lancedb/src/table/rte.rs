@@ -318,6 +318,8 @@ impl Table {
 
     /// Converge this table's RTE write path into its base table.
     ///
+    /// This operation is available on LanceDB Enterprise tables only.
+    ///
     /// One `flush` to freeze every memtable into an SSTable, then compaction triggers
     /// until every generation that existed at that moment has reached base.
     /// The loop runs client-side, reading progress from `get_rte_stats`, so
@@ -352,6 +354,8 @@ impl Table {
     /// Freeze every table shard's active memtable into an SSTable without touching the
     /// base table.
     ///
+    /// This operation is available on LanceDB Enterprise tables only.
+    ///
     /// Independently useful: flushing makes memtable rows readable from an SSTable at
     /// a lower per-query cost. On a node that has not claimed this table it
     /// claims it and replays the WAL log first — reporting "nothing to flush"
@@ -363,6 +367,8 @@ impl Table {
     /// Run one bounded SSTable compaction pass per table shard, reporting what
     /// it merged and what is left.
     ///
+    /// This operation is available on LanceDB Enterprise tables only.
+    ///
     /// One pass, not convergence: that bounds each request's cost and gives a
     /// caller driving its own cadence a progress signal per round trip.
     pub async fn compact_rte(&self) -> Result<()> {
@@ -370,6 +376,8 @@ impl Table {
     }
 
     /// Read live per-table-shard RTE state.
+    ///
+    /// This operation is available on LanceDB Enterprise tables only.
     ///
     /// Answers "how far behind is my fresh tier", "which table shard is hot", and
     /// "why is my fresh-tier vector search brute-force". Mutates no table

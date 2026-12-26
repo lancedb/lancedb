@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib.util
+import math
 import random
 from unittest import mock
 
@@ -14,6 +15,7 @@ from lancedb.query import (
     LanceHybridQueryBuilder,
     LanceQueryBuilder,
     MatchQuery,
+    PhraseQuery,
     _hybrid_sub_query_limit,
     _hybrid_vector_ef,
     _partition_by_query_index,
@@ -21,6 +23,7 @@ from lancedb.query import (
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionConfig
+from lancedb.expr import col
 from lancedb.rerankers import LinearCombinationReranker, MRRReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
@@ -291,6 +294,42 @@ def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Tabl
     assert "_distance" in requested
     assert "_score" in requested
     assert "_relevance_score" in requested
+
+
+ROW_ID_PROJECTIONS = [
+    ["text", "_rowid"],
+    {"text": "text", "_rowid": "_rowid"},
+    {"text": col("text"), "_rowid": col("_rowid")},
+]
+
+
+@pytest.mark.parametrize("columns", ROW_ID_PROJECTIONS, ids=["list", "sql", "expr"])
+def test_hybrid_returns_selected_rowid(sync_table: Table, columns):
+    def hybrid():
+        return sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
+
+    result = hybrid().select(columns).to_arrow()
+    taken = sync_table.take_row_ids(result["_rowid"].to_pylist()).to_arrow()
+    assert taken["text"].to_pylist() == result["text"].to_pylist()
+
+    batches = hybrid().select(columns).to_batches().read_all()
+    assert batches["_rowid"].to_pylist() == result["_rowid"].to_pylist()
+
+    assert "_rowid" not in hybrid().select(["text"]).to_arrow().column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("columns", ROW_ID_PROJECTIONS, ids=["list", "sql", "expr"])
+async def test_async_hybrid_returns_selected_rowid(table: AsyncTable, columns):
+    def hybrid():
+        return table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+
+    result = await hybrid().select(columns).to_arrow()
+    taken = await table.take_row_ids(result["_rowid"].to_pylist()).to_arrow()
+    assert taken["text"].to_pylist() == result["text"].to_pylist()
+
+    without = await hybrid().select(["text"]).to_arrow()
+    assert "_rowid" not in without.column_names
 
 
 @pytest.mark.parametrize("method", ["distance_type", "metric"])
@@ -1180,7 +1219,7 @@ def test_hybrid_phrase_query_is_preserved_in_analyze_plan():
     )
 
     assert len(analyzed_queries) == 2
-    assert analyzed_queries[1].full_text_query.query == '"puppy runs"'
+    assert analyzed_queries[1].full_text_query.query == PhraseQuery("puppy runs")
     assert distributed_metric_modes == ["full", "full"]
 
 
@@ -1256,6 +1295,27 @@ def test_normalize_scores():
             assert pc.equal(result, expected), (
                 f"Expected {expected} but got {result} for invert={invert}"
             )
+
+
+@pytest.mark.parametrize(
+    "scores, tie_value, expected",
+    [
+        ([0.0, 0.25, 1.0, math.inf], 0.0, [0.0, 0.125, 0.5, 1.0]),
+        ([-math.inf, 0.0, 1.0], 0.0, [0.0, 0.5, 1.0]),
+        ([-math.inf, 1e20, math.inf], 0.0, [0.0, 0.5, 1.0]),
+        ([math.inf, math.inf], 0.0, [0.0, 0.0]),
+        ([-math.inf, -math.inf], 1.0, [1.0, 1.0]),
+        ([None, math.nan, 0.0, math.inf], 0.0, [None, math.nan, 0.0, 1.0]),
+        # The range of these finite scores overflows
+        ([-2.56e38, 0.0, 2.56e38], 0.0, [0.0, 0.5, 1.0]),
+    ],
+)
+def test_normalize_infinite_scores(scores, tie_value, expected):
+    scores = pa.array(scores, pa.float32())
+    for scores in [scores, pa.chunked_array([scores[:1], scores[1:]])]:
+        result = LanceHybridQueryBuilder._normalize_scores(scores, tie_value=tie_value)
+        assert result.type == pa.float32()
+        assert result.to_pylist() == pytest.approx(expected, nan_ok=True)
 
 
 @pytest.mark.parametrize("normalize", ["score", "rank"])
@@ -1457,6 +1517,63 @@ async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
 
     per_query = _hits_per_query(hits)
     assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
+class _DropVectorReranker(Reranker):
+    """Returns float64 scores and leaves out the vector column."""
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        merged = self.merge_results(vector_results, fts_results)
+        merged = merged.drop_columns(["vector", "_distance"])
+        return merged.append_column("_relevance_score", pa.array([1.0] * len(merged)))
+
+
+def test_hybrid_batch_ignores_columns_of_empty_queries(mem_db):
+    table = mem_db.create_table("docs", EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid")
+        # The second query vector finds nothing, and neither does the text.
+        .vector([[0.0, 0.0], [100.0, 100.0]])
+        .text("cherry")
+        .distance_range(upper_bound=1.0)
+        .rerank(_DropVectorReranker())
+    )
+    result = query.to_arrow()
+
+    assert _hits_per_query(result.to_pylist()) == {0: [0]}
+    assert result["_relevance_score"].to_pylist() == [1.0]
+    assert "vector" not in result.column_names
+
+    # The offset skips the only hit.
+    assert query.offset(1).to_arrow().schema == result.schema
+
+
+def test_hybrid_without_hits_with_nested_extension_column(mem_db):
+    tensor = pa.fixed_shape_tensor(pa.float32(), [2])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+            ("nested", pa.struct([("t", tensor)])),
+        ]
+    )
+    table = mem_db.create_table("docs", schema=schema)
+    table.add(EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([0.0, 0.0])
+        .text("cherry")
+    )
+
+    assert query.where("id < 0").to_arrow().num_rows == 0
+    query = table.search(query_type="hybrid", vector_column_name="vector")
+    query = query.vector([0.0, 0.0]).text("apple").offset(50)
+    assert query.to_arrow().num_rows == 0
 
 
 def test_partition_by_query_index_edge_cases():
@@ -1953,6 +2070,53 @@ def test_hybrid_tied_fts_matches_share_fts_weight(tmp_path, normalize):
     # Both FTS matches have the same BM25 score, so both rank above the
     # document without the keyword.
     assert results["text"].to_pylist()[-1] == "cherry plum"
+
+
+@pytest.mark.parametrize(
+    "query, metric, expected",
+    [
+        ([1.0, 0.0], "l2", [2, 3, 0, 1]),
+        ([-1e20, 0.0], "l2", [0, 1, 2, 3]),
+        ([1e20, 0.0], "dot", [1, 2, 3, 0]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_hybrid_search_with_infinite_distances(tmp_path, query, metric, expected):
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table(
+            {
+                "id": range(4),
+                "text": ["apple a", "apple b", "apple c", "apple d"],
+                "vector": pa.array(
+                    [[0.0, 0.0], [1e20, 0.0], [1.0, 0.0], [1.0, 0.1]],
+                    pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    reranker = LinearCombinationReranker(return_score="all")
+    results = (
+        table.search(query_type="hybrid")
+        .vector(query)
+        .text("apple")
+        .distance_type(metric)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    async_results = await (
+        async_table.query()
+        .nearest_to(query)
+        .nearest_to_text("apple")
+        .distance_type(metric)
+        .rerank(reranker)
+        .to_arrow()
+    )
+    for result in [results, async_results]:
+        assert result["id"].to_pylist() == expected
+        assert all(map(math.isfinite, result["_relevance_score"].to_pylist()))
 
 
 @pytest.mark.parametrize("column", ["_score", "_distance"])
