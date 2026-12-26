@@ -3905,3 +3905,147 @@ def test_validator_that_replaces_map_reader(mem_db, in_union):
 
     with pytest.raises(ValueError, match="duplicate map key"):
         table.search().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", [True, False])
+@pytest.mark.parametrize("shape", ["mapping", "model", "dataclass", "typed_dict"])
+async def test_validator_that_reshapes_map_reader(
+    mem_db, mem_db_async, shape, collision
+):
+    from dataclasses import dataclass
+    from typing import Union
+
+    from pydantic import AfterValidator
+    from typing_extensions import TypedDict
+
+    class Other(TypedDict):
+        unrelated: Annotated[dict[str, int], Field(alias="payload")]
+
+    @dataclass
+    class Reader:
+        payload: dict[frozenset[int], str]
+
+    class DictReader(TypedDict):
+        payload: dict[frozenset[int], str]
+
+    class Projection(pydantic.BaseModel):
+        values: dict[frozenset[int], str]
+
+    @dataclass
+    class DataclassProjection:
+        kind: Literal["projection"]
+        values: dict[frozenset[int], str]
+
+    if shape == "typed_dict":
+        annotation = Annotated[
+            DictReader, AfterValidator(lambda reader: {"values": reader["payload"]})
+        ]
+    else:
+        project = {
+            "mapping": lambda reader: {"values": reader.payload},
+            "model": lambda reader: Projection(values=reader.payload),
+            "dataclass": lambda reader: DataclassProjection(
+                "projection", reader.payload
+            ),
+        }[shape]
+        other = DataclassProjection if shape == "dataclass" else Other
+        annotation = Union[other, Annotated[Reader, AfterValidator(project)]]
+    Row = pydantic.create_model("Row", __base__=LanceModel, child=(annotation, ...))
+
+    entries = [([1, 2], "a"), ([2, 1] if collision else [3], "b")]
+    child = pa.struct([("payload", pa.map_(pa.list_(pa.int64()), pa.string()))])
+    data = pa.table({"child": pa.array([{"payload": entries}], type=child)})
+    table = mem_db.create_table("reshaped", data)
+    async_table = await mem_db_async.create_table("reshaped", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+        return
+    [row] = table.search().to_pydantic(Row)
+    [async_row] = await async_table.query().to_pydantic(Row)
+    assert row == async_row
+    values = row.child["values"] if isinstance(row.child, dict) else row.child.values
+    assert values == {frozenset({1, 2}): "a", frozenset({3}): "b"}
+
+
+@pytest.mark.parametrize("collision", [True, False])
+@pytest.mark.parametrize("reader", ["adds_key", "before", "wrap", "init", "hidden"])
+def test_map_keys_that_validators_handle(mem_db, reader, collision):
+    from pydantic import (
+        AfterValidator,
+        BeforeValidator,
+        PlainValidator,
+        TypeAdapter,
+        WrapValidator,
+    )
+
+    values = dict[frozenset[str], str]
+    if reader == "adds_key":
+        # The result has as many keys as the stored map.
+        values = Annotated[values, AfterValidator(lambda v: {**v, "added": "c"})]
+    elif reader == "before":
+        values = Annotated[values, BeforeValidator(lambda v: dict(v))]
+    elif reader == "wrap":
+        values = Annotated[values, WrapValidator(lambda v, read: [read(v)])]
+    elif reader == "hidden":
+        values = Annotated[values, PlainValidator(TypeAdapter(values).validate_python)]
+
+    class Child(pydantic.BaseModel):
+        payload: values
+
+        if reader == "init":
+
+            def __init__(self, **data):
+                super().__init__(**data)
+
+    class Row(LanceModel):
+        child: Child
+
+    entries = [(["a", "b"], "a"), (["b", "a"] if collision else ["c"], "b")]
+    child = pa.struct([("payload", pa.map_(pa.list_(pa.string()), pa.string()))])
+    data = pa.table({"child": pa.array([{"payload": entries}], type=child)})
+    table = mem_db.create_table("validators", data)
+
+    # Nothing shows which keys a plain validator reads.
+    if collision or reader == "hidden":
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        return
+    [row] = table.search().to_pydantic(Row)
+    stored = {frozenset(key): value for key, value in entries}
+    expected = {
+        "adds_key": {**stored, "added": "c"},
+        "wrap": [stored],
+    }.get(reader, stored)
+    assert row.child.payload == expected
+
+
+@pytest.mark.parametrize("lower", ["outer", "inner"])
+def test_map_keys_of_a_type_that_fields_share(mem_db, lower):
+    from pydantic import ConfigDict
+    from typing_extensions import TypeAliasType
+
+    Values = TypeAliasType("Values", dict[frozenset[str], str])
+
+    class Child(pydantic.BaseModel):
+        model_config = ConfigDict(str_to_lower=lower == "inner")
+        payload: Values
+        other: Optional[Values] = None
+
+    class Row(LanceModel):
+        model_config = ConfigDict(str_to_lower=lower == "outer")
+        child: Child
+
+    child = pa.struct([("payload", pa.map_(pa.list_(pa.string()), pa.string()))])
+    entries = [(["A"], "a"), (["a"], "b")]
+    data = pa.table({"child": pa.array([{"payload": entries}], type=child)})
+    table = mem_db.create_table("shared_type", data)
+
+    # The version of Pydantic decides which of the two settings a shared type has.
+    read = Row(child={"payload": {("A",): "a", ("a",): "b"}})
+    if len(read.child.payload) == 1:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
