@@ -236,6 +236,7 @@ import {
   RecordBatchIterator,
   TakeQuery,
   VectorQuery,
+  closeNativeBatches,
   createAutoQuery,
   createEmbeddingQuery,
   instanceOfFullTextQuery,
@@ -3750,8 +3751,13 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 
   async #release(): Promise<void> {
     const iterator = this.#iterator;
+    const setup = this.#setup;
     this.#iterator = undefined;
     this.#setup = undefined;
+    if (iterator === undefined && setup !== undefined) {
+      // `schema()` opened the stream, but no batch was read.
+      await closeNativeBatches(setup);
+    }
     if (iterator?.return !== undefined) {
       try {
         await iterator.return();
