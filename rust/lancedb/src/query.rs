@@ -1893,6 +1893,13 @@ impl Query {
     /// If there is more than one vector column you must use [`Query::column`]
     /// to specify which column you would like to compare with.
     ///
+    /// A fixed size list of int8 is a vector column too. In LanceDB Embedded, if a
+    /// float or uint8 vector column also matches the dimension of the query, that
+    /// column is searched unless [`Query::column`] names the int8 one. Every component
+    /// of a query against an int8 column must be a whole number from -128 to 127, or
+    /// the query fails with [`Error::InvalidInput`] when it runs. Int8 columns do not
+    /// support vector indexes, so these queries always use a flat search.
+    ///
     /// If no index has been created on the vector column then a vector query
     /// will perform a distance comparison between the query vector and every
     /// vector in the database and then sort the results.  This is sometimes
@@ -4710,10 +4717,10 @@ mod tests {
     use arrow::{
         array::downcast_array,
         compute::concat_batches,
-        datatypes::{Int32Type, UInt8Type},
+        datatypes::{Int8Type, Int32Type, UInt8Type},
     };
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+        FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatch, RecordBatchIterator,
         StringArray, StructArray, cast::AsArray, types::Float32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -6684,6 +6691,193 @@ mod tests {
         let query_index = results["query_index"].as_primitive::<Int32Type>();
         assert!(query_index.values().contains(&0));
         assert!(query_index.values().contains(&1));
+    }
+
+    async fn int8_vector_table() -> Table {
+        let vectors = FixedSizeListArray::from_iter_primitive::<Int8Type, _, _>(
+            vec![
+                Some(vec![Some(100), Some(0)]),
+                Some(vec![Some(-128), Some(127)]),
+                Some(vec![Some(-3), Some(-4)]),
+            ],
+            2,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("vector", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2])), Arc::new(vectors)],
+        )
+        .unwrap();
+        connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("int8_vectors", batch)
+            .execute()
+            .await
+            .unwrap()
+    }
+
+    async fn collect_one_batch(query: &VectorQuery) -> RecordBatch {
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        concat_batches(&results[0].schema(), &results).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::l2(DistanceType::L2, [2, 0, 1], [0.0, 10625.0, 32786.0])]
+    #[case::cosine(DistanceType::Cosine, [2, 1, 0], [0.0, 1.1376, 1.6])]
+    #[case::dot(DistanceType::Dot, [2, 1, 0], [-24.0, 125.0, 301.0])]
+    #[tokio::test]
+    async fn test_int8_vector_search(
+        #[case] distance_type: DistanceType,
+        #[case] expected_ids: [i32; 3],
+        #[case] expected_distances: [f32; 3],
+    ) {
+        let table = int8_vector_table().await;
+        let query = table
+            .query()
+            .nearest_to(&[-3.0, -4.0])
+            .unwrap()
+            .distance_type(distance_type);
+
+        let results = collect_one_batch(&query).await;
+        assert_eq!(
+            results["id"].as_primitive::<Int32Type>().values(),
+            &expected_ids
+        );
+        let distances = results["_distance"].as_primitive::<Float32Type>();
+        for (actual, expected) in distances.values().iter().zip(expected_distances) {
+            assert!(
+                (actual - expected).abs() < 1e-3,
+                "{distance_type:?}: {actual} != {expected}"
+            );
+        }
+    }
+
+    // Without an offset the queries share one scan; with one, each query has its own.
+    #[rstest::rstest]
+    #[case::shared_scan(0, [(0, 0), (1, 1)])]
+    #[case::scan_per_query(1, [(0, 2), (1, 2)])]
+    #[tokio::test]
+    async fn test_int8_vector_batch_search(
+        #[case] offset: usize,
+        #[case] expected: [(i32, i32); 2],
+    ) {
+        let table = int8_vector_table().await;
+        let query = table
+            .query()
+            .nearest_to(&[100.0, 0.0])
+            .unwrap()
+            .add_query_vector(&[-128.0, 127.0])
+            .unwrap()
+            .limit(1)
+            .offset(offset);
+
+        let results = collect_one_batch(&query).await;
+        let mut found = results["query_index"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                results["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect::<Vec<_>>();
+        found.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_int8_vector_search_rejects_inexact_queries(
+        #[values(0.5, 128.0, -129.0)] value: f32,
+        #[values(false, true)] is_batch: bool,
+    ) {
+        let table = int8_vector_table().await;
+        let mut query = table.query().nearest_to(&[1.0, value]).unwrap();
+        if is_batch {
+            query = query.add_query_vector(&[1.0, 2.0]).unwrap();
+        }
+
+        let error = query.execute().await.err().unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains(&format!(
+                "int8 column `vector` must contain only whole numbers from -128 to 127, got {value}"
+            )),
+            "{error}"
+        );
+    }
+
+    // A request built by hand reaches the table without the Float32 conversion that
+    // `nearest_to` applies.
+    #[rstest::rstest]
+    #[case::float64_fraction(Arc::new(Float64Array::from(vec![0.9, 0.0])), Some("0.9"))]
+    #[case::float64_range(Arc::new(Float64Array::from(vec![0.0, 128.0])), Some("128"))]
+    #[case::int32_range(Arc::new(Int32Array::from(vec![-129, 0])), Some("-129"))]
+    #[case::float64(Arc::new(Float64Array::from(vec![-3.0, -4.0])), None)]
+    #[case::int32(Arc::new(Int32Array::from(vec![-3, -4])), None)]
+    #[case::int8(Arc::new(Int8Array::from(vec![-3, -4])), None)]
+    #[tokio::test]
+    async fn test_int8_vector_search_checks_other_query_types(
+        #[case] vector: Arc<dyn Array>,
+        #[case] rejected: Option<&str>,
+        // Two vectors with an offset run one scan each; one vector has a single scan.
+        #[values(1, 2)] num_queries: usize,
+    ) {
+        let table = int8_vector_table().await;
+        let request = VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(1),
+                offset: Some(num_queries - 1),
+                ..Default::default()
+            },
+            query_vector: vec![vector; num_queries],
+            ..Default::default()
+        };
+
+        let results = table
+            .base_table()
+            .query(
+                &AnyQuery::VectorQuery(request),
+                QueryExecutionOptions::default(),
+            )
+            .await;
+        if let Some(value) = rejected {
+            let error = results.err().unwrap();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains(&format!(
+                    "int8 column `vector` must contain only whole numbers from -128 to 127, got {value}"
+                )),
+                "{error}"
+            );
+        } else {
+            let results = results.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let results = concat_batches(&results[0].schema(), &results).unwrap();
+            let expected = if num_queries == 1 {
+                vec![2]
+            } else {
+                vec![0, 0]
+            };
+            assert_eq!(
+                results["id"].as_primitive::<Int32Type>().values(),
+                expected.as_slice()
+            );
+        }
     }
 
     type HybridBetweenLegs = futures::future::BoxFuture<'static, Result<()>>;

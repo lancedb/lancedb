@@ -6099,6 +6099,56 @@ async def test_vector_dispatch_dtypes_and_shapes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("column", [None, "vector"])
+async def test_int8_vector_search(mem_db, mem_db_async, column):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[1, 2, 3, 4], [-128, 127, 0, -7]], pa.list_(pa.int8(), 4)
+            ),
+        }
+    )
+    table = mem_db.create_table("int8", data)
+    async_table = await mem_db_async.create_table("int8", data)
+
+    async def search(query):
+        async_query = async_table.query().nearest_to(query)
+        if column is not None:
+            async_query = async_query.column(column)
+        return (
+            table.search(query, vector_column_name=column).limit(1).to_arrow(),
+            await async_query.limit(1).to_arrow(),
+        )
+
+    vector = [-128, 127, 0, -7]
+    for query in (vector, np.array(vector, np.int8), pa.array(vector, pa.int8())):
+        for result in await search(query):
+            assert result["id"].to_pylist() == [2]
+            assert result["_distance"].to_pylist() == [0.0]
+
+    for result in await search(np.array([vector, [1, 2, 3, 4]], np.int8)):
+        ids = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert dict(ids) == {0: 2, 1: 1}
+
+    with pytest.raises(ValueError, match="whole numbers from -128 to 127, got 0.5"):
+        await search([0.5, 0.0, 0.0, 0.0])
+
+
+def test_search_defaults_to_float_column_next_to_int8(mem_db):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "small": pa.array([[1, 2], [3, 4]], pa.list_(pa.int8(), 2)),
+            "vector": pa.array([[3.0, 4.0], [1.0, 2.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = mem_db.create_table("mixed", data)
+
+    assert table.search([1.0, 2.0]).limit(1).to_arrow()["id"].to_pylist() == [2]
+
+
+@pytest.mark.asyncio
 async def test_vector_dispatch_binary_generator_and_column_inference(
     mem_db, mem_db_async
 ):
