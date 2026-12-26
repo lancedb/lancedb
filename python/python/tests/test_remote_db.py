@@ -4901,7 +4901,12 @@ async def test_remote_count_rows_expr_filter(use_async):
             predicates.append(json.loads(body)["predicate"])
             send_json(request, 3)
 
-    filters = [col("userId") > 1, "userId > 2"]
+    filters = [
+        col("userId") > 1,
+        "userId > 2",
+        col("userId").is_null(),
+        abs(-(-col("userId")) % 3) == 1,
+    ]
     if use_async:
         async with mock_lancedb_connection_async(handler) as db:
             table = await db.open_table("test")
@@ -4912,7 +4917,12 @@ async def test_remote_count_rows_expr_filter(use_async):
             table = db.open_table("test")
             for filter in filters:
                 assert table.count_rows(filter) == 3
-    assert predicates == ["(`userId` > 1)", "userId > 2"]
+    assert predicates == [
+        "(`userId` > 1)",
+        "userId > 2",
+        "`userId` IS NULL",
+        "(abs((-(-`userId`) % 3)) = 1)",
+    ]
 
 
 @contextlib.contextmanager

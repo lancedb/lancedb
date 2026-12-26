@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
+import pickle
+import sys
+import threading
+import types
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -45,6 +53,41 @@ def _fake_instructor(monkeypatch, results=None):
             source_instruction="Represent the document: ",
             query_instruction="Represent the question: ",
         )
+    )
+
+
+@pytest.mark.parametrize("second", [[0.0, 1.0], [0.0, 0.0, 1.0]])
+def test_instructor_mutation_does_not_reuse_stale_model(monkeypatch, second):
+    first = [1.0, 0.0]
+
+    class Model(FakeSentenceTransformer):
+        def __init__(self, name, device):
+            super().__init__(name, device, None)
+
+        def encode(self, texts, **kwargs):
+            vector = first if self.name == "org/first" else second
+            return np.array([vector] * len(texts))
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.instructor.attempt_import_or_raise",
+        lambda *args: SimpleNamespace(SentenceTransformer=Model),
+    )
+    provider = get_registry().get("instructor")
+    changed = provider.create(name="org/first")
+    original = provider.create(name="org/first")
+    assert changed.ndims() == 2
+    assert original.ndims() == 2
+    assert original.get_model() is changed.get_model()
+
+    changed.name = "org/second"
+    fresh = provider.create(name="org/second")
+    assert fresh.ndims() == len(second)
+    np.testing.assert_array_equal(fresh.compute_query_embeddings("hello")[0], second)
+    assert changed.ndims() == len(second)
+    assert changed.get_model() is fresh.get_model()
+    assert original.ndims() == 2
+    np.testing.assert_array_equal(
+        original.compute_source_embeddings(["hello"])[0], first
     )
 
 
@@ -248,3 +291,174 @@ def test_instructor_direct_single_text(monkeypatch, text):
     func = _fake_instructor(monkeypatch)
     assert func.generate_embeddings(text, instruction="query: ") == [[5.0]]
     assert func.get_model().calls == [(["hello"], "query: ")]
+
+
+def test_instructor_masked_output_rows(monkeypatch):
+    result = np.ma.array([[1.0, 2.0]], mask=[[False, True]])
+    func = _fake_instructor(monkeypatch, results=[result])
+    with pytest.raises(ValueError, match="invalid"):
+        func.generate_embeddings(["text"])
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_instructor_concurrent_model_loading(monkeypatch, retry_after_failure):
+    loads = []
+    failed_attempts = 0
+    load_lock = threading.Lock()
+    duplicate = threading.Event()
+    encode_barrier = threading.Barrier(4, timeout=5)
+    fail_loads = retry_after_failure
+
+    class CountingInstructorModel:
+        def __init__(self, name, device):
+            nonlocal failed_attempts
+            if fail_loads:
+                with load_lock:
+                    failed_attempts += 1
+                raise OSError("offline")
+            with load_lock:
+                loads.append((name, device))
+                count = len(loads)
+            if count == 1:
+                duplicate.wait(timeout=0.2)
+            else:
+                duplicate.set()
+            self.include_prompt = None
+
+        def set_pooling_include_prompt(self, include_prompt):
+            self.include_prompt = include_prompt
+
+        def encode(self, texts, prompt, **kwargs):
+            encode_barrier.wait()
+            return np.array([[float(len(text)), 1.0] for text in texts])
+
+    fake_st = types.ModuleType("sentence_transformers")
+    fake_st.SentenceTransformer = CountingInstructorModel
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+
+    func = (
+        get_registry()
+        .get("instructor")
+        .create(
+            name=f"org/instructor-concurrent-{retry_after_failure}",
+            batch_size=1,
+            max_concurrency=4,
+            max_retries=0,
+        )
+    )
+    texts = ["a", "bb", "ccc", "dddd"]
+    expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]]
+
+    if retry_after_failure:
+        with pytest.raises(OSError, match="offline"):
+            func.compute_source_embeddings_with_retry(texts)
+        assert failed_attempts >= 1
+        assert loads == []
+        fail_loads = False
+
+    first = func.compute_source_embeddings_with_retry(texts)
+    second = func.compute_source_embeddings_with_retry(texts)
+
+    assert len(loads) == 1
+    assert not duplicate.is_set()
+    assert func.get_model().include_prompt is False
+    assert first == expected
+    assert second == expected
+
+    for clone in (
+        pickle.loads(pickle.dumps(func)),
+        copy.deepcopy(func),
+        func.model_copy(deep=True),
+    ):
+        assert clone.compute_source_embeddings_with_retry(texts) == expected
+    assert len(loads) == 1
+
+
+def test_instructor_concurrent_ndims_and_embedding_loads_model_once(monkeypatch):
+    loads = []
+    foo_probes = 0
+    state_lock = threading.Lock()
+    start = threading.Barrier(4, timeout=5)
+    duplicate_load = threading.Event()
+    duplicate_probe = threading.Event()
+
+    class CountingInstructorModel:
+        def __init__(self, name, device):
+            with state_lock:
+                loads.append((name, device))
+                count = len(loads)
+            if count == 1:
+                duplicate_load.wait(timeout=0.2)
+            else:
+                duplicate_load.set()
+            self.include_prompt = None
+
+        def set_pooling_include_prompt(self, include_prompt):
+            self.include_prompt = include_prompt
+
+        def encode(self, texts, prompt, **kwargs):
+            nonlocal foo_probes
+            if texts == ["foo"]:
+                with state_lock:
+                    foo_probes += 1
+                    probe_count = foo_probes
+                if probe_count == 1:
+                    duplicate_probe.wait(timeout=0.05)
+                else:
+                    duplicate_probe.set()
+            return np.array([[float(len(text)), 1.0] for text in texts])
+
+    fake_st = types.ModuleType("sentence_transformers")
+    fake_st.SentenceTransformer = CountingInstructorModel
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+
+    func = (
+        get_registry()
+        .get("instructor")
+        .create(name="org/instructor-concurrent-ndims", max_retries=0)
+    )
+
+    def run_ndims():
+        start.wait()
+        return func.ndims()
+
+    def run_embed():
+        start.wait()
+        return func.compute_source_embeddings(["hello"])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ndims_futures = [pool.submit(run_ndims) for _ in range(2)]
+        embed_futures = [pool.submit(run_embed) for _ in range(2)]
+        ndims_results = [future.result(timeout=5) for future in ndims_futures]
+        embed_results = [future.result(timeout=5) for future in embed_futures]
+
+    assert len(loads) == 1
+    assert not duplicate_load.is_set()
+    assert foo_probes == 1
+    assert not duplicate_probe.is_set()
+    assert func.get_model().include_prompt is False
+    assert ndims_results == [2, 2]
+    assert embed_results == [[[5.0, 1.0]], [[5.0, 1.0]]]
+
+
+@pytest.mark.parametrize("value", [1e100, -1e100])
+@pytest.mark.parametrize("as_array", [True, False])
+def test_instructor_encoder_range(monkeypatch, value, as_array):
+    result = [[0.0, value]]
+    func = _fake_instructor(
+        monkeypatch, results=[np.array(result) if as_array else result]
+    )
+    with pytest.raises(ValueError, match="float32"):
+        func.generate_embeddings(["text"])
+
+
+@pytest.mark.parametrize("as_array", [True, False])
+def test_instructor_float16_range(monkeypatch, as_array):
+    result = [[np.float16(0.5), np.float16(-0.25)]]
+    func = _fake_instructor(
+        monkeypatch, results=[np.array(result) if as_array else result]
+    )
+    with np.errstate(over="raise"):
+        assert func.generate_embeddings(["text"]) == result

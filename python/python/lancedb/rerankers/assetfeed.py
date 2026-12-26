@@ -13,6 +13,7 @@ from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
 MAX_DOCUMENTS = 100
+REQUEST_TIMEOUT = 30
 
 
 class AssetFeedReranker(Reranker):
@@ -36,6 +37,12 @@ class AssetFeedReranker(Reranker):
     api_key : str, default None
         The AssetFeed API key. Surrounding whitespace is stripped; if None or
         blank, the ASSETFEED_API_KEY environment variable is used.
+
+    Raises
+    ------
+    requests.Timeout
+        If the AssetFeed API accepts no connection or sends no data for 30 seconds.
+        The request is not retried.
     """
 
     def __init__(
@@ -58,6 +65,11 @@ class AssetFeedReranker(Reranker):
 
     def __str__(self):
         return f"AssetFeedReranker(model_name={self.model_name})"
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
 
     @cached_property
     def _client(self):
@@ -99,7 +111,9 @@ class AssetFeedReranker(Reranker):
         payload = {"model": self.model_name, "query": query, "documents": docs}
         if self.top_n is not None:
             payload["top_n"] = self.top_n
-        response = self._client.post(API_URL, json=payload)  # type: ignore
+        response = self._client.post(  # type: ignore
+            API_URL, json=payload, timeout=REQUEST_TIMEOUT
+        )
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict):
@@ -142,7 +156,7 @@ class AssetFeedReranker(Reranker):
             scores.append(float(score))
 
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(indices)
+        result_set = self._take_rows(result_set, indices)
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())
         )

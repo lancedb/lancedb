@@ -139,6 +139,9 @@ def test_openai_rejects_null_response_data_and_embedding(
         [float("nan")],
         [float("inf")],
         [-float("inf")],
+        [1e39],
+        [-1e39],
+        [10**39],
         [1, "bad"],
     ],
 )

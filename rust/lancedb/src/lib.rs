@@ -148,6 +148,9 @@
 //!
 //! * If a column has a data type of `FixedSizeList<Float16/Float32>`,
 //!   LanceDB will create a `IVF-PQ` vector index with default parameters.
+//!   A list of such vectors, or multivector, gets one with cosine distance.
+//! * If the data type is `FixedSizeList<UInt8>`, a binary vector, it creates an
+//!   `IVF-FLAT` index with hamming distance.
 //! * Otherwise, it creates a `BTree` index by default.
 //!
 //! ```no_run
@@ -422,9 +425,9 @@ pub use connection::connect;
 /// Connect to a namespace-backed database
 pub use connection::connect_namespace;
 
-/// Re-export Lance Session and ObjectStoreRegistry for custom session creation
+/// Re-export Lance Session and StorageRegistry for custom session creation
 pub use lance::session::Session;
-pub use lance_io::object_store::ObjectStoreRegistry;
+pub use lance_io::storage::StorageRegistry as ObjectStoreRegistry;
 
 /// Re-export DataFusion so consumers can build the `Expr` values that public
 /// query/merge APIs (e.g. [`query::QueryBase::only_if_expr`]) accept without

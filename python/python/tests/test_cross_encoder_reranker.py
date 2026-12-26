@@ -46,3 +46,24 @@ def test_cross_encoder_masked_score(monkeypatch, column):
     assert reranker.rerank_vector("q", pa.table({"text": ["a", "b"]}))[
         "text"
     ].to_pylist() == ["b", "a"]
+
+
+@pytest.mark.parametrize("column", [False, True])
+def test_cross_mixed_bools(monkeypatch, column):
+    from unittest.mock import MagicMock
+    import numpy as np
+    import pyarrow as pa
+
+    monkeypatch.setattr(
+        cross_encoder, "attempt_import_or_raise", lambda *_: MagicMock()
+    )
+    reranker = CrossEncoderReranker(device="cpu")
+    table = pa.table({"text": ["a", "b"]})
+    model = MagicMock()
+    reranker.__dict__["model"] = model
+    for value in (True, np.bool_(True)):
+        model.predict.return_value = [[value], [0.9]] if column else [value, 0.9]
+        with pytest.raises(ValueError, match="boolean"):
+            reranker.rerank_vector("q", table)
+    model.predict.return_value = [[0], [0.9]] if column else [0, 0.9]
+    assert reranker.rerank_vector("q", table)["text"].to_pylist() == ["b", "a"]

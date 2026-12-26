@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from dataclasses import asdict
 import json
+import re
 import sys
 import warnings
 from typing import (
@@ -49,6 +50,7 @@ from lancedb.listing import (
 )
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
+from lancedb._struct_offsets import importable_reader
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
 
@@ -596,7 +598,8 @@ class DBConnection(EnforceOverrides):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         data_storage_version: optional, str, default "stable"
             Deprecated.  Set `storage_options` when connecting to the database and set
             `new_table_data_storage_version` in the options.
@@ -1967,6 +1970,9 @@ class DBConnection(EnforceOverrides):
         )
 
 
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+$")
+
+
 def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     """Normalize local filesystem paths and explicit ``file:`` URIs.
 
@@ -1976,6 +1982,18 @@ def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     filesystem paths keep literal percent sequences.
     """
     if isinstance(uri, Path):
+        if (
+            not uri.is_absolute()
+            and not uri.drive
+            and uri.parts
+            and uri.parts[0].endswith(":")
+            and _URI_SCHEME_RE.match(uri.parts[0][:-1])
+        ):
+            scheme = uri.parts[0][:-1]
+            raise ValueError(
+                f"URI with scheme {scheme!r} cannot be passed as a Path ({uri!r}); "
+                "pass it as a str instead."
+            )
         path = uri.expanduser().absolute()
         return path, path
 
@@ -2077,6 +2095,7 @@ class LanceDBConnection(DBConnection):
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
             self._cached_namespace_client = None
+            self._uri = self._conn.uri
             return
 
         uri, local_dir = _normalize_local_uri(uri)
@@ -2113,6 +2132,8 @@ class LanceDBConnection(DBConnection):
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
         self._cached_namespace_client: Optional[LanceNamespace] = None
+        # Tables read this, and they stay usable after the connection closes.
+        self._uri = self._conn.uri
 
     @property
     def read_consistency_interval(self) -> Optional[timedelta]:
@@ -2127,10 +2148,6 @@ class LanceDBConnection(DBConnection):
         """
         return self._session
 
-    @property
-    def uri(self) -> str:
-        return self._conn.uri
-
     @classmethod
     def from_inner(
         cls,
@@ -2144,7 +2161,7 @@ class LanceDBConnection(DBConnection):
         )
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(uri={self._conn.uri!r})"
+        return f"{self.__class__.__name__}(uri={self.uri!r})"
 
     @override
     def is_open(self) -> bool:
@@ -3694,7 +3711,8 @@ class AsyncConnection(object):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         initial_bases: list, optional
             Storage bases to register in the table's manifest in the same
             commit that creates it, so a create with data stays atomic. Each
@@ -3869,6 +3887,7 @@ class AsyncConnection(object):
             metadata,
             on_bad_vectors,
             fill_value,
+            allow_batch_text_reuse=True,
         )
         validate_schema(schema)
 
@@ -3891,7 +3910,7 @@ class AsyncConnection(object):
                 initial_bases=initial_bases,
             )
         else:
-            data = data_to_reader(data, schema)
+            data = importable_reader(data_to_reader(data, schema))
             new_table = await self._inner.create_table(
                 name,
                 mode,
@@ -4001,6 +4020,7 @@ class AsyncConnection(object):
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             session=self._session,
+            checkout_version=version,
         )
 
     async def _materialized_view_source(
@@ -4075,7 +4095,7 @@ class AsyncConnection(object):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return AsyncMaterializedView(AsyncTable(inner))
+        return AsyncMaterializedView(AsyncTable(inner, session=self._session))
 
     async def create_materialized_view_async(
         self,

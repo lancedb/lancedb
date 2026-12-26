@@ -663,6 +663,9 @@ class RemoteTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Enterprise supports the vector indexes IvfFlat, IvfPq, IvfSq, IvfRq,
             and HnswSq. Older servers may reject IVF_SQ. See
             [Table.create_index][lancedb.table.Table.create_index] for alternatives
@@ -1648,7 +1651,7 @@ class RemoteTable(Table):
         return LOOP.run(self._table.fetch_blobs(column, row_ids))
 
     def fetch_blob_ranges(self, column: str, requests) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, list(requests)))
+        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
 
     def add_bases(self, bases: Any) -> None:
         return LOOP.run(self._table.add_bases(bases))

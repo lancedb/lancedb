@@ -43,6 +43,61 @@ rewriting existing columns, then train from those datasets using row-level rando
 Connect through [SDKs](/basics/sdk) for Python, TypeScript, and Rust, and use the
 [PyTorch data loader](/training/data-loading) for reproducible shuffling and streaming batches.
 
+## Explore the documentation {#explore}
+
+Choose a section based on what you want to do:
+
+<CardGroup cols={3}>
+  <Card title="Getting started" icon="rocket" href="/quickstart">
+    Install an SDK, connect to LanceDB, create a table, search it, and prepare it for training.
+  </Card>
+  <Card title="Concepts" icon="book" href="/basics/lance">
+    The Lance format, catalog objects, jobs, consistency, guarantees, and limits.
+  </Card>
+  <Card title="Ingestion" icon="inbox" href="/ingestion">
+    Create tables and append, update, upsert, or delete records.
+  </Card>
+  <Card title="Search" icon="magnifying-glass" href="/search">
+    Vector, full-text, and hybrid search with filters, pagination, and reranking.
+  </Card>
+  <Card title="Data curation" icon="filter" href="/curation">
+    Inspect, sample, join, deduplicate, and prepare datasets for training.
+  </Card>
+  <Card title="Feature engineering" icon="layer-group" href="/feature-engineering">
+    Computed columns and materialized views refreshed from existing data.
+  </Card>
+  <Card title="Training" icon="boxes-stacked" href="/training/data-loading">
+    Load, shuffle, checkpoint, observe, and distribute training from tables.
+  </Card>
+  <Card title="Management" icon="folder-tree" href="/management">
+    Manage catalogs, namespaces, tables, views, secrets, and functions.
+  </Card>
+  <Card title="Indexing and maintenance" icon="list" href="/indexing">
+    Vector, full-text, and scalar indexes, plus compaction and cleanup.
+  </Card>
+  <Card title="Security" icon="shield" href="/enterprise/authentication">
+    Authentication, authorization, principals, privileges, and audit logs.
+  </Card>
+  <Card title="Deployment" icon="server" href="/enterprise/horizontal-scaling">
+    Scaling, Kubernetes, multicloud, observability, and Slurm scheduling.
+  </Card>
+  <Card title="SQL reference" icon="table-list" href="/sql">
+    SQL statements, expressions, and data types for LanceDB Enterprise.
+  </Card>
+  <Card title="Integrations" icon="plug" href="/integrations">
+    Embedding and reranking providers, AI frameworks, and data platforms.
+  </Card>
+  <Card title="Embeddings" icon="bars" href="/embedding">
+    The embedding registry, embedding functions, and provider configuration.
+  </Card>
+  <Card title="Tutorials" icon="book-open" href="/tutorials">
+    Worked examples for search, RAG, feature engineering, and training.
+  </Card>
+  <Card title="Demos" icon="grid-2" href="/demos">
+    End-to-end applications built with LanceDB.
+  </Card>
+</CardGroup>
+
 ## Architecture {#architecture}
 
 Queries and feature engineering run across a cluster, with background indexing and maintenance. Deploy
