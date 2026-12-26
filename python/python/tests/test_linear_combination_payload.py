@@ -309,3 +309,24 @@ def test_single_sided_shared_user_int_query_index_dedups_by_rowid():
 
     assert result["_rowid"].to_pylist() == [1]
     assert result["query_index"].to_pylist() == [0]
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_single_sided_ignores_score_columns_of_the_empty_side(return_score):
+    hits = pa.table({"_rowid": pa.array([1, 2], pa.uint64()), "text": ["a", "b"]})
+    empty = pa.table(
+        {
+            "_rowid": pa.array([], pa.uint64()),
+            "_distance": pa.array([], pa.string()),
+            "_score": pa.array([], pa.string()),
+            "extra": pa.array([], pa.int32()),
+        }
+    )
+    reranker = LinearCombinationReranker(
+        weight=0.5, fill=0.5, return_score=return_score
+    )
+
+    for vector, fts in ((hits, empty), (empty, hits)):
+        result = reranker.rerank_hybrid("query", vector, fts)
+        assert result["_relevance_score"].to_pylist() == [0.5, 0.5]
+        assert result["extra"].to_pylist() == [None, None]
