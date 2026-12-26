@@ -5600,6 +5600,17 @@ class Table(ABC):
         To construct Arrow record batches explicitly, use
         [blob_array][lancedb.schema.blob_array].
 
+        For file-backed LanceDB Embedded tables, concurrent appends to the
+        same branch can both succeed. If another append commits first, Lance
+        can apply the pending append to the newer version without reading
+        the input again. Each successful append returns its own commit
+        version and the later version contains both sets of rows.
+
+        Commit retries are bounded. An unresolved conflict raises an error.
+        If an input stream fails before commit, none of its rows become
+        visible. A separate reader may need to call ``checkout_latest()``
+        to see other writers' commits.
+
         Parameters
         ----------
         data: DATA
@@ -9846,6 +9857,9 @@ class LanceTable(Table):
         has embedding functions, then the vector columns
         are automatically computed and added.
 
+        See [Table.add][lancedb.table.Table.add] for how LanceDB Embedded
+        handles concurrent appends and input failures.
+
         Parameters
         ----------
         data: list-of-dict, pd.DataFrame
@@ -13129,6 +13143,9 @@ class AsyncTable:
         Plain binary values are cast into blob columns using the table's schema.
         To construct Arrow record batches explicitly, use
         [blob_array][lancedb.schema.blob_array].
+
+        See [Table.add][lancedb.table.Table.add] for how LanceDB Embedded
+        handles concurrent appends and input failures.
 
         Parameters
         ----------
