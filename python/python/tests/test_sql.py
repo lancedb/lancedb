@@ -268,6 +268,20 @@ def test_numpy_date_parameters():
     assert to_parameter_batch([day]).equals(to_parameter_batch([np.array(day)]))
 
 
+@pytest.mark.parametrize("value", [np.str_("a\x00b"), np.bytes_(b"a\x00b")])
+def test_numpy_string_parameters_keep_nul(value):
+    for parameters in ([value], {"value": value}):
+        assert to_parameter_batch(parameters).column(0)[0].as_py() == value.item()
+
+
+def test_numpy_multiplied_day_unit_is_rejected():
+    # pyarrow's array conversion would drop the multiplier and bind 1997-01-31.
+    value = np.datetime64("2024-03-02", "2D")
+    for parameters in ([value], {"value": value}):
+        with pytest.raises(TypeError):
+            to_parameter_batch(parameters)
+
+
 def test_named_parameters_and_batches():
     half = pa.array(np.array([1.0, 2.0], dtype=np.float16))
     batch = to_parameter_batch({"vector": half, "k": 3})

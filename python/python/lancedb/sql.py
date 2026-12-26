@@ -70,9 +70,11 @@ def _parameter_array(value: Any) -> pa.Array:
     # floats that would come back as float64.
     if isinstance(value, pa.ChunkedArray):
         value = value.combine_chunks()
-    if isinstance(value, np.generic):
-        # Bind a NumPy scalar like a 0-d array of it. pyarrow cannot convert a
-        # datetime64[D] scalar, but reads the array as a date.
+    if isinstance(value, np.datetime64) and np.datetime_data(value.dtype) == ("D", 1):
+        # pyarrow cannot convert a datetime64[D] scalar, but reads a 0-d array
+        # of one as a date. Other NumPy scalars stay on the list path: the
+        # array conversion drops a unit multiplier (2D) and cuts str/bytes
+        # values at the first NUL.
         value = np.asarray(value)
     if isinstance(value, np.ndarray):
         # Arrow only accepts native byte order for both scalars and vectors.
