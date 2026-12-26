@@ -3491,6 +3491,29 @@ describe("remote connection", () => {
       );
     });
 
+    it.each([
+      ["a class", new StaticHeaderProvider({ "X-Custom-Auth": "token" })],
+      ["a function", () => ({ "X-Custom-Auth": "token" })],
+      ["an async function", async () => ({ "X-Custom-Auth": "token" })],
+    ])("should accept %s after the options", async (_name, provider) => {
+      await withMockDatabase(
+        (req, res) => {
+          expect(req.headers["x-custom-auth"]).toEqual("token");
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ tables: [] }));
+        },
+        async (_db, hostOverride) => {
+          const options = { apiKey: "fake", hostOverride };
+          // A wrapper may pass on a provider that is optional.
+          const open = (optional?: typeof provider) =>
+            connect("db://dev", options, optional);
+          const conn = await open(provider);
+          expect(await conn.tableNames()).toEqual([]);
+        },
+      );
+    });
+
     it("should work with CustomProvider", () => {
       const provider = new CustomProvider();
       const headers = provider.getHeaders();

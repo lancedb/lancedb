@@ -24,7 +24,6 @@ import { type HeaderProvider, resolveHeaders } from "./header";
 import type { BaseTokenizer } from "./indices";
 import type { FtsToken } from "./table";
 
-// Re-export native header provider for use with connectWithHeaderProvider
 export {
   MaterializedView,
   MaterializedViewDefinition,
@@ -452,11 +451,7 @@ export async function tokenize(
  * const provider = new StaticHeaderProvider({
  *   "X-API-Key": "my-key"
  * });
- * const conn = await connectWithHeaderProvider(
- *   "db://host:port",
- *   options,
- *   provider
- * );
+ * const conn = await connect("db://host:port", options, provider);
  * ```
  */
 export async function connect(
@@ -467,6 +462,19 @@ export async function connect(
     | HeaderProvider
     | (() => Record<string, string>)
     | (() => Promise<Record<string, string>>),
+): Promise<Connection>;
+/**
+ * Connect to LanceDB Enterprise with a header provider, which is called for
+ * every request.
+ */
+export async function connect(
+  uri: string,
+  options: Partial<ConnectionOptions> | undefined,
+  headerProvider:
+    | HeaderProvider
+    | (() => Record<string, string>)
+    | (() => Promise<Record<string, string>>)
+    | undefined,
 ): Promise<Connection>;
 export async function connect(
   uri: string,

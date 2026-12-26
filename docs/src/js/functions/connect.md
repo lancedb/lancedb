@@ -63,12 +63,32 @@ Using with a header provider for per-request authentication:
 const provider = new StaticHeaderProvider({
   "X-API-Key": "my-key"
 });
-const conn = await connectWithHeaderProvider(
-  "db://host:port",
-  options,
-  provider
-);
+const conn = await connect("db://host:port", options, provider);
 ```
+
+## connect(uri, options, headerProvider)
+
+```ts
+function connect(
+   uri,
+   options,
+   headerProvider): Promise<Connection>
+```
+
+Connect to LanceDB Enterprise with a header provider, which is called for
+every request.
+
+### Parameters
+
+* **uri**: `string`
+
+* **options**: `undefined` \| `Partial`&lt;[`ConnectionOptions`](../interfaces/ConnectionOptions.md)&gt;
+
+* **headerProvider**: `undefined` \| [`HeaderProvider`](../classes/HeaderProvider.md) \| () => `Record`&lt;`string`, `string`&gt; \| () => `Promise`&lt;`Record`&lt;`string`, `string`&gt;&gt;
+
+### Returns
+
+`Promise`&lt;[`Connection`](../classes/Connection.md)&gt;
 
 ## connect(uri, session, headerProvider)
 
