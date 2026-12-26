@@ -1402,29 +1402,28 @@ impl NativeTable {
         &self,
         upsert_values: impl IntoIterator<Item = (String, String)>,
     ) -> Result<()> {
-        let upsert_values = upsert_values.into_iter().collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
-        self.dataset
-            .commit_and_update(async move {
-                dataset.update_config(upsert_values).await?;
-                Ok::<_, Error>((dataset, ()))
-            })
-            .await
+        let update = MetadataUpdate {
+            metadata: upsert_values
+                .into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect(),
+            replace: false,
+        };
+        <Self as BaseTable>::update_config(self, update).await?;
+        Ok(())
     }
 
     /// Delete keys from the config
     pub async fn delete_config_keys(&self, delete_keys: &[&str]) -> Result<()> {
-        let removals = delete_keys
-            .iter()
-            .map(|key| (key.to_string(), None::<String>))
-            .collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
-        self.dataset
-            .commit_and_update(async move {
-                dataset.update_config(removals).await?;
-                Ok::<_, Error>((dataset, ()))
-            })
-            .await
+        let update = MetadataUpdate {
+            metadata: delete_keys
+                .iter()
+                .map(|key| ((*key).to_string(), None))
+                .collect(),
+            replace: false,
+        };
+        <Self as BaseTable>::update_config(self, update).await?;
+        Ok(())
     }
 
     /// Update schema metadata
@@ -1432,17 +1431,15 @@ impl NativeTable {
         &self,
         upsert_values: impl IntoIterator<Item = (String, String)>,
     ) -> Result<()> {
-        let upsert_values = upsert_values.into_iter().collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
-        self.dataset
-            .commit_and_update(async move {
-                dataset
-                    .update_schema_metadata(upsert_values)
-                    .replace()
-                    .await?;
-                Ok::<_, Error>((dataset, ()))
-            })
-            .await
+        let update = MetadataUpdate {
+            metadata: upsert_values
+                .into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect(),
+            replace: true,
+        };
+        <Self as BaseTable>::update_schema_metadata(self, update).await?;
+        Ok(())
     }
 
     /// Update field metadata
@@ -1459,12 +1456,19 @@ impl NativeTable {
     ) -> Result<()> {
         let new_values = new_values.into_iter().collect::<Vec<_>>();
         let mut dataset = (*self.dataset.writable_dataset().await?).clone();
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "replace field metadata on",
+        )?;
         self.dataset
             .commit_and_update(async move {
                 dataset.replace_field_metadata(new_values).await?;
                 Ok::<_, Error>((dataset, ()))
             })
-            .await
+            .await?;
+        self.bump_freshness();
+        Ok(())
     }
 }
 
@@ -1671,6 +1675,11 @@ impl BaseTable for NativeTable {
         // Restore is the only write allowed in time travel mode. Validate the
         // snapshot's branch before Lance can publish any restore transaction.
         let mut dataset = self.dataset.restore_target().await?.as_ref().clone();
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "restore",
+        )?;
         dataset.restore().await?;
         // Restore moves "latest", so bump before resolving it (as RemoteTable does).
         self.bump_freshness();
