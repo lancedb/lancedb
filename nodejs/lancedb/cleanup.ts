@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isPlainRecord } from "./schema";
+
 /** Per-run retention; omission inherits selected table/branch then deployment policy. */
 export interface CleanupOptions {
   /** Minimum old-version age in seconds. Zero is explicit, not omitted. */
@@ -62,10 +64,7 @@ export function decodeCleanupPlan(value: unknown): CleanupPlan {
 
 /** @internal */
 export function validateCleanupOptions(options?: CleanupOptions): void {
-  if (
-    options !== undefined &&
-    (typeof options !== "object" || options === null || Array.isArray(options))
-  ) {
+  if (options !== undefined && !isPlainRecord(options)) {
     throw new Error("cleanup options must be an object");
   }
   for (const key of Object.keys(options ?? {})) {
