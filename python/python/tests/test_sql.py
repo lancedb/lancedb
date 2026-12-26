@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import numpy as np
@@ -302,12 +302,62 @@ def test_pandas_parameters_keep_nanoseconds():
     ]
     assert [column[0].value for column in batch.columns] == [123456789] * 3
 
+    nested = to_parameter_batch(
+        [[when], {"at": when, "n": 1}, np.array([when, None], dtype=object)]
+    )
+    assert nested.schema.types == [
+        pa.list_(pa.timestamp("ns")),
+        pa.struct([("at", pa.timestamp("ns")), ("n", pa.int64())]),
+        pa.list_(pa.timestamp("ns"), 2),
+    ]
+    assert nested.column(0)[0][0].value == 123456789
+    assert nested.column(1)[0]["at"].value == 123456789
+    assert nested.column(2)[0][0].value == 123456789
+
+    # Only the times that hold pandas nanoseconds get nanosecond types.
+    far = datetime(3000, 1, 1)
+    zoned = when.tz_localize("UTC").tz_convert("Asia/Manila")
+    cells = np.ma.array(np.array([zoned, zoned], dtype=object), mask=[False, True])
+    mixed = to_parameter_batch(
+        [{"at": when, "far": far}, [{"d": pd.Timedelta(5, unit="ns")}], cells]
+    )
+    assert mixed.schema.types == [
+        pa.struct([("at", pa.timestamp("ns")), ("far", pa.timestamp("us"))]),
+        pa.list_(pa.struct([("d", pa.duration("ns"))])),
+        pa.list_(pa.timestamp("ns", tz="Asia/Manila"), 2),
+    ]
+    assert mixed.column(0)[0]["far"].as_py() == far
+    assert mixed.column(1)[0][0]["d"].value == 5
+    assert mixed.column(2)[0].values.to_pylist() == [zoned, None]
+
+    keyed = to_parameter_batch(
+        [
+            {b"at": when},
+            [{"at": when}, {"other": far}],
+            np.array(when, dtype=object),
+        ]
+    )
+    assert keyed.schema.types == [
+        pa.struct([("at", pa.timestamp("ns"))]),
+        pa.list_(
+            pa.struct([("at", pa.timestamp("ns")), ("other", pa.timestamp("us"))])
+        ),
+        pa.timestamp("ns"),
+    ]
+
     before = to_parameter_batch([pd.Timestamp(-1, unit="ns")]).column(0)
     assert before.type == pa.timestamp("ns") and before[0].value == -1
     if hasattr(when, "unit"):
         # Coarser units are bound as before, even outside the nanosecond range.
         far = pd.Timestamp("3000-01-01").as_unit("s")
         assert to_parameter_batch([far]).column(0)[0].as_py() == far.to_pydatetime()
+        # pyarrow misreads such a Timedelta on pandas 2 (apache/arrow#37291).
+        wait = pd.Timedelta(123, unit="s").as_unit("s")
+        batch = to_parameter_batch([wait, [wait]])
+        assert batch.schema.types == [pa.duration("us"), pa.list_(pa.duration("us"))]
+        assert batch.to_pylist() == [
+            {"1": timedelta(seconds=123), "2": [timedelta(seconds=123)]}
+        ]
 
 
 def test_named_parameters_and_batches():
