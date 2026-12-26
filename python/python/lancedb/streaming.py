@@ -1814,10 +1814,14 @@ class StreamingDataset(IterableDataset):
         fails every row it touches, so ``"skip"`` drops them; pass a callable to
         re-raise such errors.
 
-        Up to ``io_queue_depth * read_batch_size`` rows of bytes are buffered per
-        split, so lower those for large blobs. Checkpoints don't record this
-        option; use ``policy_fingerprint`` to bind them to it. Not compatible with
-        ``pack_sequences`` or a permutation of windows.
+        For large blobs, lower ``io_queue_depth`` and ``read_batch_size``, which
+        limit only the batches waiting for ``transform``. Also set
+        ``transform_queue_depth``, which has no limit by default, to limit the
+        transformed rows, since those hold the bytes if ``transform`` returns them.
+
+        Checkpoints don't record this option; use ``policy_fingerprint`` to bind
+        them to it. Not compatible with ``pack_sequences`` or a permutation of
+        windows.
     shuffle_clump_size:
         When set, rows are shuffled in contiguous groups of this size rather
         than individually.  Larger clumps improve I/O locality (important on
