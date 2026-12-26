@@ -1672,6 +1672,9 @@ export class StandardQueryBase<
 
   /**
    * Sort the results by the specified column(s).
+   *
+   * Hybrid search ranks its results by fused relevance and fails if a
+   * nonempty ordering is set. Sort the returned rows instead.
    * @returns This query builder.
    */
   orderBy(ordering: ColumnOrdering | ColumnOrdering[]): this {

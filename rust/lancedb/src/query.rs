@@ -673,6 +673,9 @@ pub trait QueryBase {
     /// Sort the results by the specified column(s).
     ///
     /// This allows ordering query results by one or more columns in either ascending or descending order.
+    ///
+    /// Hybrid search ranks its results by fused relevance and fails with
+    /// [`Error::NotSupported`] if a nonempty ordering is set. Sort the returned rows instead.
     fn order_by(self, ordering: Option<Vec<ColumnOrdering>>) -> Self;
 
     /// Control RTE read routing for this query.
@@ -2760,6 +2763,7 @@ impl VectorQuery {
             )?;
             self.reject_enterprise_hybrid_query_parallelism()?;
         }
+        self.reject_hybrid_order_by()?;
         // WAL-PK-FUSION: without the fallback, this body is `run_hybrid`'s,
         // with its `pk_fusion` branches taken as `None`.
         wal_fusion::with_pk_fallback(self, |pk_fusion| {
@@ -3097,6 +3101,27 @@ impl VectorQuery {
         Ok(())
     }
 
+    /// Reject a nonempty `order_by` on a hybrid query.
+    ///
+    /// Both legs would be sorted by the column before fusion, which reads each
+    /// leg in rank order, so the best matches could be dropped.
+    fn reject_hybrid_order_by(&self) -> Result<()> {
+        if self
+            .request
+            .base
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| !order_by.is_empty())
+        {
+            return Err(Error::NotSupported {
+                message: "order_by is not supported for hybrid queries; \
+                          sort the returned results after reranking instead"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Whether [`Self::hybrid_plan`] describes this query. The table rejects a
     /// paginated hybrid query, as before.
     fn has_two_plans(&self) -> bool {
@@ -3112,6 +3137,7 @@ impl VectorQuery {
         options: QueryExecutionOptions,
     ) -> Result<String> {
         options.validate_scan_memory_bounds()?;
+        self.reject_hybrid_order_by()?;
         let mut query = self.clone();
         if let Some(table) = self.parent.as_native() {
             if explain_verbose.is_none()
@@ -3181,6 +3207,7 @@ impl VectorQuery {
             )?;
             self.reject_enterprise_hybrid_query_parallelism()?;
         }
+        self.reject_hybrid_order_by()?;
         // WAL-PK-FUSION: without the fallback, this body is
         // `run_hybrid_output_schema(None, options)`.
         wal_fusion::with_pk_fallback(self, |pk_fusion| {
@@ -7259,6 +7286,80 @@ mod tests {
                     "top result changed with limit({limit}), explicit RRF: {explicit_rrf}, ef: {ef:?}"
                 );
             }
+        }
+    }
+
+    /// Fusion reads each side in rank order, so sorting the sides by a column
+    /// would drop the best match.
+    #[tokio::test]
+    async fn test_hybrid_search_rejects_order_by() {
+        // Row 0 is the best match in both searches and comes last in this ordering.
+        let mut rows = vec![(0, "apple apple", [0.0, 0.0])];
+        rows.extend((1..150).map(|id| (id, "apple zebra", [id as f32, 0.0])));
+        let table = rank_window_table(&rows).await;
+        let by_id = || Some(vec![ColumnOrdering::desc_nulls_last("id".to_string())]);
+
+        // An empty or cleared ordering keeps the relevance ranking.
+        for query in [
+            rank_window_query(&table),
+            rank_window_query(&table).order_by(Some(vec![])),
+            rank_window_query(&table).order_by(by_id()).order_by(None),
+        ] {
+            let results = collect_hybrid(query.limit(3)).await;
+            assert_eq!(results["id"].as_primitive::<Int32Type>().value(0), 0);
+        }
+
+        let set_before_nearest_to = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+            .order_by(by_id())
+            .nearest_to(&[0.0_f32, 0.0])
+            .unwrap();
+        for query in [
+            rank_window_query(&table).order_by(by_id()),
+            set_before_nearest_to,
+        ] {
+            let query = query.limit(3);
+            let Err(err) = query.execute().await else {
+                let ids = collect_hybrid(query).await["id"].clone();
+                panic!("hybrid search ran with order_by and returned ids {ids:?}");
+            };
+            assert!(
+                matches!(&err, Error::NotSupported { message } if message.contains("order_by")),
+                "{err}"
+            );
+            let err = query.output_schema().await.unwrap_err();
+            assert!(
+                matches!(&err, Error::NotSupported { message } if message.contains("order_by")),
+                "{err}"
+            );
+        }
+    }
+
+    /// Describing a hybrid query fails like running it, instead of showing the
+    /// plans of a search that is rejected.
+    #[tokio::test]
+    async fn test_hybrid_explain_and_analyze_plan_reject_order_by() {
+        let table = rank_window_table(&[(0, "apple", [0.0, 0.0]), (1, "apple", [1.0, 0.0])]).await;
+        let by_id = vec![ColumnOrdering::desc_nulls_last("id".to_string())];
+
+        let empty = rank_window_query(&table).order_by(Some(vec![]));
+        empty.explain_plan(false).await.unwrap();
+        empty.analyze_plan().await.unwrap();
+
+        let query = rank_window_query(&table).order_by(Some(by_id));
+        for result in [
+            query.explain_plan(false).await,
+            query
+                .explain_plan_with_options(false, Default::default())
+                .await,
+            query.analyze_plan().await,
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, Error::NotSupported { message } if message.contains("order_by")),
+                "{err}"
+            );
         }
     }
 
