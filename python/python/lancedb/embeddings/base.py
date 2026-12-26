@@ -814,11 +814,17 @@ class EmbeddingFunction(BaseModel, ABC):
 
         The field can be annotated as ``list[float]`` for compatibility with
         static type checkers. LanceDB will infer the fixed vector dimension from
-        this embedding function.
+        this embedding function. For ``list[float]`` and ``Sequence[float]``,
+        validation rejects finite coordinates that round to infinity in float32.
+        Rescale those values or use an explicit ``Vector(dim, pa.float64())``.
         """
+        from ..pydantic import _EmbeddingVectorValidator
+
         json_schema_extra = dict(kwargs.pop("json_schema_extra", None) or {})
         json_schema_extra["vector_column_for"] = self
-        return Field(json_schema_extra=json_schema_extra, **kwargs)
+        field = Field(json_schema_extra=json_schema_extra, **kwargs)
+        field.metadata.append(_EmbeddingVectorValidator())
+        return field
 
     def __eq__(self, __value: object) -> bool:
         if not hasattr(__value, "__dict__"):
