@@ -241,7 +241,12 @@ function normalizeScannableOptions(
     throw new TypeError("Scannable options must be a plain object");
   }
   const numRows = opts.numRows ?? null;
-  if (numRows !== null && (!Number.isSafeInteger(numRows) || numRows < 0)) {
+  if (
+    numRows !== null &&
+    (typeof numRows !== "number" ||
+      !Number.isSafeInteger(numRows) ||
+      numRows < 0)
+  ) {
     throw new TypeError("numRows must be a non-negative safe integer");
   }
   const rescannable = opts.rescannable;
