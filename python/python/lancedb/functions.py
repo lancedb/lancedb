@@ -3688,6 +3688,31 @@ def _bound_method_import(value: Any) -> Optional[tuple[str, str]]:
     return None
 
 
+def _module_constant_import(name: str, value: Any) -> Optional[tuple[str, str]]:
+    """The module and name to import `value` from if it is an object such as
+    `re.IGNORECASE` or `os.environ`, which the package of its class exposes.
+
+    Not for local modules: a script can change their objects after the import."""
+    module_name = type(value).__module__
+    if not isinstance(module_name, str):
+        return None
+    package, *parts = module_name.split(".")
+    if package not in sys.stdlib_module_names:
+        roots = _installed_roots()
+        locations = _module_locations_for_name(package)
+        if not any(location.startswith(roots) for location in locations):
+            return None
+    for depth in range(len(parts) + 1):
+        module = sys.modules.get(".".join([package, *parts[:depth]]))
+        members = dict(vars(module)) if module is not None else {}
+        # Prefer `name`: other names of the object can depend on the platform.
+        for member in (name, *members):
+            # Interactive sessions keep the last result in `builtins._`.
+            if members.get(member) is value and not member.startswith("_"):
+                return module.__name__, member
+    return None
+
+
 def _pydantic_type_name(value: Any) -> Optional[str]:
     """The name of a Pydantic type such as `PositiveInt`. These are `Annotated`
     types, which don't know their own name or module."""
@@ -4374,7 +4399,15 @@ class _SourcePackager:
         if pydantic_name is not None:
             self._require_importable("pydantic")
             return f"from pydantic import {pydantic_name} as {name}"
-        return f"{name} = {self._captured_source(name, value)}"
+        try:
+            return f"{name} = {self._captured_source(name, value)}"
+        except TypeError:
+            constant = _module_constant_import(name, value)
+            if constant is None:
+                raise
+            module_name, constant_name = constant
+            self._require_importable(module_name)
+            return f"from {module_name} import {constant_name} as {name}"
 
     def _captured_source(
         self,
