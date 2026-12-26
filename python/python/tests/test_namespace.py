@@ -4214,12 +4214,25 @@ async def test_namespace_pushdown_vector_offset_executes_locally(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "entry",
-    ["to_arrow", "to_arrow_descriptions", "execute_arrow"],
+    [
+        "to_arrow",
+        "to_arrow_descriptions",
+        "execute_arrow",
+        "head",
+        "count_rows",
+        "fts_count_rows",
+    ],
 )
 async def test_namespace_pushdown_async_arrow_probes_rte_once(tmp_path, entry):
     pytest.importorskip("lance.namespace")
 
-    lancedb.connect(tmp_path).create_table("t", [{"id": 1}, {"id": 2}])
+    sync_table = lancedb.connect(tmp_path).create_table(
+        "t",
+        [{"id": 1, "text": "hello world"}, {"id": 2, "text": "hello lance"}],
+    )
+    if entry == "fts_count_rows":
+        sync_table.create_index("text", config=FTS())
+
     calls = []
     ns = _forwarding_pushdown_namespace(
         tmp_path, "t", f"rte-once-async:{tmp_path}", calls
@@ -4235,6 +4248,9 @@ async def test_namespace_pushdown_async_arrow_probes_rte_once(tmp_path, entry):
         def __getattr__(self, name):
             return getattr(real_inner, name)
 
+        def _has_rte_spec_sync(self):
+            raise AssertionError("sync RTE probe must not run on the event loop")
+
         async def _has_rte_spec(self):
             nonlocal probes
             probes += 1
@@ -4246,20 +4262,30 @@ async def test_namespace_pushdown_async_arrow_probes_rte_once(tmp_path, entry):
         result = await table.to_arrow()
     elif entry == "to_arrow_descriptions":
         result = await table.to_arrow(blob_mode="descriptions")
-    else:
+    elif entry == "execute_arrow":
         result = await table._execute_arrow(Query())
+    elif entry == "head":
+        result = await table.head(2)
+    elif entry == "count_rows":
+        result = await table.count_rows()
+    else:
+        result = await table.query().nearest_to_text("hello").count_rows()
 
     if hasattr(result, "close"):
         result.close()
         pytest.fail(f"{entry} returned an unawaited coroutine: {result!r}")
 
-    assert isinstance(result, pa.Table)
-    assert sorted(result["id"].to_pylist()) == [1, 2]
+    if entry in ("count_rows", "fts_count_rows"):
+        assert result == 2
+    else:
+        assert isinstance(result, pa.Table)
+        assert sorted(result["id"].to_pylist()) == [1, 2]
     assert probes == 1
     assert len(calls) == 1
 
 
-def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path):
+@pytest.mark.parametrize("entry", ["execute_arrow", "head"])
+def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path, entry):
     pytest.importorskip("lance.namespace")
 
     lancedb.connect(tmp_path).create_table("t", [{"id": 1}, {"id": 2}])
@@ -4285,7 +4311,9 @@ def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path):
 
     table._table._inner = CountingInner()
 
-    result = table._execute_arrow(Query())
+    result = (
+        table._execute_arrow(Query()) if entry == "execute_arrow" else table.head(2)
+    )
 
     assert isinstance(result, pa.Table)
     assert sorted(result["id"].to_pylist()) == [1, 2]

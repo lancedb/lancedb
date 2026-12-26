@@ -8946,11 +8946,8 @@ class LanceTable(Table):
         n = _validate_u32_query_option(n, "limit")
         query = Query(limit=n)
         if self._uses_python_query_pushdown(query):
-            return self._execute_query(query).read_all()
+            return self._execute_python_query_pushdown(query).read_all()
         if self._can_scan_directly():
-            # Validate like AsyncTable.head: the sync limit accepts values that
-            # the async limit rejects.
-            n = _validate_u32_query_option(n, "limit")
             return self.search().limit(n).to_arrow()
         return LOOP.run(self._table.head(n))
 
@@ -12027,7 +12024,7 @@ class AsyncTable:
             ),
         )
 
-    def _uses_python_query_pushdown(self, query: Query) -> bool:
+    async def _uses_python_query_pushdown(self, query: Query) -> bool:
         # Branch and pinned-version handles push down too: the request
         # carries the handle's branch and explicitly pinned version, so the
         # server authorizes and reads the selected snapshot.
@@ -12036,7 +12033,10 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
+            and not _requires_local_namespace_execution(
+                query, self, check_rte_spec=False
+            )
+            and not await _table_has_rte_spec(self)
         )
 
     def __repr__(self):
@@ -12319,7 +12319,7 @@ class AsyncTable:
         """
         sql = _filter_to_sql(filter)
         query = _count_query(sql)
-        if self._uses_python_query_pushdown(query):
+        if await self._uses_python_query_pushdown(query):
             # Count on the namespace server (scalar count operation,
             # payload-free QueryTable fallback) with the handle's
             # branch/pinned-version selectors; namespace errors
@@ -12356,8 +12356,8 @@ class AsyncTable:
             self._inner.query()
         n = _validate_u32_query_option(n, "limit")
         query = Query(limit=n)
-        if self._uses_python_query_pushdown(query):
-            return (await self._execute_query(query)).read_all()
+        if await self._uses_python_query_pushdown(query):
+            return (await self._execute_python_query_pushdown(query)).read_all()
         return await self.query().limit(n).to_arrow()
 
     def query(self) -> AsyncQuery:
@@ -13792,16 +13792,7 @@ class AsyncTable:
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(
-                query, self, check_rte_spec=False
-            )
-            and not await _table_has_rte_spec(self)
-        ):
+        if await self._uses_python_query_pushdown(query):
             return await self._execute_python_query_pushdown(query)
 
         # The sync table calls into this method, so we need to map the
@@ -13824,16 +13815,7 @@ class AsyncTable:
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(
-                query, self, check_rte_spec=False
-            )
-            and not await _table_has_rte_spec(self)
-        ):
+        if await self._uses_python_query_pushdown(query):
             return (await self._execute_python_query_pushdown(query)).read_all()
 
         async_query = self._sync_query_to_async(query)
