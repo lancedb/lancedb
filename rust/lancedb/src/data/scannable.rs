@@ -937,7 +937,8 @@ impl Scannable for PeekedScannable {
     }
 }
 
-/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`].
+/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`]
+/// and write progress.
 ///
 /// [`RecordBatch::get_array_memory_size`] counts the whole allocation behind
 /// every buffer. Columns decoded from Arrow IPC share one allocation, and a

@@ -45,7 +45,7 @@ use super::{NativeTable, selects_top_level};
 use crate::DistanceType;
 use crate::error::{Error, Result};
 use crate::expr::resolve_filter_expr;
-use crate::query::{DEFAULT_TOP_K, QueryFilter, Select, VectorQueryRequest};
+use crate::query::{DEFAULT_TOP_K, QueryFilter, QueryRequest, Select, VectorQueryRequest};
 use crate::utils::default_vector_column;
 
 /// Over-fetch factor for the LSM vector/FTS arms. With the default of `1.0` a
@@ -137,28 +137,34 @@ pub(super) async fn create_lsm_plan(
     restore_projection(plan, &query, &pk_columns, ds_ref.schema())
 }
 
-/// Count currently live rows across base ∪ SSTables ∪ in-memory memtables that
-/// match `filter`.
+/// Count currently live rows across base ∪ SSTables ∪ in-memory memtables,
+/// restricted to those matching `filter` if one is given.
 ///
-/// Used by Embedded RTE deletes to report an exact `num_deleted_rows` count
-/// before writing tombstones. For single-column primary-key equality / `IN`
-/// filters, `LsmScanner::count_rows` automatically takes the direct
-/// `LsmPointLookupPlanner` path.
-pub async fn count_lsm_matching_rows(
+/// Used by `count_rows` on RTE tables, and by Embedded RTE deletes to report an
+/// exact `num_deleted_rows` count before writing tombstones. For single-column
+/// primary-key equality / `IN` filters, `LsmScanner::count_rows` automatically
+/// takes the direct `LsmPointLookupPlanner` path.
+pub async fn count_lsm_rows(
     table: &NativeTable,
     dataset: &Dataset,
     details: &MemWalIndexDetails,
-    pk_columns: &[String],
-    filter: &datafusion_expr::Expr,
+    filter: Option<QueryFilter>,
 ) -> Result<u64> {
+    let query = VectorQueryRequest::from_plain_query(QueryRequest {
+        filter,
+        ..Default::default()
+    });
+    reject_unsupported(&query)?;
+    let pk_columns = pk_columns(dataset)?;
     let (snapshots, in_memory) = build_read_context(table, dataset, details, &[]).await?;
-    let mut scanner = LsmScanner::new(Arc::new(dataset.clone()), snapshots, pk_columns.to_vec())
-        .with_mem_wal_dir_id(&details.dir_id);
-    for (shard_id, memtables) in in_memory {
-        scanner = scanner.with_in_memory_memtables(shard_id, memtables);
-    }
-    let resolved = resolve_filter_expr(filter, dataset.schema())?;
-    scanner = scanner.filter_expr(resolved);
+    let scanner = base_scanner(
+        dataset,
+        &details.dir_id,
+        &query,
+        pk_columns,
+        snapshots,
+        in_memory,
+    )?;
     Ok(scanner.count_rows().await?)
 }
 
@@ -1211,6 +1217,77 @@ mod tests {
             let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
             assert_eq!(rows, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn count_rows_includes_rows_that_are_not_in_the_base_table() {
+        use arrow_array::{RecordBatch, RecordBatchIterator, record_batch};
+        use arrow_schema::Field;
+
+        use crate::Table;
+        use crate::connect;
+        use crate::table::RTEWriteSpec;
+
+        async fn check(table: &Table, stage: &str, total: usize, with_v_1: usize) {
+            let filter = || Some("v = 1".to_string());
+            assert_eq!(table.count_rows(None).await.unwrap(), total, "{stage}");
+            assert_eq!(
+                table.count_rows(filter()).await.unwrap(),
+                with_v_1,
+                "{stage}"
+            );
+            // The data loader plans on the base table, which still has 3 rows.
+            assert_eq!(
+                table.count_base_rows(None, None).await.unwrap(),
+                3,
+                "{stage}"
+            );
+            let base = table.count_base_rows(filter(), None).await.unwrap();
+            assert_eq!(base, 3, "{stage}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        // The primary key column must not be nullable.
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let batch = record_batch!(("id", Int32, [1, 2, 3]), ("v", Int32, [1, 1, 1])).unwrap();
+        let batch = RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        check(&table, "nothing written", 3, 3).await;
+
+        // 3 replaces a base row, 4 and 5 are new.
+        let batch = record_batch!(("id", Int32, [3, 4, 5]), ("v", Int32, [2, 2, 1])).unwrap();
+        let schema = batch.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+            .await
+            .unwrap();
+        check(&table, "upsert", 5, 3).await;
+
+        table.delete("id IN (1, 4)").await.unwrap();
+        check(&table, "delete", 3, 2).await;
+
+        table.close_rte_writers().await.unwrap();
+        check(&table, "flushed", 3, 2).await;
+
+        // A checked-out version has only the base rows.
+        let version = table.version().await.unwrap();
+        table.checkout(version).await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+        let filter = Some("v = 1".to_string());
+        assert_eq!(table.count_rows(filter).await.unwrap(), 3);
     }
 
     #[tokio::test]
