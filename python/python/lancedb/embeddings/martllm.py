@@ -14,8 +14,8 @@ from .registry import register
 from .utils import (
     TEXT,
     MissingApiKeyError,
-    _first_api_key,
     _is_float32_coordinate,
+    _strip_api_key,
     retry_with_exponential_backoff,
 )
 
@@ -230,7 +230,7 @@ class MartLLMEmbeddings(TextEmbeddingFunction):
     @cached_property
     def _client(self):
         openai = attempt_import_or_raise("openai")
-        api_key = _first_api_key(self.api_key, os.environ.get("MARTLLM_API_KEY"))
+        api_key = _strip_api_key(self.api_key or os.environ.get("MARTLLM_API_KEY"))
         if not api_key:
             raise MissingApiKeyError(
                 "Set MARTLLM_API_KEY or provide api_key via a registry variable"

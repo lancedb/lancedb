@@ -16,8 +16,8 @@ from .registry import register
 from .utils import (
     MissingApiKeyError,
     MissingEmbeddingConfigError,
-    _first_api_key,
     _is_float32_coordinate,
+    _strip_api_key,
 )
 
 if TYPE_CHECKING:
@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 
 def _strip_client_key(client):
     """Strip the key the SDK chose, so a newline after it can't break the header."""
-    api_key = _first_api_key(getattr(client, "api_key", None))
-    if api_key is not None:
-        client.api_key = api_key
+    api_key = getattr(client, "api_key", None)
+    if api_key != _strip_api_key(api_key):
+        client.api_key = _strip_api_key(api_key)
     return client
 
 
@@ -324,9 +324,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             kwargs["api_key"] = self.api_key
         elif self.use_azure:
             # The SDK reads this token before the key, and would keep a newline.
-            ad_token = _first_api_key(os.environ.get("AZURE_OPENAI_AD_TOKEN"))
+            ad_token = os.environ.get("AZURE_OPENAI_AD_TOKEN")
             if ad_token is not None:
-                kwargs["azure_ad_token"] = ad_token
+                kwargs["azure_ad_token"] = _strip_api_key(ad_token)
 
         if self.use_azure:
             if self.azure_endpoint:

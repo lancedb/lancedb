@@ -701,16 +701,14 @@ class MissingApiKeyError(MissingEmbeddingConfigError):
     """Raised when an embedding provider's API key is not set."""
 
 
-def _first_api_key(*candidates: str | None) -> str | None:
-    """Return the first key that isn't blank, without the whitespace around it.
+def _strip_api_key(api_key):
+    """Strip the whitespace around an API key.
 
     A key read from a file, such as a mounted secret, often ends with a newline.
-    HTTP clients refuse to send a header that contains one.
+    HTTP clients refuse to send a header that contains one. A key that is only
+    whitespace is returned as it is, so that it still counts as a key that is set.
     """
-    for key in candidates:
-        if isinstance(key, str) and key.strip():
-            return key.strip()
-    return None
+    return (api_key.strip() or api_key) if isinstance(api_key, str) else api_key
 
 
 def api_key_not_found_help(provider):

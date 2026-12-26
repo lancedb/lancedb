@@ -21,7 +21,6 @@ from lancedb.embeddings import (
     VoyageAIEmbeddingFunction,
     WatsonxEmbeddings,
 )
-from lancedb.embeddings.utils import MissingApiKeyError
 from lancedb.rerankers import (
     CohereReranker,
     JinaReranker,
@@ -234,8 +233,16 @@ def test_cohere_endpoint_gets_only_its_own_key(monkeypatch, fake_sdks):
     monkeypatch.setenv("COHERE_API_KEY", "hosted-key")
 
     assert _cohere_v2("test-key\n")._v2_client.api_key == "test-key"
-    with pytest.raises(MissingApiKeyError):
-        _cohere_v2(" \n")._v2_client
+    # Not None or empty, for which the SDK would read the hosted key.
+    assert _cohere_v2(" \n")._v2_client.api_key == " \n"
+
+
+def test_blank_key_is_not_replaced_by_the_environment_key(monkeypatch, fake_sdks):
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    monkeypatch.setenv("ASSETFEED_API_KEY", "env-key")
+
+    assert OpenAIEmbeddings(api_key=" \n")._openai_client.api_key == " \n"
+    assert AssetFeedEmbeddings(api_key=" \n")._client.api_key == " \n"
 
 
 def test_azure_ad_token_may_end_with_a_newline(monkeypatch, fake_sdks):

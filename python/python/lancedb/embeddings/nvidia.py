@@ -14,8 +14,8 @@ from .registry import register
 from .utils import (
     TEXT,
     MissingApiKeyError,
-    _first_api_key,
     _is_float32_coordinate,
+    _strip_api_key,
     retry_with_exponential_backoff,
 )
 
@@ -227,8 +227,8 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
         openai = attempt_import_or_raise("openai")
         hosted = not self.endpoints()
         # Never send the hosted API key from the environment to a custom endpoint
-        api_key = _first_api_key(
-            self.api_key, os.environ.get("NVIDIA_API_KEY") if hosted else None
+        api_key = _strip_api_key(
+            self.api_key or (os.environ.get("NVIDIA_API_KEY") if hosted else None)
         )
         if not api_key and hosted:
             raise MissingApiKeyError(
