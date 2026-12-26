@@ -78,6 +78,15 @@ test("toSQL casts bigints inside a list like direct ones", () => {
   );
 });
 
+test("toSQL keeps bigints exact in a list with floats", () => {
+  expect(toSQL([(1n << 53n) + 1n, -0, 1.5, 1e21])).toBe(
+    "make_array('9007199254740993', '-0', '1.5', '1000000000000000000000')",
+  );
+  expect(toSQL([[1n], Float32Array.of(2), [3, "a"]])).toBe(
+    "make_array(make_array('1'), ['2'], ['3', 'a'])",
+  );
+});
+
 test("toSQL rejects other typed arrays", () => {
   expect(() => toSQL(new Int16Array([1]) as unknown as IntoSql)).toThrow(
     "Unsupported value type",
