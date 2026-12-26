@@ -2458,6 +2458,35 @@ def test_getitem_negative_respects_skip_window(some_permutation: Permutation):
         window.take_offsets([window.num_rows])
 
 
+def test_permutation_builder_rejects_duplicate_split_names(mem_db):
+    table = mem_db.create_table("duplicate_labels", pa.table({"id": range(3)}))
+    builder = permutation_builder(table).split_sequential(
+        counts=[1, 2], split_names=["train", "train"]
+    )
+
+    with pytest.raises(ValueError, match="Duplicate permutation split name.*train"):
+        builder.execute()
+
+
+def test_legacy_permutation_rejects_ambiguous_named_lookup(mem_db):
+    table = mem_db.create_table("legacy_labels", pa.table({"id": range(4)}))
+    plan = permutation_builder(table).split_sequential(counts=[1, 2, 1]).execute()
+    data = plan.to_arrow()
+    metadata = dict(data.schema.metadata or {})
+    metadata[b"split_names"] = b'["train", "train", "test"]'
+    legacy = mem_db.create_table("legacy_plan", data.replace_schema_metadata(metadata))
+    splits = Permutations(table, legacy)
+
+    with pytest.raises(ValueError, match="train.*ambiguous.*index"):
+        splits.get_by_name("train")
+    with pytest.raises(ValueError, match="train.*ambiguous.*index"):
+        Permutation.from_tables(table, legacy, "train")
+    assert splits.split_dict == {"test": 2}
+    assert len(splits.get_by_index(0)) == 1
+    assert len(splits.get_by_index(1)) == 2
+    assert len(splits.get_by_name("test")) == 1
+
+
 @pytest.mark.parametrize(
     "method,argument", [("with_skip", "skip"), ("with_take", "limit")]
 )

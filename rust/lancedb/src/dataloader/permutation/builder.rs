@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use arrow_array::RecordBatch;
 use futures::TryStreamExt;
@@ -153,8 +156,8 @@ impl PermutationBuilder {
     ///
     /// The default is a single split that contains all rows.
     ///
-    /// An optional list of names can be provided for the splits.  This is for convenience and the names
-    /// will be stored in the permutation table's config metadata.
+    /// Split names are optional. Provided names must be unique and are stored in
+    /// the permutation table's config metadata.
     pub fn with_split_strategy(
         mut self,
         split_strategy: SplitStrategy,
@@ -310,6 +313,16 @@ impl PermutationBuilder {
         mut self,
         memory_limit: usize,
     ) -> Result<Table> {
+        if let Some(names) = &self.config.split_names {
+            let mut seen = HashSet::with_capacity(names.len());
+            for name in names {
+                if !seen.insert(name) {
+                    return Err(Error::InvalidInput {
+                        message: format!("Duplicate permutation split name: {name:?}"),
+                    });
+                }
+            }
+        }
         // Remote tables resolve latest independently for each request, and a
         // native handle can refresh or answer a query from a namespace server.
         // Use a separate pinned handle so count, projection, and scan all refer

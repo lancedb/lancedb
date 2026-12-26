@@ -5,6 +5,7 @@ import copy
 import json
 import operator
 import os
+from collections import Counter
 
 from deprecation import deprecated
 import numpy as np
@@ -55,6 +56,11 @@ def _native_connection(db: Any) -> Any:
     raise TypeError("db must be a LanceDB connection")
 
 
+def _reject_ambiguous_split_name(split_names: list[str], name: str) -> None:
+    if split_names.count(name) > 1:
+        raise ValueError(f"Split name {name!r} is ambiguous. Use a split index.")
+
+
 def _validate_count(value: int, name: str, *, minimum: int, maximum: int) -> int:
     try:
         if isinstance(value, (bool, np.bool_)):
@@ -91,9 +97,8 @@ class PermutationBuilder:
     [windows][lancedb.permutation.PermutationBuilder.windows].  Splits and shuffles
     then apply to whole windows.
 
-    Splits can optionally be named.  If names are provided it will enable them to
-    be referenced by name in the future.  If names are not provided then they can only
-    be referenced by their ordinal index.  There is no requirement to name every split.
+    Splits can be referenced by ordinal index or by name. Names must be unique,
+    and some splits may be unnamed.
 
     The permutation is stored in memory and will be lost when the program exits,
     unless [persist][lancedb.permutation.PermutationBuilder.persist] is called before
@@ -535,7 +540,7 @@ class Permutations:
     split_names: list[str]
         The names of the splits.
     split_dict: dict[str, int]
-        A dictionary mapping split names to their ordinal index.
+        A dictionary mapping unambiguous split names to their ordinal index.
 
     Examples
     --------
@@ -573,8 +578,11 @@ class Permutations:
             split_names = raw.decode("utf-8") if raw is not None else None
             if split_names is not None:
                 self.split_names = json.loads(split_names)
+                counts = Counter(self.split_names)
                 self.split_dict = {
-                    name: idx for idx, name in enumerate(self.split_names)
+                    name: idx
+                    for idx, name in enumerate(self.split_names)
+                    if counts[name] == 1
                 }
             else:
                 # No split names are defined in the permutation table
@@ -589,8 +597,10 @@ class Permutations:
         """
         Get a permutation by name.
 
-        If no split named `name` is found then an error will be raised.
+        Raises `ValueError` if the name is missing or ambiguous. Use a split
+        index to read an ambiguous split in an older plan.
         """
+        _reject_ambiguous_split_name(self.split_names, name)
         idx = self.split_dict.get(name, None)
         if idx is None:
             raise ValueError(f"No split named `{name}` found")
@@ -1190,6 +1200,7 @@ class Permutation:
                         " because no split names are defined in the permutation table"
                     )
                 split_names = json.loads(split_names)
+                _reject_ambiguous_split_name(split_names, split)
                 try:
                     split = split_names.index(split)
                 except ValueError:
