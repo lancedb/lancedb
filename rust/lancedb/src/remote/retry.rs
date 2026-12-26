@@ -103,11 +103,17 @@ impl<'a> RetryCounter<'a> {
     }
 
     pub fn next_sleep_time(&self) -> Duration {
-        let backoff = self.config.backoff_factor * (2.0f32.powi(self.request_failures as i32));
+        // Any kind of failure leads to a retry, so they all count. Capping the
+        // exponent keeps the power finite: a backoff factor of 0 times infinity
+        // is NaN, not 0.
+        let failures = i32::from(self.request_failures)
+            + i32::from(self.connect_failures)
+            + i32::from(self.read_failures);
+        let backoff = self.config.backoff_factor * 2.0f32.powi(failures.min(f32::MAX_EXP - 1));
         let jitter = rand::random::<f32>() * self.config.backoff_jitter;
         // `Duration::from_secs_f32` panics once the exponential exceeds what a
         // `Duration` can hold, which the default backoff factor reaches at 66
-        // request failures -- within reach of `retries`, a `u8`. Saturate
+        // failures -- within reach of the retry limits, all `u8`. Saturate
         // instead: a retry sleep this long is indistinguishable from a hang,
         // and the panic it replaces was strictly worse.
         let sleep_time = Duration::try_from_secs_f32(backoff + jitter).unwrap_or(MAX_RETRY_SLEEP);
@@ -528,6 +534,48 @@ mod tests {
                 failures
             );
         }
+    }
+
+    /// Connection and read failures back off exponentially too, not only
+    /// request failures.
+    #[rstest::rstest]
+    #[case::request(2, 0, 0, 4)]
+    #[case::first_connect(0, 1, 0, 2)]
+    #[case::second_connect(0, 2, 0, 4)]
+    #[case::first_read(0, 0, 1, 2)]
+    #[case::second_read(0, 0, 2, 4)]
+    #[case::mixed(1, 1, 1, 8)]
+    fn test_next_sleep_time_counts_every_failure(
+        #[case] request_failures: u8,
+        #[case] connect_failures: u8,
+        #[case] read_failures: u8,
+        #[case] expected_secs: u64,
+    ) {
+        let config = ResolvedRetryConfig {
+            backoff_factor: 1.0,
+            ..test_config()
+        };
+        let mut counter = RetryCounter::new(&config, "test".to_string());
+        counter.request_failures = request_failures;
+        counter.connect_failures = connect_failures;
+        counter.read_failures = read_failures;
+        assert_eq!(
+            counter.next_sleep_time(),
+            Duration::from_secs(expected_secs)
+        );
+    }
+
+    #[test]
+    fn test_next_sleep_time_zero_backoff_never_sleeps() {
+        // `test_config` has no backoff and no jitter.
+        let config = test_config();
+        let mut counter = RetryCounter::new(&config, "test".to_string());
+        assert_eq!(counter.next_sleep_time(), Duration::ZERO);
+
+        counter.request_failures = u8::MAX;
+        counter.connect_failures = u8::MAX;
+        counter.read_failures = u8::MAX;
+        assert_eq!(counter.next_sleep_time(), Duration::ZERO);
     }
 
     // The two tests below are the only ones that touch process-global

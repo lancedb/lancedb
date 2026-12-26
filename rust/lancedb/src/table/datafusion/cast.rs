@@ -4,7 +4,7 @@
 use std::sync::{Arc, LazyLock};
 
 use arrow_array::cast::AsArray;
-use arrow_array::{BooleanArray, StructArray};
+use arrow_array::{ArrayRef, BooleanArray, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_cast::can_cast_types;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
@@ -64,8 +64,9 @@ pub fn cast_to_table_schema(
 /// For each table field that exists in the input, produce an expression that
 /// reads from the input and casts if needed. Fields in the table but not in the
 /// input are omitted (the storage layer handles missing columns).
-/// `ancestors` carries validity for blob range validation without nullifying
-/// non-nullable children hidden beneath a null parent.
+/// `ancestors` carries the validity of the parents, for blob range validation and for
+/// nulls in required struct children. A non-nullable child beneath a null parent stays
+/// valid unless it holds such a null.
 pub(super) fn build_field_exprs(
     input_fields: &Fields,
     table_fields: &Fields,
@@ -237,11 +238,23 @@ pub(super) fn build_field_exprs(
                     ns_args.push(sub_expr.clone());
                 }
 
+                // A null struct can hide a null in a required child. Build the struct with
+                // nullable children, since `named_struct` panics on such a null. The step
+                // that restores the parent's nulls then checks the required children.
+                let nullable_children = sub_exprs
+                    .iter()
+                    .map(|(_, f)| f.as_ref().clone().with_nullable(true))
+                    .collect();
                 let ns_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
                     &format!("named_struct({})", table_field.name()),
                     named_struct(),
                     ns_args,
-                    output_field.clone(),
+                    Arc::new(
+                        output_field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(nullable_children)),
+                    ),
                     config.clone(),
                 ));
 
@@ -251,6 +264,7 @@ pub(super) fn build_field_exprs(
                         input_expr,
                         input_field,
                         &output_field,
+                        ancestors,
                         config.clone(),
                     ),
                     output_field,
@@ -450,16 +464,32 @@ fn restore_struct_validity(
     input_expr: Arc<dyn PhysicalExpr>,
     input_field: &FieldRef,
     output_field: &FieldRef,
+    ancestors: &[Arc<dyn PhysicalExpr>],
     config: Arc<ConfigOptions>,
 ) -> Arc<dyn PhysicalExpr> {
-    if !input_field.is_nullable() {
+    let has_required_child = matches!(
+        output_field.data_type(),
+        DataType::Struct(children) if children.iter().any(|child| !child.is_nullable())
+    );
+    if !input_field.is_nullable() && !has_required_child {
         return rebuilt;
     }
 
+    // A struct that is not nullable can only have nulls that a parent hides. They count
+    // as nulls further up, so the struct stays valid if it can.
+    let mut args = if input_field.is_nullable() {
+        vec![rebuilt, input_expr]
+    } else {
+        let valid = Literal::new(ScalarValue::Boolean(Some(true)));
+        vec![rebuilt, Arc::new(valid), input_expr]
+    };
+    if has_required_child {
+        args.extend(ancestors.iter().cloned());
+    }
     Arc::new(ScalarFunctionExpr::new(
         &format!("restore_validity({})", output_field.name()),
         RESTORE_VALIDITY_UDF.clone(),
-        vec![rebuilt, input_expr],
+        args,
         output_field.clone(),
         config,
     ))
@@ -470,9 +500,14 @@ static RESTORE_VALIDITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
 
 /// Returns its first argument, a struct, carrying the null buffer of its second.
 ///
+/// Its children take the nullability of the expression's declared return type. If the second
+/// argument is valid in a row with a null in a required child, the row becomes null where
+/// any later argument is null. Those are the structs and lists that can hide the row. If
+/// none of them is null, Arrow reports an error.
+///
 /// Selecting a typed null for the null rows instead would nullify their children too, which
-/// Lance rejects outright for a non-nullable child, even where the parent masks it. Children
-/// therefore have to survive the round trip byte for byte.
+/// older Lance file formats reject for a non-nullable child, even where the parent masks it.
+/// Children therefore have to survive the round trip byte for byte.
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct RestoreValidityUdf {
     signature: Signature,
@@ -481,7 +516,7 @@ struct RestoreValidityUdf {
 impl RestoreValidityUdf {
     fn new() -> Self {
         Self {
-            signature: Signature::any(2, Volatility::Immutable),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 }
@@ -502,7 +537,12 @@ impl ScalarUDFImpl for RestoreValidityUdf {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let rows = args.number_rows;
         let rebuilt = args.args[0].to_array(rows)?;
-        let nulls_from = args.args[1].to_array(rows)?;
+        let DataType::Struct(fields) = args.return_field.data_type() else {
+            return Err(DataFusionError::Internal(format!(
+                "restore_validity returns a struct, not {}",
+                args.return_field.data_type()
+            )));
+        };
 
         let rebuilt = rebuilt.as_struct_opt().ok_or_else(|| {
             DataFusionError::Internal(format!(
@@ -511,9 +551,29 @@ impl ScalarUDFImpl for RestoreValidityUdf {
             ))
         })?;
 
-        let nulls = nulls_from.logical_nulls();
-        let (fields, columns, _) = rebuilt.clone().into_parts();
-        let restored = StructArray::try_new_with_length(fields, columns, nulls, rows)?;
+        let union_nulls = |nulls: Option<NullBuffer>, array: &ArrayRef| {
+            NullBuffer::union(nulls.as_ref(), array.logical_nulls().as_ref())
+        };
+        let mut nulls = args.args[1].to_array(rows)?.logical_nulls();
+        let missing = fields
+            .iter()
+            .zip(rebuilt.columns())
+            .filter(|(field, _)| !field.is_nullable())
+            .fold(None, |missing, (_, child)| union_nulls(missing, child));
+        if let Some(missing) = missing {
+            let mut parents = None;
+            for parent in &args.args[2..] {
+                parents = union_nulls(parents, &parent.to_array(rows)?);
+            }
+            // Leave the other rows valid. This struct can be a required list item, and
+            // Arrow rejects a null in one even if a parent of the list is null.
+            if let Some(parents) = parents {
+                let hidden = NullBuffer::new(missing.inner() | parents.inner());
+                nulls = NullBuffer::union(nulls.as_ref(), Some(&hidden));
+            }
+        }
+        let columns = rebuilt.columns().to_vec();
+        let restored = StructArray::try_new_with_length(fields.clone(), columns, nulls, rows)?;
         Ok(ColumnarValue::Array(Arc::new(restored)))
     }
 }
@@ -2971,6 +3031,96 @@ mod tests {
         let x: &Int64Array = s.column(0).as_any().downcast_ref().unwrap();
         assert_eq!(x.null_count(), 0);
         assert_eq!(x.value(1), 6);
+    }
+
+    fn nullable_struct(
+        name: &str,
+        child: Field,
+        values: ArrayRef,
+        nulls: Option<Vec<bool>>,
+    ) -> (Field, ArrayRef) {
+        let children: Fields = vec![child].into();
+        let array = StructArray::new(children.clone(), vec![values], nulls.map(Into::into));
+        let field = Field::new(name, DataType::Struct(children), true);
+        (field, Arc::new(array))
+    }
+
+    /// Polars, and PyArrow by default, mark every child as nullable and can leave a null in a child of
+    /// a null struct, even if the table requires that child.
+    #[tokio::test]
+    async fn test_null_struct_hides_null_in_required_child() {
+        let values = Arc::new(Int64Array::from(vec![Some(1), None, None]));
+        let x = Field::new("x", DataType::Int64, true);
+        let required = DataType::Struct(vec![x.clone().with_nullable(false)].into());
+
+        // The struct itself is null in the rows without a value.
+        let (field, array) = nullable_struct(
+            "s",
+            x.clone(),
+            values.clone(),
+            Some(vec![true, false, false]),
+        );
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let table_schema = Schema::new(vec![Field::new("s", required.clone(), true)]);
+        let plan = plan_from_batch(batch).await;
+        let result = collect(cast_to_table_schema(plan, &table_schema).unwrap()).await;
+        assert_eq!(result.schema().fields(), table_schema.fields());
+        let s = result.column(0).as_struct();
+        assert!(s.is_valid(0) && s.is_null(1) && s.is_null(2));
+        assert_eq!(s.column(0).as_ref(), values.as_ref());
+
+        // Only the outer struct is null, and the table requires both levels below it.
+        let (inner, array) = nullable_struct("inner", x, values, None);
+        let (field, array) = nullable_struct("outer", inner, array, Some(vec![true, false, false]));
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let table_schema = Schema::new(vec![Field::new(
+            "outer",
+            DataType::Struct(vec![Field::new("inner", required, false)].into()),
+            true,
+        )]);
+        let plan = plan_from_batch(batch).await;
+        let result = collect(cast_to_table_schema(plan, &table_schema).unwrap()).await;
+        assert_eq!(result.schema().fields(), table_schema.fields());
+        let outer = result.column(0).as_struct();
+        assert!(outer.is_valid(0) && outer.is_null(1) && outer.is_null(2));
+
+        // A required struct stays valid if its required child has a value.
+        let x = Field::new("x", DataType::Int32, true);
+        let values = Arc::new(Int32Array::from(vec![Some(1), Some(2), None]));
+        let nulls = Some(vec![true, false, false]);
+        let (inner, array) = nullable_struct("inner", x, values, nulls.clone());
+        let (field, array) = nullable_struct("outer", inner.with_nullable(false), array, nulls);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let plan = plan_from_batch(batch).await;
+        let result = collect(cast_to_table_schema(plan, &table_schema).unwrap()).await;
+        let outer = result.column(0).as_struct();
+        assert!(outer.is_valid(0) && outer.is_null(1) && outer.is_null(2));
+        assert_eq!(outer.column(0).null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_null_in_required_child_of_a_struct_is_an_error() {
+        for nullable in [true, false] {
+            let x = Field::new("x", DataType::Int64, true);
+            let values = Arc::new(Int64Array::from(vec![Some(1), None]));
+            let (field, array) = nullable_struct("s", x.clone(), values, None);
+            let schema = Arc::new(Schema::new(vec![field.with_nullable(nullable)]));
+            let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+            let required = DataType::Struct(vec![x.with_nullable(false)].into());
+            let table_schema = Schema::new(vec![Field::new("s", required, nullable)]);
+
+            let plan = plan_from_batch(batch).await;
+            let projected = cast_to_table_schema(plan, &table_schema).unwrap();
+            let stream = projected
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap();
+            let error = stream
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("non-nullable"), "{error}");
+        }
     }
 
     /// A `Null` input column against a plain table column writes nulls too, including for

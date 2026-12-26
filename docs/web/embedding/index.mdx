@@ -106,6 +106,13 @@ to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 | API key | `api_key="..."`, environment variables, or `$var:` | `apiKey: "..."`, environment variables, or `$var:` | Constructor argument or environment variable |
 | Device | Provider-specific, for example `device="cuda"` | Provider-specific | Provider-specific |
 
+Python can use a table whose embedding function was set in TypeScript, if it can compute the same vectors. For
+the built-in functions it uses the stored model, and for OpenAI also the stored API key. VoyageAI always reads
+`VOYAGE_API_KEY`. Text search and rows without vectors raise an error if the table uses `outputDimension`,
+`truncation`, `baseUrl`, a multimodal model or a `$var:` model for VoyageAI, or `tokenizer` or `tokenizerOptions`
+for Hugging Face. Pass vectors yourself for such a table, and for a Hugging Face model that has no PyTorch
+weights. Register a function of your own in Python under the same name.
+
 In Python, the source column is passed to the embedding function in slices of `batch_size` rows. Without
 `batch_size`, each incoming batch is one call; the OpenAI function defaults to 256 rows per request. Each slice
 is retried on its own, so a transient error does not repeat slices that already finished. Set `max_concurrency`
@@ -136,7 +143,8 @@ keeps supplied vectors while filling null rows.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
-are null, not as a null struct.
+are null, not as a null struct. If a field inside it that is not itself a struct cannot be null, a null struct is
+stored instead.
 
 In TypeScript, the built-in `openai`, `voyageai` and `huggingface` functions skip rows whose source text is null
 and store a null vector for them, so the vector column must be nullable if the source column can contain nulls. The

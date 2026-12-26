@@ -8,7 +8,7 @@ from __future__ import annotations
 import io
 import operator
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -93,6 +93,32 @@ def _validate_blob_buffer_size(size: Optional[int]) -> Optional[int]:
     if size < 0:
         raise ValueError("buffer_size must be non-negative")
     return size
+
+
+def _normalize_int_sequence(values: Iterable[int], name: str) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray, memoryview)):
+        raise TypeError(f"{name} must be an iterable of integers")
+    normalized: list[int] = []
+    for value in values:
+        if _is_bool_like(value):
+            raise TypeError(f"{name} elements must be integers, not bool")
+        normalized.append(operator.index(value))
+    return normalized
+
+
+def _normalize_blob_range_requests(
+    requests: Iterable[Sequence[int]],
+) -> list[list[int]]:
+    if isinstance(requests, (str, bytes, bytearray, memoryview)):
+        raise TypeError("requests must be an iterable of (row_id, offset, length)")
+    normalized: list[list[int]] = []
+    for request in requests:
+        if isinstance(request, (str, bytes, bytearray, memoryview)):
+            raise TypeError(
+                "each blob range request must be a sequence of three integers"
+            )
+        normalized.append(_normalize_int_sequence(request, "blob range request"))
+    return normalized
 
 
 def _normalize_blob_descriptor(value):
@@ -203,13 +229,29 @@ class BlobFile(io.RawIOBase):
     def read_range(self, offset: int, length: int) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
-        return self._inner.read_range(offset, length)
+        if _is_bool_like(offset) or _is_bool_like(length):
+            raise TypeError("offset and length must be integers, not bool")
+        return self._inner.read_range(operator.index(offset), operator.index(length))
 
-    def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
+    def read_ranges(self, ranges: Iterable[Sequence[int]]) -> list[bytes]:
         """Read ``(offset, length)`` pairs without moving the cursor."""
         if self.closed:
             raise ValueError("read of closed file")
-        return self._inner.read_ranges(ranges)
+        if isinstance(ranges, (str, bytes, bytearray, memoryview)):
+            raise TypeError("ranges must be an iterable of (offset, length) pairs")
+        normalized: list[tuple[int, int]] = []
+        for item in ranges:
+            if isinstance(item, (str, bytes, bytearray, memoryview)):
+                raise TypeError(
+                    "each range must be an (offset, length) pair of integers"
+                )
+            pair = _normalize_int_sequence(item, "range")
+            if len(pair) != 2:
+                raise TypeError(
+                    "each range must be an (offset, length) pair of integers"
+                )
+            normalized.append((pair[0], pair[1]))
+        return self._inner.read_ranges(normalized)
 
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:

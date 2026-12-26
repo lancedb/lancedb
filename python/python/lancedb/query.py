@@ -1160,6 +1160,22 @@ def _supports_blob_fetch(
     )
 
 
+def _needs_read_snapshot(async_table: Any) -> bool:
+    """Whether one read should run all its steps on a single snapshot.
+
+    With ``read_consistency_interval=0`` each step checks for a new version, so
+    the schema and the rows could come from different versions. This does no I/O.
+    A snapshot turns off QueryTable pushdown, so tables that use it never need one.
+    """
+    inner = getattr(async_table, "_inner", None)
+    check = getattr(inner, "_checks_version_on_read", None)
+    return (
+        check is not None
+        and check() is True
+        and "QueryTable" not in getattr(async_table, "_pushdown_operations", ())
+    )
+
+
 def _merge_query_snapshot(result: pa.Table, *sources: pa.Table) -> pa.Table:
     """Preserve a snapshot only when every query leg used the same identity."""
     keys = (b"lancedb:query_version", b"lancedb:query_snapshot")
@@ -3147,6 +3163,7 @@ class LanceQueryBuilder(ABC):
                 **kwargs,
             )
 
+        self = self._on_read_snapshot()
         arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
         if type(self) is LanceHybridQueryBuilder and self._uses_builtin_to_arrow():
             # Use the execution schema for conversion, including when the
@@ -3433,6 +3450,7 @@ class LanceQueryBuilder(ABC):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         self._ensure_scan_memory_bounds_supported()
+        self = self._on_read_snapshot()
         # Older subclasses may not accept blob_mode. Omit it when it has no effect.
         if blob_mode == "lazy":
             if schema is not None and self._uses_builtin_to_arrow():
@@ -3487,6 +3505,8 @@ class LanceQueryBuilder(ABC):
         -------
         List[LanceModel]
         """
+        self._reject_paginated_terminal()
+        self = self._on_read_snapshot()
         tbl = self.to_arrow(timeout=timeout)
         generated = _unread_generated_columns(model, tbl.column_names)
         if generated:
@@ -3503,7 +3523,8 @@ class LanceQueryBuilder(ABC):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         Parameters
         ----------
@@ -3791,12 +3812,24 @@ class LanceQueryBuilder(ABC):
             return blob_v2_projection_sources(schema, self._columns), schema
         return self._validated_blob_sources(blob_mode, schema), schema
 
+    def _on_read_snapshot(self) -> Self:
+        """Return the query to execute. The caller's builder stays on the live table."""
+        # Ask the type: a wrapper that forwards attributes must not be replaced
+        # by the table inside it.
+        read_snapshot = getattr(type(self._table), "_read_snapshot", None)
+        table = self._table if read_snapshot is None else read_snapshot(self._table)
+        if table is self._table:
+            return self
+        query = copy(self)
+        query._table = table
+        return query
+
     def _prepare_batch_execution(
         self, blob_mode: BlobMode
     ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
-        query = copy(self)
+        query = copy(self._on_read_snapshot())
         table = query._table
         schema = table.schema
         if (
@@ -4902,7 +4935,9 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             columns and raises for blobs inside lists.
         """
         self._reject_paginated_terminal()
-        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+        return self._on_read_snapshot()._to_arrow_with_schema(
+            timeout=timeout, blob_mode=blob_mode
+        )
 
     def _to_arrow_with_schema(
         self,
@@ -5470,7 +5505,9 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
         self._reject_paginated_terminal()
-        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+        return self._on_read_snapshot()._to_arrow_with_schema(
+            timeout=timeout, blob_mode=blob_mode
+        )
 
     def _to_arrow_with_schema(
         self,
@@ -5556,11 +5593,6 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             reader = builder._execute_query_prepared(
                 query, batch_size=batch_size, timeout=timeout
             )
-            if batch_size and "QueryTable" in getattr(
-                builder._table, "_pushdown_operations", ()
-            ):
-                # QueryTable returns IPC using the server's batch sizing.
-                reader = _cap_namespace_batches(reader, batch_size)
         return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     def rerank(self, reranker: Reranker) -> LanceFtsQueryBuilder:
@@ -5634,7 +5666,9 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
     ) -> pa.Table:
         self._reject_paginated_terminal()
-        return self._to_arrow_with_schema(timeout=timeout, blob_mode=blob_mode)
+        return self._on_read_snapshot()._to_arrow_with_schema(
+            timeout=timeout, blob_mode=blob_mode
+        )
 
     def _to_arrow_with_schema(
         self,
@@ -5873,6 +5907,9 @@ def _empty_hybrid_results(
     with_row_ids: bool,
 ) -> pa.Table:
     # Build a minimal empty table with the _relevance_score column.
+    vector_results, fts_results = Reranker._clear_opposite_scores(
+        vector_results, fts_results
+    )
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
@@ -6103,10 +6140,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         schema = pinned.schema
         columns = schema.names if self._columns is None else self._columns
+        selected = set(columns)
         if (
-            set(columns) & _GENERATED_COLUMNS
-            or len(set(columns)) != len(columns)
-            or any(column not in schema.names for column in columns)
+            not selected.isdisjoint(_GENERATED_COLUMNS)
+            or len(selected) != len(columns)
+            or (self._columns is not None and not selected.issubset(schema.names))
         ):
             return None
 
@@ -6148,6 +6186,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         exec_cache: dict[str, Any] = {}
         pinned: Optional[LanceHybridQueryBuilder] = None
         builder: Optional[LanceHybridQueryBuilder] = None
+        self = self._on_read_snapshot()
         prev_cache = self._hybrid_exec_cache
         self._hybrid_exec_cache = exec_cache
         try:
@@ -6461,6 +6500,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 batch = sorted(partitioned)
             else:
                 batch = range(num_query_vectors)
+            if partitioned and fts_results.num_rows == 0:
+                # A query without any hits is not reranked, so its empty page can
+                # have other columns and types than the ones the reranker returns.
+                batch = [index for index in batch if index in partitioned]
             prepared_fts = _prepare_fts_results(fts_results, norm) if batch else None
             pages = []
             for query_index in batch:
@@ -7812,6 +7855,8 @@ class AsyncQueryBase(object):
         if is_paginated:
             self._clear_blob_auto_row_id()
         elif not self._blob_row_id_prepared:
+            if self._needs_query_snapshot("lazy"):
+                self = await self._with_query_snapshot()
             added_blob_row_id = await self._maybe_add_blob_row_id()
         try:
             return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
@@ -8094,16 +8139,16 @@ class AsyncQueryBase(object):
             )
         return blob_sources
 
-    async def _with_blob_query_snapshot(self, blob_mode: BlobMode) -> Self:
-        if (
-            blob_mode != "bytes"
-            or self._blob_query_snapshot_bound
-            or self._table is None
-            or not self._table._inner._is_native()
-            or not _supports_blob_fetch(self._table, self._table._pushdown_operations)
-        ):
-            return self
+    def _needs_query_snapshot(self, blob_mode: BlobMode) -> bool:
+        if self._table is None or self._blob_query_snapshot_bound:
+            return False
+        return _needs_read_snapshot(self._table) or (
+            blob_mode == "bytes"
+            and self._table._inner._is_native()
+            and _supports_blob_fetch(self._table, self._table._pushdown_operations)
+        )
 
+    async def _with_query_snapshot(self) -> Self:
         # Keep the schema, result rows, and deferred blob reads on one snapshot.
         query = copy(self)
         query._table = copy(self._table)
@@ -8122,14 +8167,15 @@ class AsyncQueryBase(object):
         has_blob_columns: Optional[bool] = None,
     ) -> tuple[Self, dict[str, str], Optional[pa.Schema], Optional[bool]]:
         validate_blob_mode(blob_mode)
-        # Lazy needs no mapping, and skipping it saves remote tables a request.
-        if blob_mode == "lazy" or self._table is None:
-            return self, {}, schema, has_blob_columns
-        query = await self._with_blob_query_snapshot(blob_mode)
-        if query is not self:
+        query = self
+        if self._needs_query_snapshot(blob_mode):
+            query = await self._with_query_snapshot()
             # Any precomputed schema belonged to the caller's live handle.
             schema = None
             has_blob_columns = None
+        # Lazy needs no mapping, and skipping it saves remote tables a request.
+        if blob_mode == "lazy" or query._table is None:
+            return query, {}, schema, has_blob_columns
         if has_blob_columns is False:
             return query, {}, schema, False
         if schema is None:
@@ -8384,7 +8430,9 @@ class AsyncQueryBase(object):
                 flatten=flatten, timeout=timeout, blob_mode=blob_mode, **kwargs
             )
 
-        query = await self._with_blob_query_snapshot(blob_mode)
+        query = self
+        if self._needs_query_snapshot(blob_mode):
+            query = await self._with_query_snapshot()
         table_schema = await query._table.schema() if query._table is not None else None
         has_blob_columns = table_schema is None or schema_has_blob_field(table_schema)
         if (
@@ -8551,7 +8599,8 @@ class AsyncQueryBase(object):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -8610,6 +8659,9 @@ class AsyncQueryBase(object):
         -------
         list[LanceModel]
         """
+        self._reject_paginated_terminal()
+        if self._needs_query_snapshot("lazy"):
+            self = await self._with_query_snapshot()
         tbl = await self.to_arrow(timeout=timeout)
         generated = _unread_generated_columns(model, tbl.column_names)
         if generated and self._table is not None:
@@ -11019,7 +11071,8 @@ class BaseQueryBuilder(object):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
