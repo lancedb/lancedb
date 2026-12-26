@@ -11461,15 +11461,20 @@ def _fill_bad_vector_values(
     sliced = pc.list_slice(arr, 0, dim, return_fixed_size_list=True)
 
     values = sliced.values
-    needs_fill = pc.is_null(values)
-    if pa.types.is_floating(values.type):
-        values_for_nan_check = (
-            values.cast(pa.float32()) if pa.types.is_float16(values.type) else values
-        )
-        needs_fill = pc.or_kleene(needs_fill, pc.is_nan(values_for_nan_check))
+    value_type = values.type
+    # Round the fill value to the column type before any widening below.
+    fill_scalar = pa.scalar(fill_value).cast(value_type)
+    if pa.types.is_float16(value_type):
+        # PyArrow before 21 has no half-float is_nan or if_else kernel. Every
+        # half float is exact in float32, so the cast back changes nothing.
+        values = values.cast(pa.float32())
+        fill_scalar = fill_scalar.cast(pa.float32())
 
-    fill_scalar = pa.scalar(fill_value).cast(values.type)
-    filled_values = pc.if_else(needs_fill, fill_scalar, values)
+    needs_fill = pc.is_null(values)
+    if pa.types.is_floating(value_type):
+        needs_fill = pc.or_kleene(needs_fill, pc.is_nan(values))
+
+    filled_values = pc.if_else(needs_fill, fill_scalar, values).cast(value_type)
     filled = pa.FixedSizeListArray.from_arrays(filled_values, dim)
     return filled.cast(arr.type)
 
