@@ -2319,6 +2319,8 @@ class BooleanQuery(FullTextQuery):
 
 def _validate_wand_factor(wand_factor: Optional[float]) -> Optional[float]:
     if wand_factor is not None:
+        if isinstance(wand_factor, (bool, np.bool_)):
+            raise ValueError("wand_factor must be a finite float or None, not bool")
         if wand_factor < 0 or not math.isfinite(wand_factor):
             raise ValueError("wand_factor must be finite and non-negative")
         if wand_factor != 1.0:
@@ -2429,6 +2431,13 @@ class FullTextSearchQuery(pydantic.BaseModel):
     query: Union[str, _FullTextQueryValue]
     wand_factor: Optional[float] = None
     operator: Optional[FullTextOperator] = None
+
+    @pydantic.field_validator("wand_factor", mode="before")
+    @classmethod
+    def _reject_bool_wand_factor(cls, v: Any) -> Any:
+        if isinstance(v, (bool, np.bool_)):
+            raise ValueError("wand_factor must be a finite float or None, not bool")
+        return v
 
     @pydantic.field_validator("wand_factor")
     @classmethod
