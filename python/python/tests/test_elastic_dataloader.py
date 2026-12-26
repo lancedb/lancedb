@@ -7947,6 +7947,39 @@ def test_checkpoint_provenance_catalog_oauth_keeps_endpoint_identity():
             target.load_state_dict(checkpoint)
 
 
+def test_checkpoint_of_catalog_database_with_slash_loads_after_reopening():
+    """A serialized connection keeps the database name, which checkpoints hold."""
+
+    class _CatalogServer(MockPermutationServer):
+        def __call__(self, request):
+            if request.path == "/v1/namespace/team%2Fsearch/describe":
+                self._read_body(request)
+                return self._json(request, {})
+            if request.path == "/v1/table/items/version/list/":
+                self._read_body(request)
+                version = {"version": 1, "timestamp_millis": 1770000000000}
+                return self._json(request, {"versions": [version]})
+            return super().__call__(request)
+
+    with mock_remote_table(_CatalogServer(name="items", num_rows=8)) as raw:
+        endpoint = raw._connection_state.__self__.host_override
+        catalog = lancedb.connect_catalog(endpoint, api_key="fake")
+        db = catalog.connect_database("team/search")
+        reopened_db = lancedb.deserialize_conn(db.serialize())
+
+        source = StreamingDataset(db.open_table("items"), num_splits=1, shuffle=False)
+        it = iter(source)
+        assert [next(it)["id"] for _ in range(2)] == [0, 1]
+        checkpoint = source.state_dict()
+        it.close()
+
+        target = StreamingDataset(
+            reopened_db.open_table("items"), num_splits=1, shuffle=False
+        )
+        target.load_state_dict(checkpoint)
+        assert [row["id"] for row in target] == [2, 3, 4, 5, 6, 7]
+
+
 def test_streaming_dataloader_yields_when_version_listing_is_unavailable():
     """Active StreamingDataLoader commits progress even when version listing fails."""
     server = MockPermutationServer(name="items", num_rows=8)

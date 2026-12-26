@@ -83,6 +83,7 @@ def test_catalog_sync_scope_and_serialization(catalog_server):
     assert isinstance(db, DBConnection)
     assert db.table_names() == []
     restored = lancedb.deserialize_conn(db.serialize())
+    assert restored.db_name == db.db_name == "team/search"
     assert restored.sql_host_override == "invalid://localhost"
     assert restored.storage_options == {"azure_storage_account_name": "catalog-account"}
     for connection in (db, restored):
