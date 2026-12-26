@@ -1009,8 +1009,16 @@ def _legacy_create_index_params(**params: Any) -> List[str]:
     return names
 
 
-_OVERWRITE_LOOKAHEAD_MAX_BATCHES = 8
-_OVERWRITE_LOOKAHEAD_MAX_BYTES = 4 * 1024 * 1024
+_SCHEMA_LOOKAHEAD_MAX_BATCHES = 8
+_SCHEMA_LOOKAHEAD_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _lookahead_bytes(data: Union[pa.Table, pa.RecordBatch]) -> int:
+    try:
+        return data.nbytes
+    except pa.ArrowTypeError:
+        # PyArrow 16 cannot size view columns. This counts whole shared buffers.
+        return data.get_total_buffer_size()
 
 
 def _blob_value_to_storage(
@@ -2303,11 +2311,11 @@ def _iterator_to_reader(
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):
         first_table = first.read_all()
         buffered_tables = deque([first_table])
-        buffered_bytes = first_table.nbytes
+        buffered_bytes = _lookahead_bytes(first_table)
         while (
             _has_provisional_overwrite_null(schema, overwrite_schema)
-            and len(buffered_tables) < _OVERWRITE_LOOKAHEAD_MAX_BATCHES
-            and buffered_bytes < _OVERWRITE_LOOKAHEAD_MAX_BYTES
+            and len(buffered_tables) < _SCHEMA_LOOKAHEAD_MAX_BATCHES
+            and buffered_bytes < _SCHEMA_LOOKAHEAD_MAX_BYTES
         ):
             try:
                 next_batch = next(data)
@@ -2321,7 +2329,7 @@ def _iterator_to_reader(
             ).read_all()
             schema = _unify_provisional_schema(schema, next_table.schema)
             buffered_tables.append(next_table)
-            buffered_bytes += next_table.nbytes
+            buffered_bytes += _lookahead_bytes(next_table)
         if _has_provisional_overwrite_null(schema, overwrite_schema):
             provisional_columns = _collect_provisional_overwrite_columns(
                 schema, overwrite_schema
@@ -2767,6 +2775,7 @@ def _sanitize_data(
     # This happens before the cast so we can fix vector columns with
     # incorrect lengths before they are cast to FSL.
     declared_schema = reader.schema
+    leading_dims: dict[str, int] = {}
     reader = _handle_bad_vectors(
         reader,
         on_bad_vectors=on_bad_vectors,
@@ -2774,6 +2783,7 @@ def _sanitize_data(
         target_schema=target_schema,
         metadata=metadata,
         overwrite_schema=overwrite_schema,
+        leading_dims=leading_dims,
     )
     reader = _restore_declared_nullability(
         reader,
@@ -2792,7 +2802,9 @@ def _sanitize_data(
         vector_columns = (
             inherited_embeddings.names if inherited_embeddings is not None else ()
         )
-        inferred_schema, reader = _infer_target_schema(reader, vector_columns)
+        inferred_schema, reader = _infer_target_schema(
+            reader, vector_columns, leading_dims
+        )
         if inherited_embeddings is not None and not inferred_schema.equals(
             reader.schema
         ):
@@ -11070,6 +11082,69 @@ class LanceTable(Table):
         LOOP.run(self._table.replace_field_metadata(field_name, new_metadata))
 
 
+def _leading_vector_dims(
+    reader: pa.RecordBatchReader,
+    columns: List[dict],
+    on_bad_vectors: OnBadVectorsType,
+) -> Tuple[dict[str, int], pa.RecordBatchReader]:
+    """Find the widths of vector columns that start with placeholder batches.
+
+    It buffers a limited number of batches.
+    """
+    # "error" keeps leading placeholders, so a width must not reject them.
+    # With "drop", a row rejected by one vector column cannot set another's
+    # width. Keep streaming inference for coupled filters.
+    if on_bad_vectors == "error" or (on_bad_vectors == "drop" and len(columns) > 1):
+        return {}, reader
+    pending = {
+        col["name"]
+        for col in columns
+        if col["expected_dim"] is None
+        # One batch of integers cannot tell whether later ones fit in uint8.
+        and _is_floating_list_type(reader.schema.field(col["name"]).type)
+        # "null" cannot replace placeholders in a non-nullable column.
+        and (on_bad_vectors != "null" or reader.schema.field(col["name"]).nullable)
+    }
+    if not pending:
+        return {}, reader
+
+    dims = {}
+    buffered = deque()
+    size = 0
+    while (
+        pending
+        and len(buffered) < _SCHEMA_LOOKAHEAD_MAX_BATCHES
+        and size < _SCHEMA_LOOKAHEAD_MAX_BYTES
+    ):
+        batch = next(reader, None)
+        if batch is None:
+            break
+        buffered.append(batch)
+        size += _lookahead_bytes(batch)
+        for name in tuple(pending):
+            values = batch.column(name)
+            # Count every vector for the width, as for a single batch.
+            dim = _infer_vector_dim(values)
+            if len(buffered) > 1 and on_bad_vectors in ("drop", "null"):
+                values = pc.filter(values, pc.invert(has_nan_values(values)))
+            # A batch whose vectors are all discarded does not set the width.
+            if (
+                dim is None
+                or not pc.any(pc.equal(pc.list_value_length(values), dim)).as_py()
+            ):
+                continue
+            pending.remove(name)
+            if len(buffered) > 1:
+                dims[name] = dim
+
+    def replay():
+        while buffered:
+            yield buffered.popleft()
+        yield from reader
+
+    return dims, pa.RecordBatchReader.from_batches(reader.schema, replay())
+
+
 def _validate_on_bad_vectors(on_bad_vectors: Any) -> None:
     # Check the policy before vector columns are processed or data is written,
     # so a misspelled value fails even when every vector is valid, the table has
@@ -11085,6 +11160,7 @@ def _handle_bad_vectors(
     target_schema: Optional[pa.Schema] = None,
     metadata: Optional[dict] = None,
     *,
+    leading_dims: Optional[dict[str, int]] = None,
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     _validate_on_bad_vectors(on_bad_vectors)
@@ -11093,6 +11169,13 @@ def _handle_bad_vectors(
     )
     if not vector_columns:
         return reader
+
+    if target_schema is None and leading_dims is not None:
+        dims, reader = _leading_vector_dims(reader, vector_columns, on_bad_vectors)
+        leading_dims.update(dims)
+        for col in vector_columns:
+            if col["name"] in dims:
+                col["expected_dim"] = dims[col["name"]]
 
     output_schema = _vector_output_schema(reader.schema, vector_columns, on_bad_vectors)
 
@@ -11675,6 +11758,7 @@ def _name_suggests_vector_column(field_name: str) -> bool:
 def _infer_target_schema(
     reader: pa.RecordBatchReader,
     embedding_columns: Sequence[str] = (),
+    leading_dims: Optional[dict[str, int]] = None,
 ) -> Tuple[pa.Schema, pa.RecordBatchReader]:
     schema = reader.schema
     peeked = None
@@ -11698,6 +11782,8 @@ def _infer_target_schema(
                 )
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
+            if dim is None and leading_dims:
+                dim = leading_dims.get(field.name)
 
             if dim is None or dim <= 0:
                 # Every list entry is null or empty (e.g. embeddings not
