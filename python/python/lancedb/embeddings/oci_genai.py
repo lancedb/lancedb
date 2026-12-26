@@ -13,9 +13,14 @@ import numpy as np
 from pydantic import ConfigDict, Field, field_validator
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction, _slice_bounds
+from .base import TextEmbeddingFunction, _bounded_batch_size, _slice_bounds
 from .registry import register
-from .utils import TEXT, _FLOAT32_MAX, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    _FLOAT32_MAX,
+    MissingEmbeddingConfigError,
+    retry_with_exponential_backoff,
+)
 
 # The Generative AI embed-text API accepts at most 96 inputs per request:
 # https://docs.oracle.com/en-us/iaas/api/#/en/generative-ai-inference/latest/EmbedTextResult/EmbedText
@@ -58,11 +63,14 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
 
     https://docs.oracle.com/en-us/iaas/Content/generative-ai/embed-models.htm
 
-    Requires the OCI Python SDK (``pip install oci``). No credentials are stored
+    Requires the OCI Python SDK (``pip install oci``). Missing ``oci`` raises
+    ``ImportError`` with install instructions without retrying. No credentials
+    are stored
     on this object: requests are signed by the SDK using an API-key or
     session-token profile from the OCI config file, or the instance / resource
     principal of the host, so there are no sensitive keys to protect with
-    ``$var:``.
+    ``$var:``. Missing ``compartment_id`` or a mismatched ``auth_type`` profile
+    raises ``MissingEmbeddingConfigError`` immediately without retrying.
 
     Cohere embedding models are asymmetric: the source column is embedded with
     ``input_type="SEARCH_DOCUMENT"`` and queries with ``"SEARCH_QUERY"``.
@@ -111,6 +119,10 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         Embedding size for models that support it (``cohere.embed-v4.0``:
         256, 512, 1024 or 1536). When set, ``ndims()`` returns it directly;
         otherwise the size is discovered with one probe request and cached.
+    batch_size : int, optional
+        Maximum number of texts sent in one request (capped at 96, which is
+        also the default). Must be ``None`` or a positive integer; invalid
+        runtime values raise ``ValueError`` immediately without retrying.
 
     Examples
     --------
@@ -302,7 +314,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         if not valid:
             return results
 
-        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
+        batch_size = _bounded_batch_size(self.batch_size, EMBEDDING_BATCH_SIZE)
         bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
         if self.max_concurrency > 1 and len(bounds) > 1:
             # Initialize the cached client before starting worker threads.
@@ -414,7 +426,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
     def _resolve_compartment_id(self) -> str:
         compartment_id = self.compartment_id or os.environ.get("OCI_COMPARTMENT_ID")
         if not compartment_id:
-            raise ValueError(
+            raise MissingEmbeddingConfigError(
                 "compartment_id is required by the OCI Generative AI service. "
                 "Pass `compartment_id=` to OCIGenAIEmbeddings or set the "
                 "OCI_COMPARTMENT_ID environment variable."
@@ -435,13 +447,13 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             token_file = config.get("security_token_file")
             if self.auth_type == "API_KEY":
                 if token_file:
-                    raise ValueError(
+                    raise MissingEmbeddingConfigError(
                         f"Profile '{self.auth_profile}' in {self.auth_file_location} "
                         "is a session-token profile; use auth_type='SECURITY_TOKEN'."
                     )
                 return config, None
             if not token_file:
-                raise ValueError(
+                raise MissingEmbeddingConfigError(
                     f"Profile '{self.auth_profile}' in {self.auth_file_location} "
                     "has no security_token_file; run `oci session authenticate` "
                     "or use auth_type='API_KEY'."
@@ -456,7 +468,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             return {}, oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
         if self.auth_type == "RESOURCE_PRINCIPAL":
             return {}, oci.auth.signers.get_resource_principals_signer()
-        raise ValueError(f"Unsupported auth_type '{self.auth_type}'")
+        raise MissingEmbeddingConfigError(f"Unsupported auth_type '{self.auth_type}'")
 
     @cached_property
     def _client(self):

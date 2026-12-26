@@ -520,6 +520,49 @@ def test_cohere_v1_rejects_malformed_response(monkeypatch, response):
 
 
 @pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(embeddings=None),
+        SimpleNamespace(embeddings=SimpleNamespace()),
+        SimpleNamespace(embeddings=SimpleNamespace(float=None)),
+        SimpleNamespace(embeddings=SimpleNamespace(float=123)),
+        SimpleNamespace(embeddings=SimpleNamespace(float={"a": [1.0, 2.0]})),
+    ],
+    ids=[
+        "no-embeddings-attr",
+        "none-embeddings",
+        "no-float-attr",
+        "none-float",
+        "unsized-float",
+        "dict-float",
+    ],
+)
+@pytest.mark.parametrize(
+    "method, payload",
+    [
+        ("generate_embeddings", ["hello"]),
+        ("compute_source_embeddings", ["hello"]),
+        ("compute_query_embeddings", "hello"),
+    ],
+)
+def test_cohere_v2_rejects_malformed_response(monkeypatch, response, method, payload):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", {"cohere-v2-key": "secret"})
+    func = CohereEmbeddingFunction.create(
+        name="embed-v4.0",
+        base_url="https://example.com",
+        api_key="$var:cohere-v2-key",
+        output_dimension=2,
+        max_retries=0,
+    )
+    func.__dict__["_v2_client"] = SimpleNamespace(embed=lambda **kwargs: response)
+
+    with pytest.raises(ValueError, match="v2 returned an unexpected number"):
+        getattr(func, method)(payload)
+
+
+@pytest.mark.parametrize(
     "attributes, request_sizes",
     [({}, [96, 1]), ({"batch_size": 96}, [97])],
     ids=["chunked", "sdk-batched"],

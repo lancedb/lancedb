@@ -30,11 +30,40 @@ from .utils import (
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    _InvalidEmbeddingConfigError,
     MissingEmbeddingConfigError,
     RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
 )
+
+
+def _validate_batch_size(batch_size: Optional[int]) -> Optional[int]:
+    """
+    Validate an optional ``batch_size`` and return it as a Python ``int``.
+    """
+    if batch_size is None:
+        return None
+    if isinstance(batch_size, (bool, np.bool_)):
+        raise _InvalidEmbeddingConfigError("batch_size must be an integer, not bool")
+    if isinstance(batch_size, np.timedelta64) or not isinstance(
+        batch_size, (int, np.integer)
+    ):
+        raise _InvalidEmbeddingConfigError("batch_size must be an integer")
+    value = int(batch_size)
+    if value <= 0:
+        raise _InvalidEmbeddingConfigError("batch_size must be greater than 0")
+    return value
+
+
+def _bounded_batch_size(batch_size: Optional[int], limit: int) -> int:
+    """
+    Validate an optional ``batch_size`` and cap it at ``limit``.
+    """
+    validated = _validate_batch_size(batch_size)
+    if validated is None:
+        return limit
+    return min(validated, limit)
 
 
 def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int, int]]]:
@@ -43,20 +72,17 @@ def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int,
     should be passed on whole: no `batch_size`, an input that cannot be sliced
     (a single string, say), or one that already fits in a slice.
     """
-    if batch_size is not None and isinstance(batch_size, (bool, np.bool_)):
-        raise ValueError("batch_size must be an integer, not bool")
-    if batch_size is None or not isinstance(
+    validated = _validate_batch_size(batch_size)
+    if validated is None or not isinstance(
         inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
     ):
         return None
-    if batch_size <= 0:
-        raise ValueError("batch_size must be greater than 0")
     if isinstance(inputs, np.ndarray) and inputs.ndim == 0:
         return None
     num_rows = len(inputs)
-    if num_rows <= batch_size:
+    if num_rows <= validated:
         return None
-    return [(i, min(i + batch_size, num_rows)) for i in range(0, num_rows, batch_size)]
+    return [(i, min(i + validated, num_rows)) for i in range(0, num_rows, validated)]
 
 
 def _slice(inputs, start: int, stop: int):
@@ -155,6 +181,11 @@ class EmbeddingFunction(BaseModel, ABC):
     For text data, the two will be the same. For multi-modal data, the source column
     might be images and the vector column might be text.
     3. ndims() which returns the number of dimensions of the vector column
+
+    ``batch_size`` must be ``None`` or a positive integer (Python ``int`` or
+    NumPy integer; booleans, floats, and non-positive values are rejected).
+    Invalid runtime ``batch_size`` values raise ``ValueError`` immediately
+    without retrying.
     """
 
     # The text of a validation error would otherwise quote the settings, resolved API
@@ -482,7 +513,11 @@ class EmbeddingFunction(BaseModel, ABC):
     def compute_query_embeddings_with_retry(
         self, *args, **kwargs
     ) -> list[Union[np.array, None]]:
-        """Compute the embeddings for a given user query with retries
+        """Compute the embeddings for a given user query with retries.
+
+        Permanent configuration errors (including missing required settings,
+        missing optional SDKs, and invalid runtime ``batch_size`` values) and
+        non-retryable HTTP 4xx errors raise immediately without retrying.
 
         Returns
         -------
@@ -509,6 +544,9 @@ class EmbeddingFunction(BaseModel, ABC):
         `compute_source_embeddings` call with its own retries, so a transient error
         never repeats work that already succeeded. Up to `max_concurrency` slices run
         at the same time, and the results are returned in input order.
+
+        An invalid runtime `batch_size` (non-integer, boolean, or `<= 0`) raises
+        `ValueError` immediately without retrying.
 
         Returns
         -------

@@ -133,6 +133,14 @@ and also splits inputs into smaller chunks to stay within the model's per-reques
 default for text models, and 320,000 estimated tokens for multimodal models), retrying each chunk independently with
 up to `max_concurrency` chunks in flight.
 
+In Python, `batch_size` must be `None` or a positive integer (Python `int` or NumPy integer; booleans, floats, and
+non-positive values are rejected). Invalid `batch_size` values, missing optional provider SDKs (which raise
+`ImportError` with installation guidance, such as `boto3` for Bedrock or `google-genai` for Gemini), missing required
+provider settings (such as OCI `compartment_id` or a mismatched OCI `auth_type` profile), and permanent HTTP 4xx
+responses fail immediately without retrying during both ingestion and query embedding across LanceDB Embedded and
+LanceDB Enterprise. Malformed provider responses, including Cohere API v1 and v2 payloads missing an embeddings list,
+raise `ValueError`.
+
 In Python and TypeScript, appending data to a table with an embedding definition keeps any supplied
 vectors and generates embeddings for rows with missing or null vectors. When every row has a vector,
 LanceDB skips the embedding call. The same behavior applies to Python `merge_insert` and TypeScript

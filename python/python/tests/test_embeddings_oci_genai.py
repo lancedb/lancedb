@@ -634,3 +634,50 @@ def test_oci_masked_sdk_vector(fake_oci):
     assert "_resolved_ndims" not in func.__dict__
     vector.mask = False
     assert func.ndims() == 2
+
+
+@pytest.mark.parametrize(
+    "case, expected_match",
+    [
+        ("missing-compartment", "OCI_COMPARTMENT_ID"),
+        ("api-key-session-profile", "SECURITY_TOKEN"),
+        ("security-token-missing-file", "security_token_file"),
+        ("unsupported-auth-type", "Unsupported auth_type"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method, payload",
+    [
+        ("compute_source_embeddings_with_retry", ["hello"]),
+        ("compute_query_embeddings_with_retry", "hello"),
+    ],
+    ids=["source", "query"],
+)
+@patch("lancedb.embeddings.utils._wait_for_retry")
+def test_oci_genai_config_errors_do_not_retry(
+    mock_sleep, fake_oci, monkeypatch, case, expected_match, method, payload
+):
+    from lancedb.embeddings.utils import MissingEmbeddingConfigError
+
+    monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
+    if case == "missing-compartment":
+        func = get_registry().get("oci-genai").create(max_retries=3)
+    elif case == "api-key-session-profile":
+        fake_oci.config.from_file.return_value = {
+            "key_file": "~/.oci/sessions/x/key.pem",
+            "security_token_file": "~/.oci/sessions/x/token",
+        }
+        func = _create(auth_type="API_KEY", max_retries=3)
+    elif case == "security-token-missing-file":
+        fake_oci.config.from_file.return_value = {"key_file": "~/.oci/key.pem"}
+        func = _create(auth_type="SECURITY_TOKEN", max_retries=3)
+    else:
+        func = _create(max_retries=3)
+        func.auth_type = "UNSUPPORTED"
+
+    with pytest.raises(MissingEmbeddingConfigError, match=expected_match) as exc_info:
+        getattr(func, method)(payload)
+
+    assert isinstance(exc_info.value, ValueError)
+    mock_sleep.assert_not_called()
+    assert _embed_requests(fake_oci) == []

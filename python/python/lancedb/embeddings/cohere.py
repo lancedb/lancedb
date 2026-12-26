@@ -15,7 +15,7 @@ from packaging.version import Version
 from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import TextEmbeddingFunction, _bounded_batch_size, _slice_bounds
 from .registry import register
 from .utils import (
     TEXT,
@@ -111,13 +111,20 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
     batch_size : int, optional
         The most texts sent in one request. Cohere accepts at most 96, which is
-        also the default.
+        also the default. Must be ``None`` or a positive integer; invalid
+        runtime values raise ``ValueError`` immediately without retrying.
 
     max_concurrency : int, default 1
         The number of requests sent at the same time.
 
     Notes
     -----
+    Install ``cohere`` (and ``cohere>=5.15.0`` plus ``httpx`` when using
+    ``base_url``). Missing dependencies raise ``ImportError`` with install
+    instructions without retrying. Malformed Cohere API v1 and v2 responses
+    (missing or non-list embeddings, wrong vector count, or invalid vector
+    values) raise ``ValueError``.
+
     Cohere supports following input types:
 
     | Input Type               | Description                          |
@@ -290,14 +297,16 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         if not texts:
             return []
 
+        batch_size = _bounded_batch_size(self.batch_size, MAX_BATCH_SIZE)
         self._init_client()
         client = CohereEmbeddingFunction.client
         # Releases that batch on their own get the full input, which keeps their
         # concurrent requests. For the others, send one chunk per call.
-        if _sdk_batches_embed(client):
-            batch_size = len(texts)
-        else:
-            batch_size = min(self.batch_size or MAX_BATCH_SIZE, MAX_BATCH_SIZE)
+        bounds = (
+            [(0, len(texts))]
+            if _sdk_batches_embed(client)
+            else _slice_bounds(texts, batch_size) or [(0, len(texts))]
+        )
 
         failed = threading.Event()
         request = client.embed
@@ -305,10 +314,6 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             request = retry_with_exponential_backoff(
                 request, max_retries=max_retries, stop=failed
             )
-        bounds = [
-            (start, min(start + batch_size, len(texts)))
-            for start in range(0, len(texts), batch_size)
-        ]
 
         def embed_slice(start: int, stop: int) -> list:
             batch = texts[start:stop]
@@ -380,6 +385,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         if len(texts) == 0:
             return []
 
+        # Honor a smaller batch_size, never above the API limit per request.
+        batch_size = _bounded_batch_size(self.batch_size, _COHERE_V2_MAX_TEXTS)
+        bounds = _slice_bounds(texts, batch_size) or [(0, len(texts))]
+
         # Retry each HTTP request without resending earlier successful batches.
         # The client refuses redirects, so repeating a redirected request cannot help.
         failed = threading.Event()
@@ -391,12 +400,6 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 do_not_retry=_is_redirect_error,
                 stop=failed,
             )
-        # Honor a smaller batch_size, never above the API limit per request.
-        batch_size = min(self.batch_size or _COHERE_V2_MAX_TEXTS, _COHERE_V2_MAX_TEXTS)
-        bounds = [
-            (start, min(start + batch_size, len(texts)))
-            for start in range(0, len(texts), batch_size)
-        ]
 
         def embed_slice(start: int, stop: int) -> List[List[float]]:
             batch = list(texts[start:stop])
@@ -408,8 +411,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 embedding_types=["float"],
                 request_options={"max_retries": 0},
             )
-            vectors = response.embeddings.float
-            if vectors is None or len(vectors) != len(batch):
+            embeddings = getattr(response, "embeddings", None)
+            vectors = getattr(embeddings, "float", None)
+            if not isinstance(vectors, list) or len(vectors) != len(batch):
                 raise ValueError(
                     "Cohere API v2 returned an unexpected number of vectors"
                 )

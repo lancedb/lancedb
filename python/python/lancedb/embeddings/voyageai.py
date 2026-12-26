@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import EmbeddingFunction, _bounded_batch_size
 from .registry import register
 from .utils import (
     IMAGES,
@@ -219,7 +219,7 @@ def _build_multimodal_batch_bounds(
     Plan slice bounds, in order, for raw multimodal inputs within request limits.
     """
     total = len(inputs) if count is None else count
-    limit = BATCH_SIZE if max_batch_size is None else min(max_batch_size, BATCH_SIZE)
+    limit = _bounded_batch_size(max_batch_size, BATCH_SIZE)
     if limit <= 1:
         return [(i, i + 1) for i in range(total)]
     bounds: list[tuple[int, int]] = []
@@ -266,7 +266,9 @@ def _is_null_or_empty(value: Any) -> bool:
 @register("voyageai", safe_to_restore=True)
 class VoyageAIEmbeddingFunction(EmbeddingFunction):
     """
-    An embedding function that uses the VoyageAI API
+    An embedding function that uses the VoyageAI API. Install ``voyageai``
+    (and ``pillow`` for multimodal inputs); missing dependencies raise
+    ``ImportError`` with install instructions without retrying.
 
     https://docs.voyageai.com/docs/embeddings
 
@@ -296,6 +298,10 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         The output dimension for models that support flexible dimensions.
         Currently only voyage-multimodal-3.5 supports this feature.
         Valid options: 256, 512, 1024 (default), 2048.
+    batch_size : int, optional
+        Maximum number of inputs sent in one request (capped at 1,000, which is
+        also the default). Must be ``None`` or a positive integer; invalid
+        runtime values raise ``ValueError`` immediately without retrying.
 
     Examples
     --------
@@ -406,7 +412,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         Returns
         -------
             List[np.array]: the list of embeddings
+
+        Raises
+        ------
+        ValueError
+            If ``self.batch_size`` is not a positive integer (including booleans,
+            floats, and ``np.timedelta64``). This configuration error is not retried.
         """
+        _bounded_batch_size(self.batch_size, BATCH_SIZE)
         client = VoyageAIEmbeddingFunction._get_client()
         if self._is_multimodal_model(self.name):
             kwargs = self._get_multimodal_kwargs(**kwargs)
@@ -536,7 +549,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         self, client, count: int, get_item, get_slice, *, max_retries: int = 0, **kwargs
     ) -> list:
         multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
-        max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
+        max_batch_size = _bounded_batch_size(self.batch_size, BATCH_SIZE)
         bounds = _build_multimodal_batch_bounds(
             (get_item(i) for i in range(count)),
             max_batch_size=max_batch_size,
@@ -624,7 +637,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return
 
         max_tokens_per_batch = VOYAGE_TOTAL_TOKEN_LIMITS.get(self.name, 120_000)
-        max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
+        max_batch_size = _bounded_batch_size(self.batch_size, BATCH_SIZE)
         current_batch: List[str] = []
         current_batch_tokens = 0
 

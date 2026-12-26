@@ -544,10 +544,16 @@ def _is_non_retryable_error(error: Exception) -> bool:
     if error_type == "AuthenticationError":
         return True
 
-    # Missing configuration/dependencies and image download policy failures will
-    # fail the same way on every attempt.
+    # Missing or invalid configuration, missing dependencies, and image download
+    # policy failures will fail the same way on every attempt.
     if isinstance(
-        error, (MissingEmbeddingConfigError, ImportError, _ImageDownloadError)
+        error,
+        (
+            MissingEmbeddingConfigError,
+            _InvalidEmbeddingConfigError,
+            ImportError,
+            _ImageDownloadError,
+        ),
     ):
         return True
 
@@ -695,6 +701,10 @@ def url_retrieve(
 
 class MissingEmbeddingConfigError(ValueError):
     """Raised when a required embedding provider setting is missing."""
+
+
+class _InvalidEmbeddingConfigError(ValueError):
+    """Raised when an embedding configuration setting has an invalid value."""
 
 
 class MissingApiKeyError(MissingEmbeddingConfigError):

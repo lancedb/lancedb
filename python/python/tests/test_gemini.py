@@ -55,7 +55,10 @@ class TestGeminiText:
     def test_client_init_headers(self):
         """Test that Client is initialized with the partner-attribution header."""
         with patch.dict("os.environ", {"GOOGLE_API_KEY": "test-key"}):
-            with patch("lancedb.embeddings.gemini_text.attempt_import_or_raise"):
+            with patch(
+                "lancedb.embeddings.gemini_text.attempt_import_or_raise",
+                return_value=mock_types,
+            ):
                 registry = get_registry()
                 func = registry.get("gemini-text").create()
 
@@ -74,7 +77,10 @@ class TestGeminiText:
     def test_generate_embeddings_batched(self):
         """Test that multiple texts are sent in a single batched API request."""
         with patch.dict("os.environ", {"GOOGLE_API_KEY": "test-key"}):
-            with patch("lancedb.embeddings.gemini_text.attempt_import_or_raise"):
+            with patch(
+                "lancedb.embeddings.gemini_text.attempt_import_or_raise",
+                return_value=mock_types,
+            ):
                 registry = get_registry()
                 func = registry.get("gemini-text").create()
 
@@ -101,7 +107,10 @@ class TestGeminiText:
     def test_generate_embeddings_retrieval_document(self):
         """Test retrieval_document sets title on EmbedContentConfig."""
         with patch.dict("os.environ", {"GOOGLE_API_KEY": "test-key"}):
-            with patch("lancedb.embeddings.gemini_text.attempt_import_or_raise"):
+            with patch(
+                "lancedb.embeddings.gemini_text.attempt_import_or_raise",
+                return_value=mock_types,
+            ):
                 registry = get_registry()
                 func = registry.get("gemini-text").create(
                     source_task_type="retrieval_document"
@@ -131,7 +140,10 @@ class TestGeminiText:
     def test_generate_embeddings_retrieval_query_omits_title(self):
         """Test that retrieval_query does not set title on EmbedContentConfig."""
         with patch.dict("os.environ", {"GOOGLE_API_KEY": "test-key"}):
-            with patch("lancedb.embeddings.gemini_text.attempt_import_or_raise"):
+            with patch(
+                "lancedb.embeddings.gemini_text.attempt_import_or_raise",
+                return_value=mock_types,
+            ):
                 registry = get_registry()
                 func = registry.get("gemini-text").create()
 
@@ -155,7 +167,10 @@ class TestGeminiText:
     def test_custom_dimension(self):
         """Test that custom dimension (dim) can be configured and passed to config."""
         with patch.dict("os.environ", {"GOOGLE_API_KEY": "test-key"}):
-            with patch("lancedb.embeddings.gemini_text.attempt_import_or_raise"):
+            with patch(
+                "lancedb.embeddings.gemini_text.attempt_import_or_raise",
+                return_value=mock_types,
+            ):
                 registry = get_registry()
                 func = registry.get("gemini-text").create(dim=3072)
 
@@ -175,7 +190,10 @@ class TestGeminiText:
     def test_generate_embeddings_chunked(self):
         """Test that generate_embeddings chunks texts into groups of 100."""
         with patch.dict("os.environ", {"GOOGLE_API_KEY": "test-key"}):
-            with patch("lancedb.embeddings.gemini_text.attempt_import_or_raise"):
+            with patch(
+                "lancedb.embeddings.gemini_text.attempt_import_or_raise",
+                return_value=mock_types,
+            ):
                 registry = get_registry()
                 func = registry.get("gemini-text").create()
 

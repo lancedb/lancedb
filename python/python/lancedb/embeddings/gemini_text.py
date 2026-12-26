@@ -13,7 +13,12 @@ import pyarrow as pa
 from pydantic import ConfigDict, Field, field_validator
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
+from .base import (
+    EmbeddingFunction,
+    TextEmbeddingFunction,
+    _bounded_batch_size,
+    _slice_bounds,
+)
 from .registry import register
 from .utils import (
     TEXT,
@@ -91,8 +96,9 @@ def _validate_finite_numeric_vector(
 @register("gemini-text", safe_to_restore=True)
 class GeminiText(TextEmbeddingFunction):
     """
-    An embedding function that uses Google's Gemini API. Requires GOOGLE_API_KEY to
-    be set.
+    An embedding function that uses Google's Gemini API. Install ``google-genai``
+    and set ``GOOGLE_API_KEY``. Missing ``google-genai`` raises ``ImportError``
+    with install instructions without retrying.
 
     https://ai.google.dev/gemini-api/docs/embeddings
 
@@ -134,6 +140,10 @@ class GeminiText(TextEmbeddingFunction):
         dimensions, which the API does not return normalized. The setting is
         saved with the table. Enable it for new tables only: existing rows
         are not rewritten.
+    batch_size : int, optional
+        Maximum number of texts sent in one request (capped at 100, which is
+        also the default). Must be ``None`` or a positive integer; invalid
+        runtime values raise ``ValueError`` immediately without retrying.
 
     Examples
     --------
@@ -234,7 +244,8 @@ class GeminiText(TextEmbeddingFunction):
         if not valid_indices:
             return results
 
-        from google.genai import types
+        batch_size = _bounded_batch_size(self.batch_size, EMBEDDING_BATCH_SIZE)
+        types = attempt_import_or_raise("google.genai.types", "google-genai")
 
         # Build content objects for embed_content
         contents = [{"parts": [{"text": texts[idx]}]} for idx in valid_indices]
@@ -249,7 +260,6 @@ class GeminiText(TextEmbeddingFunction):
         config = types.EmbedContentConfig(**config_kwargs) if config_kwargs else None
 
         # Retry each chunk without resending earlier batches and honor user batch_size.
-        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
         bounds = _slice_bounds(contents, batch_size) or [(0, len(contents))]
         failed = threading.Event()
         request = self.client.models.embed_content
@@ -323,9 +333,11 @@ class GeminiText(TextEmbeddingFunction):
 class GeminiMultimodal(EmbeddingFunction):
     """Embed text and binary media with the Gemini Embedding 2 API.
 
-    Install `google-genai` and set `GOOGLE_API_KEY`. Use a string source column
-    for text, or a binary column containing encoded media of the configured
-    MIME type. Null values, blank text, and empty bytes produce null embeddings.
+    Install `google-genai` and set `GOOGLE_API_KEY`. Missing `google-genai`
+    raises `ImportError` with install instructions without retrying. Use a
+    string source column for text, or a binary column containing encoded media
+    of the configured MIME type. Null values, blank text, and empty bytes
+    produce null embeddings.
     Pass text directly to table search. To search with media, call
     `compute_query_embeddings` with the encoded bytes and pass the resulting
     vector to table search.
@@ -337,6 +349,10 @@ class GeminiMultimodal(EmbeddingFunction):
     mime_type : str, default "image/png"
         MIME type for binary inputs. Use a type supported by the model, such
         as `image/jpeg`, `audio/mpeg` or `application/pdf`.
+    batch_size : int, optional
+        Maximum number of inputs sent in one request (capped at 100, which is
+        also the default). Must be `None` or a positive integer; invalid runtime
+        values raise `ValueError` immediately without retrying.
 
     Examples
     --------
@@ -403,9 +419,9 @@ class GeminiMultimodal(EmbeddingFunction):
             return results
         if any(not isinstance(value, (str, bytes)) for _, value in valid):
             raise TypeError("Gemini Embedding 2 inputs must be text or media bytes")
+        batch_size = _bounded_batch_size(self.batch_size, EMBEDDING_BATCH_SIZE)
         types = attempt_import_or_raise("google.genai.types", "google-genai")
         config = types.EmbedContentConfig(output_dimensionality=self.dim)
-        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
         bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
         failed = threading.Event()
         request = self.client.models.embed_content
@@ -466,10 +482,12 @@ class GeminiMultimodal(EmbeddingFunction):
         if count == 0:
             return results
 
+        batch_size = _bounded_batch_size(self.batch_size, EMBEDDING_BATCH_SIZE)
         types = attempt_import_or_raise("google.genai.types", "google-genai")
         config = types.EmbedContentConfig(output_dimensionality=self.dim)
-        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
-        bounds = [(s, min(s + batch_size, count)) for s in range(0, count, batch_size)]
+        bounds = _slice_bounds(
+            inputs if valid_indices is None else valid_indices, batch_size
+        ) or [(0, count)]
         failed = threading.Event()
         request = self.client.models.embed_content
         if max_retries > 0:
