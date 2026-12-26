@@ -4,7 +4,7 @@
 
 import os
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from functools import cached_property
 from numbers import Real
 from typing import Any, List, Literal, Optional, Union
@@ -261,24 +261,30 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self.generate_embeddings(texts, **kwargs)
 
-    # Retry each OCI request rather than the whole call, so a setting that is
-    # missing or wrong is reported at once. Principals fetch credentials over the
-    # network, so their setup stays in the retry loop.
+    # Check the settings before the retry loop, so one that is missing or wrong is
+    # reported at once. Principals fetch credentials over the network, so their
+    # setup stays in the retry loop.
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Union[List[float], None]]:
-        if self.auth_type not in _LOCAL_AUTH_TYPES or self._overrides(
-            OCIGenAIEmbeddings,
-            "compute_query_embeddings",
-            "compute_source_embeddings",
-            "generate_embeddings",
+        if (
+            self.auth_type in _LOCAL_AUTH_TYPES
+            and not self._overrides(
+                OCIGenAIEmbeddings,
+                "compute_query_embeddings",
+                "compute_source_embeddings",
+                "generate_embeddings",
+                "sanitize_input",
+            )
+            # Looking at the texts would use up an iterator.
+            and not isinstance(query, Iterator)
+            # Empty texts are not sent, so they need no settings.
+            and any(self.sanitize_input(query))
         ):
-            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
-        return self._generate_embeddings(
-            self.sanitize_input(query),
-            max_retries=self.max_retries,
-            input_type=self.query_input_type,
-        )
+            attempt_import_or_raise("oci")
+            self._resolve_compartment_id()
+            _ = self._client
+        return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs

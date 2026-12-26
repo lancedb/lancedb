@@ -506,6 +506,31 @@ def test_oci_genai_principal_service_errors(
     assert mock_sleep.call_count == retries
 
 
+@pytest.mark.parametrize("query", ["hello", ["hello"], np.array(["hello", "a"])])
+@patch("lancedb.embeddings.utils._wait_for_retry")
+def test_oci_genai_query_checks_settings_once(mock_sleep, fake_oci, query, monkeypatch):
+    monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
+    func = OCIGenAIEmbeddings()
+    with pytest.raises(ValueError, match="compartment"):
+        func.compute_query_embeddings_with_retry(query)
+    mock_sleep.assert_not_called()
+    assert func.compute_query_embeddings_with_retry("") == [None]
+
+
+@patch("lancedb.embeddings.utils._wait_for_retry")
+def test_oci_genai_query_retries_broken_response(mock_sleep, fake_oci):
+    replies = iter([SimpleNamespace(data=SimpleNamespace(embeddings=None))])
+    _client(fake_oci).embed_text.side_effect = lambda details: next(
+        replies, None
+    ) or _fake_embed_text(details)
+
+    func = OCIGenAIEmbeddings(compartment_id="ocid1.compartment.oc1..test")
+    assert func.compute_query_embeddings_with_retry("hello")[0] is not None
+    assert _client(fake_oci).embed_text.call_count == 2
+    # The settings check must not use up an iterator.
+    assert len(func.compute_query_embeddings_with_retry(iter(["hello", "a"]))) == 2
+
+
 def test_oci_genai_source_retry_override_leaves_queries_alone(fake_oci):
     class CustomRetry(OCIGenAIEmbeddings):
         def compute_source_embeddings_with_retry(self, texts):
