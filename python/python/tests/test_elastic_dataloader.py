@@ -9034,6 +9034,41 @@ def test_split_ranks_rejects_invalid_maps(lance_table, split_ranks, message):
         )
 
 
+def test_split_ranks_requires_num_splits(lance_table):
+    with pytest.raises(ValueError, match="requires num_splits or a permutation_table"):
+        StreamingDataset(lance_table, rank=0, world_size=2, split_ranks=[0, 1])
+
+
+def test_split_ranks_not_suggested_for_more_ranks_than_splits(lance_table):
+    with pytest.raises(ValueError, match="sizes 1, 2, 4. .*larger num_splits") as error:
+        StreamingDataset(lance_table, num_splits=4, rank=0, world_size=6)
+    assert "split_ranks" not in str(error.value)
+
+
+def _read_late_group_with_unsupported_size(table, init):
+    cases = [
+        ({"num_splits": 3}, "sizes 1, 3. .*split_ranks"),
+        ({"num_splits": 1}, "sizes 1. .*larger num_splits"),
+        ({"num_splits": 2, "split_ranks": [0, 0]}, "at least one split"),
+    ]
+    datasets = [StreamingDataset(table, **kwargs) for kwargs, _ in cases]
+    init()
+    for dataset, (_, message) in zip(datasets, cases):
+        for _ in range(2):
+            with pytest.raises(
+                ValueError, match=f"{message}.*initialized after this StreamingDataset"
+            ):
+                next(iter(dataset))
+    return True
+
+
+def test_split_ranks_late_group_with_unsupported_size_keeps_failing(
+    lance_table, tmp_path
+):
+    """A retry must not read the splits assigned before the group existed."""
+    assert all(_run_ranks(tmp_path, _read_late_group_with_unsupported_size))
+
+
 def _read_split_ranks_omitted_rank(table, init):
     kwargs = {"num_splits": 3, "split_ranks": [0, 1, 0]}
     with pytest.raises(ValueError, match="torch.distributed is not initialized"):
@@ -9050,12 +9085,16 @@ def test_split_ranks_omitted_rank_needs_process_group(lance_table, tmp_path):
 
 
 def test_split_ranks_non_contiguous_with_spawned_workers(lance_table):
-    """num_splits defaults to the map's length, and workers keep the map."""
+    """Spawned workers keep the map."""
     split_ranks = [0, 1, 1, 0]
     owners = {}
     for rank in range(2):
         dataset = StreamingDataset(
-            lance_table, rank=rank, world_size=2, split_ranks=split_ranks
+            lance_table,
+            num_splits=4,
+            rank=rank,
+            world_size=2,
+            split_ranks=split_ranks,
         )
         owners[rank] = _ids(StreamingDataLoader(dataset, batch_size=5, num_workers=2))
         assert dataset.consumed_rows == len(owners[rank])

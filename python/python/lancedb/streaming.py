@@ -1189,11 +1189,14 @@ def _splits_for_rank(
     if split_ranks is None:
         if num_splits % world_size != 0:
             sizes = [n for n in range(1, num_splits + 1) if num_splits % n == 0]
+            if world_size > num_splits:
+                remedy = f"pass a larger num_splits, such as {world_size}"
+            else:
+                remedy = "pass split_ranks to choose which rank reads each split"
             raise ValueError(
                 f"num_splits ({num_splits}) must be divisible by world_size "
                 f"({world_size}). This num_splits supports world sizes "
-                f"{', '.join(map(str, sizes))}. To use another size, pass split_ranks "
-                "to choose which rank reads each split"
+                f"{', '.join(map(str, sizes))}. To use {world_size} ranks, {remedy}"
             )
         share = num_splits // world_size
         return list(range(rank * share, (rank + 1) * share))
@@ -1627,8 +1630,8 @@ class StreamingDataset(IterableDataset):
         DataLoader workers it must also be divisible by
         ``world_size * num_workers``, or meet the worker rule in
         ``split_ranks`` when that is passed.  Defaults to the plan's split
-        count when ``permutation_table`` is provided, otherwise to the length of
-        ``split_ranks`` when that is passed, otherwise to ``world_size``.
+        count when ``permutation_table`` is provided, otherwise to
+        ``world_size``.  ``split_ranks`` needs one of the two to be passed.
         If the row count (after any ``filter``) is not evenly divisible by
         ``num_splits``, the surplus rows — at most ``num_splits - 1`` per epoch
         — are silently dropped to keep all splits the same length.
@@ -2194,9 +2197,11 @@ class StreamingDataset(IterableDataset):
             shuffle_seed = 0 if shuffle_seed is _UNSET else shuffle_seed
             epoch = 0 if epoch is _UNSET else epoch
             if num_splits is None:
-                num_splits = (
-                    world_size if self._split_ranks is None else len(self._split_ranks)
-                )
+                if self._split_ranks is not None:
+                    raise ValueError(
+                        "split_ranks requires num_splits or a permutation_table"
+                    )
+                num_splits = world_size
         random_seed = shuffle_seed is None
         if random_seed:
             shuffle_seed = random.randrange(2**32)
@@ -2736,11 +2741,12 @@ class StreamingDataset(IterableDataset):
             if self._rank_omitted:
                 raise ValueError(message)
             warnings.warn(message, stacklevel=3)
-        self._rank = rank
-        self._world_size = world_size
-        self._rank_splits = _splits_for_rank(
+        rank_splits = _splits_for_rank(
             rank, world_size, self._num_splits, self._split_ranks
         )
+        self._rank = rank
+        self._world_size = world_size
+        self._rank_splits = rank_splits
 
     def _refresh_rank(self) -> None:
         """Follow the default process group when the caller omitted the rank.
@@ -2753,15 +2759,13 @@ class StreamingDataset(IterableDataset):
         inferred = _infer_rank() if self._rank_omitted else None
         if inferred is None or inferred == (self._rank, self._world_size):
             return
-        rank, world_size = inferred
-        if self._split_ranks is None and self._num_splits % world_size != 0:
+        try:
+            self._assign_rank(*inferred)
+        except ValueError as error:
             raise ValueError(
-                f"num_splits ({self._num_splits}) must be divisible by world_size "
-                f"({world_size}). torch.distributed was initialized after this "
-                "StreamingDataset was created; create the dataset afterwards or "
-                "pass num_splits"
-            )
-        self._assign_rank(rank, world_size)
+                f"{error}. torch.distributed was initialized after this "
+                "StreamingDataset was created"
+            ) from error
 
     def _build_plan(self, table, split_strategy=None):
         """Build the 1-phase permutation table over ``table``'s current version."""
