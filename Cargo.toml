@@ -50,7 +50,8 @@ arrow-schema = "59.2.0"
 arrow-select = "59.2.0"
 arrow-cast = "59.2.0"
 arrow-flight = { version = "59.2.0", features = ["flight-sql-experimental"] }
-async-trait = "0"
+# The `async_trait` macro of Lance does not match the lifetimes of 0.1.93 and later.
+async-trait = ">=0.1, <0.1.93"
 aws-smithy-types = "1.9.1"
 base64 = "0.22"
 bytes = "1"
