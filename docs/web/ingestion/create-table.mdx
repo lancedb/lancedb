@@ -190,6 +190,7 @@ In Python, you can also pass a DuckDB relation (`duckdb.DuckDBPyRelation`); it i
     </CodeBlock>
 </CodeGroup>
 
+In TypeScript, the record batches of an Arrow table can have different dictionaries for the same dictionary-encoded column. LanceDB merges them into one dictionary when it writes the table. If the merged dictionary has more entries than the column's index type can address, the write throws a `RangeError`. Repeated values can count more than once. Use a wider index type, such as `Int32`. The merge also throws a `RangeError` if a row that is not null has an index outside its batch's dictionary. LanceDB does not combine ordered dictionaries that each add values, so give every batch the same ordered dictionary.
 
 ### From a columnar dict of arrays {#from-a-columnar-dict}
 <Badge color="green">Python Only</Badge>
