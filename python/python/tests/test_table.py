@@ -3021,6 +3021,25 @@ def test_lance_table_pickle_memory_uses_arrow_snapshot(mem_db: DBConnection):
     assert restored.to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_lance_table_pickle_memory_with_blobs(mem_db: DBConnection, nested):
+    if nested and pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot write nested extension types")
+    column = lancedb.blob("image")
+    values = [b"abc", None, b""]
+    if nested:
+        column = pa.field("parts", pa.struct([column]))
+        values = [{"image": b"abc"}, {"image": None}, None]
+    schema = pa.schema([pa.field("id", pa.int64()), column])
+    rows = [{"id": i, column.name: value} for i, value in enumerate(values)]
+    table = mem_db.create_table("pickle_memory", rows, schema=schema)
+
+    restored = pickle.loads(pickle.dumps(pickle.loads(pickle.dumps(table))))
+
+    assert restored.schema.equals(table.schema, check_metadata=True)
+    assert restored.to_arrow(blob_mode="bytes").to_pylist() == rows
+
+
 def test_memory_connection_pickle_requires_a_table_snapshot(mem_db: DBConnection):
     with pytest.raises(TypeError, match="in-memory LanceDBConnection"):
         pickle.dumps(mem_db)
