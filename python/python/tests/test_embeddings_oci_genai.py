@@ -200,6 +200,38 @@ def test_oci_genai_rejects_invalid_config():
         _create(output_dimensions=False)
 
 
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "name",
+        "compartment_id",
+        "region",
+        "auth_profile",
+        "auth_file_location",
+        "source_input_type",
+        "query_input_type",
+    ],
+)
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_oci_genai_rejects_blank_string_fields(field_name, blank):
+    with pytest.raises(ValidationError, match=field_name):
+        _create(**{field_name: blank})
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["", "   ", "ftp://inference.example.com", "/relative/path", "example.com"],
+)
+def test_oci_genai_rejects_invalid_service_endpoint(endpoint):
+    with pytest.raises(ValidationError, match="service_endpoint"):
+        _create(service_endpoint=endpoint)
+
+
+def test_oci_genai_accepts_var_service_endpoint():
+    func = _create(service_endpoint="  $var:oci_endpoint  ")
+    assert func.service_endpoint == "$var:oci_endpoint"
+
+
 def test_oci_genai_compartment_id_required(fake_oci, monkeypatch):
     monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
     func = get_registry().get("oci-genai").create(max_retries=0)
