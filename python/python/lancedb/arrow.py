@@ -213,9 +213,9 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
             return value
         return dict(items)
     if isinstance(value, np.ndarray) and value.dtype == object:
-        elements = list(np.asarray(value).flat)
-        if {type(v) for v in elements}.issubset(_PLAIN_TYPES):
+        if {type(v) for v in np.asarray(value).flat}.issubset(_PLAIN_TYPES):
             return value
+        elements = list(np.asarray(value).flat)
         items = [_value_without_unit_multiplier(v, name) for v in elements]
         if all(new is old for new, old in zip(items, elements)):
             return value
@@ -326,6 +326,9 @@ def _object_column_without_unit_multiplier(
             inferred = None
         if inferred is not None and not _has_temporal(inferred.type):
             return inferred
+        normalized = _value_without_unit_multiplier(col, name)
+        # Nothing changed, so the inferred array already holds the values.
+        return inferred if inferred is not None and normalized is col else normalized
     return _value_without_unit_multiplier(col, name)
 
 
