@@ -324,7 +324,8 @@ class PermutationBuilder:
         [with_skip][lancedb.permutation.Permutation.with_skip] and
         [with_take][lancedb.permutation.Permutation.with_take] count and move whole
         windows.  Each entry reads as one row whose columns are lists of `length`
-        values, in table order.
+        values, in table order, unless you use
+        [with_shared_rows][lancedb.permutation.Permutation.with_shared_rows].
 
         The table must be stored in the order the model should see: by run, then by
         time.  The permutation stores only where each window starts, and reads the

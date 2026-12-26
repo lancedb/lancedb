@@ -6,7 +6,8 @@
 //! Models trained on time series or robot episodes take a window of consecutive
 //! rows as one sample. A window permutation orders and splits those windows. It
 //! stores where each one starts and how long they are, never the rows. Reading it
-//! returns one row per window, whose columns are lists of the window's values.
+//! returns one row per window, whose columns are lists of the window's values, or
+//! the distinct rows of the windows as [`WindowRows`].
 
 use std::collections::HashSet;
 use std::ops::Range;
