@@ -21,7 +21,7 @@ use crate::{
             FixedWindows, ScanOptions, WINDOW_LENGTH_CONFIG_KEY, WINDOW_START_COL, WindowSpec,
         },
     },
-    query::{ExecutableQuery, QueryBase, Select},
+    query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -35,6 +35,9 @@ pub const BASE_VERSION_CONFIG_KEY: &str = "base_version";
 pub const BASE_BRANCH_CONFIG_KEY: &str = "base_branch";
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
+
+/// Rows per batch when the scan reads only row ids.
+const ROW_ID_SCAN_BATCH_ROWS: u32 = 64 * 1024;
 
 /// Where to store the permutation table
 #[derive(Debug, Clone, Default)]
@@ -287,6 +290,26 @@ impl PermutationBuilder {
         }))
     }
 
+    /// Options for the scan that loads row ids.
+    ///
+    /// The default batches are so short that handling them dominates a scan of nothing but row
+    /// ids. Longer ones are used only when no other column is read, because a long batch of
+    /// text or vectors could take a lot of memory. Remote tables keep the server's batch
+    /// sizes.
+    fn scan_execution_options(&self) -> QueryExecutionOptions {
+        // What `ExecutableQuery::execute` uses
+        let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        let reads_only_row_ids = self.config.filter.is_none()
+            && !matches!(
+                self.config.split_strategy,
+                SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. }
+            );
+        if reads_only_row_ids {
+            options.max_batch_length = ROW_ID_SCAN_BATCH_ROWS;
+        }
+        options
+    }
+
     /// Builds the permutation table and stores it in the given database.
     ///
     /// For an RTE-enabled table, the permutation describes the published base
@@ -372,7 +395,10 @@ impl PermutationBuilder {
             let rows = scan.apply(self.base_table.query().select(Select::columns(&[ROW_ID])));
             // Might need to load additional columns to calculate splits (e.g. hash columns or
             // calculated split id)
-            splitter.project(rows).execute().await?
+            splitter
+                .project(rows)
+                .execute_with_options(self.scan_execution_options())
+                .await?
         };
         // Splits are assigned by position, so the scan has to arrive in a fixed order.
         let rows =
@@ -534,6 +560,42 @@ mod tests {
                 writer.finish().unwrap();
             }
             Ok(bytes::Bytes::from(body))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_long_scan_batches_only_for_row_ids() {
+        let db = connect("memory:///").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(10), BatchCount::from(1));
+        let table = db.create_table("base", data).execute().await.unwrap();
+
+        let hash = SplitStrategy::Hash {
+            columns: vec!["id".to_string()],
+            split_weights: vec![1, 1],
+            discard_weight: 0,
+        };
+        let calculated = SplitStrategy::Calculated {
+            calculation: "id % 2".to_string(),
+        };
+        let short = QueryExecutionOptions::default().max_batch_length;
+        for (strategy, filter, expected) in [
+            (SplitStrategy::NoSplit, None, ROW_ID_SCAN_BATCH_ROWS),
+            (SplitStrategy::NoSplit, Some("id > 3"), short),
+            (hash, None, short),
+            (calculated, None, short),
+        ] {
+            let mut builder =
+                PermutationBuilder::new(table.clone()).with_split_strategy(strategy.clone(), None);
+            if let Some(filter) = filter {
+                builder = builder.with_filter(filter.to_string());
+            }
+            assert_eq!(
+                builder.scan_execution_options().max_batch_length,
+                expected,
+                "strategy={strategy:?} filter={filter:?}"
+            );
         }
     }
 
