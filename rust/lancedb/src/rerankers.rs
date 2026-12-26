@@ -24,7 +24,9 @@ pub mod rrf;
 /// Which score columns a reranker includes in its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReturnScore {
-    /// Keep only `_relevance_score` and drop `_distance` and `_score`.
+    /// Keep `_relevance_score` and drop the active search mode's score column
+    /// (`_distance` for vector or multivector search, `_score` for full-text
+    /// search, and both for hybrid search).
     #[default]
     Relevance,
     /// Keep `_distance`, `_score`, and `_relevance_score`.
@@ -168,15 +170,36 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
     ///
     /// Returning `None` keeps the input fields and appends a non-nullable
     /// Float32 `_relevance_score` field. Return a schema if your vector or
-    /// full-text callback changes the fields in a different way.
+    /// full-text callback changes the fields in a different way. Override
+    /// [`Self::vector_output_schema`] or [`Self::fts_output_schema`] if vector
+    /// and full-text reranking produce different schemas.
     async fn output_schema(&self, _input: &SchemaRef) -> Result<Option<SchemaRef>> {
         Ok(None)
+    }
+
+    /// Declare the output fields of a vector-only rerank without scoring any rows.
+    ///
+    /// Defaults to [`Self::output_schema`]. Override this when
+    /// [`Self::rerank_vector`] changes fields differently from
+    /// [`Self::rerank_fts`].
+    async fn vector_output_schema(&self, input: &SchemaRef) -> Result<Option<SchemaRef>> {
+        self.output_schema(input).await
+    }
+
+    /// Declare the output fields of a full-text-only rerank without scoring any rows.
+    ///
+    /// Defaults to [`Self::output_schema`]. Override this when
+    /// [`Self::rerank_fts`] changes fields differently from
+    /// [`Self::rerank_vector`].
+    async fn fts_output_schema(&self, input: &SchemaRef) -> Result<Option<SchemaRef>> {
+        self.output_schema(input).await
     }
 
     /// Rerank vector search results, including empty results.
     ///
     /// The query builder passes an empty query string because it only has the
-    /// query vector. The result must match the fields from [`Self::output_schema`].
+    /// query vector. The result must match the fields from
+    /// [`Self::vector_output_schema`].
     async fn rerank_vector(
         &self,
         _query: &str,
@@ -191,7 +214,7 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
     ///
     /// The query builder passes the full-text query string. For a Boolean query
     /// that is the text of its MUST clauses, then of its SHOULD clauses. The
-    /// result must match the fields from [`Self::output_schema`].
+    /// result must match the fields from [`Self::fts_output_schema`].
     async fn rerank_fts(&self, _query: &str, _fts_results: RecordBatch) -> Result<RecordBatch> {
         Err(Error::NotSupported {
             message: format!("{:?} does not implement FTS-only reranking", self),
