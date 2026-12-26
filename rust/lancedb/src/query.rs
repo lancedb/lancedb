@@ -1893,8 +1893,10 @@ impl Query {
     /// If there is more than one vector column you must use [`Query::column`]
     /// to specify which column you would like to compare with.
     ///
-    /// A fixed size list of int8 is a vector column too. In LanceDB Embedded, every
-    /// component of a query against it must be a whole number from -128 to 127, or
+    /// A fixed size list of int8 is a vector column too. In LanceDB Embedded, if a
+    /// float or uint8 vector column also matches the dimension of the query, that
+    /// column is searched unless [`Query::column`] names the int8 one. Every component
+    /// of a query against an int8 column must be a whole number from -128 to 127, or
     /// the query fails with [`Error::InvalidInput`] when it runs. Int8 columns do not
     /// support vector indexes, so these queries always use a flat search.
     ///
