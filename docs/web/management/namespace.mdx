@@ -285,7 +285,7 @@ Input and routing limits:
 - Unsupported operation options (for example `retries` on `add`, `timeoutMs` on `mergeInsert`, or `waitTimeoutSeconds` on `createIndex`) throw `NotSupportedError` before sending a mutation request.
 - `InsertIntoTable` and `MergeInsertIntoTable` each buffer the complete Arrow IPC input in client memory for one request. Keep inputs within client memory and server request limits. For larger inputs, omit that operation on a connection with direct write access. Separate appends commit independently, and splitting a merge can change which rows it deletes.
 - If the namespace omits the commit version, a successful `delete` returns `{ version: 0, numDeletedRows: 0 }`. When `result.version === 0`, treat both values as unknown. A zero count alone does not mean that no rows were deleted. If you need to verify the result, read the affected rows from a fresh snapshot of the same branch.
-- A transport failure can occur after a server-side commit. Do not assume retrying is safe, and do not expect an automatic fallback write.
+- A transport failure can occur after a server-side commit. Do not assume retrying is safe, and do not expect an automatic fallback write. After an error that leaves the outcome open, such as a lost reply, the table handle tries for up to 10 seconds to move to the latest version. `version()`, `schema()`, `listIndices()` and reads can therefore show the write even though the call or its index job failed. The refresh can fail too, and it does not show whose write was committed. Call `checkoutLatest()` and check the affected rows or indexes before you write again.
 
 ## Best practices {#best-practices}
 

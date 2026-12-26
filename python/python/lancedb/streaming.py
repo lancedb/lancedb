@@ -2356,7 +2356,7 @@ class StreamingDataset(IterableDataset):
             from .remote.table import RemoteTable as _RemoteTable
 
             self._pinned_table_state: Optional[dict] = (
-                _table_to_pickle_state(table)
+                _table_to_pickle_state(table, preserve_memory_row_ids=True)
                 if self._connection_factory is None
                 and not isinstance(table, _RemoteTable)
                 else None

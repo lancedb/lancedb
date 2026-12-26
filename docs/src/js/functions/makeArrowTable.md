@@ -82,7 +82,10 @@ with a `null` value rather than ignored like a struct field, matching
 In plain-object maps outside lists and explicit `Map`s, mismatched plain-object
 values for scalar or non-string-keyed map value types are rejected; pass a value
 matching the declared type (or a `Map` for non-string-keyed nested maps)
-instead.  When two map keys convert to the same JavaScript value (for example
+instead.  Inside lists and explicit `Map`s, a plain object given for a map with
+integer, float, time, duration or timestamp keys must have property names that
+are numbers of that type, such as `{ 1: "a" }`; any other name throws a
+`TypeError`.  When two map keys convert to the same JavaScript value (for example
 `1` and `1n` in an `Int64` map, or floats that round to the same `Float16`
 value), conversion throws an error instead of dropping an earlier entry.  Other
 keys that Arrow stores as equal, and maps holding timestamps or dates, can keep

@@ -15,6 +15,7 @@ import pyarrow.dataset as ds
 from ._lancedb import _validate_arrow_extensions
 from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
+from ._blob_cast import _cast_table_with_blobs
 from .schema import is_blob_like_field
 
 
@@ -338,13 +339,59 @@ def _table_from_batches(
     batches: list[pa.RecordBatch], target_schema: Optional[pa.Schema]
 ) -> pa.Table:
     schema = batches[0].schema
-    return pa.Table.from_batches(
-        [
-            _align_batch_columns(batch, schema)
-            for batch in _checked_batches(batches, schema, target_schema)
-        ],
-        schema=schema,
+    if target_schema is not None:
+        schema = _resolve_null_types(schema, target_schema)
+    aligned = []
+    for batch in _checked_batches(batches, schema, target_schema):
+        batch = _align_batch_columns(batch, schema)
+        if batch.schema.equals(schema) or not _differs_only_in_nulls(
+            batch.schema, schema
+        ):
+            aligned.append(batch)
+        else:
+            table = _cast_table_with_blobs(pa.Table.from_batches([batch]), schema)
+            aligned.extend(table.to_batches())
+    return pa.Table.from_batches(aligned, schema=schema)
+
+
+def _differs_only_in_nulls(schema: pa.Schema, target_schema: pa.Schema) -> bool:
+    """Whether a cast to ``target_schema`` only gives a type to values that are None.
+
+    A column, or a nested field, without any value is inferred as ``null``.
+    """
+    return schema.names == target_schema.names and all(
+        _field_differs_only_in_nulls(field, target)
+        for field, target in zip(schema, target_schema)
     )
+
+
+def _field_differs_only_in_nulls(field: pa.Field, target: pa.Field) -> bool:
+    data_type, target_type = field.type, target.type
+    if pa.types.is_null(data_type):
+        return True
+    if field.nullable and not target.nullable:
+        return False
+    if data_type.equals(target_type):
+        return True
+    if pa.types.is_struct(data_type) and pa.types.is_struct(target_type):
+        children, targets = list(data_type), list(target_type)
+        if [f.name for f in children] != [f.name for f in targets]:
+            return False
+    elif (
+        pa.types.is_map(data_type)
+        and pa.types.is_map(target_type)
+        and data_type.keys_sorted == target_type.keys_sorted
+    ):
+        children = [data_type.key_field, data_type.item_field]
+        targets = [target_type.key_field, target_type.item_field]
+    elif any(
+        is_list(data_type) and is_list(target_type)
+        for is_list in (pa.types.is_list, pa.types.is_large_list)
+    ):
+        children, targets = [data_type.value_field], [target_type.value_field]
+    else:
+        return False
+    return all(map(_field_differs_only_in_nulls, children, targets))
 
 
 def _align_batch_columns(batch, schema: pa.Schema):
@@ -359,7 +406,9 @@ def _align_batch_columns(batch, schema: pa.Schema):
 
     aligned = batch.select(target_names)
     # Reordering must not introduce a cast that can drop values.
-    if not aligned.schema.equals(schema):
+    if not aligned.schema.equals(schema) and not _differs_only_in_nulls(
+        aligned.schema, schema
+    ):
         raise ValueError(
             "Reordered append batch has different field types."
             f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
@@ -698,7 +747,7 @@ def _from_iterable(
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
         if not resolved.equals(first.schema):
-            first = first.cast(resolved)
+            first = _cast_table_with_blobs(first, resolved)
             resolved_nulls = True
     schema = first.schema
 
@@ -721,7 +770,7 @@ def _from_iterable(
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
-                    batch = batch.cast(schema)
+                    batch = _cast_table_with_blobs(batch, schema)
                 except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "

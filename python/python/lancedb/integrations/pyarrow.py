@@ -9,6 +9,7 @@ from typing import Any, List, Optional, Tuple, Union, Literal
 import pyarrow as pa
 import pyarrow.dataset
 
+from ..arrow import _empty_table_for_schema
 from ..table import Table
 from ..util import polars_enums_to_widen, polars_schema, to_polars_arrow
 
@@ -206,9 +207,9 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
                         columns=self.columns,
                         filter=self.filter,
                     )
-                    return scanner.projected_schema.empty_table()
+                    return _empty_table_for_schema(scanner.projected_schema)
             with _closing_preserving_error(self.to_reader(limit=1)) as reader:
-                return reader.schema.empty_table()
+                return _empty_table_for_schema(reader.schema)
         with _closing_preserving_error(self.to_reader(limit=num_rows)) as reader:
             return reader.read_all()
 

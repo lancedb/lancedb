@@ -4543,6 +4543,61 @@ def test_udf_alias_warns_and_packages_like_function(helper_package):
         assert module.double.registration_request.artifact.digest == expected
 
 
+def test_class_attribute_with_the_name_of_a_global(tmp_path):
+    """A class body reads the global until it assigns the name."""
+    script = tmp_path / "class_body.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import dataclass
+
+            from lancedb import function
+
+            limit = 5
+            factor = "client-only-secret"
+
+
+            @dataclass
+            class Config:
+                limit: int = limit
+
+
+            class Scale:
+                factor = 2
+                doubled = factor * 2
+
+
+            @function
+            def built(value: int) -> int:
+                class Local:
+                    limit = limit + 1
+
+                return value * Config().limit * Scale.doubled + Local.limit
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = json.loads(result.stdout)
+    assert expected == 146
+    assert "client-only-secret" not in source
+
+    (tmp_path / "user_function.py").write_text(source)
+    probe = "from user_function import built; print(built(7))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
 def test_udf_definition_alias_warns():
     with pytest.warns(DeprecationWarning, match="UdfDefinition is deprecated"):
         from lancedb import UdfDefinition

@@ -4740,6 +4740,23 @@ def test_two_phase_pinned_memory_table_survives_concurrent_write():
     )
 
 
+def test_two_phase_memory_table_keeps_row_ids():
+    """The snapshot is a new table, but its rows keep the ids of the original."""
+    table = lancedb.connect("memory://").create_table(
+        "t", pa.table({"id": list(range(8))})
+    )
+    table.delete("id < 2")
+
+    ds = StreamingDataset(
+        table, columns=["id", "_rowid"], num_splits=1, block_size=2, shuffle=False
+    )
+    assert [(s["id"], s["_rowid"]) for s in ds] == [(i, i) for i in range(2, 8)]
+    ds = StreamingDataset(
+        table, filter="_rowid >= 4", num_splits=1, block_size=2, shuffle=False
+    )
+    assert [s["id"] for s in ds] == [4, 5, 6, 7]
+
+
 def test_two_phase_memory_table_already_at_a_later_version():
     """Constructing over a memory table already past version 1 must not
     fail: the pin is the snapshot's data, not a version number to replay

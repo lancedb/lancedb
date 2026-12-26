@@ -218,6 +218,36 @@ export function isIntoVector(value: unknown): value is IntoVector {
 }
 
 /**
+ * Turn a multivector row, or a batch that starts with an Arrow vector, into
+ * arrays of numbers. Queries return both as Arrow vectors. Other values are
+ * returned as they are, including a multivector row with only nulls.
+ */
+export function unpackQueryVectors(
+  value: IntoVector | MultiVector,
+): IntoVector | MultiVector {
+  const isBatch = Array.isArray(value) && isArrowVector(value[0]);
+  if (!isBatch && !isMultivectorRow(value)) {
+    return value;
+  }
+  // Iterate instead of reading the buffers, so that nulls stay null.
+  return Array.from(value as Iterable<IntoVector>, (item) =>
+    isArrowVector(item) ? (Array.from(item) as number[]) : item,
+  );
+}
+
+/** Whether the first item that is not null is a vector. */
+function isMultivectorRow(value: unknown): boolean {
+  if (isArrowVector(value)) {
+    for (const item of value) {
+      if (item !== null) {
+        return isArrowVector(item);
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Extract the underlying byte buffer and data type from a typed array
  * for passing to the Rust NAPI layer without precision loss.
  */
@@ -1187,7 +1217,10 @@ export class MakeArrowTableOptions {
  * In plain-object maps outside lists and explicit `Map`s, mismatched plain-object
  * values for scalar or non-string-keyed map value types are rejected; pass a value
  * matching the declared type (or a `Map` for non-string-keyed nested maps)
- * instead.  When two map keys convert to the same JavaScript value (for example
+ * instead.  Inside lists and explicit `Map`s, a plain object given for a map with
+ * integer, float, time, duration or timestamp keys must have property names that
+ * are numbers of that type, such as `{ 1: "a" }`; any other name throws a
+ * `TypeError`.  When two map keys convert to the same JavaScript value (for example
  * `1` and `1n` in an `Int64` map, or floats that round to the same `Float16`
  * value), conversion throws an error instead of dropping an earlier entry.  Other
  * keys that Arrow stores as equal, and maps holding timestamps or dates, can keep
@@ -2683,8 +2716,8 @@ function checkedTimestampTicks(
   } else if (typeof value === "number" && Number.isInteger(value)) {
     ticks = millisToTimestampUnit(value, type.unit);
   } else {
-    // Fractional milliseconds go through Arrow's builder. Only its microsecond
-    // and nanosecond conversions can overflow for a finite fractional number.
+    // Arrow converts fractional milliseconds. Only its microsecond and
+    // nanosecond conversions can overflow for a finite fractional number.
     if (typeof value === "number" && Number.isFinite(value)) {
       if (
         type.unit === TimeUnit.MICROSECOND ||
@@ -2713,9 +2746,8 @@ function checkedTimestampTicks(
  *    second.  Here it is rounded down, like in `Table.update`.
  * The bytes written here are the same in every supported Arrow version.
  *
- * Returns undefined when a value is not a Date, an integer or (for
- * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
- * before.
+ * Fractional milliseconds use Arrow's conversion for that element only.
+ * Other unsupported inputs still defer to Arrow's builder.
  */
 export function makeSignedTimestampVector(
   values: unknown[],
@@ -2724,24 +2756,28 @@ export function makeSignedTimestampVector(
   const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
   let useArrowBuilder = false;
+  let fractionalRows: number[] | undefined;
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
       validity.push(false);
       continue;
     }
     const ticks = checkedTimestampTicks(value, type);
-    if (ticks === undefined) {
+    if (ticks !== undefined) {
+      data[i] = ticks;
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      fractionalRows ??= [];
+      fractionalRows.push(i);
+    } else {
       useArrowBuilder = true;
-      continue;
     }
-    data[i] = ticks;
     validity.push(true);
   }
   if (useArrowBuilder) {
     return undefined;
   }
   const nullCount = validity.filter((valid) => !valid).length;
-  return arrowMakeVector(
+  const vector = arrowMakeVector(
     makeData({
       type,
       length: values.length,
@@ -2751,6 +2787,10 @@ export function makeSignedTimestampVector(
       data: data as unknown as Timestamp["TArray"],
     }),
   );
+  if (fractionalRows !== undefined) {
+    for (const i of fractionalRows) vector.set(i, values[i] as number);
+  }
+  return vector;
 }
 
 /**
@@ -2902,6 +2942,7 @@ function makeTimestampContainerVector(
         }
       } else if (isObject(value)) {
         validity.push(true);
+        checkNumberMapKeys(value, keyField.type);
         for (const [k, v] of Object.entries(value)) {
           keys.push(k);
           vals.push(v);
@@ -2961,6 +3002,67 @@ function integerBitWidth(type: DataType): number | undefined {
     return 64;
   }
   return undefined;
+}
+
+/**
+ * Check the property names of a plain object given for a map with number keys.
+ * The names are text.  Arrow's builders read one that is not a number as 0 or
+ * NaN, and wrap one that is out of range: 300 in an Int8 key is stored as 44.
+ */
+function checkNumberMapKeys(
+  value: Record<string, unknown>,
+  keyType: DataType,
+): void {
+  const type = unwrapDictionary(keyType) ?? keyType;
+  if (
+    !DataType.isTimestamp(type) &&
+    !DataType.isFloat(type) &&
+    integerBitWidth(type) === undefined
+  ) {
+    return;
+  }
+  for (const name of Object.keys(value)) {
+    if (!isNumberMapKey(name, type)) {
+      throw new TypeError(
+        `Cannot use the object key ${JSON.stringify(name)} in a map with ${type} keys. ` +
+          "Pass a Map whose keys have that type",
+      );
+    }
+  }
+}
+
+function isNumberMapKey(name: string, type: DataType): boolean {
+  if (name.trim() === "") {
+    return false;
+  }
+  const number = Number(name);
+  if (DataType.isFloat(type)) {
+    return !Number.isNaN(number) || name.trim() === "NaN";
+  }
+  if (DataType.isTimestamp(type) && type.unit !== TimeUnit.MILLISECOND) {
+    // Epoch milliseconds, which Arrow scales to the unit.
+    if (!Number.isFinite(number)) {
+      return false;
+    }
+    checkedTimestampTicks(number, type);
+    return true;
+  }
+  const bitWidth = integerBitWidth(type) ?? 64;
+  let integer: bigint;
+  try {
+    // Arrow reads names of 64-bit keys with BigInt and others with Number.
+    integer = BigInt(bitWidth === 64 ? name : number);
+  } catch {
+    if (!DataType.isTimestamp(type) || !Number.isInteger(number)) {
+      return false;
+    }
+    // Before version 17, Arrow reads names of timestamps with Number, also
+    // "1e3" and "1.0".  Later versions throw their own error for those.
+    integer = BigInt(number);
+  }
+  const wrap =
+    DataType.isInt(type) && !type.isSigned ? BigInt.asUintN : BigInt.asIntN;
+  return wrap(bitWidth, integer) === integer;
 }
 
 /** Decimal text such as "-1.25", ".5" or "5.", or with an exponent: "1e-7". */
@@ -3238,6 +3340,9 @@ function numberConverter(
     return (value) => {
       if (!utilTypes.isMap(value) && !isObject(value)) {
         return value;
+      }
+      if (!utilTypes.isMap(value)) {
+        checkNumberMapKeys(value, key.type);
       }
       if (convertKey === undefined && convertItem === undefined) {
         if (!utilTypes.isMap(value) || value instanceof Map) {
