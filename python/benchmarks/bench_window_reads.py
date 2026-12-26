@@ -11,6 +11,8 @@ Three paths read rows ``[start, start + length)`` of a checked-out version:
 * ``fragments``: PyLance fragment scans with offset and limit. This is a control
   that shows what the storage layer can do, not a recipe to copy.
 
+``take`` and ``scan`` also set ``use_rte(False)``, so they read the base table.
+
 Build the synthetic tables once, then measure:
 
     python bench_window_reads.py --uri /data/windows --create
