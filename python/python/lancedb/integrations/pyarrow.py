@@ -67,6 +67,11 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         self.table = table
         self.columns = columns
         self.filter = filter
+        if batch_size is not None:
+            if not isinstance(batch_size, int):
+                raise TypeError("batch_size must be an integer or None")
+            if batch_size <= 0:
+                raise ValueError("batch_size must be positive")
         self.batch_size = batch_size
         # Match PyArrow Scanner semantics: accept int (including bool) >= 0 and
         # reject negative values. When forwarding to LanceDB's local scanner,
