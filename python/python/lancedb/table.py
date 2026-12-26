@@ -12444,6 +12444,10 @@ class AsyncTable:
         than serialized, transfer the table handle rather than pickling the
         returned ``LanceDataset``.
 
+        The dataset opens on a worker thread. A custom namespace client must
+        allow ``describe_table`` to run there. Cancelling the call does not stop
+        an open that has started.
+
         Parameters
         ----------
         **kwargs
@@ -12544,6 +12548,10 @@ class AsyncTable:
     ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        On LanceDB Embedded tables with blob columns, the read may run on a worker
+        thread. Functions such as ``types_mapper`` can then run there too, and
+        cancelling the call does not stop a read that has started.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -12606,7 +12614,8 @@ class AsyncTable:
                 "disable QueryTable pushdown to read this snapshot in "
                 "Embedded."
             )
-        return (await self.to_lance()).to_pandas(blob_mode=blob_mode, **kwargs)
+        dataset = await self.to_lance()
+        return await asyncio.to_thread(dataset.to_pandas, blob_mode=blob_mode, **kwargs)
 
     async def to_arrow(
         self,
