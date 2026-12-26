@@ -3036,6 +3036,42 @@ def _contains_view(data_type: pa.DataType) -> bool:
     )
 
 
+def _filter_rows(
+    data: Union[pa.Array, pa.RecordBatch], mask: pa.BooleanArray
+) -> Union[pa.Array, pa.RecordBatch]:
+    try:
+        return data.filter(mask)
+    except pa.ArrowNotImplementedError:
+        is_batch = isinstance(data, pa.RecordBatch)
+        columns = data.columns if is_batch else [data]
+        has_view = [_contains_view(column.type) for column in columns]
+        if not any(has_view):
+            raise
+
+    # PyArrow cannot filter or take string and binary views. Concatenating
+    # runs of kept rows preserves the column types advertised by the reader.
+    keep = mask.fill_null(False).to_numpy(zero_copy_only=False)
+    edges = np.flatnonzero(np.diff(keep, prepend=False, append=False))
+    runs = list(zip(edges[::2], edges[1::2] - edges[::2]))
+    filtered = []
+    for column, view in zip(columns, has_view):
+        if not view:
+            filtered.append(column.filter(mask))
+        elif runs:
+            filtered.append(
+                pa.concat_arrays(
+                    [column.slice(start, length) for start, length in runs]
+                )
+            )
+        else:
+            filtered.append(column.slice(0, 0))
+    return (
+        pa.RecordBatch.from_arrays(filtered, schema=data.schema)
+        if is_batch
+        else filtered[0]
+    )
+
+
 def _without_views(array: pa.Array) -> pa.Array:
     data_type = array.type
     if not _contains_view(data_type):
@@ -4212,7 +4248,7 @@ def _append_vector_columns(
                     missing_rows = None
                     if vectors is not None and vectors.null_count < batch.num_rows:
                         missing_rows = pc.is_null(vectors)
-                        source = source.filter(missing_rows)
+                        source = _filter_rows(source, missing_rows)
                     col_data = (
                         func._embed_write_batch(source)
                         if allow_batch_text_reuse
@@ -11456,7 +11492,7 @@ def _handle_bad_list_vector_column(
                 vec_arr,
             )
         elif on_bad_vectors == "drop":
-            data = data.filter(pc.invert(is_bad))
+            data = _filter_rows(data, pc.invert(is_bad))
             vec_arr = data[vector_column_name]
         elif on_bad_vectors == "fill":
             if fill_value is None:
