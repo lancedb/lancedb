@@ -4184,6 +4184,41 @@ async def test_async_to_lance_forwards_dataset_options(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_async_to_lance_runs_off_event_loop(tmp_path, monkeypatch):
+    lance = pytest.importorskip("lance")
+    from lancedb import table as table_module
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"i": 1}])
+    branch = await table.branches.create("feature")
+
+    loop_thread = threading.get_ident()
+    dataset_threads = []
+    branch_threads = []
+
+    orig_dataset = lance.dataset
+    orig_branch_open = table_module._open_lance_dataset_at_branch
+
+    def recording_dataset(*args, **kwargs):
+        dataset_threads.append(threading.get_ident())
+        return orig_dataset(*args, **kwargs)
+
+    def recording_branch_open(*args, **kwargs):
+        branch_threads.append(threading.get_ident())
+        return orig_branch_open(*args, **kwargs)
+
+    monkeypatch.setattr(lance, "dataset", recording_dataset)
+    monkeypatch.setattr(
+        table_module, "_open_lance_dataset_at_branch", recording_branch_open
+    )
+
+    assert (await table.to_lance()).count_rows() == 1
+    assert (await branch.to_lance()).count_rows() == 1
+    assert dataset_threads and loop_thread not in dataset_threads
+    assert branch_threads and loop_thread not in branch_threads
+
+
+@pytest.mark.asyncio
 async def test_async_branches(tmp_path):
     db = await lancedb.connect_async(tmp_path)
     table = await db.create_table(

@@ -12447,7 +12447,8 @@ class AsyncTable:
 
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
-            return _open_lance_dataset_from_namespace(
+            return await asyncio.to_thread(
+                _open_lance_dataset_from_namespace,
                 lance,
                 namespace_client,
                 table_id,
@@ -12460,7 +12461,8 @@ class AsyncTable:
         root_uri = await self.uri()
         storage_options = await self.latest_storage_options()
         if branch is not None:
-            return _open_lance_dataset_at_branch(
+            return await asyncio.to_thread(
+                _open_lance_dataset_at_branch,
                 lance,
                 root_uri,
                 branch,
@@ -12468,7 +12470,8 @@ class AsyncTable:
                 storage_options=storage_options,
                 **kwargs,
             )
-        return lance.dataset(
+        return await asyncio.to_thread(
+            lance.dataset,
             root_uri,
             version=table_version,
             storage_options=storage_options,
