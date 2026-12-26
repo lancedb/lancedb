@@ -947,3 +947,70 @@ def test_shared_rows_stack_only_windows_without_missing_values(tmp_path, kind):
     assert all(isinstance(pixels, list) for pixels in with_missing)
     assert complete.shape == (3, 2)
     assert complete.tolist() == [[3, 3], [4, 4], [5, 5]]
+
+
+@pytest.mark.parametrize("columns", [False, True])
+@pytest.mark.parametrize("kind", ["numpy", "torch"])
+def test_shared_rows_copy_arrays_that_are_not_stacked(tmp_path, kind, columns):
+    """Changing a window in place does not change windows that share its rows."""
+    if kind == "torch":
+        full = pytest.importorskip("torch").full
+    else:
+        full = np.full
+    data = pa.table({"id": range(4)})
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(3, stride=1).execute()
+
+    def decode(rows):
+        # Without an image for row 2, no window can be one stacked array.
+        ids = rows["id"].to_pylist()
+        pixels = [None if i == 2 else full((2,), i) for i in ids]
+        return {"pixels": pixels} if columns else [{"pixels": p} for p in pixels]
+
+    windows = Permutation.from_tables(frames, plan).with_transform(decode)
+    batch = windows.with_shared_rows().take_offsets([0, 1])
+
+    def assemble():
+        windows = batch.assemble()
+        return windows["pixels"] if columns else [w["pixels"] for w in windows]
+
+    first, second = assemble()
+    assert first[1].tolist() == second[0].tolist() == [1, 1]
+    first[1] += 10
+    assert first[1].tolist() == [11, 11]
+    assert second[0].tolist() == [1, 1]
+    assert assemble()[0][1].tolist() == [1, 1]
+
+
+def test_streaming_shared_rows_pass_every_error_of_a_window_to_the_handler(tmp_path):
+    """Rows 3 and 4 fail in different ways, and only window [2, 3, 4] has row 4."""
+    data = pa.table({"id": range(5)})
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(3, stride=1).execute()
+
+    def transform(rows):
+        ids = rows["id"].to_pylist()
+        if 3 in ids:
+            raise ValueError("row 3")
+        if 4 in ids:
+            raise RuntimeError("row 4")
+        return [{"id": i} for i in ids]
+
+    def stream(handler):
+        return _streaming(
+            frames,
+            plan,
+            transform=transform,
+            shared_rows=True,
+            on_transform_error=handler,
+        )
+
+    with pytest.raises(RuntimeError, match="row 4"):
+        list(stream(lambda error: isinstance(error, ValueError)))
+
+    seen = []
+    dataset = stream(lambda error: seen.append(str(error)) or True)
+    assert list(dataset) == [{"id": [0, 1, 2]}]
+    assert dataset.rows_skipped == 2
+    # The whole fetch, then window [1, 2, 3], then both errors of window [2, 3, 4].
+    assert seen == ["row 3", "row 3", "row 3", "row 4"]

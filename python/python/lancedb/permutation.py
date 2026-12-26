@@ -940,8 +940,9 @@ class WindowBatch:
         "torch_dict" formats and [map][lancedb.permutation.Permutation.map].  For
         anything else, use `indices`.
 
-        Tensors and arrays are copied.  Other Python objects are not, so windows that
-        share a row share its objects.
+        Tensors and arrays are copied, so changing one window does not change another.
+        Other Python objects are not, including any tensors and arrays in them, so
+        windows that share a row share its objects.
 
         Raises a ValueError if the rows of one window are dicts with different keys.
         """
@@ -996,7 +997,7 @@ def _column_names(rows: Any) -> list[str]:
 def _gather(values: Any, positions: np.ndarray) -> Any:
     """The values of a column at `positions`, in the same shape."""
     if isinstance(values, list):
-        return [[values[i] for i in window] for window in positions.tolist()]
+        return [[_copy(values[i]) for i in window] for window in positions.tolist()]
     return values[positions]
 
 
@@ -1007,7 +1008,17 @@ def _stack(values: list[Any]) -> Any:
     torch = sys.modules.get("torch")
     if torch is not None and all(isinstance(value, torch.Tensor) for value in values):
         return torch.stack(values)
-    return values
+    return [_copy(value) for value in values]
+
+
+def _copy(value: Any) -> Any:
+    """A copy of a tensor or array. Any other value is returned as it is."""
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(value, torch.Tensor):
+        return value.clone()
+    return value
 
 
 def _is_window_plan(schema: pa.Schema) -> bool:

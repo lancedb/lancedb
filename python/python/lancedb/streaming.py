@@ -1830,10 +1830,13 @@ class StreamingDataset(IterableDataset):
         its values in the window are all tensors or all NumPy arrays, and collects
         them in a list otherwise, so the samples are the ones that an equivalent
         transform of whole windows returns.  Tensors and
-        arrays are copied.  Other Python objects are not, so windows that share a
-        row share its objects.  A window fails if the transform of any of its rows
-        fails, or if its rows cannot be combined, such as arrays of different
-        shapes or dicts with different keys.  Checkpoints do not
+        arrays are copied.  Other Python objects are not, including any tensors and
+        arrays in them, so windows that share a row share its objects.  A window
+        fails if the transform of any of its rows fails, or if its rows cannot be
+        combined, such as arrays of different shapes or dicts with different keys.
+        If several of its rows fail, a callable ``on_transform_error`` gets each
+        error, and the window is skipped only if it returns ``True`` for all of
+        them.  ``repair`` gets the first one.  Checkpoints do not
         depend on this setting.  Rows are only shared within a fetch, so it helps
         when windows next to each other in the plan overlap.  ``split_random``
         scatters them unless it gets a ``clump_size``, such as
@@ -3470,35 +3473,34 @@ class StreamingDataset(IterableDataset):
                 )
 
         def _row_outcomes(batch):
-            """Transform one row at a time, yielding (input, output, error)."""
+            """Transform one row at a time, yielding (input, output, errors)."""
             for j in range(batch.num_rows):
                 row_batch = batch.slice(j, 1)
                 try:
                     rows = list(final_transform(row_batch))
                 except Exception as exc:
-                    yield row_batch, None, exc
+                    yield row_batch, None, [exc]
                     continue
                 _check_rows(rows, 1)
-                yield row_batch, rows[0], None
+                yield row_batch, rows[0], []
 
         def _window_outcomes(batch):
             """Like _row_outcomes, for windows that share rows.
 
-            Each distinct row is transformed once. A window fails with the error of
-            the first of its rows that failed, or because its rows cannot be combined.
+            Each distinct row is transformed once. A window fails with the errors of
+            all of its rows that failed, or because its rows cannot be combined.
             """
             rows = []
-            errors = {}
-            for _, row, exc in _row_outcomes(batch.rows):
-                if exc is not None:
-                    errors[len(rows)] = exc
+            row_errors = []
+            for _, row, errors in _row_outcomes(batch.rows):
                 rows.append(row)
+                row_errors.append(errors)
             for j in range(len(batch)):
                 indices = {name: idx[j : j + 1] for name, idx in batch.indices.items()}
                 used = sorted({i for idx in indices.values() for i in idx[0].tolist()})
-                exc = next((errors[i] for i in used if i in errors), None)
+                errors = [exc for i in used for exc in row_errors[i]]
                 row = None
-                if exc is None:
+                if not errors:
                     good = [rows[i] for i in used]
                     positions = {
                         name: np.searchsorted(used, idx)
@@ -3507,12 +3509,12 @@ class StreamingDataset(IterableDataset):
                     window = WindowBatch(batch.rows, positions)._with_rows(good)
                     try:
                         row = window.assemble()[0]
-                    except Exception as error:
-                        exc = error
-                if exc is None:
-                    yield None, row, None
+                    except Exception as exc:
+                        errors = [exc]
+                if errors:
+                    yield WindowBatch(batch.rows, indices).assemble(), None, errors
                 else:
-                    yield WindowBatch(batch.rows, indices).assemble(), None, exc
+                    yield None, row, []
 
         def _transform_isolated(abs_start, batch, batch_exc):
             """Re-run the transform on single rows to isolate failures."""
@@ -3525,13 +3527,14 @@ class StreamingDataset(IterableDataset):
                 if isinstance(batch, WindowBatch)
                 else _row_outcomes(batch)
             )
-            for j, (row_batch, row, exc) in enumerate(outcomes):
-                if exc is not None:
-                    if not _should_continue(exc):
-                        raise exc
+            for j, (row_batch, row, errors) in enumerate(outcomes):
+                if errors:
+                    for exc in errors:
+                        if not _should_continue(exc):
+                            raise exc
                     if on_error == "fill":
                         row = (
-                            self._repair(exc, row_batch)
+                            self._repair(errors[0], row_batch)
                             if self._repair is not None
                             else deepcopy(self._fill_value)
                         )
@@ -3540,7 +3543,7 @@ class StreamingDataset(IterableDataset):
                         continue
                     skipped += 1
                     if first_exc is None:
-                        first_exc = exc
+                        first_exc = errors[0]
                     continue
                 out.append((abs_start + j, row))
             if filled:
