@@ -183,7 +183,8 @@ read as they did before.
 
 The permutation sort runs on the SDK client for both Embedded and Enterprise tables. Its memory pool defaults to
 100 MiB. If a permutation sort runs out of memory, set `LANCEDB_PERM_BUILDER_MEMORY_LIMIT` to a byte count in the
-client environment. Shuffle buffers and the materialized permutation can use additional client memory.
+client environment. Shuffle buffers, the row weights of a [weighted sample](#weighted-sampling), and the materialized
+permutation can use additional client memory.
 
 ## Output formats {#output-formats}
 
