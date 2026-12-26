@@ -18,6 +18,8 @@ import {
   List,
   Schema,
   Struct,
+  TimeUnit,
+  Timestamp,
   TimestampMicrosecond,
   Uint64,
   Utf8,
@@ -360,5 +362,278 @@ describe("Embedded update with Arrow values", () => {
       ).rejects.toThrow("Cannot update a column from an Arrow vector of");
       expect(await lists.version()).toBe(version);
     });
+  });
+});
+
+describe("Embedded update with query timestamp numbers", () => {
+  let tmpDir: tmp.DirResult;
+  const instant = new Date("2026-01-02T03:04:05.000Z");
+  const other = new Date("2020-01-01T00:00:00.000Z");
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+
+  afterEach(() => tmpDir.removeCallback());
+
+  it.each([
+    ["second", TimeUnit.SECOND, null],
+    ["millisecond", TimeUnit.MILLISECOND, null],
+    ["microsecond", TimeUnit.MICROSECOND, null],
+    ["nanosecond", TimeUnit.NANOSECOND, null],
+    ["microsecond UTC", TimeUnit.MICROSECOND, "UTC"],
+    ["nanosecond +08:00", TimeUnit.NANOSECOND, "+08:00"],
+  ] as const)(
+    "stores a query-returned number in a %s column",
+    async (_label, unit, timezone) => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("ts", new Timestamp(unit, timezone), true),
+      ]);
+      const table = await db.createTable(
+        "events",
+        [
+          { id: 1, ts: instant },
+          { id: 2, ts: other },
+        ],
+        { schema },
+      );
+
+      const [row] = await table.query().where("id = 1").toArray();
+      expect(typeof row.ts).toBe("number");
+      expect(row.ts).toBe(
+        unit === TimeUnit.SECOND
+          ? Math.floor(instant.getTime() / 1000) * 1000
+          : instant.getTime(),
+      );
+
+      await table.update({ where: "id = 2", values: { ts: row.ts } });
+
+      const [updated] = await table.query().where("id = 2").toArray();
+      expect(updated.ts).toBe(row.ts);
+    },
+  );
+
+  it("still accepts a Date and null for every timestamp unit", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("s", new Timestamp(TimeUnit.SECOND), true),
+      new Field("ms", new Timestamp(TimeUnit.MILLISECOND), true),
+      new Field("us", new Timestamp(TimeUnit.MICROSECOND), true),
+      new Field("ns", new Timestamp(TimeUnit.NANOSECOND, "UTC"), true),
+    ]);
+    const table = await db.createTable(
+      "dates",
+      [{ id: 1, s: other, ms: other, us: other, ns: other }],
+      { schema },
+    );
+
+    await table.update({
+      where: "id = 1",
+      values: { s: instant, ms: instant, us: instant, ns: instant },
+    });
+    let [row] = await table.query().toArray();
+    expect(row.s).toBe(Math.floor(instant.getTime() / 1000) * 1000);
+    expect(row.ms).toBe(instant.getTime());
+    expect(row.us).toBe(instant.getTime());
+    expect(row.ns).toBe(instant.getTime());
+
+    await table.update({
+      where: "id = 1",
+      values: { s: null, ms: null, us: null, ns: null },
+    });
+    [row] = await table.query().toArray();
+    expect(row).toMatchObject({ s: null, ms: null, us: null, ns: null });
+  });
+
+  it("round trips a timestamp list of query-returned millisecond numbers", async () => {
+    const db = await connect(tmpDir.name);
+    const item = new Timestamp(TimeUnit.MICROSECOND);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("stamps", new List(new Field("item", item, true)), true),
+    ]);
+    const table = await db.createTable(
+      "stamp_lists",
+      [
+        { id: 1, stamps: [instant, other] },
+        { id: 2, stamps: [other] },
+      ],
+      { schema },
+    );
+
+    const [source] = await table.query().where("id = 1").toArray();
+    const stamps = Array.from(source.stamps as Iterable<number | null>);
+    expect(stamps).toEqual([instant.getTime(), other.getTime()]);
+
+    await table.update({ where: "id = 2", values: { stamps } });
+
+    const [updated] = await table.query().where("id = 2").toArray();
+    expect(Array.from(updated.stamps as Iterable<number | null>)).toEqual(
+      stamps,
+    );
+  });
+
+  it("round trips a nested timestamp field from a query", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("ts", new Timestamp(TimeUnit.MICROSECOND), true),
+        ]),
+        true,
+      ),
+    ]);
+    const table = await db.createTable(
+      "nested",
+      [
+        { id: 1, meta: { ts: instant } },
+        { id: 2, meta: { ts: other } },
+      ],
+      { schema },
+    );
+
+    const [row] = await table.query().where("id = 1").toArray();
+    expect(row.meta.ts).toBe(instant.getTime());
+
+    await table.update({
+      where: "id = 2",
+      values: { "meta.ts": row.meta.ts },
+    });
+
+    const [updated] = await table.query().where("id = 2").toArray();
+    expect(updated.meta.ts).toBe(row.meta.ts);
+  });
+
+  it("leaves valuesSql expressions unchanged", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("ts", new Timestamp(TimeUnit.MICROSECOND), true),
+      new Field("n", new Int32(), true),
+    ]);
+    const table = await db.createTable("sql", [{ id: 1, ts: other, n: 1 }], {
+      schema,
+    });
+
+    await table.update({
+      where: "id = 1",
+      valuesSql: {
+        ts: "timestamp '2026-01-02 03:04:05'",
+        n: "n + 1",
+      },
+    });
+
+    const [row] = await table.query().toArray();
+    expect(row.ts).toBe(instant.getTime());
+    expect(row.n).toBe(2);
+  });
+
+  it("still writes ordinary numbers into integer columns", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("ints", [{ id: 1, n: 1 }]);
+    await table.update({ where: "id = 1", values: { n: 7 } });
+    const [row] = await table.query().toArray();
+    expect(row.n).toBe(7);
+  });
+
+  it.each([TimeUnit.MICROSECOND, TimeUnit.NANOSECOND])(
+    "preserves fractional epoch milliseconds (%s)",
+    async (unit) => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32()),
+        new Field("ts", new Timestamp(unit), true),
+      ]);
+      const table = await db.createTable(
+        "fractional",
+        [
+          { id: 1, ts: 1.5 },
+          { id: 2, ts: 0 },
+        ],
+        { schema },
+      );
+      const [source] = await table.query().where("id = 1").toArray();
+      expect(source.ts).toBe(1.5);
+      await table.update({ where: "id = 2", values: { ts: source.ts } });
+      const [updated] = await table.query().where("id = 2").toArray();
+      expect(updated.ts).toBe(source.ts);
+    },
+  );
+
+  it("resolves a quoted identifier before choosing its type", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("`n`", new Timestamp(TimeUnit.SECOND), true),
+      new Field("n", new Int64(), true),
+    ]);
+    const table = await db.createTable("quoted", [{ "`n`": 0, n: 1n }], {
+      schema,
+    });
+    await table.update({ values: { "`n`": 123_000 } });
+    const [updated] = await table.query().toArray();
+    expect(updated.n).toBe(123_000n);
+  });
+
+  it("resolves a quoted nested segment that contains a dot", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a.b", new Timestamp(TimeUnit.MICROSECOND), true),
+        ]),
+        true,
+      ),
+    ]);
+    const table = await db.createTable(
+      "quoted_nested",
+      [
+        { id: 1, meta: { "a.b": instant } },
+        { id: 2, meta: { "a.b": other } },
+      ],
+      { schema },
+    );
+    const [row] = await table.query().where("id = 1").toArray();
+    expect(row.meta["a.b"]).toBe(instant.getTime());
+
+    await table.update({
+      where: "id = 2",
+      values: { "meta.`a.b`": row.meta["a.b"] },
+    });
+
+    const [updated] = await table.query().where("id = 2").toArray();
+    expect(updated.meta["a.b"]).toBe(row.meta["a.b"]);
+  });
+
+  it("resolves escaped backticks in a quoted identifier", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("ts`us", new Timestamp(TimeUnit.MICROSECOND), true),
+    ]);
+    const table = await db.createTable(
+      "escaped",
+      [
+        { id: 1, "ts`us": instant },
+        { id: 2, "ts`us": other },
+      ],
+      { schema },
+    );
+    const [row] = await table.query().where("id = 1").toArray();
+    expect(row["ts`us"]).toBe(instant.getTime());
+
+    await table.update({
+      where: "id = 2",
+      values: { "`ts``us`": row["ts`us"] },
+    });
+
+    const [updated] = await table.query().where("id = 2").toArray();
+    expect(updated["ts`us"]).toBe(row["ts`us"]);
   });
 });
