@@ -37,6 +37,15 @@ def test_masked_vector_rows_preserve_parent_nulls(dtype):
     assert result.to_pylist() == [[1, None], None, [2, 3, 4]]
 
 
+def test_masked_vector_rows_preserve_float16_bits():
+    # Negative zero, a masked coordinate, and the smallest positive subnormal.
+    bits = np.array([0x8000, 0x4200, 0x0001], dtype=np.uint16)
+    vector = np.ma.array(bits.view(np.float16), mask=[False, True, False])
+    values = to_arrow([{"vector": vector}])["vector"].chunk(0).values
+    assert values.type == pa.float16()
+    assert values.view(pa.uint16()).to_pylist() == [0x8000, None, 0x0001]
+
+
 def test_to_arrow_recordbatch_list():
     expected = pa.table({"id": [1, 2]})
     batches = expected.to_batches(max_chunksize=1)

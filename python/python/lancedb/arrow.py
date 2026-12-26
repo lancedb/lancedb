@@ -205,7 +205,15 @@ def _restore_vector_masks(table: pa.Table, data: Any) -> pa.Table:
             # A masked parent in an object array has no child values.
             if lists[i].is_valid:
                 mask[offsets[i] : offsets[i + 1]] = np.ma.getmaskarray(cell)
-        values = pc.if_else(pa.array(mask, type=pa.bool_()), None, lists.values)
+        values = lists.values
+        # PyArrow 16 has no float16 if_else kernel. Mask the raw bits so
+        # valid coordinates keep their exact representation.
+        half = pa.types.is_float16(values.type)
+        if half:
+            values = values.view(pa.uint16())
+        values = pc.if_else(pa.array(mask, type=pa.bool_()), None, values)
+        if half:
+            values = values.view(pa.float16())
         array = pa.ListArray.from_arrays(
             lists.offsets, values, type=field.type, mask=lists.is_null()
         )
