@@ -15,6 +15,7 @@ from .utils import (
     TEXT,
     MissingApiKeyError,
     _is_float32_coordinate,
+    _strip_api_key,
     retry_with_exponential_backoff,
 )
 
@@ -248,7 +249,7 @@ class HopscotchEmbeddings(TextEmbeddingFunction):
     @cached_property
     def _client(self):
         openai = attempt_import_or_raise("openai")
-        api_key = self.api_key or os.environ.get("HOPSCOTCH_API_KEY")
+        api_key = _strip_api_key(self.api_key or os.environ.get("HOPSCOTCH_API_KEY"))
         if not api_key:
             raise MissingApiKeyError(
                 "Set HOPSCOTCH_API_KEY or provide api_key via a registry variable"

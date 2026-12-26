@@ -74,7 +74,7 @@ class VoyageAIReranker(Reranker):
         voyageai = attempt_import_or_raise("voyageai")
         api_key = next(
             (
-                key
+                key.strip()
                 for key in (self.api_key, os.environ.get("VOYAGE_API_KEY"))
                 if isinstance(key, str) and key.strip()
             ),
