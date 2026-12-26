@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import builtins
 import base64
+import collections.abc
 import copy
 import dataclasses
 import enum
@@ -33,6 +34,7 @@ import sys
 import types
 import typing
 import warnings
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -65,10 +67,15 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     conint,
     field_validator,
     model_validator,
 )
+from pydantic import networks as pydantic_networks
+from pydantic import types as pydantic_types
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from ._function_dry_run import (
     FunctionDryRunEnvironment,
@@ -2863,6 +2870,41 @@ def _approved_global_namespace_binding(
     return line
 
 
+def _loaded_submodules(
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+    name: str,
+    module: types.ModuleType,
+) -> set[str]:
+    """Submodules that `definition` reads through the global `name`, which holds
+    `module`. `import xml.etree.ElementTree` binds only `xml`, and importing that
+    does not load the rest."""
+    found: set[str] = set()
+    if module.__name__.split(".")[0] in _NAMESPACE_MODULES:
+        return found
+    for node in ast.walk(definition):
+        attributes = []
+        while isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        if not (isinstance(node, ast.Name) and node.id == name):
+            continue
+        parent = module
+        for attribute in reversed(attributes):
+            path = f"{parent.__name__}.{attribute}"
+            # Look only at what is loaded, since packages can import on access. A
+            # package loads modules with another name itself, such as os.path.
+            child = sys.modules.get(path)
+            if (
+                child is None
+                or child.__name__ != path
+                or vars(parent).get(attribute) is not child
+            ):
+                break
+            found.add(path)
+            parent = child
+    return found
+
+
 def _module_references(module_source: str) -> set[str]:
     """Names `module_source` loads from module scope, by Python's own scope
     analysis on the exact text that ships: loads inside any definition, plus
@@ -2895,6 +2937,22 @@ def _module_references(module_source: str) -> set[str]:
 
 # A quoted type never names a global that holds one of these.
 _PLAIN_DATA = (str, bytes, int, float, tuple, list, dict, set, frozenset)
+
+
+def _uses_type_adapter(
+    definition: Union[ast.FunctionDef, ast.ClassDef], namespace: Mapping[str, Any]
+) -> bool:
+    """Whether the code names Pydantic's `TypeAdapter`, which reads the fields of
+    dataclasses and typed dicts, also those that are in no model."""
+    for node in ast.walk(definition):
+        if isinstance(node, ast.Name):
+            if namespace.get(node.id) is TypeAdapter:
+                return True
+        elif isinstance(node, (ast.Attribute, ast.alias)):
+            name = node.attr if isinstance(node, ast.Attribute) else node.name
+            if name == "TypeAdapter":
+                return True
+    return False
 
 
 def _strings_are_types(generic: Any) -> bool:
@@ -2933,18 +2991,59 @@ def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, An
     return {**names, **vars(cls), cls.__name__: cls}
 
 
+def _has_typed_fields(cls: Any) -> bool:
+    """Whether Pydantic reads the annotations of `cls` in a field of a model."""
+    if inspect.isfunction(cls):
+        return True  # it may serialize the field, and then gives the type of that
+    return inspect.isclass(cls) and (
+        dataclasses.is_dataclass(cls)
+        or hasattr(cls, "__total__")  # a typed dict
+        or (issubclass(cls, tuple) and hasattr(cls, "_fields"))
+    )
+
+
+def _field_annotations(
+    cls: Any, definition: Union[ast.FunctionDef, ast.ClassDef]
+) -> list[ast.expr]:
+    """The annotations of fields, and of what computed fields and serializers return."""
+    if isinstance(definition, ast.FunctionDef):
+        return [definition.returns] if definition.returns else []
+    decorators = vars(cls).get("__pydantic_decorators__")
+    computed: set[str] = set()
+    if decorators is not None:
+        computed.update(decorators.computed_fields)
+        computed.update(decorators.field_serializers)
+        computed.update(decorators.model_serializers)
+    annotations = []
+    for statement in definition.body:
+        if isinstance(statement, ast.AnnAssign):
+            annotations.append(statement.annotation)
+        elif (
+            isinstance(statement, ast.FunctionDef)
+            and statement.returns
+            and _class_attribute(statement.name, definition) in computed
+        ):
+            annotations.append(statement.returns)
+    return annotations
+
+
 def _field_type_references(
-    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+    cls: Any,
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+    namespace: Mapping[str, Any],
+    *,
+    in_model: bool = False,
 ) -> set[str]:
     """Global names that creating `cls` needs from its field annotations.
 
-    The artifact postpones annotations, but Pydantic resolves them all, and
-    dataclasses look up the markers that change what a field means.
+    The artifact postpones annotations, but Pydantic resolves them all, also those
+    of other classes in a field of a model (`in_model`), and dataclasses look up the
+    markers that change what a field means.
 
     Only a string in the place of a type is read as code. Other strings are
     data, and the name of a global in them must not add its value, which may be
     a credential, to the artifact."""
-    pydantic = hasattr(cls, "__pydantic_validator__")
+    pydantic = in_model or hasattr(cls, "__pydantic_validator__")
     class_names = _class_annotation_names(cls, definition) if pydantic else {}
     names = {**vars(builtins), **namespace, **class_names}
     found: set[str] = set()
@@ -2999,9 +3098,8 @@ def _field_type_references(
         elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
             visit_value(node)
 
-    for statement in definition.body:
-        if isinstance(statement, ast.AnnAssign):
-            visit_type(statement.annotation)
+    for annotation in _field_annotations(cls, definition):
+        visit_type(annotation)
     found &= namespace.keys()
     if pydantic:
         return found
@@ -3015,6 +3113,68 @@ def _field_type_references(
     return {
         name for name in found if any(namespace[name] is marker for marker in markers)
     }
+
+
+def _class_attribute(name: str, definition: ast.ClassDef) -> str:
+    """The attribute that `name` is in the class. Python renames private ones."""
+    owner = definition.name.lstrip("_")
+    if owner and name.startswith("__") and not name.endswith("__"):
+        return f"_{owner}{name}"
+    return name
+
+
+def _restore_field_markers(
+    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Write the markers in the annotations of a dataclass so that it still finds them.
+
+    The artifact postpones annotations, and dataclasses then search their text. They
+    miss a marker in quotes, or one from another module such as typing_extensions, and
+    make a normal field of it. Returns the names that the new annotations need."""
+    members = vars(cls)
+    if "__dataclass_params__" not in members or "__pydantic_validator__" in members:
+        return {}
+    fields = {field.name for field in dataclasses.fields(cls)}
+    markers = {"ClassVar": typing, "InitVar": dataclasses, "KW_ONLY": dataclasses}
+    bindings: dict[str, Any] = {}
+    for statement in definition.body:
+        if not isinstance(statement, ast.AnnAssign):
+            continue
+        annotation = statement.annotation
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value.strip(), mode="eval").body
+            except (SyntaxError, ValueError):
+                continue
+        generic = isinstance(annotation, ast.Subscript)
+        node = annotation.value if generic else annotation
+        owner = marker = None
+        if isinstance(node, ast.Name):
+            marker = namespace.get(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owner = namespace.get(node.value.id)
+            marker = getattr(owner, node.attr, None)
+        for name, module in markers.items():
+            if marker is getattr(module, name):
+                break
+        else:
+            continue
+        # In a script that postpones annotations too, some of these are fields.
+        target = statement.target
+        if (
+            isinstance(target, ast.Name)
+            and _class_attribute(target.id, definition) in fields
+        ):
+            continue
+        if owner is not None and owner is not module:
+            while namespace.get(name, marker) is not marker:
+                name += "_"
+            bindings[name] = marker
+            node = ast.Name(name, ast.Load())
+        statement.annotation = (
+            ast.Subscript(node, annotation.slice, ast.Load()) if generic else node
+        )
+    return bindings
 
 
 _SOURCE_HEADER = "from __future__ import annotations"
@@ -3491,6 +3651,73 @@ def _public_module(module_name: str, qualname: str, value: Any) -> str:
     return module_name
 
 
+def _bound_method_import(value: Any) -> Optional[tuple[str, str]]:
+    """The module and name to import `value` from if it is a function such as
+    `random.randint`, a method that its module keeps under a name of its own."""
+    if isinstance(value, (types.MethodType, types.BuiltinMethodType)):
+        for module_name in (value.__module__, type(value.__self__).__module__):
+            module = sys.modules.get(module_name)
+            if module is not None and module_name != "__main__":
+                for name, member in vars(module).items():
+                    if member is value:
+                        return module_name, name
+    return None
+
+
+def _pydantic_type_name(value: Any) -> Optional[str]:
+    """The name of a Pydantic type such as `PositiveInt`. These are `Annotated`
+    types, which don't know their own name or module."""
+    if typing.get_origin(value) is typing.Annotated:
+        for module in (pydantic_types, pydantic_networks):
+            for name in module.__all__:
+                if getattr(module, name, None) is value:
+                    return name
+    return None
+
+
+def _is_type_statement(value: Any) -> bool:
+    """Whether `type X = ...` made `value`, or its backport for older Pythons."""
+    kinds = (
+        getattr(sys.modules.get(module), "TypeAliasType", None)
+        for module in ("typing", "typing_extensions")
+    )
+    return any(isinstance(value, kind) for kind in kinds if kind is not None)
+
+
+def _is_type_alias(value: Any) -> bool:
+    """Whether `value` is a type such as `list[int]`, which has no import of its own."""
+    if isinstance(value, typing.NewType) or _is_type_statement(value):
+        return value.__module__ == "__main__"
+    if _generic_model(value) is not None:
+        return True
+    return (
+        typing.get_origin(value) is not None
+        and hasattr(value, "__args__")
+        and _pydantic_type_name(value) is None
+    )
+
+
+def _generic_model(value: Any) -> Optional[tuple[type, tuple[Any, ...]]]:
+    """The model and the arguments of a type such as `Page[int]`, which is a class."""
+    if not inspect.isclass(value):
+        return None
+    metadata = vars(value).get("__pydantic_generic_metadata__")
+    if not metadata or metadata["origin"] is None:
+        return None
+    return metadata["origin"], metadata["args"]
+
+
+def _constraint_arguments(value: Any) -> dict[str, Any]:
+    """The arguments of the Pydantic or annotated_types object `value`."""
+    if dataclasses.is_dataclass(value):
+        return {
+            field.name: getattr(value, field.name)
+            for field in dataclasses.fields(value)
+            if field.init
+        }
+    return dict(vars(value))
+
+
 def _packaged_by_source(value: Any) -> bool:
     """Functions and classes defined in `__main__` -- notebook cells and
     scripts -- have no module a worker can import, so their source travels."""
@@ -3621,7 +3848,11 @@ class _SourcePackager:
         self._support_imports: dict[str, str] = {}
         self._definitions: list[str] = []
         self._packaged: set[int] = set()
+        self._in_model: set[int] = set()
         self._names: dict[str, Any] = {}
+        # The names that `_definitions` binds so far, and those each alias needs.
+        self._defined: set[str] = set()
+        self._alias_names: dict[str, set[str]] = {}
         self._warned_imports: set[str] = set()
 
     def package(self, target: Any, signature: FunctionSignature) -> str:
@@ -3648,6 +3879,11 @@ class _SourcePackager:
                 "@function cannot package functions that capture closure values"
             )
         namespace = _definition_namespace(target)
+        field_markers = (
+            _restore_field_markers(target, definition, namespace)
+            if isinstance(definition, ast.ClassDef)
+            else {}
+        )
         blob_bindings = (
             self._blob_annotations(target, definition, signature, namespace)
             if signature is not None
@@ -3676,8 +3912,8 @@ class _SourcePackager:
         self._warn_unshipped_direct_imports(definition)
         self._packaged.add(id(target))
         self._claim(target.__name__, ("definition", id(target)))
-        for name, blob_type in blob_bindings.items():
-            self._bind(name, blob_type, definition=definition)
+        for name, value in {**field_markers, **blob_bindings}.items():
+            self._bind(name, value, definition=definition)
         if isinstance(definition, ast.ClassDef):
             field_types = _field_type_references(target, definition, namespace)
             for name in sorted(field_types - references - {target.__name__}):
@@ -3700,6 +3936,13 @@ class _SourcePackager:
             raise ValueError(
                 f"@function source contains unresolved global names: {unresolved!r}"
             )
+        # Code that uses a type alias as a value mostly gives it to Pydantic.
+        nested = references & self._alias_names.keys()
+        if _uses_type_adapter(definition, namespace):
+            nested |= references
+        if hasattr(target, "__pydantic_validator__"):
+            nested |= field_types
+        self._bind_nested_field_types(nested, definition, namespace)
         return source
 
     def _blob_annotations(
@@ -3793,6 +4036,14 @@ class _SourcePackager:
         *,
         definition: Optional[Union[ast.FunctionDef, ast.ClassDef]] = None,
     ) -> None:
+        if _is_type_alias(value):
+            meaning = ("alias", id(value))
+            if self._names.get(name) != meaning:
+                self._claim(name, meaning)
+                source = self._alias_source(name, value)
+                self._definitions.append(source)
+                self._defined.add(name)
+            return
         if _packaged_by_source(value):
             if value.__name__ != name:
                 raise ValueError(
@@ -3803,13 +4054,22 @@ class _SourcePackager:
                 # `_bind_field_type` may replace the list while this runs.
                 source = self._definition(value, entry=False)
                 self._definitions.append(source)
+                self._defined.add(name)
             self._claim(name, ("definition", id(value)))
             return
         line = self._global_source(name, value, definition=definition)
         self._claim(name, line)
         self._imports[name] = line
+        if definition is not None and isinstance(value, types.ModuleType):
+            for submodule in sorted(_loaded_submodules(definition, name, value)):
+                self._support_module(submodule)
 
-    def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
+    def _bind_field_type(
+        self,
+        name: str,
+        value: Any,
+        definition: Union[ast.FunctionDef, ast.ClassDef],
+    ) -> None:
         """Bind a name from a field annotation, or leave it out if it cannot be
         packaged: the class may not need it."""
         state = {key: copy.copy(value) for key, value in vars(self).items()}
@@ -3817,6 +4077,216 @@ class _SourcePackager:
             self._bind(name, value, definition=definition)
         except (TypeError, ValueError):
             vars(self).update(state)
+
+    def _bind_nested_field_types(
+        self,
+        field_types: set[str],
+        definition: Union[ast.FunctionDef, ast.ClassDef],
+        namespace: Mapping[str, Any],
+    ) -> None:
+        """Bind the types that Pydantic needs to read the fields of other classes, such
+        as a dataclass that is the type of a model's field."""
+        bases = getattr(definition, "bases", ())
+        names = field_types | {base.id for base in bases if isinstance(base, ast.Name)}
+        aliases = list(names)
+        while aliases:
+            nested = self._alias_names.get(aliases.pop(), set()) - names
+            names |= nested
+            aliases.extend(nested)
+        for name in sorted(names):
+            cls = namespace.get(name)
+            if (
+                not _has_typed_fields(cls)
+                or id(cls) not in self._packaged
+                or id(cls) in self._in_model
+            ):
+                continue
+            self._in_model.add(id(cls))
+            nested = _definition_node(cls, entry=False)
+            globals_ = _definition_namespace(cls)
+            nested_types = _field_type_references(cls, nested, globals_, in_model=True)
+            for type_name in sorted(nested_types - {cls.__name__}):
+                self._bind_field_type(type_name, globals_[type_name], nested)
+            self._bind_nested_field_types(nested_types, nested, globals_)
+
+    def _alias_source(self, name: str, value: Any) -> str:
+        """A statement that rebuilds the type alias `name`, whose value can come from
+        any module or notebook cell. Binds the types and functions it is made of.
+
+        `_bind_field_type` tries aliases that the class may not need, so refuse what
+        might not come out the same, and use private names for imports."""
+        lazy = sys.version_info >= (3, 12) and isinstance(value, typing.TypeAliasType)
+        main = vars(sys.modules["__main__"])
+        names = self._alias_names[name] = set()
+
+        def unsupported(value: Any) -> TypeError:
+            return _unsupported_capture(name, type(value).__name__)
+
+        def emit_name(value: Any, *, is_type: bool = True) -> str:
+            """A class, a function, or another type that has a name."""
+            module = getattr(value, "__module__", None)
+            own_name = getattr(value, "__name__", None)
+            pydantic_name = _pydantic_type_name(value)
+            if pydantic_name is not None:
+                module, own_name = "pydantic", pydantic_name
+            if not isinstance(own_name, str):
+                raise unsupported(value)
+            if module == "__main__":
+                if main.get(own_name) is not value:
+                    raise unsupported(value)
+                self._bind(own_name, value)
+                names.add(own_name)
+                if lazy or own_name in self._defined:
+                    return own_name
+                if is_type:
+                    # Its definition uses this alias, so it comes later.
+                    return repr(own_name)
+                raise unsupported(value)
+            local = f"_lancedb_{str(module).replace('.', '_')}_{own_name}"
+            line = self._global_source(local, value)
+            while self._names.get(local, line) != line:  # `a.b_C` and `a.b.C`
+                local += "_"
+                line = self._global_source(local, value)
+            self._claim(local, line)
+            self._imports[local] = line
+            return local
+
+        def emit_generic(value: Any) -> str:
+            return emit_name(value, is_type=False)
+
+        def emit_types(values: Sequence[Any]) -> str:
+            return ", ".join(map(emit_type, values)) or "()"
+
+        def emit_type(value: Any) -> str:
+            if value is None or value is type(None):
+                return "None"
+            if value is Ellipsis:
+                return "..."
+            if isinstance(value, (str, typing.ForwardRef)):
+                # Which type it names depends on the class that uses the alias.
+                raise unsupported(value)
+            if (
+                not _is_type_alias(value)
+                or isinstance(value, typing.NewType)
+                or _is_type_statement(value)
+            ):
+                return emit_name(value)
+            generic = _generic_model(value)
+            if generic is not None:
+                return f"{emit_generic(generic[0])}[{emit_types(generic[1])}]"
+            origin = typing.get_origin(value)
+            try:
+                arguments = typing.get_args(value)
+            except IndexError as error:  # an invalid `Callable`
+                raise unsupported(value) from error
+            if origin is typing.Annotated:
+                metadata = ", ".join(map(emit_value, value.__metadata__))
+                annotated = emit_type(value.__origin__)
+                return f"{emit_name(typing.Annotated)}[{annotated}, {metadata}]"
+            if origin is typing.Literal:
+                literals = ", ".join(map(emit_value, arguments))
+                return f"{emit_name(typing.Literal)}[{literals}]"
+            if origin in (typing.Union, types.UnionType):
+                emitted = list(map(emit_type, arguments))
+                # `X | Y` cannot hold a quoted type.
+                if origin is types.UnionType and not any(
+                    argument.startswith(("'", '"')) for argument in emitted
+                ):
+                    return " | ".join(emitted)
+                return f"{emit_name(typing.Union)}[{', '.join(emitted)}]"
+            # `typing.List[int]` is not equal to `list[int]`.
+            named = getattr(typing, getattr(value, "_name", None) or "", None)
+            if typing.get_origin(named) is origin:
+                origin = named
+            if (
+                typing.get_origin(value) is collections.abc.Callable
+                and len(arguments) == 2
+                and isinstance(arguments[0], list)
+            ):
+                parameters = ", ".join(map(emit_type, arguments[0]))
+                result = emit_type(arguments[1])
+                return f"{emit_generic(origin)}[[{parameters}], {result}]"
+            return f"{emit_generic(origin)}[{emit_types(arguments)}]"
+
+        def emit_call(function: Any, arguments: Mapping[str, Any]) -> str:
+            called = emit_name(function)
+            listed = ", ".join(f"{k}={emit_value(v)}" for k, v in arguments.items())
+            return f"{called}({listed})"
+
+        def emit_value(value: Any) -> str:
+            """An argument of `Literal`, or what `Annotated` adds to a type."""
+            if value is Ellipsis:
+                return "..."
+            if isinstance(value, enum.Enum):
+                # A combination of flags is not a member.
+                if type(value).__members__.get(value.name) is not value:
+                    raise unsupported(value)
+                return f"{emit_name(type(value), is_type=False)}[{value.name!r}]"
+            if isinstance(value, types.MethodDescriptorType):  # such as str.strip
+                return f"{emit_name(value.__objclass__)}.{value.__name__}"
+            if inspect.isroutine(value) or inspect.isclass(value):
+                return emit_name(value, is_type=False)
+            if _is_type_alias(value):
+                return emit_type(value)
+            cls = type(value)
+            if cls.__module__.partition(".")[0] not in ("pydantic", "annotated_types"):
+                return self._captured_source(name, value, builtin=emit_name)
+            # Rebuild the object here first, to be sure that it comes out the same.
+            if isinstance(value, FieldInfo):
+                # Before 2.11, models that use it add names to `_attributes_set`.
+                cls, arguments = Field, {}
+                for key in sorted(value._attributes_set.keys() - {"annotation"}):
+                    argument = getattr(value, key, PydanticUndefined)
+                    if argument is not PydanticUndefined:
+                        arguments[key] = argument
+                for constraint in value.metadata:
+                    arguments.update(_constraint_arguments(constraint))
+            elif dataclasses.is_dataclass(value):
+                defaults = {f.name: f.default for f in dataclasses.fields(value)}
+                arguments = {
+                    key: argument
+                    for key, argument in _constraint_arguments(value).items()
+                    if argument is not defaults[key]
+                }
+            elif "GeneralMetadata" in cls.__name__:  # from condecimal()
+                arguments = {
+                    key: argument
+                    for key, argument in _constraint_arguments(value).items()
+                    if argument is not None
+                }
+                rebuilt: dict[str, Any] = {}
+                for constraint in Field(**arguments).metadata:
+                    rebuilt.update(_constraint_arguments(constraint))
+                rebuilt = {k: v for k, v in rebuilt.items() if v is not None}
+                if rebuilt != arguments:
+                    raise unsupported(value)
+                return emit_call(Field, arguments)
+            else:
+                raise unsupported(value)
+            if repr(cls(**arguments)) != repr(value):
+                raise unsupported(value)
+            return emit_call(cls, arguments)
+
+        if isinstance(value, typing.NewType):
+            if value.__name__ != name and main.get(value.__name__) is value:
+                return f"{name} = {emit_name(value)}"
+            supertype = emit_type(value.__supertype__)
+            return (
+                f"{name} = {emit_name(typing.NewType)}({value.__name__!r}, {supertype})"
+            )
+        if _is_type_statement(value):
+            if value.__name__ != name:
+                return f"{name} = {emit_name(value)}"
+            if value.__type_params__:
+                raise unsupported(value)
+            try:
+                aliased = value.__value__
+            except Exception as error:
+                raise unsupported(value) from error
+            if lazy:
+                return f"type {name} = {emit_type(aliased)}"
+            return f"{name} = {emit_name(type(value))}({name!r}, {emit_type(aliased)})"
+        return f"{name} = {emit_type(value)}"
 
     def _global_source(
         self,
@@ -3854,6 +4324,8 @@ class _SourcePackager:
             return f"from dataclasses import KW_ONLY as {name}"
         module_name = getattr(value, "__module__", None)
         qualname = getattr(value, "__qualname__", None)
+        if _is_type_statement(value):
+            qualname = value.__name__
         if (
             isinstance(module_name, str)
             and isinstance(qualname, str)
@@ -3869,16 +4341,33 @@ class _SourcePackager:
                 module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
+        method = _bound_method_import(value)
+        if method is not None:
+            module_name, method_name = method
+            self._require_importable(module_name)
+            return f"from {module_name} import {method_name} as {name}"
+        pydantic_name = _pydantic_type_name(value)
+        if pydantic_name is not None:
+            self._require_importable("pydantic")
+            return f"from pydantic import {pydantic_name} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
 
-    def _captured_source(self, name: str, value: Any) -> str:
-        """An expression that rebuilds a copy of the global `name`.
+    def _captured_source(
+        self,
+        name: str,
+        value: Any,
+        *,
+        builtin: Optional[Callable[[type], str]] = None,
+    ) -> str:
+        """An expression that rebuilds a copy of the global `name`. `builtin` gives
+        the name to use for a builtin type.
 
         Literals and containers are written as Python literals, with set
         elements sorted by their source so the artifact does not depend on hash
         randomization. Arrow values are rebuilt from Arrow's IPC schema encoding
         and NumPy values from their dtype and elements.
         """
+        builtin = builtin or self._builtin
         remaining = _MAX_CAPTURED_SOURCE
         enclosing: set[int] = set()
 
@@ -3964,12 +4453,10 @@ class _SourcePackager:
                 elif type(value) is list:
                     source = f"[{listed}]"
                 elif type(value) is set:
-                    source = (
-                        f"{{{listed}}}" if children else f"{self._builtin('set')}()"
-                    )
+                    source = f"{{{listed}}}" if children else f"{builtin(set)}()"
                 else:
                     items = f"{{{listed}}}" if children else ""
-                    source = f"{self._builtin('frozenset')}({items})"
+                    source = f"{builtin(frozenset)}({items})"
             enclosing.remove(id(value))
             return charge(source, children)
 
@@ -3999,19 +4486,19 @@ class _SourcePackager:
 
     def _support_module(self, module: str) -> str:
         """The artifact's private alias for a module that rebuilds captured
-        values."""
-        alias = f"_lancedb_{module}"
+        values, or that the artifact only has to load."""
+        alias = f"_lancedb_{module.replace('.', '_')}"
         if alias not in self._support_imports:
             self._require_importable(module)
             self._claim(alias, ("support", module))
             self._support_imports[alias] = f"import {module} as {alias}"
         return alias
 
-    def _builtin(self, name: str) -> str:
+    def _builtin(self, value: type) -> str:
         """A builtin called by captured source, which the artifact must not
         rebind."""
-        self._claim(name, ("builtin", name))
-        return name
+        self._claim(value.__name__, ("builtin", value.__name__))
+        return value.__name__
 
     def _require_importable(self, module_name: str) -> None:
         """Warn about an import the Function's environment may not be able to
@@ -4605,8 +5092,8 @@ class FunctionDefinition:
             )
         if any(not isinstance(model, HuggingFaceModel) for model in models):
             raise TypeError("models must contain HuggingFaceModel values")
-        repos = [model.repo for model in models]
-        duplicates = sorted({repo for repo in repos if repos.count(repo) > 1})
+        repos = Counter(model.repo for model in models)
+        duplicates = sorted(repo for repo, count in repos.items() if count > 1)
         if duplicates:
             raise ValueError(
                 "a Function declares each Hugging Face repository once; "
@@ -4844,8 +5331,8 @@ class FunctionDefinition:
                 f"Function secrets must be EnvVarSecret values, not {kinds!r}; a "
                 "credential value is never sent to this API"
             )
-        variables = [binding.env_variable for binding in bindings]
-        duplicates = sorted({name for name in variables if variables.count(name) > 1})
+        variables = Counter(binding.env_variable for binding in bindings)
+        duplicates = sorted(name for name, count in variables.items() if count > 1)
         if duplicates:
             raise ValueError(
                 "a Function binds each environment variable once; duplicated: "
@@ -4856,7 +5343,7 @@ class FunctionDefinition:
         # that is not. Refuse rather than pick.
         request = self.registration_request
         environment = request.runtime.env or {}
-        overlap = sorted(set(environment) & set(variables))
+        overlap = sorted(environment.keys() & variables.keys())
         if overlap:
             raise ValueError(
                 f"Function env and secret bindings must be disjoint: {overlap!r}"

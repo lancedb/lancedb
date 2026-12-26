@@ -208,28 +208,54 @@ def test_value_to_sql_bytes_like(value, expected):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        ("9.99", "'9.99'"),
-        ("-9.99", "'-9.99'"),
-        ("0", "'0'"),
-        ("-0.00", "'-0.00'"),
-        ("1.23E+5", "'123000'"),
-        ("1E-18", "'0.000000000000000001'"),
+        ("9.99", "CAST('9.99' AS DECIMAL(3, 2))"),
+        ("-9.99", "CAST('-9.99' AS DECIMAL(3, 2))"),
+        ("0", "CAST('0' AS DECIMAL(1, 0))"),
+        ("-0.00", "CAST('-0.00' AS DECIMAL(2, 2))"),
+        ("1.23E+5", "CAST('123000' AS DECIMAL(6, 0))"),
+        ("1E-18", "CAST('0.000000000000000001' AS DECIMAL(18, 18))"),
         (
             "12345678901234567890.123456789012345678",
-            "'12345678901234567890.123456789012345678'",
+            "CAST('12345678901234567890.123456789012345678' AS DECIMAL(38, 18))",
         ),
         (
             "12345678901234567890123456789012345678."
             "12345678901234567890123456789012345678",
-            "'12345678901234567890123456789012345678."
-            "12345678901234567890123456789012345678'",
+            "CAST('12345678901234567890123456789012345678."
+            "12345678901234567890123456789012345678' AS DECIMAL(76, 38))",
         ),
+        ("1E-76", "CAST('0." + "0" * 75 + "1' AS DECIMAL(76, 76))"),
+        # No decimal type holds more than 76 digits.
+        ("1E-77", "'0." + "0" * 76 + "1'"),
+        ("1" * 77, "'" + "1" * 77 + "'"),
     ],
 )
 def test_value_to_sql_decimal(value, expected):
     with localcontext() as context:
         context.prec = 6
         assert value_to_sql(Decimal(value)) == expected
+
+
+def test_value_to_sql_decimals_in_lists_and_structs_stay_text():
+    import enum
+
+    class Price(Decimal, enum.Enum):
+        LOW = "0.5"
+
+    small = pa.scalar(Decimal("1E-38"), pa.decimal128(38, 38))
+    encoded = pa.array([Decimal("2.5")], pa.decimal128(3, 1)).dictionary_encode()[0]
+    elements = [Decimal("1"), Price.LOW, small, encoded, None]
+    texts = ["'1'", "'0.5'", "'0." + "0" * 37 + "1'", "'2.5'", "NULL"]
+    assert value_to_sql(elements) == "[" + ", ".join(texts) + "]"
+    fields = dict(zip("abcde", elements))
+    assert (
+        value_to_sql(fields)
+        == "named_struct("
+        + ", ".join(f"'{k}', {t}" for k, t in zip("abcde", texts))
+        + ")"
+    )
+    with pytest.raises(ValueError, match="^Non-finite Decimal"):
+        value_to_sql([Decimal("NaN")])
 
 
 @pytest.mark.parametrize("value", ["NaN", "sNaN", "NaN123456", "Infinity", "-Infinity"])
@@ -612,6 +638,125 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    "time_type",
+    [pa.time32("s"), pa.time32("ms"), pa.time64("us"), pa.time64("ns")],
+    ids=str,
+)
+def test_filter_and_update_arrow_time_values_keep_their_type(tmp_path, time_type):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2],
+                "at": pa.array([1, 2], time_type),
+                "ats": pa.array([[1, 2], [3, None]], pa.list_(time_type)),
+                "nested": pa.array([[[1]], [[2, None]]], pa.list_(pa.list_(time_type))),
+            }
+        ),
+    )
+    source = table.to_arrow().sort_by("id")
+    for column in ["at", "ats", "nested"]:
+        for row, value in enumerate(source[column]):
+            assert table.count_rows(f"{column} = {value_to_sql(value)}") == 1
+            assert table.search().where(f"{column} = {value_to_sql(value)}").to_arrow()[
+                "id"
+            ].to_pylist() == [row + 1]
+
+    table.update(
+        where="id = 1",
+        values={column: source[column][1] for column in ["at", "ats", "nested"]},
+    )
+    updated = table.to_arrow().sort_by("id")
+    for column in ["at", "ats", "nested"]:
+        assert updated[column][0].equals(source[column][1])
+
+    # In a Python list, an Arrow list is widened to nanoseconds like the
+    # Python time next to it, so the two can form one array.
+    table.update(where="id = 1", values={"nested": [source["ats"][0], [time(0, 0, 4)]]})
+    first, second = table.to_arrow().sort_by("id")["nested"][0].values
+    assert first.equals(source["ats"][0])
+    assert second.equals(pa.scalar([time(0, 0, 4)], pa.list_(time_type)))
+
+
+@pytest.mark.parametrize(
+    "struct_type, arrow_value, python_value",
+    [
+        (pa.struct([("at", pa.time32("s"))]), {"at": 1}, {"at": time(0, 0, 2)}),
+        (
+            pa.struct([("at", pa.list_(pa.time64("us")))]),
+            {"at": [1]},
+            {"at": [time(0, 0, 2)]},
+        ),
+        (
+            pa.struct([("in", pa.struct([("at", pa.time32("s"))]))]),
+            {"in": {"at": 1}},
+            {"in": {"at": time(0, 0, 2)}},
+        ),
+    ],
+    ids=["time32", "time_list", "nested"],
+)
+def test_update_list_mixing_arrow_and_python_structs_with_times(
+    tmp_path, struct_type, arrow_value, python_value
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"events": pa.array([None], pa.list_(struct_type))})
+    )
+    arrow_struct = pa.scalar(arrow_value, struct_type)
+    table.update(values={"events": [arrow_struct, python_value]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        arrow_struct.as_py(),
+        python_value,
+    ]
+
+
+@pytest.mark.parametrize(
+    "struct_type, arrow_value, python_value",
+    [
+        (pa.struct([("at", pa.time64("us"))]), {"at": 1}, {"at": time(0, 0, 2)}),
+        (
+            pa.struct([("in", pa.struct([("at", pa.time64("us"))]))]),
+            {"in": {"at": 1}},
+            {"in": {"at": time(0, 0, 2)}},
+        ),
+    ],
+    ids=["time64_us", "nested"],
+)
+def test_list_of_structs_with_microsecond_times_keeps_the_unit(
+    tmp_path, struct_type, arrow_value, python_value
+):
+    arrow_struct = pa.scalar(arrow_value, struct_type)
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"events": pa.array([[arrow_value]], pa.list_(struct_type))})
+    )
+    row_value = table.to_arrow()["events"][0]
+    assert table.count_rows(f"events = {value_to_sql(row_value)}") == 1
+
+    table.update(values={"events": [arrow_struct, python_value]})
+    assert table.to_arrow()["events"][0].as_py() == [arrow_struct.as_py(), python_value]
+
+
+def test_update_list_mixing_dictionary_encoded_arrow_struct_and_python_dict(
+    tmp_path,
+):
+    times = pa.DictionaryArray.from_arrays(
+        pa.array([0], pa.int8()), pa.array([1], pa.time32("s"))
+    )
+    arrow_struct = pa.StructArray.from_arrays([times], names=["at"])[0]
+    table = lancedb.connect(tmp_path).create_table(
+        "test",
+        pa.table(
+            {"events": pa.array([None], pa.list_(pa.struct([("at", pa.time32("s"))])))}
+        ),
+    )
+    table.update(values={"events": [arrow_struct, {"at": time(0, 0, 2)}]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        {"at": time(0, 0, 1)},
+        {"at": time(0, 0, 2)},
+    ]
+
+
 def test_update_arrow_nanosecond_timestamps_without_pandas():
     # Arrow checks for pandas once per process.
     result = subprocess.run(
@@ -781,6 +926,19 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_integer_list_above_int64_max():
+    big = 2**64 - 1
+    # In range of int64, the literal syntax is kept.
+    assert value_to_sql([0, 2**63 - 1, None]) == "[0, 9223372036854775807, NULL]"
+    assert value_to_sql([-1, 2**63]) == "[-1, 9223372036854775808]"
+    assert value_to_sql([1, 2**64]) == "[1, 18446744073709551616]"
+    # A value above it makes every element UInt64, so the array has one type.
+    assert value_to_sql([0, big, None]) == (
+        "make_array(arrow_cast(0, 'UInt64'), "
+        f"arrow_cast({big}, 'UInt64'), arrow_cast(NULL, 'UInt64'))"
+    )
 
 
 def test_value_to_sql_list_of_non_literals(tmp_path):
@@ -2638,6 +2796,34 @@ def test_inf_vector_column_query_ignores_large_list_in_mixed_schema():
     assert inf_vector_column_query(schema) == "vector"
 
 
+def test_inf_vector_column_query_int8():
+    int8_vector = pa.list_(pa.int8(), 3)
+
+    schema = pa.schema({"id": pa.int64(), "vector": int8_vector})
+    assert inf_vector_column_query(schema) == "vector"
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+    assert inf_vector_column_query(schema, dim=5) == "vector"
+
+    nested = pa.schema({"doc": pa.struct({"vector": int8_vector})})
+    assert inf_vector_column_query(nested, dim=3) == "doc.vector"
+
+    with pytest.raises(ValueError, match="more than one vector column"):
+        inf_vector_column_query(pa.schema({"a": int8_vector, "b": int8_vector}))
+
+
+@pytest.mark.parametrize("value_type", [pa.float32(), pa.uint8()], ids=str)
+def test_inf_vector_column_query_prefers_other_types_to_int8(value_type):
+    int8_vector = pa.list_(pa.int8(), 3)
+
+    schema = pa.schema({"small": int8_vector, "vector": pa.list_(value_type, 3)})
+    for dim in (None, 3, 5):
+        assert inf_vector_column_query(schema, dim=dim) == "vector"
+
+    # The int8 column is the only one with the dimension of the query.
+    schema = pa.schema({"small": int8_vector, "vector": pa.list_(value_type, 4)})
+    assert inf_vector_column_query(schema, dim=3) == "small"
+
+
 def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
     data = pa.table(
         {
@@ -2715,6 +2901,19 @@ def test_auto_string_query_ignores_stale_embedding_metadata(column):
         metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
     )
     assert infer_vector_column_name(schema, "auto", "fox", None) is None
+
+
+def test_auto_string_query_finds_int8_embedding_column():
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=MockTextEmbeddingFunction.create(),
+    )
+    schema = pa.schema(
+        [pa.field("text", pa.string()), pa.field("vector", pa.list_(pa.int8(), 2))],
+        metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
+    )
+    assert infer_vector_column_name(schema, "auto", "fox", None) == "vector"
 
 
 @pytest.mark.asyncio

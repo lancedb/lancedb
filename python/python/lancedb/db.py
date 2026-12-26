@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from dataclasses import asdict
 import json
+import re
 import sys
 import warnings
 from typing import (
@@ -1971,6 +1972,9 @@ class DBConnection(EnforceOverrides):
         )
 
 
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+$")
+
+
 def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     """Normalize local filesystem paths and explicit ``file:`` URIs.
 
@@ -1980,6 +1984,18 @@ def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     filesystem paths keep literal percent sequences.
     """
     if isinstance(uri, Path):
+        if (
+            not uri.is_absolute()
+            and not uri.drive
+            and uri.parts
+            and uri.parts[0].endswith(":")
+            and _URI_SCHEME_RE.match(uri.parts[0][:-1])
+        ):
+            scheme = uri.parts[0][:-1]
+            raise ValueError(
+                f"URI with scheme {scheme!r} cannot be passed as a Path ({uri!r}); "
+                "pass it as a str instead."
+            )
         path = uri.expanduser().absolute()
         return path, path
 
@@ -2081,6 +2097,7 @@ class LanceDBConnection(DBConnection):
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
             self._cached_namespace_client = None
+            self._uri = self._conn.uri
             return
 
         uri, local_dir = _normalize_local_uri(uri)
@@ -2117,6 +2134,8 @@ class LanceDBConnection(DBConnection):
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
         self._cached_namespace_client: Optional[LanceNamespace] = None
+        # Tables read this, and they stay usable after the connection closes.
+        self._uri = self._conn.uri
 
     @property
     def read_consistency_interval(self) -> Optional[timedelta]:
@@ -2131,10 +2150,6 @@ class LanceDBConnection(DBConnection):
         """
         return self._session
 
-    @property
-    def uri(self) -> str:
-        return self._conn.uri
-
     @classmethod
     def from_inner(
         cls,
@@ -2148,7 +2163,7 @@ class LanceDBConnection(DBConnection):
         )
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(uri={self._conn.uri!r})"
+        return f"{self.__class__.__name__}(uri={self.uri!r})"
 
     @override
     def is_open(self) -> bool:

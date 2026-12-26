@@ -111,7 +111,7 @@ class NvidiaReranker(Reranker):
                     "pass it as `api_key` argument to the NvidiaReranker."
                 )
             return {}
-        return {"Authorization": f"Bearer {api_key}"}
+        return {"Authorization": f"Bearer {api_key.strip()}"}
 
     def _request_batch(
         self, query: str, passages: Sequence[Optional[str]]
@@ -192,13 +192,7 @@ class NvidiaReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
-        reranked = self._rerank(vector_results, query)
-        if self.score == "relevance":
-            reranked = self._keep_relevance_score(reranked)
-        return reranked
+        return self._drop_search_score(self._rerank(vector_results, query), "_distance")
 
     def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
-        reranked = self._rerank(fts_results, query)
-        if self.score == "relevance":
-            reranked = self._keep_relevance_score(reranked)
-        return reranked
+        return self._drop_search_score(self._rerank(fts_results, query), "_score")

@@ -21,6 +21,7 @@ from typing import Annotated, Optional, get_type_hints
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pydantic
 import pytest
 
 from lancedb import MCAP, MCAPClip, Video, VideoClip, blob, col
@@ -2881,6 +2882,99 @@ def test_shared_helpers_construct_state_on_every_path(tmp_path, helper_package):
         assert result.stdout.strip() == "([[2.0], [3.0]], 1, 5)"
 
 
+def test_functions_import_the_methods_that_modules_expose(helper_package):
+    """`random.randint` is a method of an object inside its module."""
+    module = helper_package(
+        "fx_module_methods",
+        {
+            "__init__.py": """
+                import random
+                from calendar import month as show_month
+                from random import randint as pick
+                from random import random as fraction
+                from lancedb.functions import function
+
+                own_pick = random.Random(3).randint
+
+                @function
+                def roll(value: int) -> str:
+                    assert 0 <= fraction() < 1
+                    return f"{pick(value, value)} {show_month(2026, value).strip()}"
+
+                def roll_own(value: int) -> int:
+                    return own_pick(value, value)
+                """
+        },
+    )
+    source = artifact(module.roll).decode()
+    assert "from random import randint as pick" in source
+    assert "from calendar import month as show_month" in source
+    namespace = {}
+    exec(source, namespace)
+    assert namespace["roll"](7) == module.roll(7)
+
+    with pytest.raises(TypeError, match="of type method in 'own_pick'"):
+        function(module.roll_own)
+
+
+def test_main_functions_load_the_submodules_they_use(tmp_path):
+    """`import shop.text.case` binds only `shop`, which doesn't load the rest."""
+    package = tmp_path / "shop" / "text"
+    package.mkdir(parents=True)
+    (tmp_path / "shop" / "__init__.py").write_text("")
+    (tmp_path / "shop" / "rates.py").write_text("RATE = 3\n")
+    (tmp_path / "shop" / "unused.py").write_text("")
+    (package / "__init__.py").write_text("")
+    (package / "case.py").write_text("upper = str.upper\n")
+    (package / "trim.py").write_text("strip = str.strip\n")
+    script = tmp_path / "submodules.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import os.path
+
+            import shop.rates
+            import shop.text as words
+            import shop.text.case
+            import shop.text.trim
+            import shop.unused
+            from lancedb import function
+
+
+            def shout(text):
+                return shop.text.case.upper(text) * shop.rates.RATE
+
+
+            @function
+            def label(value: str) -> str:
+                return os.path.join(shout(words.trim.strip(value)), "end")
+
+
+            print(label(" a "))
+            content = label.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == os.path.join("AAA", "end")
+    assert "shop.unused" not in source
+    assert "os.path as" not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(label(' a '))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_definitions_travel_by_source(tmp_path):
     """Notebook cells and scripts define helpers in __main__, which a worker
     cannot import; they are packaged by source, dependencies first."""
@@ -3469,6 +3563,129 @@ def test_main_classes_keep_the_names_their_fields_need(tmp_path):
         assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
 
 
+def test_main_dataclass_keeps_markers_in_other_spellings(tmp_path):
+    """Dataclasses miss a quoted marker, or one from another module, once the artifact
+    postpones the annotations. It would become a normal field."""
+    script = tmp_path / "markers.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import dataclasses
+            import typing
+            from dataclasses import KW_ONLY, InitVar, dataclass
+
+            import typing_extensions
+            import typing_extensions as extensions
+            from lancedb import function
+            from typing_extensions import ClassVar as Shared
+
+            # The artifact needs another name for the marker.
+            ClassVar = "not a marker"
+
+
+            @dataclass
+            class Rate:
+                a: "Shared[int]" = 1
+                b: "Shared" = 2
+                c: "typing.ClassVar[int]" = 3
+                d: extensions.ClassVar[int] = 4
+                e: typing_extensions.ClassVar = 5
+                first: "InitVar[int]" = 6
+                second: "dataclasses.InitVar[int]" = 7
+                _: "KW_ONLY"
+                factor: "int" = 8
+
+                def __post_init__(self, first, second):
+                    self.factor += first + second
+
+
+            @function
+            def rated(value: int) -> str:
+                return f"{Rate(10, 20, factor=value)} {Rate.__match_args__} {ClassVar}"
+
+
+            print(rated(7))
+            content = rated.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == "Rate(factor=37) ('first', 'second') not a marker"
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(rated(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_main_postponed_dataclass_keeps_its_fields(tmp_path):
+    """Dataclasses in the script already miss these markers, so they are fields."""
+    script = tmp_path / "postponed.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+
+            import base64
+            from dataclasses import InitVar, dataclass
+
+            import typing_extensions
+            from lancedb import function
+
+
+            @dataclass
+            class Rate:
+                offset: typing_extensions.ClassVar[int] = 1
+                __hidden: typing_extensions.ClassVar[int] = 2
+                factor: int = 3
+
+
+            @dataclass
+            class _Private:
+                __hidden: "typing_extensions.ClassVar[int]" = 4
+                __first: "InitVar[int]" = 5
+                factor: int = 6
+
+
+            @function
+            def rated(value: int) -> str:
+                return f"{Rate(value, value)} {_Private(value, value)}"
+
+
+            print(rated(7))
+            content = rated.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == (
+        "Rate(offset=7, _Rate__hidden=7, factor=3) "
+        "_Private(_Private__hidden=7, _Private__first=7, factor=6)"
+    )
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(rated(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_class_fields_do_not_capture_strings(tmp_path):
     """Only a quoted type names a global. Any other string is data, and must not
     put the value of a global with that name into the artifact."""
@@ -3561,6 +3778,652 @@ def test_main_class_fields_do_not_capture_strings(tmp_path):
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == expected
+
+
+def test_main_models_keep_the_names_serializers_return(tmp_path):
+    """Pydantic also reads what computed fields and serializers return."""
+    script = tmp_path / "serializers.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from datetime import date
+            from decimal import Decimal
+            from fractions import Fraction
+            from typing import Annotated, Any, Optional
+            from uuid import UUID
+
+            from lancedb import function
+            from pydantic import BaseModel, PlainSerializer, computed_field
+            from pydantic import field_serializer, model_serializer
+
+            Secret = "not captured"
+
+
+            class Total(BaseModel):
+                value: int
+
+                @model_serializer
+                def dump(self) -> dict[str, Any]:
+                    return {"total": self.value}
+
+
+            def double(value: int) -> Optional[Decimal]:
+                return Decimal(value * 2)
+
+
+            class Item(BaseModel):
+                day: int
+                price: Annotated[int, PlainSerializer(double)]
+
+                @computed_field
+                @property
+                def total(self) -> "Total":
+                    return Total(value=self.price)
+
+                @field_serializer("day")
+                def __as_date(self, day) -> date | tuple[UUID, ...]:
+                    return date(2024, 1, day)
+
+                def plain(self) -> Fraction:
+                    return "Secret"
+
+
+            @function
+            def dumped(value: int) -> str:
+                return Item(day=value, price=value).model_dump_json()
+
+
+            print(dumped(7))
+            content = dumped.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert json.loads(expected) == {
+        "day": "2024-01-07",
+        "price": "14",
+        "total": {"total": 7},
+    }
+    assert "not captured" not in source
+    assert "import Fraction" not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(dumped(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
+    """Pydantic also resolves the annotations of the dataclasses, typed dicts and named
+    tuples in a model, and of the types in those."""
+    script = tmp_path / "nested.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from dataclasses import dataclass
+            from decimal import Decimal
+            from typing import NamedTuple, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+            from pydantic.dataclasses import dataclass as pydantic_dataclass
+            from typing_extensions import TypedDict
+
+            Count = int
+            ignored = "not captured"
+
+
+            class Leaf(TypedDict):
+                count: Count
+
+
+            @dataclass
+            class Base:
+                price: Decimal
+
+
+            @dataclass
+            class Item(Base):
+                leaf: Leaf
+                parent: "Optional[Item]" = None
+
+
+            class Pair(NamedTuple):
+                item: Item
+                name: str = "ignored"
+
+
+            class Order(BaseModel):
+                pair: Pair
+
+
+            @pydantic_dataclass
+            class Checked(Base):
+                count: int = 1
+
+
+            @dataclass
+            class Plain:
+                price: Decimal
+
+
+            @function
+            def ordered(value: int) -> str:
+                item = {"price": "1.5", "leaf": {"count": str(value)}}
+                return f"{Order(pair=(item | {'parent': item},))} {Checked('2.5')}"
+
+
+            @function
+            def plain(value: int) -> str:
+                return str(Plain(value))
+
+
+            print(ordered(7))
+            for f in (ordered, plain):
+                content = f.registration_request.artifact.content.data
+                print(base64.b64decode(content).decode() + "# end")
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, sources = result.stdout.split("\n", 1)
+    ordered, plain, _ = sources.split("# end\n")
+    assert "count': 7" in expected
+    assert "ignored =" not in ordered
+    # A dataclass outside a model never resolves its fields.
+    assert "Decimal as" not in plain
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{ordered}\nprint(ordered(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(
+    ("statement", "adapter"),
+    [
+        ("from pydantic import TypeAdapter as Adapter", "Adapter"),
+        ("import pydantic", "pydantic.TypeAdapter"),
+    ],
+)
+def test_main_type_adapters_keep_the_names_field_types_need(
+    tmp_path, statement, adapter
+):
+    script = tmp_path / "adapters.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import base64
+            from dataclasses import dataclass
+            from decimal import Decimal
+            from typing import Optional
+            from uuid import UUID
+
+            from lancedb import function
+            {statement}
+
+
+            @dataclass
+            class Price:
+                amount: Decimal
+
+
+            @dataclass
+            class Item:
+                price: Price
+                id: Optional[UUID] = None
+
+
+            @function
+            def parsed(value: str) -> str:
+                items = {adapter}(list[Item]).validate_json(value)
+                return str(items)
+
+
+            print(parsed('[{{"price": {{"amount": "1.5"}}}}]'))
+            content = parsed.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "Decimal('1.5')" in expected
+
+    probe = tmp_path / "probe.py"
+    call = """print(parsed('[{"price": {"amount": "1.5"}}]'))"""
+    probe.write_text(f"{source}\n{call}\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_main_models_keep_pydantic_types(tmp_path):
+    """Types such as PositiveInt don't know their own name."""
+    script = tmp_path / "constrained.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from typing import Optional
+
+            from lancedb import function
+            from pydantic import BaseModel, HttpUrl, OnErrorOmit, TypeAdapter
+            from pydantic import PositiveInt
+            from pydantic import NonNegativeFloat as Score
+
+
+            class Item(BaseModel):
+                count: PositiveInt
+                url: HttpUrl
+                score: "Optional[Score]" = None
+                values: list[OnErrorOmit[int]] = []
+
+
+            @function
+            def checked(value: int) -> str:
+                try:
+                    count = TypeAdapter(PositiveInt).validate_python(value)
+                    url = "https://example.com"
+                    return str(Item(count=count, url=url, score=1, values=["a", 2]))
+                except ValueError as error:
+                    return type(error).__name__
+
+
+            print(checked(7), checked(-7))
+            content = checked.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "from pydantic import NonNegativeFloat as Score\n" in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7), checked(-7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+    assert expected.endswith(" ValidationError")
+
+
+def test_main_models_keep_type_aliases(tmp_path):
+    """A type such as `list[int]` has no import of its own."""
+    (tmp_path / "shared_types.py").write_text(
+        "from typing import Annotated\n\n"
+        "from pydantic import AfterValidator\n\n\n"
+        "def double(value):\n    return value * 2\n\n\n"
+        "Doubled = Annotated[int, AfterValidator(double)]\n"
+    )
+    script = tmp_path / "aliases.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from collections.abc import Callable
+            from dataclasses import dataclass
+            from datetime import date
+            from decimal import Decimal
+            from enum import Enum
+            from typing import Annotated, Any, Dict, Literal, NewType, Optional, Union
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel, Field, PositiveInt
+            from pydantic import StringConstraints, TypeAdapter, condecimal
+            from shared_types import Doubled
+            from typing_extensions import TypeAliasType
+
+            API_KEY = "client-only-secret"
+
+
+            def odd(value):
+                assert value % 2, "even"
+                return value
+
+
+            class Color(Enum):
+                RED = "red"
+
+
+            class Cat(BaseModel):
+                kind: Literal["cat"]
+
+
+            class Dog(BaseModel):
+                kind: Literal["dog"]
+
+
+            @dataclass
+            class Part:
+                price: Decimal
+
+
+            @dataclass
+            class Bill:
+                day: date
+
+
+            Numbers = list[int]
+            ByName = Dict[str, Numbers]
+            Maybe = Optional[float]
+            Either = str | int
+            Status = Literal["ok", "API_KEY", Color.RED, None]
+            Odd = Annotated[int, AfterValidator(odd)]
+            Name = Annotated[
+                str,
+                StringConstraints(max_length=3, strip_whitespace=True),
+                Field(min_length=2, description="API_KEY"),
+            ]
+            Price = Annotated[Decimal, Field(gt=0, max_digits=4, decimal_places=2)]
+            Cost = condecimal(max_digits=4)
+            UserId = NewType("UserId", int)
+            SameId = UserId
+            Users = dict[UserId, tuple[PositiveInt, ...]]
+            Pet = Annotated[Union[Cat, Dog], Field(discriminator="kind")]
+            Parts = list[Part]
+            Bills = list[Bill]
+            Tree = TypeAliasType("Tree", dict[str, Numbers])
+            Hook = Callable[[int], Any]
+            Unusable = Annotated[int, AfterValidator(lambda value: value)]
+
+
+            class Node(BaseModel):
+                children: "Optional[Nodes]" = None
+
+
+            Nodes = list[Node]
+
+
+            class Item(BaseModel):
+                numbers: Numbers = []
+                by_name: ByName = {}
+                maybe: Maybe = None
+                either: Either = 0
+                status: Status = None
+                odd: Odd = 1
+                name: "Name" = "abc"
+                price: Price = 1
+                cost: Cost = 1
+                user: UserId = 1
+                users: Users = {}
+                pets: list[Pet] = []
+                parts: Parts = []
+                tree: Tree = {}
+                hook: Optional[Hook] = None
+                doubled: Doubled = 1
+                node: Node = Node()
+
+                def bills(self, days):
+                    bills = [{"day": day} for day in days]
+                    return TypeAdapter(Bills).validate_python(bills)
+
+
+            class Unused(BaseModel):
+                value: Unusable
+
+
+            @function
+            def checked(value: int) -> str:
+                fields = {
+                    "numbers": ["1"],
+                    "by_name": {"a": ["1"]},
+                    "maybe": "1.5",
+                    "either": "1",
+                    "status": Color.RED,
+                    "odd": "3",
+                    "name": " ab ",
+                    "price": "1.25",
+                    "cost": "1.5",
+                    "user": "1",
+                    "users": {"1": ["2"]},
+                    "pets": [{"kind": "dog"}],
+                    "parts": [{"price": "2.5"}],
+                    "tree": {"a": ["1"]},
+                    "doubled": "2",
+                    "node": {"children": [{"children": []}]},
+                }
+                wrong = {
+                    "numbers": ["a"],
+                    "by_name": {"a": ["b"]},
+                    "status": "key",
+                    "odd": 2,
+                    "name": "a",
+                    "price": "0",
+                    "cost": "12345",
+                    "users": {"1": [0]},
+                    "pets": [{"kind": "cow"}],
+                    "tree": {"a": 1},
+                    "hook": 1,
+                }
+                results = [repr(Item(**fields))]
+                for name, field in wrong.items():
+                    try:
+                        Item(**{name: field})
+                        results.append("accepted " + name)
+                    except ValueError as error:
+                        results.append(f"{name}: {error.errors()[0]['type']}")
+                results.append(repr(TypeAdapter(Parts).validate_python([{"price": 1}])))
+                results.append(repr(Item().bills(["2026-01-02"])))
+                results.append(str(isinstance(value, Either) and SameId is UserId))
+                return " ".join(results)
+
+
+            @function
+            def unused(value: int) -> str:
+                return Unused.__name__
+
+
+            print(checked(7))
+            for f in (checked, unused):
+                content = f.registration_request.artifact.content.data
+                print(base64.b64decode(content).decode() + "# end")
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, sources = result.stdout.split("\n", 1)
+    assert "accepted" not in expected
+    source, unused = sources.split("# end\n")[:2]
+    assert "client-only-secret" not in source
+    assert "Unusable = " not in unused
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_main_type_aliases_leave_other_globals_alone(tmp_path):
+    """A model may never use its aliases, so one that cannot be rebuilt must not stop
+    the Function, take the name of another global or send the value of one."""
+    script = tmp_path / "unused.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import enum
+            import types
+            from typing import Annotated, Generic, List, Literal, NewType, TypeVar
+
+            import numpy as np
+            from lancedb import function
+            from pydantic import BaseModel, ConfigDict, Field
+
+            T = TypeVar("T")
+
+
+            class Box(Generic[T]):
+                pass
+
+
+            class Mode(enum.Flag):
+                READ = 1
+                WRITE = 2
+
+
+            Sets = Annotated[int, Field(examples=[set(), frozenset({1})])]
+            list = [10, 20, 30]
+            set = frozenset = "ab"
+            user_id = "global"
+            secret = np.array([987654321])
+            Numbers = List[int]
+            UserId = NewType("user_id", int)
+            Users = List[UserId]
+            Modes = Literal[Mode.READ | Mode.WRITE]
+            Boxed = Annotated[int, types.GenericAlias(Box, ([int],))]
+            Quoted = List["secret"]
+
+
+            class Unused(BaseModel):
+                model_config = ConfigDict(defer_build=True)
+
+                numbers: Numbers
+                sets: Sets
+                users: Users
+                modes: Modes
+                boxed: Boxed
+                quoted: Quoted
+
+
+            @function
+            def checked(value: int) -> str:
+                return f"{Unused.__name__}{len(list)}{set}{frozenset}{user_id}{value}"
+
+
+            print(checked(7))
+            content = checked.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "987654321" not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected == "Unused3ababglobal7"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs the type statement")
+@pytest.mark.skipif(
+    tuple(map(int, pydantic.VERSION.split(".")[:2])) < (2, 10),
+    reason="older Pydantic versions reject recursive type statements",
+)
+def test_main_models_keep_type_statements(tmp_path):
+    (tmp_path / "shared_types.py").write_text("type Shared = list[int]\n")
+    script = tmp_path / "statements.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from decimal import Decimal
+            from typing import Annotated
+
+            from lancedb import function
+            from pydantic import BaseModel, BeforeValidator
+            from shared_types import Shared
+
+            type Json = dict[str, Json] | list[Json] | int
+            type Prices = dict[str, Decimal]
+            type Nodes = list[Node]
+            type Name = Annotated[str, BeforeValidator(str.strip)]
+            Renamed = Prices
+
+
+            class Page[T](BaseModel):
+                items: list[T]
+
+
+            Numbers = Page[int]
+
+
+            class Node(BaseModel):
+                nodes: Nodes
+
+
+            class Item(BaseModel):
+                json_: Json
+                prices: Renamed
+                shared: Shared
+                node: Node
+                numbers: Numbers
+                name: Name
+
+
+            @function
+            def checked(value: int) -> str:
+                return repr(
+                    Item(
+                        json_={"a": [1]},
+                        prices={"a": "1.5"},
+                        shared=["1"],
+                        node={"nodes": [{"nodes": []}]},
+                        numbers={"items": [str(value)]},
+                        name=" a ",
+                    )
+                )
+
+
+            print(checked(7))
+            content = checked.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
 
 
 def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):

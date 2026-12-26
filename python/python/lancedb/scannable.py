@@ -15,6 +15,7 @@ import pyarrow.dataset as ds
 from ._lancedb import _validate_arrow_extensions
 from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
+from ._blob_cast import _cast_table_with_blobs
 from .schema import is_blob_like_field
 
 
@@ -236,7 +237,8 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     """
     data_type = array.type
     if not _has_list_view(data_type):
-        return array
+        # Lance can't import an empty slice of strings that starts after row 0.
+        return array if len(array) else pa.concat_arrays([array])
     target = _type_without_list_views(data_type)
     mask = array.is_null() if array.null_count else None
     if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
@@ -348,17 +350,22 @@ def _table_from_batches(
 
 def _align_batch_columns(batch, schema: pa.Schema):
     names = batch.schema.names
-    if names != schema.names and sorted(names) == sorted(schema.names):
-        if len(set(names)) == len(names):
-            aligned = batch.select(schema.names)
-            # Reordering must not introduce a cast that can drop values.
-            if not aligned.schema.equals(schema):
-                raise ValueError(
-                    "Reordered append batch has different field types."
-                    f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
-                )
-            return aligned
-    return batch
+    target_names = schema.names
+    if names == target_names or len(names) != len(target_names):
+        return batch
+
+    unique_names = set(names)
+    if len(unique_names) != len(names) or unique_names != set(target_names):
+        return batch
+
+    aligned = batch.select(target_names)
+    # Reordering must not introduce a cast that can drop values.
+    if not aligned.schema.equals(schema):
+        raise ValueError(
+            "Reordered append batch has different field types."
+            f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
+        )
+    return aligned
 
 
 # pyarrow's default scanner settings are tuned for narrow rows. For wide rows
@@ -692,7 +699,7 @@ def _from_iterable(
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
         if not resolved.equals(first.schema):
-            first = first.cast(resolved)
+            first = _cast_table_with_blobs(first, resolved)
             resolved_nulls = True
     schema = first.schema
 
@@ -715,7 +722,7 @@ def _from_iterable(
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
-                    batch = batch.cast(schema)
+                    batch = _cast_table_with_blobs(batch, schema)
                 except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "

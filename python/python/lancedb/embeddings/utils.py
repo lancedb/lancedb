@@ -122,8 +122,14 @@ def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> 
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
-        if not math.isfinite(period):
-            raise ValueError("period must be finite, got NaN or infinity")
+        if isinstance(period, (bool, np.bool_)) or not math.isfinite(period):
+            raise ValueError(
+                "period must be a finite number, not bool, NaN, or infinity"
+            )
+        if isinstance(max_calls, (bool, np.bool_)) or not math.isfinite(max_calls):
+            raise ValueError(
+                "max_calls must be a finite number, not bool, NaN, or infinity"
+            )
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
@@ -132,8 +138,10 @@ class RateLimiter:
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        if not math.isfinite(self.period):
-            raise ValueError("period must be finite, got NaN or infinity")
+        if isinstance(self.period, (bool, np.bool_)) or not math.isfinite(self.period):
+            raise ValueError(
+                "period must be a finite number, not bool, NaN, or infinity"
+            )
         current_time = time.monotonic()
         period_remaining = (self._last_reset + self.period) - current_time
 
@@ -422,6 +430,9 @@ def retry_with_exponential_backoff(
     Returns:
         function: The decorated function.
     """
+
+    if isinstance(max_retries, (bool, np.bool_)):
+        raise ValueError("max_retries must be an integer, not bool")
 
     def wrapper(*args, **kwargs):
         num_retries = 0

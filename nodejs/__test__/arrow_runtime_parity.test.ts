@@ -1366,3 +1366,186 @@ describe.each([...LEGACY, ...FIXED_STRIDE])(
     });
   },
 );
+
+describe.each([...LEGACY, ...FIXED_STRIDE])(
+  "null vectors inside other containers on Arrow %s",
+  (major) => {
+    // Longer than the padding of Arrow buffers, which would hide missing values.
+    const listSize = 32;
+    const vector = (value: number) => new Array(listSize).fill(value);
+
+    // Rust rejects a fixed-size list with fewer child values than this.
+    const expectAllChildValues = (
+      data: ArrowNs.Data,
+      arrow: typeof ArrowNs,
+    ) => {
+      if (arrow.DataType.isFixedSizeList(data.type)) {
+        const childLength = data.length * data.type.listSize;
+        const [child] = data.children;
+        expect(child.length).toBe(childLength);
+        if (child.values !== undefined) {
+          expect(child.values.length).toBeGreaterThanOrEqual(childLength);
+        }
+      }
+      for (const child of data.children) {
+        expectAllChildValues(child, arrow);
+      }
+    };
+
+    const toPlain = (value: unknown) =>
+      JSON.parse(
+        JSON.stringify(value, (_key, v) =>
+          v instanceof Map ? Object.fromEntries(v) : v,
+        ),
+      );
+
+    it.each<
+      [
+        string,
+        (
+          arrow: typeof ArrowNs,
+          vectorType: ArrowNs.DataType,
+        ) => ArrowNs.DataType,
+        unknown[],
+      ]
+    >([
+      [
+        "a list",
+        (arrow, vectorType) =>
+          new arrow.List(new arrow.Field("item", vectorType, true)),
+        [[vector(1), null], [null], null],
+      ],
+      [
+        "a list of structs",
+        (arrow, vectorType) =>
+          new arrow.List(
+            new arrow.Field(
+              "item",
+              new arrow.Struct([
+                new arrow.Field("text", new arrow.Utf8(), false),
+                new arrow.Field("vector", vectorType, true),
+              ]),
+              true,
+            ),
+          ),
+        [
+          [
+            { text: "a", vector: vector(1) },
+            { text: "b", vector: null },
+          ],
+          [null],
+          [],
+        ],
+      ],
+      [
+        "a map",
+        (arrow, vectorType) =>
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct<{ key: ArrowNs.Utf8; value: ArrowNs.DataType }>([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", vectorType, true),
+              ]),
+              false,
+            ),
+          ),
+        [
+          new Map([
+            ["a", vector(1)],
+            ["b", null],
+          ]),
+        ],
+      ],
+      [
+        "a fixed-size list",
+        (arrow, vectorType) =>
+          new arrow.FixedSizeList(2, new arrow.Field("item", vectorType, true)),
+        [[vector(1), vector(2)], null, [vector(3), null]],
+      ],
+    ])("keeps the child values in %s", (_name, makeType, values) => {
+      const { arrow, sdk } = loadRuntime(major);
+      for (const item of [new arrow.Float32(), new arrow.Int32()]) {
+        const vectorType = new arrow.FixedSizeList(
+          listSize,
+          new arrow.Field<ArrowNs.DataType>("item", item, true),
+        );
+        const schema = new arrow.Schema([
+          new arrow.Field("x", makeType(arrow, vectorType), true),
+        ]);
+        const table = arrow.tableFromIPC(
+          arrow.tableToIPC(
+            sdk.makeArrowTable(
+              values.map((x) => ({ x })),
+              { schema },
+            ),
+          ),
+        );
+
+        const column = table.getChild("x")!;
+        expectAllChildValues(column.data[0], arrow);
+        expect(toPlain(column)).toEqual(toPlain(values));
+      }
+    });
+
+    it("keeps plain objects in string-keyed map columns", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      const mapOf = (valueType: ArrowNs.DataType) =>
+        new arrow.Map_(
+          new arrow.Field(
+            "entries",
+            new arrow.Struct<{ key: ArrowNs.Utf8; value: ArrowNs.DataType }>([
+              new arrow.Field("key", new arrow.Utf8(), false),
+              new arrow.Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const sec = new Date(1_700_000_000_000);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "vecs",
+          mapOf(
+            new arrow.FixedSizeList(
+              listSize,
+              new arrow.Field<ArrowNs.DataType>(
+                "item",
+                new arrow.Float32(),
+                true,
+              ),
+            ),
+          ),
+          true,
+        ),
+        new arrow.Field(
+          "times",
+          mapOf(new arrow.Timestamp(arrow.TimeUnit.SECOND)),
+          true,
+        ),
+      ]);
+      const table = arrow.tableFromIPC(
+        arrow.tableToIPC(
+          sdk.makeArrowTable(
+            [
+              { vecs: { a: vector(1) }, times: { t: sec } },
+              { vecs: { b: null }, times: {} },
+              { vecs: {}, times: { u: null } },
+              { vecs: null, times: null },
+            ],
+            { schema },
+          ),
+        ),
+      );
+      const vecs = table.getChild("vecs")!;
+      expectAllChildValues(vecs.data[0], arrow);
+      expect(toPlain(vecs)).toEqual([{ a: vector(1) }, { b: null }, {}, null]);
+      const times = table.getChild("times")!;
+      expect(toPlain(times)).toEqual([
+        { t: sec.getTime() },
+        {},
+        { u: null },
+        null,
+      ]);
+    });
+  },
+);

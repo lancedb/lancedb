@@ -6,7 +6,14 @@ import pyarrow as pa
 import math
 import pytest
 
-from lancedb import DBConnection, Session, Table, connect, connect_namespace
+from lancedb import (
+    DBConnection,
+    Session,
+    Table,
+    blob,
+    connect,
+    connect_namespace,
+)
 from lancedb.background_loop import LOOP
 from lancedb.index import BTree
 from lancedb.permutation import (
@@ -511,6 +518,26 @@ def test_in_memory_permutations_pickle_keeps_planned_rows(mem_db):
 
     # A shallow copy shares the tables instead of rebuilding them.
     assert copy.copy(permutations).base_table is table
+
+
+def test_in_memory_permutation_pickle_with_blobs(mem_db):
+    import pickle
+
+    schema = pa.schema([pa.field("id", pa.int64()), blob("image")])
+    rows = [{"id": i, "image": bytes([i])} for i in range(4)]
+    table = mem_db.create_table("base", rows, schema=schema)
+    table.delete("id = 0")
+    plan = permutation_builder(table).filter("id != 2").execute()
+    permutation = Permutation.from_tables(table, plan).select_columns(["id"])
+
+    for source in (permutation, Permutations(table, plan)):
+        restored = pickle.loads(pickle.dumps(source))
+        images = restored.base_table.to_arrow(blob_mode="bytes")
+        assert images.to_pylist() == rows[1:]
+        assert restored.base_table.schema == table.schema
+
+    restored = pickle.loads(pickle.dumps(permutation))
+    assert restored.take_offsets([0, 1]) == [{"id": 1}, {"id": 3}]
 
 
 def test_on_disk_permutations_pickle_reopens_tables(tmp_path):
@@ -1569,6 +1596,43 @@ def test_select_nested_columns_of_aliased_stored_name(mem_db, stored):
 def test_select_nested_columns_of_expression_named_like_itself(struct_table):
     perm = Permutation.identity(struct_table).select_columns({"meta.b": "meta.b"})
     assert perm.select_columns(["`meta.b`.c"])[0] == {"`meta.b`.c": "x"}
+
+
+def test_select_nested_columns_of_dotted_output_name(struct_table):
+    perm = Permutation.identity(struct_table)
+    expected = perm.select_columns(["meta.b.c"])
+
+    nested = perm.select_columns(["id", "meta.b"])
+    assert nested.select_columns(["meta.b.c"])[0] == expected[0] == {"meta.b.c": "x"}
+    assert nested.select_columns(["meta.b.c"]).schema == expected.schema
+    renamed = perm.rename_column("meta", "my.meta")
+    assert renamed.select_columns(["my.meta.b.c"])[0] == {"my.meta.b.c": "x"}
+    assert renamed.select_columns(["my.meta.with-dash"])[0] == {
+        "my.meta.with-dash": 100
+    }
+    for path in ("meta.b.missing", "meta.b.c.d", "meta.b.", "meta.a"):
+        with pytest.raises(ValueError, match="does not exist"):
+            nested.select_columns([path])
+
+    # A path keeps its meaning when a longer name matches as well
+    both = perm.select_columns({"meta": "meta", "meta.b": "named_struct('c', id)"})
+    assert both.select_columns(["meta.b.c"])[0] == {"meta.b.c": "x"}
+    # The longest name wins, also when it has no such field
+    longest = perm.select_columns({"x.y": "named_struct('b', meta.b)", "x.y.b": "id"})
+    with pytest.raises(ValueError, match="does not exist"):
+        longest.select_columns(["x.y.b.c"])
+    # Backticks in a path are quotes, not a part of the name
+    quoted = perm.select_columns({"`meta`": "meta", "`x.y`": "meta"})
+    for path in ("`meta`.b", "`x.y`.b"):
+        with pytest.raises(ValueError, match="does not exist"):
+            quoted.select_columns([path])
+
+    # Shuffled rows are read through the same projection
+    rows = permutation_builder(struct_table).shuffle(seed=7).execute()
+    shuffled = Permutation.from_tables(struct_table, rows)
+    direct = shuffled.select_columns(["meta.b.c"])
+    nested = shuffled.select_columns(["meta.b"]).select_columns(["meta.b.c"])
+    assert list(nested) == list(direct)
 
 
 @pytest.mark.parametrize(

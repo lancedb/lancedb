@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isDate } from "node:util/types";
 import { bindErrorTranslator } from "./errors";
 import {
   Expr as NativeExpr,
@@ -14,7 +15,7 @@ import {
 export { Expr as NativeExpr } from "./native";
 
 /** Values accepted by expression operators. */
-export type ExprLike = Expr | string | number | bigint | boolean;
+export type ExprLike = Expr | string | number | bigint | boolean | Date;
 
 function coerce(value: ExprLike): Expr {
   if (value instanceof Expr) {
@@ -26,7 +27,7 @@ function coerce(value: ExprLike): Expr {
   if (typeof value === "boolean") {
     return litBool(value);
   }
-  if (typeof value === "number" || typeof value === "bigint") {
+  if (typeof value === "number" || typeof value === "bigint" || isDate(value)) {
     return lit(value);
   }
   throw new TypeError(`Unsupported literal type: ${typeof value}`);
@@ -175,12 +176,32 @@ export function col(name: string): Expr {
 }
 
 /**
- * Create a string or numeric literal. Unsafe integers are represented as Float64.
- * Pass a bigint to keep every digit of a 64-bit integer.
+ * Create a string, numeric or date literal. Unsafe integers are represented as
+ * Float64. Pass a bigint to keep every digit of a 64-bit integer.
+ *
+ * A Date is compared as an instant, whatever timezone the column has. A column
+ * without a timezone holds UTC, which is how a Date is written to it.
+ *
+ * For a date column, cast the literal to its type, for example
+ * `lit(date).cast("Date32")`. The filter can then use an index on the column,
+ * and the column can hold years outside 1677 to 2262.
+ *
+ * @example
+ * ```ts
+ * table.query().where(col("createdAt").gte(new Date("2026-01-09")));
+ * ```
  */
-export function lit(value: string | number | bigint): Expr {
+export function lit(value: string | number | bigint | Date): Expr {
   if (typeof value === "string") {
     return new Expr(nativeLit(value));
+  }
+  if (isDate(value)) {
+    const milliseconds = value.getTime();
+    if (Number.isNaN(milliseconds)) {
+      throw new RangeError("Cannot use an Invalid Date in an expression");
+    }
+    // Unlike the ISO text, the number also works for years above 9999.
+    return litInt(milliseconds).cast('Timestamp(ms, "UTC")');
   }
   if (typeof value === "bigint") {
     if (Number.isSafeInteger(Number(value))) {

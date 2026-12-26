@@ -3385,6 +3385,104 @@ def test_imagebind_nonfinite_vector(fake_imagebind, monkeypatch, value, method):
         getattr(fake_imagebind, method)(["a.wav", None, "text", "b.wav"])
 
 
+@pytest.mark.parametrize(
+    "bad_output,match",
+    [
+        (np.array([[1e39, 1.0]], dtype=np.float64), "float32 range"),
+        (np.array([[-1e39, 1.0]], dtype=np.float64), "float32 range"),
+        (
+            np.ma.array([[np.nan, 1.0]], mask=[[True, False]]),
+            "non-numeric or masked",
+        ),
+        (np.array([[True, False]], dtype=bool), "non-numeric or masked"),
+    ],
+)
+def test_imagebind_rejects_out_of_range_masked_and_bool(
+    fake_imagebind, monkeypatch, bad_output, match
+):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_text_embeddings",
+        lambda self, inputs: bad_output,
+    )
+    with pytest.raises(ValueError, match=match):
+        fake_imagebind.compute_source_embeddings(["hello"])
+
+
+def test_imagebind_accepts_float16_and_unmasked_array(fake_imagebind, monkeypatch):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_text_embeddings",
+        lambda self, inputs: np.array([[1.0, 2.0]], dtype=np.float16),
+    )
+    out = fake_imagebind.compute_source_embeddings(["hello"])
+    np.testing.assert_array_equal(out[0], np.array([1.0, 2.0], dtype=np.float16))
+
+    unmasked = np.ma.array([[1.0, 2.0]], mask=[[False, False]])
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_text_embeddings",
+        lambda self, inputs: unmasked,
+    )
+    out = fake_imagebind.compute_source_embeddings(["hello"])
+    np.testing.assert_array_equal(out[0], [1.0, 2.0])
+
+
+def test_transformers_rejects_out_of_range_masked_and_bool(monkeypatch):
+    from lancedb.embeddings import transformers as hf_mod
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = arr
+            self.shape = arr.shape
+
+        def mean(self, dim=1):
+            return self
+
+        def squeeze(self, dim=0):
+            return self
+
+        def tolist(self):
+            return self._arr.tolist()
+
+    class _FakeEncoding(dict):
+        def to(self, device):
+            return self
+
+    provider = hf_mod.TransformersEmbeddingFunction.model_construct(device="cpu")
+    provider._ndims = 2
+    monkeypatch.setattr(
+        hf_mod,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+
+    for bad_arr in (
+        np.array([1e39, 1.0], dtype=np.float64),
+        np.array([-1e39, 1.0], dtype=np.float64),
+        np.array([True, False], dtype=bool),
+        np.ma.array([np.nan, 1.0], mask=[True, False]),
+    ):
+        model = MagicMock(
+            return_value=SimpleNamespace(last_hidden_state=_FakeTensor(bad_arr))
+        )
+        model.config.hidden_size = 2
+        tokenizer = MagicMock(return_value=_FakeEncoding())
+        monkeypatch.setattr(provider, "_ensure_backend", lambda: (model, tokenizer))
+        with pytest.raises(ValueError, match="out-of-float32-range"):
+            provider.compute_source_embeddings(["hello"])
+
+    # Valid float16 still succeeds
+    ok_arr = np.array([1.5, -2.5], dtype=np.float16)
+    model = MagicMock(
+        return_value=SimpleNamespace(last_hidden_state=_FakeTensor(ok_arr))
+    )
+    model.config.hidden_size = 2
+    tokenizer = MagicMock(return_value=_FakeEncoding())
+    monkeypatch.setattr(provider, "_ensure_backend", lambda: (model, tokenizer))
+    assert provider.compute_source_embeddings(["hello"]) == [[1.5, -2.5]]
+
+
 @pytest.mark.parametrize("modality", ["text", "image"])
 @pytest.mark.parametrize("normalize", [False, True])
 def test_openclip_nonfinite_features(monkeypatch, modality, normalize):
@@ -3463,6 +3561,23 @@ def test_imagebind_rejects_invalid_bytes(fake_imagebind, method, value):
     with pytest.raises(ValueError, match="image or audio path"):
         getattr(fake_imagebind, method)(["bird", value])
     fake_imagebind.embedding_model.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+@pytest.mark.parametrize("name", ["cat.webp", "voice.m4a", "cat"])
+def test_imagebind_rejects_unsupported_path_objects(fake_imagebind, method, name):
+    from pathlib import Path
+
+    embed = getattr(fake_imagebind, method)
+    for value in (Path(name), ["bird", Path(name)]):
+        with pytest.raises(ValueError, match="image or audio path"):
+            embed(value)
+    fake_imagebind.embedding_model.assert_not_called()
+
+    # A string with the same name is still text.
+    np.testing.assert_array_equal(embed(name)[0], [len(name), 0])
 
 
 def test_model_copy_update_written_to_metadata(monkeypatch):
@@ -4266,3 +4381,69 @@ def test_imagebind_device_change_at_unlock(fake_imagebind, monkeypatch):
     fake_imagebind.__dict__["_model_lock"] = switch_at_unlock()
     assert fake_imagebind.embedding_model == "cpu"
     assert fake_imagebind.embedding_model == "cuda"
+
+
+@pytest.mark.parametrize("field", ["max_retries", "batch_size", "max_concurrency"])
+@pytest.mark.parametrize("bad_value", [True, False, np.bool_(True), np.bool_(False)])
+@pytest.mark.parametrize("provider_name", ["openai", "martllm", "ollama", "jina"])
+def test_embedding_execution_config_rejects_bool(provider_name, field, bad_value):
+    cls = get_registry().get(provider_name)
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        cls.create(**{field: bad_value})
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        cls(**{field: bad_value})
+    instance = cls.create()
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        instance.model_copy(update={field: bad_value})
+
+
+def test_legacy_metadata_bool_execution_config_remains_readable(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry, "_allowed_functions", set(registry._allowed_functions)
+    )
+    registry.allow_function("martllm")
+    metadata = {
+        "embedding_functions": (
+            b'[{"name":"martllm","model":{"max_retries":false,"batch_size":true,'
+            b'"max_concurrency":true},"source_column":"text","vector_column":"vector"}]'
+        )
+    }
+    parsed = registry.parse_functions(metadata)["vector"].function
+    assert parsed.max_retries == 0
+    assert type(parsed.max_retries) is int
+    assert parsed.batch_size == 1
+    assert type(parsed.batch_size) is int
+    assert parsed.max_concurrency == 1
+    assert type(parsed.max_concurrency) is int
+
+    # Non-bool updates on the restored function continue to work, while bool
+    # updates are rejected before reaching metadata.
+    updated = parsed.model_copy(update={"batch_size": 16})
+    assert updated.batch_size == 16
+    with pytest.raises(ValueError, match="max_retries must be an integer, not bool"):
+        parsed.model_copy(update={"max_retries": False})
+
+
+def test_embedding_execution_helpers_reject_bool():
+    from lancedb.embeddings.base import _slice_bounds
+    from lancedb.embeddings.utils import retry_with_exponential_backoff
+
+    for bad_value in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError, match="batch_size must be an integer, not bool"):
+            _slice_bounds(["a", "b"], batch_size=bad_value)
+        with pytest.raises(ValueError, match="batch_size must be an integer, not bool"):
+            _slice_bounds("single", batch_size=bad_value)
+        with pytest.raises(
+            ValueError, match="max_retries must be an integer, not bool"
+        ):
+            retry_with_exponential_backoff(lambda: None, max_retries=bad_value)
+
+    # Valid integer values continue to work on both base and overridden batch_size.
+    fn = (
+        get_registry()
+        .get("openai")
+        .create(max_retries=0, batch_size=2, max_concurrency=2)
+    )
+    assert (fn.max_retries, fn.batch_size, fn.max_concurrency) == (0, 2, 2)
+    assert _slice_bounds(["a", "b", "c"], batch_size=2) == [(0, 2), (2, 3)]

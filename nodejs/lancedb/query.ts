@@ -22,6 +22,7 @@ import {
 } from "./arrow";
 import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
@@ -55,6 +56,23 @@ import {
   type Reranker,
 } from "./rerankers";
 
+/**
+ * Release a native stream and the files it holds open.
+ *
+ * It never throws, so that it cannot hide the error that ended the read.
+ *
+ * @hidden
+ */
+export async function closeNativeBatches(
+  native: Promise<NativeBatchIterator>,
+): Promise<void> {
+  try {
+    await (await native).close();
+  } catch {
+    // The stream never opened, or is already closed.
+  }
+}
+
 async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
@@ -64,14 +82,24 @@ async function* iterateRecordBatches(
     throw new Error("Invalid iterator state");
   }
 
-  for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
-    const { batches } = tableFromIPC(buffer);
+  let ended = false;
+  try {
+    for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
+      const { batches } = tableFromIPC(buffer);
 
-    if (batches.length !== 1) {
-      throw new Error("Expected only one batch");
+      if (batches.length !== 1) {
+        throw new Error("Expected only one batch");
+      }
+
+      yield batches[0];
     }
-
-    yield batches[0];
+    ended = true;
+  } finally {
+    // The caller can stop early. Without this, the stream keeps its files open
+    // until garbage collection.
+    if (!ended) {
+      await closeNativeBatches(promisedInner);
+    }
   }
 }
 
@@ -81,7 +109,34 @@ export function RecordBatchIterator(
   // Attach a rejection handler eagerly because the async generator body does
   // not run until the caller begins iterating.
   void promisedInner.catch(() => undefined);
-  return iterateRecordBatches(promisedInner);
+  const batches = iterateRecordBatches(promisedInner);
+
+  // Stopping a generator before its first `next()` skips its `finally`, but the
+  // native stream is already open.
+  const next = batches.next.bind(batches);
+  const stop = batches.return.bind(batches);
+  const fail = batches.throw.bind(batches);
+  let started = false;
+  let closed: Promise<void> | undefined;
+  const closeUnstarted = () => {
+    if (!started) {
+      started = true;
+      closed = closeNativeBatches(promisedInner);
+    }
+  };
+  batches.next = () => {
+    started = true;
+    return next();
+  };
+  batches.return = (value) => {
+    closeUnstarted();
+    return stop(value).finally(() => closed);
+  };
+  batches.throw = (error) => {
+    closeUnstarted();
+    return fail(error).finally(() => closed);
+  };
+  return batches;
 }
 
 /**
@@ -220,10 +275,18 @@ function projectedBlobSources(
   schema: Schema,
   projection: [string, string][] | undefined,
 ): BlobSource[] {
+  let projectionSources: Map<string, string> | undefined;
+  if (projection !== undefined) {
+    projectionSources = new Map();
+    for (const [output, source] of projection) {
+      if (!projectionSources.has(output)) {
+        projectionSources.set(output, source);
+      }
+    }
+  }
   const sources: BlobSource[] = [];
   for (const field of schema.fields) {
-    const source =
-      projection?.find(([output]) => output === field.name)?.[1] ?? field.name;
+    const source = projectionSources?.get(field.name) ?? field.name;
     const visit = (child: Field, path: string[]) => {
       if (isBlobField(child) || isBlobDescriptorField(child)) {
         sources.push({
@@ -1516,6 +1579,14 @@ export class StandardQueryBase<
   /** @hidden */
   protected paginationConfigured = false;
 
+  /** @hidden */
+  protected copyPaginationStateTo<
+    Target extends NativeQuery | NativeVectorQuery,
+  >(target: StandardQueryBase<Target>): void {
+    target.paginationConfigured = this.paginationConfigured;
+    target.currentPageToken = this.currentPageToken;
+  }
+
   /**
    * @hidden
    */
@@ -2386,6 +2457,15 @@ function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
   };
 }
 
+/** The schema's embedding functions as stored, or undefined if it has none. */
+function embeddingMetadataOf(schema: Schema): string | undefined {
+  const metadata = schema.metadata.get("embedding_functions");
+  // `LanceSchema` stores an empty list when no column has an embedding function.
+  return metadata !== undefined && parseEmbeddingMetadata(metadata).length === 0
+    ? undefined
+    : metadata;
+}
+
 async function snapshotEmbeddingRoute(
   table: NativeTable,
   checkDeadline: () => void,
@@ -2397,7 +2477,7 @@ async function snapshotEmbeddingRoute(
   checkDeadline();
   return {
     table: pinned,
-    embeddingMetadata: schema.metadata.get("embedding_functions"),
+    embeddingMetadata: embeddingMetadataOf(schema),
   };
 }
 
@@ -2452,7 +2532,7 @@ async function resolvePinnedEmbeddingMetadata(
   checkDeadline();
   const schema = tableFromIPC(schemaBuf).schema;
   checkDeadline();
-  return schema.metadata.get("embedding_functions");
+  return embeddingMetadataOf(schema);
 }
 
 export function createAutoQuery(
@@ -2807,6 +2887,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let next: VectorQuery;
     if (inner instanceof Promise || utilTypes.isPromise(vector)) {
       // Capture the parent before waiting for the vector. Subsequent changes to
       // the parent should not affect this branch, just as with an immediate vector.
@@ -2814,7 +2895,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
         inner instanceof Promise
           ? inner.then((query) => query.cloneQuery())
           : inner.cloneQuery();
-      return new VectorQuery(
+      next = new VectorQuery(
         Promise.all([
           snapshot,
           utilTypes.isPromise(vector)
@@ -2825,8 +2906,11 @@ export class Query extends StandardQueryBase<NativeQuery> {
         ),
         this.blobContext,
       );
+    } else {
+      next = new VectorQuery(nearestToNative(inner, vector), this.blobContext);
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    this.copyPaginationStateTo(next);
+    return next;
   }
 
   /**

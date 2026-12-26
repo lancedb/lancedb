@@ -236,6 +236,7 @@ import {
   RecordBatchIterator,
   TakeQuery,
   VectorQuery,
+  closeNativeBatches,
   createAutoQuery,
   createEmbeddingQuery,
   instanceOfFullTextQuery,
@@ -697,8 +698,8 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
-   * with finite elements, and the Arrow vectors that queries return for vector
+   * Direct column values also accept 64-bit `bigint`, `Float32Array` with
+   * finite elements, and the Arrow vectors that queries return for vector
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
    * maps is rejected.
    *
@@ -2548,9 +2549,8 @@ export class LocalTable extends Table {
     requests: readonly BlobRangeRequest[],
     options?: BlobReadOptions,
   ): Promise<(Buffer | null)[]> {
-    const rowIds = rowIdsToBigInts(requests.map((request) => request.rowId));
-    const ranges = requests.map((request, i) => ({
-      rowId: rowIds[i],
+    const ranges = requests.map((request) => ({
+      rowId: rowIdToBigInt(request.rowId),
       offset: request.offset,
       length: request.length,
     }));
@@ -3751,8 +3751,13 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 
   async #release(): Promise<void> {
     const iterator = this.#iterator;
+    const setup = this.#setup;
     this.#iterator = undefined;
     this.#setup = undefined;
+    if (iterator === undefined && setup !== undefined) {
+      // `schema()` opened the stream, but no batch was read.
+      await closeNativeBatches(setup);
+    }
     if (iterator?.return !== undefined) {
       try {
         await iterator.return();
@@ -3964,21 +3969,23 @@ function toBlobFiles(
 }
 
 function rowIdsToBigInts(rowIds: readonly (bigint | number)[]): bigint[] {
-  return rowIds.map((id) => {
-    if (typeof id === "bigint") {
-      return id;
-    }
-    if (!Number.isInteger(id)) {
-      throw new Error("Row id must be an integer (or bigint)");
-    }
-    if (id < 0) {
-      throw new Error("Row id cannot be negative");
-    }
-    if (!Number.isSafeInteger(id)) {
-      throw new Error("Row id is too large for number; use bigint instead");
-    }
-    return BigInt(id);
-  });
+  return rowIds.map(rowIdToBigInt);
+}
+
+function rowIdToBigInt(id: bigint | number): bigint {
+  if (typeof id === "bigint") {
+    return id;
+  }
+  if (!Number.isInteger(id)) {
+    throw new Error("Row id must be an integer (or bigint)");
+  }
+  if (id < 0) {
+    throw new Error("Row id cannot be negative");
+  }
+  if (!Number.isSafeInteger(id)) {
+    throw new Error("Row id is too large for number; use bigint instead");
+  }
+  return BigInt(id);
 }
 
 function validateIndexOptions(options?: OptimizeIndicesOptions): void {

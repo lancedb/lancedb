@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{future::poll_fn, pin::pin, sync::Arc};
+use std::{future::poll_fn, iter::zip, pin::pin, sync::Arc};
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::SchemaRef,
+    arrow::{array::new_empty_array, datatypes::SchemaRef},
     catalog::{Session, TableProvider},
-    logical_expr::{Expr, TableProviderFilterPushDown, TableType},
+    config::ConfigOptions,
+    functions::all_default_functions,
+    logical_expr::{
+        ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+        TableProviderFilterPushDown, TableType, expr::ScalarFunction,
+        type_coercion::functions::fields_with_udf,
+    },
     physical_plan::ExecutionPlan,
 };
-use datafusion_common::Result as DataFusionResult;
+use datafusion_common::{
+    DFSchema, Result as DataFusionResult,
+    tree_node::{Transformed, TreeNode},
+};
 use datafusion_ffi::{
     proto::logical_extension_codec::FFI_LogicalExtensionCodec, table_provider::FFI_TableProvider,
+    udf::ForeignScalarUDF,
 };
 use lancedb::{Table, table::datafusion::BaseTableAdapter};
 use pyo3::{
@@ -23,6 +33,73 @@ use pyo3::{
 use tokio::runtime::Handle;
 
 use crate::{error::PythonErrorExt, runtime::block_on_interruptible};
+
+/// Our own copy of a DataFusion function that needs literals for some arguments.
+///
+/// Calling a [`ForeignScalarUDF`] turns every argument into an array, which functions such
+/// as `get_field` and `date_trunc` reject. A copy in this library gets the literals. Lance
+/// chooses a scalar index by function name, which stays the same.
+fn local_copy(call: &Expr, schema: &DFSchema) -> Option<Arc<ScalarUDF>> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = call else {
+        return None;
+    };
+    if !func.inner().is::<ForeignScalarUDF>() || args.iter().all(Expr::any_column_refs) {
+        return None;
+    }
+    let local = all_default_functions()
+        .into_iter()
+        .find(|local| local.name() == func.name())?;
+    let arg_fields = args
+        .iter()
+        .map(|arg| Some(arg.to_field(schema).ok()?.1))
+        .collect::<Option<Vec<_>>>()?;
+    // A user's function can have the same name, and our copy can panic on arguments that
+    // don't match its signature.
+    let coerced = fields_with_udf(&arg_fields, local.as_ref()).ok()?;
+    if zip(&coerced, &arg_fields).any(|(a, b)| a.data_type() != b.data_type()) {
+        return None;
+    }
+    let literals = args.iter().map(Expr::as_literal).collect::<Vec<_>>();
+    let return_field = local
+        .return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &literals,
+        })
+        .ok()?;
+    let arrays = ScalarFunctionArgs {
+        args: arg_fields
+            .iter()
+            .map(|field| ColumnarValue::Array(new_empty_array(field.data_type())))
+            .collect(),
+        arg_fields,
+        number_rows: 0,
+        return_field,
+        config_options: Arc::new(ConfigOptions::default()),
+    };
+    // It is DataFusion's own function if it rejects arrays with the same error.
+    let local_error = local.invoke_with_args(arrays.clone()).err()?;
+    let arrays = ScalarFunctionArgs {
+        return_field: call.to_field(schema).ok()?.1,
+        ..arrays
+    };
+    let error = func.invoke_with_args(arrays).err()?;
+    error
+        .to_string()
+        .contains(&local_error.strip_backtrace())
+        .then_some(local)
+}
+
+fn use_local_copies(filter: Expr, schema: &DFSchema) -> DataFusionResult<Expr> {
+    let filter = filter.transform_up(|mut expr| {
+        let local = local_copy(&expr, schema);
+        let changed = local.is_some();
+        if let (Some(local), Expr::ScalarFunction(call)) = (local, &mut expr) {
+            call.func = local;
+        }
+        Ok(Transformed::new_transformed(expr, changed))
+    })?;
+    Ok(filter.data)
+}
 
 /// Runs scan planning with LanceDB's Tokio handle and exposes reads to DataFusion.
 #[derive(Debug)]
@@ -55,7 +132,12 @@ impl TableProvider for DataFusionTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let mut scan = pin!(self.adapter.scan(state, projection, filters, limit));
+        let schema = DFSchema::try_from(self.schema())?;
+        let filters = filters
+            .iter()
+            .map(|filter| use_local_copies(filter.clone(), &schema))
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        let mut scan = pin!(self.adapter.scan(state, projection, &filters, limit));
         // DataFusion's extension polls this future on its own threads. The FFI
         // handles the runtime for execution, but scan planning needs it too.
         poll_fn(|cx| {

@@ -78,6 +78,9 @@ values use 64-bit offsets (`large_string` and `large_binary`). Lists, maps and e
 offsets, so one batch of windows can hold at most 2 GiB of nested text or binary, or 2,147,483,647 list items, per
 column. Reading more raises an error that names the column; use a smaller batch size.
 
+To read one long window at a position you choose, see
+[Read a contiguous window](/curation/selective-sampling#contiguous-windows).
+
 To stream windows with resumable, distributed training, split the plan with `split_random(fixed=...)` and pass it to
 [`StreamingDataset`](/training/data-loading) as `permutation_table`. Each sample is then one window.
 

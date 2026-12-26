@@ -1968,7 +1968,7 @@ Get the schema of the table.
 abstract search(
    query,
    queryType?,
-   ftsColumns?): Query | VectorQuery | AutoQuery
+   ftsColumns?): VectorQuery | Query | AutoQuery
 ```
 
 Create a search query to find the nearest neighbors
@@ -1995,7 +1995,7 @@ of the given query
 
 #### Returns
 
-[`Query`](Query.md) \| [`VectorQuery`](VectorQuery.md) \| [`AutoQuery`](AutoQuery.md)
+[`VectorQuery`](VectorQuery.md) \| [`Query`](Query.md) \| [`AutoQuery`](AutoQuery.md)
 
 ***
 
@@ -2238,8 +2238,8 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint`, `Float32Array`
-with finite elements, and the Arrow vectors that queries return for vector
+Direct column values also accept 64-bit `bigint`, `Float32Array` with
+finite elements, and the Arrow vectors that queries return for vector
 and list columns. A vector of dates, times, timestamps, decimals, structs or
 maps is rejected.
 
