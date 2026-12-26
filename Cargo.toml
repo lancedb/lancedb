@@ -2,6 +2,7 @@
 members = [
     "rust/lancedb/cli",
     "rust/lancedb",
+    "rust/lancedb/vendor/lance-linalg",
     "nodejs",
     "python",
     "docs/web-tests/blob-v2/rs",
@@ -27,7 +28,6 @@ lance-io = { "version" = "=17.0.0-beta.5", default-features = false, "tag" = "v1
 lance-io-ffi = { "version" = "=17.0.0-beta.5", default-features = false, "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
 lance-index = { "version" = "=17.0.0-beta.5", "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
 lance-jsonb = { "version" = "=17.0.0-beta.5", "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
-lance-linalg = { "version" = "=17.0.0-beta.5", "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
 lance-namespace = { "version" = "=17.0.0-beta.5", "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
 lance-namespace-impls = { "version" = "=17.0.0-beta.5", default-features = false, "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
 lance-table = { "version" = "=17.0.0-beta.5", "tag" = "v17.0.0-beta.5", "git" = "https://github.com/lance-format/lance.git" }
@@ -97,6 +97,10 @@ tonic = { version = "0.14", features = ["tls-native-roots", "tls-aws-lc"] }
 tracing = "0.1"
 uuid = { version = "1.7.0", features = ["v4", "v7"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# Keep the pinned Lance revision and patch only FLOAT32 cosine range handling.
+[patch."https://github.com/lance-format/lance.git"]
+lance-linalg = { path = "rust/lancedb/vendor/lance-linalg" }
 
 [profile.ci]
 debug = "line-tables-only"

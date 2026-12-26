@@ -2397,15 +2397,14 @@ mod tests {
             .await
             .unwrap();
 
-        let err = match PermutationReader::try_from_tables(
+        let Err(err) = PermutationReader::try_from_tables(
             base_table.base_table().clone(),
             bad_perm_table.base_table().clone(),
             0,
         )
         .await
-        {
-            Ok(_) => panic!("expected non-UInt64 row_id column to be rejected"),
-            Err(err) => err,
+        else {
+            panic!("expected non-UInt64 row_id column to be rejected");
         };
         assert!(matches!(err, Error::InvalidInput { .. }));
         assert!(err.to_string().contains("UInt64"));
