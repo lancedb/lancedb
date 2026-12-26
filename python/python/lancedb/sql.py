@@ -14,6 +14,8 @@ from lancedb.background_loop import LOOP
 from . import _lancedb
 from ._struct_offsets import remove_struct_offsets
 from .arrow import AsyncRecordBatchReader, _value_without_unit_multiplier
+from .dependencies import _check_for_pandas
+from .dependencies import pandas as pd
 
 QueryDescription = _lancedb.QueryDescription
 
@@ -92,6 +94,18 @@ def _parameter_array(value: Any, name: str) -> pa.Array:
                 "use a pyarrow.Scalar for an empty list parameter"
             )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
+    if (
+        _check_for_pandas(value)
+        and isinstance(value, (pd.Timestamp, pd.Timedelta))
+        and getattr(value, "unit", "ns") == "ns"
+    ):
+        # pyarrow reads a pandas Timestamp or Timedelta as a Python datetime or
+        # timedelta, which drops its nanoseconds, so keep the type it infers,
+        # time zone included, in nanoseconds and send the nanosecond count.
+        if isinstance(value, pd.Timedelta):
+            return pa.array([value.value], pa.duration("ns"))
+        tz = pa.array([value]).type.tz
+        return pa.array([value.value], pa.timestamp("ns", tz=tz))
     return pa.array([value])
 
 

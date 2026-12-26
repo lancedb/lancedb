@@ -284,6 +284,32 @@ def test_numpy_time_unit_multiplier_parameter_overflow():
     assert batch.to_pylist() == [{"t": [None, timedelta(milliseconds=6)]}]
 
 
+def test_pandas_parameters_keep_nanoseconds():
+    pd = pytest.importorskip("pandas")
+    when = pd.Timestamp(123456789, unit="ns")
+    batch = to_parameter_batch(
+        [
+            when,
+            when.tz_localize("UTC").tz_convert("Asia/Manila"),
+            pd.Timedelta(123456789, unit="ns"),
+        ]
+    )
+
+    assert batch.schema.types == [
+        pa.timestamp("ns"),
+        pa.timestamp("ns", tz="Asia/Manila"),
+        pa.duration("ns"),
+    ]
+    assert [column[0].value for column in batch.columns] == [123456789] * 3
+
+    before = to_parameter_batch([pd.Timestamp(-1, unit="ns")]).column(0)
+    assert before.type == pa.timestamp("ns") and before[0].value == -1
+    if hasattr(when, "unit"):
+        # Coarser units are bound as before, even outside the nanosecond range.
+        far = pd.Timestamp("3000-01-01").as_unit("s")
+        assert to_parameter_batch([far]).column(0)[0].as_py() == far.to_pydatetime()
+
+
 def test_named_parameters_and_batches():
     half = pa.array(np.array([1.0, 2.0], dtype=np.float16))
     batch = to_parameter_batch({"vector": half, "k": 3})
