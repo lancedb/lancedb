@@ -35,8 +35,8 @@ import sys
 import types
 import typing
 import warnings
-from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections import ChainMap, Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -75,6 +75,7 @@ from pydantic import (
 )
 from pydantic import networks as pydantic_networks
 from pydantic import types as pydantic_types
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
@@ -3070,7 +3071,23 @@ def _field_type_references(
     pydantic = in_model or hasattr(cls, "__pydantic_validator__")
     class_names = _class_annotation_names(cls, definition) if pydantic else {}
     names = {**vars(builtins), **namespace, **class_names}
+    annotations = _field_annotations(cls, definition)
+    found = _annotation_references(annotations, names, class_names)[0]
+    found &= namespace.keys()
+    if pydantic:
+        return found
+    return {name for name in found if _is_field_marker(namespace[name])}
+
+
+def _annotation_references(
+    annotations: Iterable[ast.expr],
+    names: Mapping[str, Any],
+    class_names: Mapping[str, Any],
+) -> tuple[set[str], set[str]]:
+    """Names that `annotations` load from outside their class, which provides
+    `class_names`, and the names in them of types that Pydantic looks into."""
     found: set[str] = set()
+    field_types: set[str] = set()
 
     def resolve(node: ast.AST) -> Any:
         if isinstance(node, ast.Name):
@@ -3096,37 +3113,65 @@ def _field_type_references(
             assigned = "".join(f"{name} = None\n" for name in sorted(provided))
             found.update(_module_references(assigned + ast.unparse(node)))
 
-    def visit_type(node: ast.AST, quoted: bool = False) -> None:
+    def visit_type(node: ast.AST, quoted: bool = False, opened: bool = True) -> None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             try:
-                visit_type(ast.parse(node.value.strip(), mode="eval").body, True)
+                node = ast.parse(node.value.strip(), mode="eval").body
+                visit_type(node, True, opened)
             except (SyntaxError, ValueError):
                 pass
         elif isinstance(node, (ast.BinOp, ast.List, ast.Starred, ast.Tuple)):
             for child in ast.iter_child_nodes(node):
-                visit_type(child, quoted)
+                visit_type(child, quoted, opened)
         elif isinstance(node, ast.Subscript):
             visit_value(node.value)
             generic = resolve(node.value)
             if generic is typing.ClassVar:
                 return  # not a field
+            if isinstance(node.value, ast.Name) and opened:
+                field_types.add(node.value.id)
+            # Pydantic does not need the fields of `Box` for `Type[Box]`.
+            if typing.get_origin(generic) in (type, collections.abc.Callable):
+                opened = False
             if generic is typing.Annotated and isinstance(node.slice, ast.Tuple):
                 annotated, *metadata = node.slice.elts
-                visit_type(annotated, quoted)
+                visit_type(annotated, quoted, opened)
                 for value in metadata:
                     visit_value(value)
             elif generic is not typing.Literal and _strings_are_types(generic):
-                visit_type(node.slice, quoted)
+                visit_type(node.slice, quoted, opened)
             else:
                 visit_value(node.slice)
         elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
             visit_value(node)
+            if isinstance(node, ast.Name) and opened:
+                field_types.add(node.id)
 
-    for annotation in _field_annotations(cls, definition):
+    for annotation in annotations:
         visit_type(annotation)
-    found &= namespace.keys()
-    if pydantic:
-        return found
+    return found, field_types
+
+
+def _own_annotations(definition: ast.ClassDef) -> dict[str, ast.expr]:
+    """The annotations in a class body. Python keeps the last one of each name."""
+    return {
+        statement.target.id: statement.annotation
+        for statement in definition.body
+        if isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Name)
+    }
+
+
+def _is_typed_tuple_or_dict(base: Any) -> bool:
+    if getattr(base, "__module__", None) in ("typing", "typing_extensions"):
+        return getattr(base, "__name__", None) in ("TypedDict", "NamedTuple")
+    return _has_typed_fields(base) and not (
+        inspect.isfunction(base) or dataclasses.is_dataclass(base)
+    )
+
+
+def _is_field_marker(value: Any) -> bool:
+    """Whether dataclasses look for `value`, or for what is in it, in annotations."""
     markers = (
         typing,
         typing.ClassVar,
@@ -3134,9 +3179,237 @@ def _field_type_references(
         dataclasses.InitVar,
         dataclasses.KW_ONLY,
     )
-    return {
-        name for name in found if any(namespace[name] is marker for marker in markers)
+    return any(value is marker for marker in markers)
+
+
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _scope_nodes(scope: ast.AST) -> Iterator[ast.AST]:
+    """The nodes in the body of a class or function, without those that belong to the
+    classes and functions inside it."""
+    pending: list[ast.AST] = [*getattr(scope, "body", ())]
+    pending += getattr(scope, "type_params", ())
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        arguments = scope.args
+        listed = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+        pending += [*listed, *filter(None, (arguments.vararg, arguments.kwarg))]
+    return _own_nodes(pending)
+
+
+def _own_nodes(pending: list[ast.AST]) -> Iterator[ast.AST]:
+    pending = [*pending]
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, ast.AnnAssign) and node.value is None:
+            continue  # `date: date` gives the name no value
+        if not isinstance(node, (*_DEFINITIONS, ast.Lambda)):
+            pending += ast.iter_child_nodes(node)
+
+
+def _bindings(nodes: Iterable[ast.AST]) -> dict[str, Any]:
+    """The names that `nodes` bind, each with the class statement or the imported object
+    that it means, or None if that is not certain."""
+    found: dict[str, Any] = {}
+
+    def bind(name: Optional[str], value: Any = None) -> None:
+        if name is not None:
+            found[name] = value if found.get(name, value) is value else None
+
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module = alias.name if alias.asname else alias.name.partition(".")[0]
+                bind(alias.asname or module, sys.modules.get(module))
+        elif isinstance(node, ast.ImportFrom):
+            owner = None if node.level else sys.modules.get(node.module or "")
+            for alias in node.names:
+                bind(alias.asname or alias.name, getattr(owner, alias.name, None))
+        elif isinstance(node, ast.ClassDef):
+            bind(node.name, node)
+        elif isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                bind(node.id)
+        elif isinstance(node, ast.arg):
+            bind(node.arg)
+        elif isinstance(node, ast.MatchMapping):
+            bind(node.rest)
+        elif isinstance(getattr(node, "name", None), str) and not isinstance(
+            node, ast.alias
+        ):
+            bind(getattr(node, "name"))  # a function, an exception or a pattern
+    return found
+
+
+def _class_bindings(
+    cls: ast.ClassDef, until: Optional[ast.AST] = None
+) -> dict[str, Any]:
+    """The names that the body of a class has bound when it gets to `until`, or at its
+    end, with the same values as `_bindings`."""
+    found = _bindings(_own_nodes([*getattr(cls, "type_params", ())]))
+    for statement in cls.body:
+        if statement is until:
+            break
+        nodes = [*_own_nodes([statement])]
+        bound = _bindings(nodes)
+        if not isinstance(statement, (ast.Import, ast.ImportFrom, *_DEFINITIONS)):
+            bound = dict.fromkeys(bound)  # it can be skipped, or run more than once
+        found.update(bound)
+        if until in nodes:
+            break
+    return found
+
+
+def _nested_scopes(definition: ast.AST) -> dict[ast.AST, dict[str, Any]]:
+    """The classes and functions inside `definition`, each with the names that it sees
+    where it stands, without those of the module."""
+    scopes: dict[ast.AST, dict[str, Any]] = {}
+    # These bind names of another scope, so what that scope says about them is not
+    # certain. `:=` in a comprehension does it too.
+    shared: dict[str, Any] = {}
+    for node in ast.walk(definition):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            shared.update(dict.fromkeys(node.names))
+        elif isinstance(node, ast.NamedExpr):
+            shared[node.target.id] = None
+
+    def collect(scope: ast.AST, visible: dict[str, Any]) -> None:
+        own = _bindings(_scope_nodes(scope))
+        inner = {**visible, **own}
+        if isinstance(scope, ast.ClassDef):
+            # Functions and classes in a class do not see its names. A decorator does,
+            # and before the class binds one it reads that of the module. If a function
+            # around the class has the name too, annotations mean that one instead.
+            inner = visible
+            visible = {name: None if name in own else visible[name] for name in visible}
+        for node in _scope_nodes(scope):
+            if isinstance(node, _DEFINITIONS):
+                if isinstance(scope, ast.ClassDef):
+                    own = _class_bindings(scope, node)
+                scopes[node] = {**visible, **own, **shared}
+                collect(node, inner)
+
+    collect(definition, {})
+    return scopes
+
+
+def _bound_value(node: ast.AST, names: Mapping[str, Any]) -> Any:
+    """What a base or decorator such as `dataclasses.dataclass(frozen=True)` stands for,
+    without its arguments. None if that is not certain."""
+    while isinstance(node, (ast.Call, ast.Subscript)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    if isinstance(node, ast.Attribute):
+        owner = _bound_value(node.value, names)
+        if isinstance(owner, (type, types.ModuleType)):
+            return getattr(owner, node.attr, None)
+    return names.get(node.id) if isinstance(node, ast.Name) else None
+
+
+def _nested_field_types(
+    definition: Union[ast.FunctionDef, ast.ClassDef], namespace: Mapping[str, Any]
+) -> tuple[set[str], set[str]]:
+    """Global names that the fields of the classes inside `definition` need, and those
+    of them that are the type of a field that Pydantic reads.
+
+    The artifact postpones annotations. Pydantic resolves those of a model, of its
+    bases, and of the dataclasses, typed dicts and named tuples in its fields. All other
+    dataclasses only look for markers. What nobody reads must stay out: it can be data
+    that belongs to the client."""
+    scopes = {
+        node: names
+        for node, names in _nested_scopes(definition).items()
+        if isinstance(node, ast.ClassDef)
     }
+    bases = {
+        cls: [_bound_value(base, ChainMap(names, namespace)) for base in cls.bases]
+        for cls, names in scopes.items()
+    }
+
+    def children(matches: Callable[[Any], bool]) -> set[ast.ClassDef]:
+        """Classes with a base, or a base of a base, that matches."""
+        found: set[ast.ClassDef] = set()
+        while True:
+            more = {
+                cls
+                for cls, values in bases.items()
+                if any(value in found for value in values if isinstance(value, ast.AST))
+                or any(map(matches, values))
+            }
+            if more == found:
+                return found
+            found = more
+
+    def decorated(decorator: Any) -> set[ast.ClassDef]:
+        return {
+            cls
+            for cls, names in scopes.items()
+            if any(
+                _bound_value(node, ChainMap(names, namespace)) is decorator
+                for node in cls.decorator_list
+            )
+        }
+
+    models = children(
+        lambda base: inspect.isclass(base) and issubclass(base, BaseModel)
+    )
+    in_models = set(models)
+    pending: list[Any] = [*models]
+    while pending:
+        nested = {
+            base for base in bases[pending.pop()] if isinstance(base, ast.ClassDef)
+        }
+        pending += nested - in_models
+        in_models |= nested
+    with_fields = {
+        *in_models,
+        *decorated(pydantic_dataclass),
+        *decorated(dataclasses.dataclass),
+        *children(_is_typed_tuple_or_dict),
+    }
+
+    def fields(
+        cls: ast.ClassDef, children: tuple[ast.ClassDef, ...] = ()
+    ) -> dict[str, tuple[ast.ClassDef, ast.expr]]:
+        """The annotated names of a class and of its bases, which it can replace."""
+        found: dict[str, tuple[ast.ClassDef, ast.expr]] = {}
+        for base in reversed(bases[cls]):
+            if isinstance(base, ast.ClassDef) and base not in (cls, *children):
+                found.update(fields(base, (cls, *children)))
+        if cls in with_fields:
+            own = _own_annotations(cls)
+            found.update({name: (cls, own[name]) for name in own})
+        return found
+
+    found: set[str] = set()
+    field_types: set[str] = set()
+    read: set[ast.ClassDef] = set()
+    pending = [*models, *decorated(pydantic_dataclass)]
+    while pending:
+        cls = pending.pop()
+        if cls in read:
+            continue
+        read.add(cls)
+        for name, (owner, annotation) in fields(cls).items():
+            if cls in in_models and name.startswith("_"):
+                continue  # a private attribute
+            own = {owner.name: owner, **_class_bindings(owner)}
+            names = ChainMap(own, scopes[owner], namespace, vars(builtins))
+            loaded, named = _annotation_references([annotation], names, own)
+            pending += [
+                names[n] for n in named if isinstance(names.get(n), ast.ClassDef)
+            ]
+            loaded -= scopes[owner].keys()
+            found |= loaded
+            field_types |= loaded & named - own.keys()
+    for cls, visible in scopes.items():
+        if cls.decorator_list:
+            annotations = _own_annotations(cls).values()
+            names = ChainMap(visible, namespace)
+            loaded, _ = _annotation_references(annotations, names, {})
+            loaded -= visible.keys()
+            found |= {n for n in loaded if _is_field_marker(namespace.get(n))}
+    return found & namespace.keys(), field_types & namespace.keys()
 
 
 def _class_attribute(name: str, definition: ast.ClassDef) -> str:
@@ -3942,6 +4215,9 @@ class _SourcePackager:
             field_types = _field_type_references(target, definition, namespace)
             for name in sorted(field_types - references - {target.__name__}):
                 self._bind_field_type(name, namespace[name], definition)
+        nested_names, nested_types = _nested_field_types(definition, namespace)
+        for name in sorted(nested_names - references - {target.__name__}):
+            self._bind_field_type(name, namespace[name], definition)
         unresolved = []
         for name in sorted(references):
             if name == target.__name__:
@@ -3961,7 +4237,7 @@ class _SourcePackager:
                 f"@function source contains unresolved global names: {unresolved!r}"
             )
         # Code that uses a type alias as a value mostly gives it to Pydantic.
-        nested = references & self._alias_names.keys()
+        nested = nested_types | (references & self._alias_names.keys())
         if _uses_type_adapter(definition, namespace):
             nested |= references
         if hasattr(target, "__pydantic_validator__"):

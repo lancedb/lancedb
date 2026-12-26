@@ -4522,6 +4522,294 @@ def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
     assert result.stdout.strip() == str(expected)
 
 
+def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
+    script = tmp_path / "nested.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import asdict, dataclass
+            from typing import Annotated, ClassVar, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel, Field
+
+            token = "client-only-secret"
+            Size = Annotated[int, Field(gt=0)]
+            Count = Annotated[int, Field(gt=0)]
+
+
+            class Settings:
+                class Limits(BaseModel):
+                    low: Optional[int] = 1
+
+
+            @function
+            def built(value: int) -> str:
+                @dataclass
+                class Point:
+                    x: int
+                    scale: ClassVar[int] = 3
+                    note: Annotated[int, token] = 0
+
+                class Tagged:
+                    tag: "Optional[str]" = None
+
+                def checked(size):
+                    class Item(Tagged, BaseModel):
+                        size: Size
+
+                    return Item(size=size)
+
+                class Group:
+                    class Total(BaseModel):
+                        count: Count
+
+                    Count = str
+
+                item = checked(value)
+                text = f"{asdict(Point(value))} {item} {Settings.Limits()}"
+                return f"{text} {Group.Total(count=value)}"
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = json.loads(result.stdout)
+    assert expected == "{'x': 7, 'note': 0} tag=None size=7 low=1 count=7"
+    assert "client-only-secret" not in source
+
+    (tmp_path / "user_function.py").write_text(source)
+    probe = "from user_function import built; print(built(7))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
+def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
+    script = tmp_path / "unread.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import dataclasses
+            import json
+            from dataclasses import asdict, dataclass
+            from typing import Annotated, ClassVar, List, Optional, Type
+
+            import pydantic
+            from lancedb import function
+
+            token = "client-only-secret"
+            Note = Annotated[int, token]
+            kind = Note
+            Base = object
+
+
+            @dataclass
+            class Part:
+                value: Annotated[int, token]
+
+
+            @function
+            def wrapped(value: int) -> int:
+                @dataclass
+                class Box:
+                    part: Part
+
+                return asdict(Box(Part(value)))["part"]["value"]
+
+
+            @function
+            def aliased(value: int) -> int:
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True)
+                class Box:
+                    item: Note
+
+                class Larger(Box):
+                    more: Note = 0
+
+                return asdict(Larger(value))["item"]
+
+
+            @function
+            class Scaled:
+                def __call__(self, value: int) -> int:
+                    @dataclasses.dataclass
+                    class Box:
+                        item: Note
+
+                    return asdict(Box(value))["item"]
+
+
+            @function
+            def nested(value: int) -> int:
+                @dataclass
+                class Box:
+                    size: Optional[int]
+
+                class Base(pydantic.BaseModel):
+                    boxes: List[Box]
+
+                class Item(Base):
+                    note: Optional[int] = None
+
+                return Item(boxes=[{"size": value}]).boxes[0].size
+
+
+            @function
+            def adapted(value: int) -> int:
+                @dataclass
+                class Box:
+                    item: Note
+
+                return Box(pydantic.TypeAdapter(int).validate_python(value)).item
+
+
+            @function
+            def scoped(value: int) -> int:
+                def checked(value):
+                    from pydantic.dataclasses import dataclass
+
+                    @dataclass
+                    class Checked:
+                        item: int
+
+                    class Box(pydantic.BaseModel):
+                        item: int
+
+                    return Box(item=Checked(value).item).item
+
+                @dataclass
+                class Box:
+                    item: Note
+
+                return checked(Box(value).item)
+
+
+            @function
+            def skipped(value: int) -> int:
+                class Item(pydantic.BaseModel):
+                    kind: ClassVar[type] = int
+                    part: ClassVar[Part] = None
+                    _note: Note = 0
+                    item: kind
+
+                return Item(item=value).item
+
+
+            @function
+            def named(value: int) -> int:
+                @dataclass
+                class Box:
+                    item: Note
+
+                class Item(pydantic.BaseModel):
+                    box: Type[Box]
+
+                return Item(box=Box).box(value).item
+
+
+            @function
+            def replaced(value: int) -> int:
+                @dataclass
+                class Box:
+                    item: Note
+
+                @pydantic.dataclasses.dataclass
+                class Checked(Box):
+                    item: int
+
+                return Checked(value).item
+
+
+            @function
+            def ordered(value: int) -> int:
+                class Group:
+                    @dataclass
+                    class Box:
+                        item: Note
+
+                    class Other(Base):
+                        item: Note = 0
+
+                    from pydantic import BaseModel as Base
+                    from pydantic.dataclasses import dataclass
+
+                return Group.Box(value).item
+
+
+            @function
+            class Ordered:
+                def __call__(self, value: int) -> int:
+                    class Group:
+                        @dataclass
+                        class Box:
+                            item: Note
+
+                        from pydantic.dataclasses import dataclass
+
+                    return Group.Box(value).item
+
+
+            @function
+            def branched(value: int) -> int:
+                class Group:
+                    from dataclasses import dataclass
+
+                    if value < 0:
+                        from pydantic.dataclasses import dataclass
+
+                    @dataclass
+                    class Box:
+                        item: Note
+
+                return Group.Box(value).item
+
+
+            functions = [wrapped, aliased, Scaled, nested, adapted, scoped]
+            functions += [skipped, named, ordered, Ordered, branched, replaced]
+            sources = []
+            for fn in functions:
+                content = fn.registration_request.artifact.content.data
+                sources.append(base64.b64decode(content).decode())
+            print(json.dumps(sources))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    sources = json.loads(result.stdout)
+    assert not any("client-only-secret" in source for source in sources)
+
+    names = ["wrapped", "aliased", "Scaled()", "nested", "adapted", "scoped"]
+    names += ["skipped", "named", "ordered", "Ordered()", "branched"]
+    if tuple(map(int, pydantic.VERSION.split(".")[:2])) >= (2, 12):
+        names.append("replaced")  # older versions also read the field in `Box`
+    for source, name in zip(sources, names):
+        (tmp_path / "user_function.py").write_text(source)
+        result = subprocess.run(
+            [sys.executable, "-c", f"from user_function import *; print({name}(7))"],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "7"
+
+
 def test_udf_alias_warns_and_packages_like_function(helper_package):
     def source(decorator: str) -> str:
         return f"""
