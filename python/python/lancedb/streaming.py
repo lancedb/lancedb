@@ -18,15 +18,18 @@ documentation on StreamingDataset for how this interacts with the guarantees
 above.
 """
 
+import contextlib
 import ctypes
 import hashlib
 import heapq
 import json
 import logging
 import os
+import pickle
 import random
 import re
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -174,6 +177,21 @@ _PLAN_ATTRIBUTES = (
     "_table_version",
     "_table_generation",
     "_blocks_per_epoch",
+)
+# What changes between the iterations of a persistent DataLoader worker, besides
+# the row order. The worker keeps the rest, such as its open tables.
+_WORKER_ASSIGNMENT_ATTRIBUTES = (
+    "_epoch",
+    "_rank",
+    "_world_size",
+    "_rank_splits",
+    "_blocks_per_epoch",
+    "_resume_offset",
+    "_resume_samples",
+    "_resume_positions",
+    "_pack_consumed",
+    "_pack_blocks_emitted",
+    "_pack_buffers",
 )
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
@@ -1429,16 +1447,59 @@ class _CheckpointCollate:
         return _WorkerBatch(data, state, batch_metrics)
 
 
+class _WorkerAssignments:
+    """Tells persistent workers what to read, through files in a directory.
+
+    A worker starts with the dataset state it was pickled with. Before each later
+    iteration the parent publishes the new state under the next number, and every
+    worker applies the latest one when it starts to iterate. Applying a state
+    replaces the previous one, so a worker still busy with an iteration that the
+    trainer abandoned cannot affect the next.
+
+    Files, unlike queues, need no file descriptors per worker, of which
+    ``forkserver`` can only pass a limited number.
+    """
+
+    def __init__(self, directory: str):
+        self._directory = directory
+        self._published = 0
+
+    def publish(self, dataset: "StreamingDataset") -> None:
+        self._published += 1
+        path = os.path.join(self._directory, str(self._published))
+        # Renamed once complete, so that a worker never reads a partial file.
+        with open(f"{path}.tmp", "wb") as f:
+            pickle.dump(dataset._worker_assignment(), f, pickle.HIGHEST_PROTOCOL)
+        os.rename(f"{path}.tmp", path)
+        # A worker can still be reading the previous file, but not older ones.
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self._directory, str(self._published - 2)))
+
+    def apply_latest(self, dataset: "StreamingDataset") -> None:
+        published = [int(n) for n in os.listdir(self._directory) if n.isdigit()]
+        if published:
+            path = os.path.join(self._directory, str(max(published)))
+            with open(path, "rb") as f:
+                dataset._apply_worker_assignment(pickle.load(f))
+
+
 class _StreamingDatasetAdapter(IterableDataset):
     """Yield private sample wrappers for :class:`StreamingDataLoader`."""
 
     def __init__(self, dataset: "StreamingDataset"):
         super().__init__()
         self.dataset = dataset
+        self.assignments: Optional[_WorkerAssignments] = None
 
     def __iter__(self):
-        for sample in self.dataset._iter(consumer_checkpoint_transport=True):
-            yield _WorkerSample(sample, self.dataset, self.dataset._last_sample_metrics)
+        if self.assignments is not None and get_worker_info() is not None:
+            self.assignments.apply_latest(self.dataset)
+        samples = self.dataset._iter(consumer_checkpoint_transport=True)
+        # Python 3.12 does not close the inner generator along with this one.
+        with contextlib.closing(samples):
+            for sample in samples:
+                metrics = self.dataset._last_sample_metrics
+                yield _WorkerSample(sample, self.dataset, metrics)
 
     def __getattr__(self, name):
         dataset = self.__dict__.get("dataset")
@@ -1455,11 +1516,15 @@ class _ConsumerCommitIterator:
         *,
         owner_token: int,
         require_uniform: bool,
+        persistent_loader: Optional["StreamingDataLoader"] = None,
     ):
         self._iterator = iterator
         self._dataset = dataset
         self._owner_token = owner_token
         self._require_uniform = require_uniform
+        # Set when the workers outlive this iterator.
+        self._persistent_loader = persistent_loader
+        self._failed = False
         self._released = False
         self._terminal = False
 
@@ -1474,9 +1539,12 @@ class _ConsumerCommitIterator:
             batch = next(self._iterator)
         except StopIteration:
             self._terminal = True
+            if self._persistent_loader is not None and self._failed:
+                self._persistent_loader._stop_persistent_workers()
             self._release()
             raise
         except BaseException as exc:
+            self._failed = True
             self._dataset._invalidate_checkpoint(
                 f"a DataLoader batch failed before it was returned: {exc}"
             )
@@ -1491,6 +1559,7 @@ class _ConsumerCommitIterator:
                 batch.state, require_uniform=self._require_uniform
             )
         except BaseException as exc:
+            self._failed = True
             self._dataset._invalidate_checkpoint(
                 f"a DataLoader batch failed before it was returned: {exc}"
             )
@@ -1531,6 +1600,8 @@ class _ConsumerCommitIterator:
         self._terminal = True
         iterator = self.__dict__.get("_iterator")
         shutdown = getattr(iterator, "_shutdown_workers", None)
+        if self._persistent_loader is not None:
+            shutdown = self._persistent_loader._stop_persistent_workers
         try:
             if shutdown is not None:
                 shutdown()
@@ -1553,7 +1624,12 @@ class _ConsumerCommitIterator:
 
     def __del__(self):
         try:
-            self._shutdown_workers()
+            if self._persistent_loader is not None and not self._failed:
+                # The next iteration resumes from the last batch returned here.
+                self._terminal = True
+                self._release()
+            else:
+                self._shutdown_workers()
         except BaseException:
             pass
 
@@ -2726,6 +2802,81 @@ class StreamingDataset(IterableDataset):
             .execute()
         )
 
+    def _start_epoch(self, epoch: int) -> None:
+        """Read from the start of ``epoch``, as a new dataset over the same rows would.
+
+        Does nothing if this is already the current epoch, which keeps the
+        position of a loaded checkpoint.
+        """
+        if epoch == self._epoch:
+            return
+        if self._consumer_iterator_active or self._raw_batches_ref is not None:
+            raise RuntimeError(
+                "cannot change the epoch while an iterator is running. Exhaust or "
+                "close the iterator first"
+            )
+        attributes = (*_PLAN_ATTRIBUTES, "_constructed_plan", "_epoch", "_block_perm")
+        previous = {k: getattr(self, k) for k in attributes if hasattr(self, k)}
+        # Only the epoch of a resumed checkpoint reads the version it was saved on.
+        self.__dict__.update(self._constructed_plan or {})
+        self._constructed_plan = None
+        self._epoch = epoch
+        try:
+            if self._block_size is not None:
+                self._block_perm = self._shuffled_block_order()
+            elif self._plan_mode == "default" and self._shuffle:
+                base_version, _ = _extract_plan_base_pin(self._perm_table)
+                snapshot = _checkout_private_snapshot(
+                    self._table,
+                    self._table_version,
+                    self._table_branch,
+                    strict=base_version is not None,
+                )
+                self._perm_table = self._build_plan(snapshot)
+            if self._estimates_blocks:
+                self._blocks_per_epoch = self._estimate_blocks_per_epoch()
+        except BaseException:
+            self.__dict__.update(previous)
+            raise
+        self._consumer_checkpoint_requires_uniform = False
+        self._resume_offset = 0
+        self._resume_samples = {}
+        self._resume_positions = {}
+        self._pack_consumed = [0] * self._num_splits
+        self._pack_blocks_emitted = [0] * self._num_splits
+        self._pack_buffers = {}
+
+    def _worker_assignment(self) -> tuple[dict, Optional[tuple[str, pa.Table]]]:
+        """What a persistent worker needs to read this dataset's next rows."""
+        state = {k: getattr(self, k) for k in _WORKER_ASSIGNMENT_ATTRIBUTES}
+        # Other plans never change: workers keep the one they started with.
+        plan = None
+        if self._plan_mode == "default":
+            plan = (self._perm_table.name, self._perm_table.to_arrow())
+        return state, plan
+
+    def _apply_worker_assignment(
+        self, assignment: tuple[dict, Optional[tuple[str, pa.Table]]]
+    ) -> None:
+        state, plan = assignment
+        self.__dict__.update(state)
+        if plan is not None:
+            self._perm_table = self._open_inline_plan(*plan)
+        if self._block_size is not None:
+            self._block_perm = self._shuffled_block_order()
+
+    # Whether ``_table`` was rebuilt in this process from the rows of an in-memory
+    # table, so that it lacks the version recorded in a plan.
+    _base_rebuilt = False
+
+    def _open_inline_plan(self, name: str, data: pa.Table) -> LanceTable:
+        """Open a plan that the parent process sent as Arrow data."""
+        from . import connect as _connect
+
+        if self._base_rebuilt:
+            data = _rebase_plan(data, self._table)
+        return _connect("memory://").create_table(name, data)
+
     def _open_pinned_table(self):
         """Open a private table handle checked out to this dataset's pin.
 
@@ -2794,6 +2945,9 @@ class StreamingDataset(IterableDataset):
         if self._pinned_table_state["kind"] != "memory":
             pinned.checkout(self._pinned_version)
         return pinned
+
+    # The pinned table of a DataLoader worker process.
+    _worker_pinned_table: Any = None
 
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
@@ -3254,7 +3408,12 @@ class StreamingDataset(IterableDataset):
             # 2-phase flows through the exact same stage-1 I/O machinery
             # (_fill_io/_submit_io/_drain_io, io_queue_depth prefetch) as
             # 1-phase.  No 2-phase-specific code exists past this point.
-            pinned_table = self._open_pinned_table()
+            pinned_table = self._worker_pinned_table
+            if pinned_table is None:
+                pinned_table = self._open_pinned_table()
+                if real_worker:
+                    # Persistent workers keep its connection and caches.
+                    self._worker_pinned_table = pinned_table
 
             permutations: list[_TwoPhaseSplitReader] = []
             initial_samples = []
@@ -4148,8 +4307,6 @@ class StreamingDataset(IterableDataset):
 
     def __setstate__(self, state):
         """Reconnect to LanceDB after unpickling in a worker process."""
-        from . import connect as _connect
-
         state = dict(state)
         table_name = state.pop("_table_name")
         table_state = state.pop("_table")
@@ -4177,11 +4334,11 @@ class StreamingDataset(IterableDataset):
         self._last_sample_metrics = None
         if "_block_perm" in state:
             self._block_perm = self._shuffled_block_order()
-        base_is_memory = False
+        self._base_rebuilt = False
         if self._connection_factory is not None:
             self._table = self._connection_factory(table_name)
         else:
-            base_is_memory = (
+            self._base_rebuilt = (
                 table_state is not None and table_state.get("kind") == "memory"
             )
             self._table = _table_from_pickle_state(table_state)
@@ -4191,11 +4348,7 @@ class StreamingDataset(IterableDataset):
             self._plan_version = nested_state.get("checkout_version")
             self._plan_branch = nested_state.get("branch")
         elif perm_table_inline is not None:
-            perm_name, perm_data = perm_table_inline
-            if base_is_memory:
-                # Rebuilt from Arrow, so the recorded pin cannot resolve on it.
-                perm_data = _rebase_plan(perm_data, self._table)
-            self._perm_table = _connect("memory://").create_table(perm_name, perm_data)
+            self._perm_table = self._open_inline_plan(*perm_table_inline)
         else:
             # 2-phase mode never builds a permutation table.
             self._perm_table = None
@@ -5136,16 +5289,23 @@ class StreamingDataLoader(DataLoader):
     With more than one worker, row-mode ``state_dict()`` is available only at
     complete logical step boundaries, when every split assigned to the rank has
     the same consumed-sample count. Packed checkpoints require equal emitted-block
-    counts across the rank's splits for any worker count. ``persistent_workers=True``
-    is not supported because prefetched worker copies cannot be restored from
-    parent-committed state. If batch collation raises, checkpointing remains
-    invalid for that dataset instance; restore the last valid checkpoint into a
-    fresh dataset before continuing.
+    counts across the rank's splits for any worker count. If batch collation
+    raises, checkpointing remains invalid for that dataset instance; restore the
+    last valid checkpoint into a fresh dataset before continuing.
     Only one active iterator may own a dataset at a time, including when worker
     processes are used. Exhausting or explicitly shutting down the iterator
     releases that ownership. ``drop_last=True`` is not supported because worker
     replicas discard incomplete tails independently, which cannot produce a
     topology-independent checkpoint.
+
+    To train for several epochs with one loader, call
+    [set_epoch][lancedb.streaming.StreamingDataLoader.set_epoch] before each one.
+    Iterating again without it continues from the last batch returned, so a
+    finished epoch yields nothing. With ``persistent_workers=True`` the worker
+    processes keep running between epochs, with their open tables and caches.
+    Each iteration sends them the row order and position to read from, so the
+    batches and checkpoints are the same as with new workers. After an error, the
+    next iteration starts new workers.
 
     Parameters are the same as ``torch.utils.data.DataLoader`` except that
     ``dataset`` must be a
@@ -5184,11 +5344,6 @@ class StreamingDataLoader(DataLoader):
                 "StreamingDataLoader requires in_order=True for deterministic "
                 "consumer checkpoints"
             )
-        if kwargs.get("persistent_workers", False):
-            raise ValueError(
-                "StreamingDataLoader does not support persistent_workers=True "
-                "because worker prefetch state cannot be reset from a checkpoint"
-            )
         self._streaming_dataset = dataset
         super().__init__(_StreamingDatasetAdapter(dataset), *args, **kwargs)
         # Fill the default only after DataLoader has handled an explicit context;
@@ -5202,6 +5357,61 @@ class StreamingDataLoader(DataLoader):
                 "topology-independently"
             )
         self.collate_fn = _CheckpointCollate(self.collate_fn)
+        self._assignment_dir: Optional[tempfile.TemporaryDirectory] = None
+        self._worker_table_version: Optional[int] = None
+
+    def set_epoch(self, epoch: int) -> None:
+        """Move the dataset to the start of ``epoch``.
+
+        The next iteration yields the same batches as a new
+        [StreamingDataset][lancedb.streaming.StreamingDataset] created with this
+        ``epoch`` on the same table version. Rows added to the table since the
+        dataset was created are not read. If ``permutation_table`` or
+        ``split_strategy`` defines the row order, every epoch has the same order.
+
+        Setting the current epoch does nothing, so a training loop can call this
+        before every epoch, including the one it resumes from a checkpoint.
+        Rows left over from the previous epoch are skipped.
+
+        Raises ``RuntimeError`` if an iterator is still running.
+
+        Parameters
+        ----------
+        epoch:
+            The epoch to read next, combined with the dataset's ``shuffle_seed``.
+
+        Examples
+        --------
+        >>> # loader = StreamingDataLoader(
+        >>> #     dataset, batch_size=8, num_workers=2, persistent_workers=True
+        >>> # )
+        >>> # for epoch in range(3):
+        >>> #     loader.set_epoch(epoch)
+        >>> #     for batch in loader:
+        >>> #         train_step(batch)
+        """
+        self._streaming_dataset._start_epoch(epoch)
+
+    def _prepare_persistent_workers(self) -> None:
+        """Send running workers their next assignment, or get ready to start some."""
+        dataset = self._streaming_dataset
+        # Workers opened the tables for the version that they were started with.
+        if self._worker_table_version != dataset._table_version:
+            self._stop_persistent_workers()
+        adapter = cast(_StreamingDatasetAdapter, self.dataset)
+        if self._iterator is None:
+            self._assignment_dir = tempfile.TemporaryDirectory(
+                prefix="lancedb-workers-", ignore_cleanup_errors=True
+            )
+            self._worker_table_version = dataset._table_version
+            adapter.assignments = _WorkerAssignments(self._assignment_dir.name)
+        else:
+            cast(_WorkerAssignments, adapter.assignments).publish(dataset)
+
+    def _stop_persistent_workers(self) -> None:
+        iterator, self._iterator = self._iterator, None
+        if iterator is not None:
+            iterator._shutdown_workers()
 
     def __iter__(self):
         dataset = self._streaming_dataset
@@ -5232,11 +5442,21 @@ class StreamingDataLoader(DataLoader):
                         "counts"
                     )
             dataset._reset_consumed_rows()
+            if self.persistent_workers:
+                try:
+                    self._prepare_persistent_workers()
+                    iterator = super().__iter__()
+                except BaseException:
+                    self._stop_persistent_workers()
+                    raise
+            else:
+                iterator = super().__iter__()
             return _ConsumerCommitIterator(
-                super().__iter__(),
+                iterator,
                 dataset,
                 owner_token=owner_token,
                 require_uniform=self.num_workers > 1 or packed,
+                persistent_loader=self if self.persistent_workers else None,
             )
         except BaseException:
             if owner_token is not None:
