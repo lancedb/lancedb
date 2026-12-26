@@ -769,81 +769,88 @@ def _array_element_to_sql(value) -> str:
         and _list_of_times(value.type)
     ):
         value = value.cast(_with_nanosecond_times(value.type))
-    if isinstance(value, (dict, pa.StructScalar)) or _is_struct_list(value):
-        return _struct_element_to_sql(value, set())
     return _nested_value_to_sql(value)
 
 
-def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
-    if pa.types.is_dictionary(data_type):
-        value_type = _as_python_field_types(data_type.value_type)
-        if value_type != data_type.value_type:
-            return value_type
-    if pa.types.is_time32(data_type):
-        # A Python time is written as Time64(Microsecond).
-        return pa.time64("us")
-    if not pa.types.is_time(data_type) and _list_of_times(data_type):
-        return _with_nanosecond_times(data_type)
-    if pa.types.is_struct(data_type):
-        return pa.struct(
-            [field.with_type(_as_python_field_types(field.type)) for field in data_type]
-        )
-    return data_type
-
-
-def _nanosecond_time_fields(value, path=()):
-    """Field paths requiring nanoseconds across the structs in a Python list."""
+def _struct_time_fields(value, path=(), in_list=False):
+    """Yield the SQL time unit at each field path across list elements."""
     if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
         if value.is_valid:
-            yield from _nanosecond_time_fields(value.value, path)
-    elif isinstance(value, pa.Time64Scalar) and value.type.unit == "ns":
-        yield path
-    elif (
-        isinstance(value, dict) or isinstance(value, pa.StructScalar) and value.is_valid
+            yield from _struct_time_fields(value.value, path, in_list)
+    elif isinstance(value, (time, pa.Time32Scalar, pa.Time64Scalar)):
+        if path:
+            # Python lists render time elements as nanoseconds.
+            unit = "us" if isinstance(value, time) else value.type.unit
+            yield path, "ns" if in_list else unit
+    elif isinstance(value, dict) or (
+        isinstance(value, pa.StructScalar) and value.is_valid
     ):
         for key in value.keys():
-            yield from _nanosecond_time_fields(value[key], (*path, key))
+            yield from _struct_time_fields(value[key], (*path, key))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _struct_time_fields(item, path, True)
+    elif _is_struct_list(value):
+        for item in value.values:
+            yield from _struct_time_fields(item, path)
+    elif (
+        path
+        and isinstance(
+            value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar)
+        )
+        and _list_of_times(value.type)
+    ):
+        yield path, _list_leaf_type(value.type).unit
 
 
-def _struct_element_to_sql(value, ns_fields, path=()) -> str:
+def _struct_element_to_sql(value, mixed_fields, path=()) -> str:
     if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
         return _struct_element_to_sql(
-            value.value if value.is_valid else None, ns_fields, path
+            value.value if value.is_valid else None, mixed_fields, path
         )
+    if path in mixed_fields:
+        if mixed_fields[path] == "us":
+            if isinstance(value, pa.Time32Scalar):
+                value = value.cast(pa.time64("us"))
+            if isinstance(value, (time, pa.Time64Scalar)):
+                return _nested_value_to_sql(value)
+        return _array_element_to_sql(value)
     if isinstance(value, pa.StructScalar) and value.is_valid:
-        value = value.cast(_as_python_field_types(value.type))
         value = {key: value[key] for key in value.keys()}
     if isinstance(value, dict):
         return _struct_to_sql(
-            value, lambda k, v: _struct_element_to_sql(v, ns_fields, (*path, k))
+            value, lambda k, v: _struct_element_to_sql(v, mixed_fields, (*path, k))
         )
-    if _is_struct_list(value):
-        # Inside a Python list, normalize Arrow structs like their Python
-        # siblings. A standalone Arrow literal keeps its declared units.
-        return value_to_sql(list(value.values))
-    if path in ns_fields:
-        return _array_element_to_sql(value)
+    if _is_struct_list(value) or isinstance(value, (list, tuple)):
+        if any(field[: len(path)] == path for field in mixed_fields):
+            items = value.values if _is_struct_list(value) else value
+            return _array_to_sql(
+                [_struct_element_to_sql(item, mixed_fields, path) for item in items]
+            )
     return _nested_value_to_sql(value)
 
 
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    # make_array needs one time unit per field. Widen only the fields that
-    # need nanoseconds: filters require the other fields to keep their units.
-    ns_fields = {
-        path
-        for v in value
-        if isinstance(
-            v, (dict, pa.StructScalar, pa.DictionaryScalar, pa.RunEndEncodedScalar)
-        )
-        for path in _nanosecond_time_fields(v)
-        if path
+    # make_array requires matching time units at each field path. Filters
+    # also require the original unit wherever the values already agree.
+    units = {}
+    for v in value:
+        if isinstance(v, (dict, list, tuple, pa.Scalar)):
+            for path, unit in _struct_time_fields(v):
+                units.setdefault(path, set()).add(unit)
+    mixed_fields = {
+        path: "ns" if "ns" in seen else "us"
+        for path, seen in units.items()
+        if len(seen) > 1
     }
-    if ns_fields:
-        elements = [_struct_element_to_sql(v, ns_fields) for v in value]
-    else:
-        elements = [_array_element_to_sql(v) for v in value]
+    if mixed_fields:
+        return _array_to_sql([_struct_element_to_sql(v, mixed_fields) for v in value])
+    return _array_to_sql([_array_element_to_sql(v) for v in value])
+
+
+def _array_to_sql(elements) -> str:
     numbers = [e for e in elements if e != "NULL"]
     if (
         numbers
