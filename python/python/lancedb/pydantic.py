@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import types
 from abc import ABC, abstractmethod
@@ -85,7 +86,22 @@ def _vector_item_schema(value_type: pa.DataType) -> CoreSchema:
             )
         return core_schema.int_schema(ge=0, le=2**bit_width - 1)
     if isinstance(value_type, pa.DataType) and pa.types.is_floating(value_type):
-        return core_schema.float_schema()
+        if value_type.bit_width == 64:
+            return core_schema.float_schema()
+        # Round-to-nearest overflows halfway between the largest finite
+        # value and the next power of two. Values just below still fit.
+        limit = 65520.0 if value_type.bit_width == 16 else float(2**128 - 2**103)
+
+        def check_overflow(value: float) -> float:
+            if abs(value) >= limit and math.isfinite(value):
+                raise ValueError(
+                    f"Vector element would overflow float{value_type.bit_width}"
+                )
+            return value
+
+        return core_schema.no_info_after_validator_function(
+            check_overflow, core_schema.float_schema()
+        )
     raise TypeError(
         "value_type must be an integer or floating point Arrow type, "
         f"got {value_type!r}"
@@ -105,7 +121,9 @@ def Vector(
     dim : int
         The dimension of the vector.
     value_type : pyarrow.DataType, optional
-        The value type of the vector, by default pa.float32()
+        The value type of the vector, by default pa.float32().
+        Validation rejects finite values that would round to infinity in
+        float16 or float32. Rescale the values or use pa.float64() instead.
     nullable : bool, optional
         Whether the vector is nullable, by default it is True.
 
@@ -209,7 +227,9 @@ def MultiVector(
     dim : int
         The dimension of each vector in the multi-vector.
     value_type : pyarrow.DataType, optional
-        The value type of the vectors, by default pa.float32()
+        The value type of the vectors, by default pa.float32().
+        Validation rejects finite values that would round to infinity in
+        float16 or float32. Rescale the values or use pa.float64() instead.
     nullable : bool, optional
         Whether the multi-vector is nullable, by default it is True.
 

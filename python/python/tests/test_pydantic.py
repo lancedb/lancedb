@@ -3,6 +3,7 @@
 
 import inspect
 import json
+import math
 import sys
 import warnings
 from datetime import date, datetime, time, timedelta, timezone
@@ -1011,6 +1012,43 @@ def test_integer_vector_elements_must_fit_value_type(
     for value in invalid:
         with pytest.raises(pydantic.ValidationError):
             Row(payload=shape([value, valid[0]]))
+
+
+@pytest.mark.parametrize("vector_type", [Vector, MultiVector])
+@pytest.mark.parametrize(
+    "value_type, limit",
+    [(pa.float16(), 65520.0), (pa.float32(), float(2**128 - 2**103))],
+)
+def test_float_vector_overflow(vector_type, value_type, limit):
+    annotation = vector_type(2, value_type=value_type)
+
+    class Row(LanceModel):
+        payload: annotation
+
+    def shape(values):
+        return [values] if vector_type is MultiVector else values
+
+    # The previous representable Python float still rounds to a finite value.
+    near = math.nextafter(limit, 0.0)
+    valid = shape([-near, near])
+    assert Row(payload=valid).model_dump()["payload"] == valid
+    for value in (limit, -limit, 1e40, -1e40):
+        with pytest.raises(pydantic.ValidationError, match="overflow") as exc:
+            Row(payload=shape([0, value]))
+        loc = ("payload", 0, 1) if vector_type is MultiVector else ("payload", 1)
+        assert exc.value.errors()[0]["loc"] == loc
+
+    # An explicit non-finite input still reaches the ingestion policy.
+    Row(payload=shape([math.inf, math.nan]))
+
+
+def test_float_vector_overflow_wider_type(mem_db):
+    class Row(LanceModel):
+        vector: Vector(2, pa.float64())
+
+    row = Row(vector=[1e40, -1e40])
+    table = mem_db.create_table("wide", data=[row])
+    assert table.to_arrow()["vector"][0].as_py() == [1e40, -1e40]
 
 
 @pytest.mark.parametrize("vector_type", [Vector, MultiVector])
