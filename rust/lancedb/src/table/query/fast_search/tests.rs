@@ -171,6 +171,32 @@ async fn mismatch_preserves_exact_search_and_bypass() {
 }
 
 #[tokio::test]
+async fn bypass_uses_the_metric_of_the_index() {
+    for (metric, nearest) in [
+        (DistanceType::L2, 0),
+        (DistanceType::Cosine, 1),
+        (DistanceType::Dot, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = distinct_metric_table(dir.path().to_str().unwrap()).await;
+        let exact = search(&table).bypass_vector_index();
+        assert_eq!(ids(exact.clone()).await, [0]);
+
+        create_indexes(&table, "vector", &[("first", metric)]).await;
+        assert_eq!(ids(search(&table)).await, [nearest], "{metric}");
+        assert_eq!(ids(exact.clone()).await, [nearest], "{metric}");
+        let batch = exact.clone().add_query_vector(QUERY).unwrap();
+        assert_eq!(ids(batch).await, [nearest, nearest], "{metric}");
+        let l2 = exact.clone().distance_type(DistanceType::L2);
+        assert_eq!(ids(l2).await, [0], "{metric}");
+
+        // Older indexes don't have the metric in the manifest.
+        revise_indices(&table, |_, indices| indices[0].index_details = None).await;
+        assert_eq!(ids(exact).await, [nearest], "{metric}");
+    }
+}
+
+#[tokio::test]
 async fn first_default_is_usable_even_when_several_metrics_cover() {
     let dir = tempfile::tempdir().unwrap();
     let table = distinct_metric_table(dir.path().to_str().unwrap()).await;

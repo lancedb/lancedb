@@ -2630,7 +2630,8 @@ impl VectorQuery {
     /// On an Embedded base-table search, disable [`QueryBase::fast_search`]
     /// to scan eligible vectors exhaustively. With fast search enabled,
     /// bypassing the index returns no rows. An exact scan can provide ground
-    /// truth for measuring index recall.
+    /// truth for measuring index recall. If no metric is set, it uses the metric
+    /// of the index.
     pub fn bypass_vector_index(mut self) -> Self {
         self.request.use_index = false;
         self
