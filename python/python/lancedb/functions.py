@@ -3656,27 +3656,36 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
         return True
     # The decorator's own result is the one wrapper known to behave like
     # `target`; any other binding may differ from the packaged definition.
-    if type(bound) is FunctionDefinition:
-        bound = bound._function
-    return bound is target or _is_earlier_version(bound, target)
-
-
-def _is_earlier_version(bound: Any, target: Any) -> bool:
-    """Whether `target` is about to replace `bound`, as when a notebook cell runs
-    again: the decorator runs before the module binds the new definition."""
-    if type(bound) is not type(target) or hasattr(bound, "__wrapped__"):
-        return False
-    if (bound.__module__, bound.__qualname__) != (
-        target.__module__,
-        target.__qualname__,
-    ):
-        return False
-    if not inspect.isfunction(target):
+    if type(bound) is FunctionDefinition and bound._function is target:
         return True
-    old, new = bound.__code__, target.__code__
-    return old.co_filename != new.co_filename or (
-        old.co_firstlineno <= new.co_firstlineno
-    )
+    # A notebook cell can run again. The name still means the earlier definition then,
+    # until the module binds the result of the decorator to it.
+    return _is_being_defined(target, namespace)
+
+
+def _is_being_defined(target: Any, namespace: Mapping[str, Any]) -> bool:
+    """Whether the module is running the statement that defines `target`, which calls
+    its decorators right now."""
+    members = vars(target).values() if inspect.isclass(target) else (target,)
+    codes = {
+        id(getattr(getattr(member, "__func__", member), "__code__", None))
+        for member in members
+    } - {id(None)}
+    frame = inspect.currentframe()
+    while frame is not None:
+        if frame.f_globals is namespace and frame.f_locals is namespace:
+            for code in frame.f_code.co_consts:
+                if not isinstance(code, types.CodeType):
+                    continue
+                own = [code]
+                if inspect.isclass(target):
+                    own = [c for c in code.co_consts if isinstance(c, types.CodeType)]
+                if code.co_name == target.__name__ and codes & set(map(id, own)):
+                    lines = [line for _, _, line in code.co_lines() if line]
+                    if code.co_firstlineno <= frame.f_lineno <= max(lines):
+                        return True
+        frame = frame.f_back
+    return False
 
 
 def _public_module(module_name: str, qualname: str, value: Any) -> str:

@@ -1323,36 +1323,76 @@ def test_function_recursion_versus_a_rebound_module_name(tmp_path):
         function(raw_fact)
 
 
-def test_recursive_function_can_be_defined_again():
-    """A notebook cell can run again, which defines the same names once more."""
-    cell = (
-        "def fact(value: int) -> int:\n"
-        "    return 1 if value <= 1 else value * fact(value - 1)\n"
-    )
+@pytest.fixture
+def run_cell():
+    """Runs source like a notebook does, in one module but with a file per cell."""
     module = types.ModuleType("rerun_udfs")
+    module.function = function
     sys.modules["rerun_udfs"] = module
-    try:
-        # First without the decorator, and then twice with it.
-        for run, decorate in enumerate([lambda raw: raw, function, function]):
-            filename = f"<rerun cell {run}>"
-            linecache.cache[filename] = (len(cell), None, cell.splitlines(True), None)
-            earlier = module.__dict__.get("fact")
-            exec(compile(cell, filename, "exec"), module.__dict__)
-            raw = module.fact
-            if earlier is not None:
-                module.fact = earlier  # as it is while the decorator runs
-            module.fact = decorate(raw)
-        assert _run_packaged(module.fact, 5) == 120
+    filenames = []
 
-        # A later function of that name replaced this one, and does something else.
-        source = f"{cell}first = fact\n{cell}"
-        filename = "<rerun cell same>"
-        linecache.cache[filename] = (len(source), None, source.splitlines(True), None)
-        exec(compile(source, filename, "exec"), module.__dict__)
+    def run(source: str) -> types.ModuleType:
+        filenames.append(f"<rerun cell {len(filenames)}>")
+        lines = source.splitlines(True)
+        linecache.cache[filenames[-1]] = (len(source), None, lines, filenames[-1])
+        exec(compile(source, filenames[-1], "exec"), module.__dict__)
+        return module
+
+    yield run
+    del sys.modules["rerun_udfs"]
+    for filename in filenames:
+        linecache.cache.pop(filename, None)
+
+
+_FACT = """def fact(value: int) -> int:
+    return 1 if value <= 1 else value * fact(value - 1)
+"""
+
+_SCORE = """class Score:
+    scale = {scale}
+
+    def __call__(self, value: int) -> int:
+        return value * Score.scale
+"""
+
+
+def test_function_that_names_itself_can_be_defined_again(run_cell):
+    run_cell(_FACT)
+    for decorator in ("@function", "@function", "@function(\n    pip=[],\n)"):
+        module = run_cell(f"{decorator}\n{_FACT}")
+        assert _run_packaged(module.fact, 5) == 120
+    # Twice in one cell, and after the name was something else.
+    module = run_cell(f"fact = 5\n@function\n{_FACT}@function\n{_FACT}")
+    assert _run_packaged(module.fact, 5) == 120
+
+    for scale in (2, 3):
+        module = run_cell("@function\n" + _SCORE.format(scale=scale))
+        source = base64.b64decode(
+            module.Score.registration_request.artifact.content.data
+        )
+        worker = types.ModuleType("rerun_worker")
+        exec(source, worker.__dict__)
+        assert worker.Score()(7) == 7 * scale
+
+
+@pytest.mark.parametrize("cells", ["one", "several"])
+def test_saved_function_that_names_another_one_is_rejected(run_cell, cells):
+    """The name in the saved definition means the later one, which differs."""
+    steps = [
+        f"{_FACT}saved = fact\n",
+        "def fact(value: int) -> int:\n    return 10\n",
+        _SCORE.format(scale=2) + "saved_class = Score\n",
+        _SCORE.format(scale=10),
+    ]
+    for source in ["".join(steps)] if cells == "one" else steps:
+        module = run_cell(source)
+    assert module.saved(3) == 30
+    assert module.saved_class()(7) == 70
+    for name in ("saved", "saved_class"):
         with pytest.raises(ValueError, match="binds that name to another value"):
-            function(module.first)
-    finally:
-        del sys.modules["rerun_udfs"]
+            function(getattr(module, name))
+        with pytest.raises(ValueError, match="binds that name to another value"):
+            run_cell(f"function({name})\n")
 
 
 def test_canonical_arrow_type_uses_exact_json_for_list_child_properties():
