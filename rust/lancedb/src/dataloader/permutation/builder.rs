@@ -21,7 +21,7 @@ use crate::{
             FixedWindows, ScanOptions, WINDOW_LENGTH_CONFIG_KEY, WINDOW_START_COL, WindowSpec,
         },
     },
-    query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
+    query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select, and_sql_filters},
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -208,9 +208,13 @@ impl PermutationBuilder {
 
     /// Configures a filter to apply to the base table.
     ///
-    /// Only rows matching the filter will be included in the permutation.
+    /// Only rows matching the filter will be included in the permutation. If this is
+    /// called more than once, rows have to match all of the filters.
     pub fn with_filter(mut self, filter: String) -> Self {
-        self.config.filter = Some(filter);
+        self.config.filter = Some(match self.config.filter.take() {
+            Some(existing) => and_sql_filters(&existing, &filter),
+            None => filter,
+        });
         self
     }
 
@@ -638,6 +642,26 @@ mod tests {
             "Permutation table should only contain row_id and split_id columns, but found: {:?}",
             field_names,
         );
+    }
+
+    #[tokio::test]
+    async fn test_repeated_filters_are_combined() {
+        let db = connect("memory://").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(1));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+
+        let permutation = PermutationBuilder::new(table)
+            .with_filter("value < 10 OR value >= 90 -- both ends".to_string())
+            .with_filter("value % 2 = 0 OR value = 5".to_string())
+            .with_filter("value > 2".to_string())
+            .build()
+            .await
+            .unwrap();
+
+        // 4, 5, 6, 8 and 90, 92, 94, 96, 98
+        assert_eq!(permutation.count_rows(None).await.unwrap(), 9);
     }
 
     #[tokio::test]

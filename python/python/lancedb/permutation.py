@@ -397,6 +397,7 @@ class PermutationBuilder:
 
         The filter should be an SQL statement that returns a boolean value for each row.
         Only rows where the filter is true will be included in the permutation.
+        If this is called more than once, rows have to match all of the filters.
         """
         self._async.filter(filter)
         return self

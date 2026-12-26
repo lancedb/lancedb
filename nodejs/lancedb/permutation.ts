@@ -216,6 +216,8 @@ export class PermutationBuilder {
   /**
    * Configure filtering for the permutation.
    *
+   * If this is called more than once, rows have to match all of the filters.
+   *
    * @param filter - SQL filter expression
    * @returns A new PermutationBuilder instance
    * @example
