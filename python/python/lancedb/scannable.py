@@ -3,6 +3,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import singledispatch
 import sys
 import threading
@@ -12,11 +13,634 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from ._lancedb import _validate_arrow_extensions
+from ._lancedb import (
+    _localize_naive_timestamp_array as _rust_localize_naive_timestamp_array,
+    _validate_arrow_extensions,
+)
 from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
 from ._blob_cast import _cast_table_with_blobs
 from .schema import is_blob_like_field
+
+
+def _needs_timezone_localization(
+    source_type: pa.DataType, target_type: pa.DataType
+) -> bool:
+    if pa.types.is_dictionary(source_type) or pa.types.is_dictionary(target_type):
+        src_val = (
+            source_type.value_type
+            if pa.types.is_dictionary(source_type)
+            else source_type
+        )
+        tgt_val = (
+            target_type.value_type
+            if pa.types.is_dictionary(target_type)
+            else target_type
+        )
+        return _needs_timezone_localization(src_val, tgt_val)
+    if (
+        pa.types.is_timestamp(source_type)
+        and source_type.tz is None
+        and pa.types.is_timestamp(target_type)
+        and target_type.tz is not None
+    ):
+        return True
+    if pa.types.is_struct(source_type) and pa.types.is_struct(target_type):
+        return any(
+            target_type.get_field_index(child.name) != -1
+            and _needs_timezone_localization(
+                child.type, target_type.field(child.name).type
+            )
+            for child in source_type
+        )
+    if (
+        pa.types.is_list(source_type)
+        or pa.types.is_large_list(source_type)
+        or pa.types.is_fixed_size_list(source_type)
+    ) and (
+        pa.types.is_list(target_type)
+        or pa.types.is_large_list(target_type)
+        or pa.types.is_fixed_size_list(target_type)
+    ):
+        return _needs_timezone_localization(
+            source_type.value_type, target_type.value_type
+        )
+    if pa.types.is_map(source_type) and pa.types.is_map(target_type):
+        return _needs_timezone_localization(
+            source_type.key_type, target_type.key_type
+        ) or _needs_timezone_localization(source_type.item_type, target_type.item_type)
+    return False
+
+
+def _localize_naive_timestamps(column: pa.Array, target_type: pa.DataType) -> pa.Array:
+    """Attach target timezone as wall-clock time to naive timestamps before casting."""
+    src_type = column.type
+    if pa.types.is_dictionary(src_type):
+        tgt_val_type = (
+            target_type.value_type
+            if pa.types.is_dictionary(target_type)
+            else target_type
+        )
+        if not _needs_timezone_localization(src_type.value_type, tgt_val_type):
+            return column
+        localized_dict = _localize_naive_timestamps(column.dictionary, tgt_val_type)
+        return pa.DictionaryArray.from_arrays(
+            column.indices, localized_dict, ordered=src_type.ordered
+        )
+    if pa.types.is_dictionary(target_type):
+        target_type = target_type.value_type
+    if (
+        pa.types.is_timestamp(src_type)
+        and src_type.tz is None
+        and pa.types.is_timestamp(target_type)
+        and target_type.tz is not None
+    ):
+        return _rust_localize_naive_timestamp_array(column, target_type)
+    if pa.types.is_struct(src_type) and pa.types.is_struct(target_type):
+        child_arrays = []
+        child_fields = []
+        changed = False
+        for i, src_child in enumerate(src_type):
+            child_arr = column.field(i)
+            if target_type.get_field_index(src_child.name) != -1:
+                tgt_child = target_type.field(src_child.name)
+                if _needs_timezone_localization(src_child.type, tgt_child.type):
+                    child_arr = _localize_naive_timestamps(child_arr, tgt_child.type)
+                    changed = True
+            child_arrays.append(child_arr)
+            child_fields.append(src_child.with_type(child_arr.type))
+        if not changed:
+            return column
+        mask = column.is_null() if column.null_count else None
+        return pa.StructArray.from_arrays(child_arrays, fields=child_fields, mask=mask)
+    if (pa.types.is_list(src_type) or pa.types.is_large_list(src_type)) and (
+        pa.types.is_list(target_type)
+        or pa.types.is_large_list(target_type)
+        or pa.types.is_fixed_size_list(target_type)
+    ):
+        if not _needs_timezone_localization(
+            src_type.value_type, target_type.value_type
+        ):
+            return column
+        start = column.offsets[0].as_py() if len(column) else 0
+        end = column.offsets[len(column)].as_py() if len(column) else 0
+        values = _localize_naive_timestamps(
+            column.values.slice(start, end - start), target_type.value_type
+        )
+        offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
+        mask = column.is_null() if column.null_count else None
+        cls = pa.LargeListArray if pa.types.is_large_list(src_type) else pa.ListArray
+        return cls.from_arrays(offsets, values, mask=mask)
+    if pa.types.is_fixed_size_list(src_type) and (
+        pa.types.is_list(target_type)
+        or pa.types.is_large_list(target_type)
+        or pa.types.is_fixed_size_list(target_type)
+    ):
+        if not _needs_timezone_localization(
+            src_type.value_type, target_type.value_type
+        ):
+            return column
+        size = src_type.list_size
+        values = _localize_naive_timestamps(
+            column.values.slice(column.offset * size, len(column) * size),
+            target_type.value_type,
+        )
+        mask = column.is_null() if column.null_count else None
+        return pa.FixedSizeListArray.from_arrays(values, list_size=size, mask=mask)
+    if pa.types.is_map(src_type) and pa.types.is_map(target_type):
+        start = column.offsets[0].as_py() if len(column) else 0
+        end = column.offsets[len(column)].as_py() if len(column) else 0
+        keys = _localize_naive_timestamps(
+            column.keys.slice(start, end - start), target_type.key_type
+        )
+        items = _localize_naive_timestamps(
+            column.items.slice(start, end - start), target_type.item_type
+        )
+        offsets = pc.subtract(
+            column.offsets.slice(0, len(column) + 1),
+            pa.scalar(start, type=pa.int32()),
+        )
+        mask = column.is_null() if column.null_count else None
+        if mask is None:
+            return pa.MapArray.from_arrays(offsets, keys, items)
+        try:
+            return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
+        except TypeError:
+            return _build_nullable_map_array(
+                src_type, keys, items, offsets, mask, len(column)
+            )
+    return column
+
+
+def _build_nullable_map_array(
+    src_type: pa.MapType,
+    keys: pa.Array,
+    items: pa.Array,
+    offsets: pa.Array,
+    mask: pa.BooleanArray,
+    length: int,
+) -> pa.MapArray:
+    # PyArrow < 17 does not accept `mask` on `MapArray.from_arrays`; build the
+    # array directly from int32 offsets and the declared map child fields.
+    key_field = pa.field(src_type.key_field.name, keys.type, nullable=False)
+    item_field = pa.field(
+        src_type.item_field.name,
+        items.type,
+        nullable=src_type.item_field.nullable,
+    )
+    map_type = pa.map_(key_field, item_field, keys_sorted=src_type.keys_sorted)
+    entries = pa.StructArray.from_arrays([keys, items], fields=[key_field, item_field])
+    null_bitmap = pc.invert(mask).buffers()[1]
+    offset_buffer = offsets.cast(pa.int32()).buffers()[1]
+    return pa.Array.from_buffers(
+        map_type,
+        length,
+        [null_bitmap, offset_buffer],
+        children=[entries],
+    )
+
+
+def _localized_field_type(
+    source_type: pa.DataType, target_type: pa.DataType
+) -> pa.DataType:
+    if not _needs_timezone_localization(source_type, target_type):
+        return source_type
+    empty = pa.array([], type=source_type)
+    return _localize_naive_timestamps(empty, target_type).type
+
+
+def _localized_model_type(
+    source_type: pa.DataType, target_type: pa.DataType
+) -> pa.DataType:
+    if pa.types.is_timestamp(source_type) and pa.types.is_timestamp(target_type):
+        if source_type.tz is None and target_type.tz is not None:
+            return pa.timestamp(source_type.unit, "UTC")
+        return source_type
+    if pa.types.is_dictionary(source_type):
+        tgt_val = (
+            target_type.value_type
+            if pa.types.is_dictionary(target_type)
+            else target_type
+        )
+        new_val = _localized_model_type(source_type.value_type, tgt_val)
+        if new_val != source_type.value_type:
+            return pa.dictionary(
+                source_type.index_type, new_val, ordered=source_type.ordered
+            )
+        return source_type
+    if pa.types.is_struct(source_type) and pa.types.is_struct(target_type):
+        tgt_fields = {f.name: f.type for f in target_type}
+        return pa.struct(
+            [
+                f.with_type(_localized_model_type(f.type, tgt_fields[f.name]))
+                if f.name in tgt_fields
+                else f
+                for f in source_type
+            ]
+        )
+    if _is_list_like(source_type) and _is_list_like(target_type):
+        # Preserve the model's container until the destination cast. Its
+        # timestamps already hold UTC instants even when the list sizes differ.
+        vf = source_type.value_field
+        child = vf.with_type(_localized_model_type(vf.type, target_type.value_type))
+        if pa.types.is_fixed_size_list(source_type):
+            return pa.list_(child, source_type.list_size)
+        if pa.types.is_large_list(source_type):
+            return pa.large_list(child)
+        if pa.types.is_list(source_type):
+            return pa.list_(child)
+    if pa.types.is_map(source_type) and pa.types.is_map(target_type):
+        kf = source_type.key_field
+        itf = source_type.item_field
+        return pa.map_(
+            kf.with_type(_localized_model_type(kf.type, target_type.key_type)),
+            itf.with_type(_localized_model_type(itf.type, target_type.item_type)),
+            keys_sorted=source_type.keys_sorted,
+        )
+    return source_type
+
+
+def _localized_model_schema(
+    model_schema: pa.Schema, target_schema: Optional[pa.Schema]
+) -> pa.Schema:
+    if target_schema is None:
+        return model_schema
+    target_fields = {
+        f.name: f.type for f in target_schema if _type_has_timezone_timestamp(f.type)
+    }
+    if not target_fields:
+        return model_schema
+    fields = [
+        f.with_type(_localized_model_type(f.type, target_fields[f.name]))
+        if f.name in target_fields
+        else f
+        for f in model_schema
+    ]
+    return pa.schema(fields, metadata=model_schema.metadata)
+
+
+def _localize_table_naive_timestamps(
+    table: pa.Table, target_schema: Optional[pa.Schema]
+) -> pa.Table:
+    if target_schema is None:
+        return table
+    target_fields = {f.name: f for f in target_schema}
+    for index, field in enumerate(table.schema):
+        tgt = target_fields.get(field.name)
+        if tgt is None or not _needs_timezone_localization(field.type, tgt.type):
+            continue
+        col = table.column(index)
+        chunks = [_localize_naive_timestamps(chunk, tgt.type) for chunk in col.chunks]
+        localized_type = (
+            chunks[0].type if chunks else _localized_field_type(field.type, tgt.type)
+        )
+        new_col = pa.chunked_array(chunks, type=localized_type)
+        table = table.set_column(index, field.with_type(localized_type), new_col)
+    return table
+
+
+def _localize_reader_naive_timestamps(
+    reader: pa.RecordBatchReader, target_schema: Optional[pa.Schema]
+) -> pa.RecordBatchReader:
+    if target_schema is None:
+        return reader
+    target_fields = {f.name: f for f in target_schema}
+    tz_cols = [
+        (index, target_fields[field.name])
+        for index, field in enumerate(reader.schema)
+        if field.name in target_fields
+        and _needs_timezone_localization(field.type, target_fields[field.name].type)
+    ]
+    if not tz_cols:
+        return reader
+    new_fields = list(reader.schema)
+    for index, tgt in tz_cols:
+        src = new_fields[index]
+        new_fields[index] = src.with_type(_localized_field_type(src.type, tgt.type))
+    out_schema = pa.schema(new_fields, metadata=reader.schema.metadata)
+
+    def gen():
+        for batch in reader:
+            for index, tgt in tz_cols:
+                column = _localize_naive_timestamps(batch.column(index), tgt.type)
+                batch = batch.set_column(
+                    index, batch.schema.field(index).with_type(column.type), column
+                )
+            yield batch
+
+    return pa.RecordBatchReader.from_batches(out_schema, gen())
+
+
+def _type_has_timezone_timestamp(dtype: pa.DataType) -> bool:
+    if pa.types.is_dictionary(dtype):
+        dtype = dtype.value_type
+    if pa.types.is_timestamp(dtype):
+        return dtype.tz is not None
+    if pa.types.is_struct(dtype):
+        return any(_type_has_timezone_timestamp(child.type) for child in dtype)
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+    ):
+        return _type_has_timezone_timestamp(dtype.value_type)
+    if pa.types.is_map(dtype):
+        return _type_has_timezone_timestamp(
+            dtype.key_type
+        ) or _type_has_timezone_timestamp(dtype.item_type)
+    return False
+
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_UNIT_TIMEDELTA_DIVISOR = {
+    "s": (1, 0),
+    "ms": (1_000, 0),
+    "us": (1, 1),
+    "ns": (1, 1_000),
+}
+
+
+def _ticks_to_utc_datetime(val: int, unit: str) -> datetime:
+    if unit == "s":
+        return _EPOCH_UTC + timedelta(seconds=val)
+    if unit == "ms":
+        return _EPOCH_UTC + timedelta(milliseconds=val)
+    if unit == "us":
+        return _EPOCH_UTC + timedelta(microseconds=val)
+    return _EPOCH_UTC + timedelta(microseconds=val // 1_000)
+
+
+def _is_object_ndarray(val) -> bool:
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(val, np.ndarray) and val.dtype == object
+
+
+def _is_pandas_dataframe(val) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(val, pd.DataFrame)
+
+
+def _is_object_series(val) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(val, pd.Series) and val.dtype == object
+
+
+def _is_pandas_timestamp(val) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(val, pd.Timestamp)
+
+
+def _is_naive_datetime(val) -> bool:
+    # Check `val == val` so pandas `NaT` (datetime subclass) is treated as null.
+    return (
+        isinstance(val, datetime)
+        and val == val
+        and (val.tzinfo is None or val.utcoffset() is None)
+    )
+
+
+def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schema]):
+    if target_schema is None:
+        return data
+    tz_fields = {
+        f.name: f.type for f in target_schema if _type_has_timezone_timestamp(f.type)
+    }
+    if not tz_fields:
+        return data
+
+    is_rows = isinstance(data, list)
+    is_mapping = not is_rows and isinstance(data, Mapping)
+    is_frame = not is_rows and not is_mapping and _is_pandas_dataframe(data)
+    if not (is_rows or is_mapping or is_frame):
+        return data
+    if is_rows and not data:
+        return data
+
+    naive_buckets: dict[str, list[datetime]] = {}
+    naive_ns_buckets: dict[str, list[int]] = {}
+
+    def _collect(val, dtype: pa.DataType) -> None:
+        if val is None:
+            return
+        if pa.types.is_dictionary(dtype):
+            dtype = dtype.value_type
+        if pa.types.is_timestamp(dtype):
+            if dtype.tz is not None and _is_naive_datetime(val):
+                if _is_pandas_timestamp(val) and val.nanosecond != 0:
+                    naive_ns_buckets.setdefault(dtype.tz, []).append(val.value)
+                else:
+                    naive_buckets.setdefault(dtype.tz, []).append(val)
+        elif pa.types.is_struct(dtype) and isinstance(val, Mapping):
+            for child in dtype:
+                if child.name in val:
+                    _collect(val[child.name], child.type)
+        elif (
+            pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+        ) and (isinstance(val, (list, tuple)) or _is_object_ndarray(val)):
+            for item in val:
+                _collect(item, dtype.value_type)
+        elif pa.types.is_map(dtype):
+            if isinstance(val, Mapping):
+                for k, v in val.items():
+                    _collect(k, dtype.key_type)
+                    _collect(v, dtype.item_type)
+            elif isinstance(val, (list, tuple)) or _is_object_ndarray(val):
+                for entry in val:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        _collect(entry[0], dtype.key_type)
+                        _collect(entry[1], dtype.item_type)
+
+    if is_rows:
+        for row in data:
+            if isinstance(row, Mapping):
+                for name, dtype in tz_fields.items():
+                    if name in row:
+                        _collect(row[name], dtype)
+    elif is_mapping:
+        for name, dtype in tz_fields.items():
+            if name in data:
+                col_vals = data[name]
+                if (
+                    isinstance(col_vals, (list, tuple))
+                    or _is_object_ndarray(col_vals)
+                    or _is_object_series(col_vals)
+                ):
+                    for item in col_vals:
+                        _collect(item, dtype)
+    else:
+        for name, dtype in tz_fields.items():
+            if name in data.columns and data[name].dtype == object:
+                for item in data[name]:
+                    _collect(item, dtype)
+
+    if not naive_buckets and not naive_ns_buckets:
+        return data
+
+    # Localize ordinary Python `datetime` values at microsecond precision so
+    # downstream safe schema casting checks narrowing casts (`ms`, `s`), and
+    # keep sub-microsecond `pandas.Timestamp` values at nanosecond precision.
+    localized_iters: dict[str, Iterator[datetime]] = {}
+    for tz, dts in naive_buckets.items():
+        arr = pa.array(dts, type=pa.timestamp("us"))
+        localized_arr = _rust_localize_naive_timestamp_array(
+            arr, pa.timestamp("us", tz)
+        )
+        ticks = localized_arr.cast(pa.int64()).to_pylist()
+        localized_iters[tz] = iter([_ticks_to_utc_datetime(t, "us") for t in ticks])
+
+    localized_ns_iters: dict[str, Iterator[datetime]] = {}
+    if naive_ns_buckets:
+        pd_mod = sys.modules["pandas"]
+        for tz, ns_vals in naive_ns_buckets.items():
+            arr = pa.array(ns_vals, type=pa.timestamp("ns"))
+            localized_arr = _rust_localize_naive_timestamp_array(
+                arr, pa.timestamp("ns", tz)
+            )
+            ticks = localized_arr.cast(pa.int64()).to_pylist()
+            localized_ns_iters[tz] = iter(
+                [pd_mod.Timestamp(t, tz=timezone.utc) for t in ticks]
+            )
+
+    def _replace(val, dtype: pa.DataType):
+        if val is None:
+            return val
+        if pa.types.is_dictionary(dtype):
+            dtype = dtype.value_type
+        if pa.types.is_timestamp(dtype):
+            if dtype.tz is not None and _is_naive_datetime(val):
+                if _is_pandas_timestamp(val) and val.nanosecond != 0:
+                    return next(localized_ns_iters[dtype.tz])
+                return next(localized_iters[dtype.tz])
+            return val
+        if pa.types.is_struct(dtype) and isinstance(val, Mapping):
+            updated = None
+            for child in dtype:
+                if child.name in val:
+                    old_v = val[child.name]
+                    new_v = _replace(old_v, child.type)
+                    if new_v is not old_v:
+                        if updated is None:
+                            updated = dict(val)
+                        updated[child.name] = new_v
+            return updated if updated is not None else val
+        if (
+            pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+        ):
+            if isinstance(val, (list, tuple)):
+                new_items = [_replace(item, dtype.value_type) for item in val]
+                if any(new_i is not old_i for new_i, old_i in zip(new_items, val)):
+                    return type(val)(new_items)
+                return val
+            if _is_object_ndarray(val):
+                new_items = [_replace(item, dtype.value_type) for item in val]
+                if any(new_i is not old_i for new_i, old_i in zip(new_items, val)):
+                    return sys.modules["numpy"].array(new_items, dtype=object)
+                return val
+        if pa.types.is_map(dtype):
+            if isinstance(val, Mapping):
+                new_pairs = []
+                changed = False
+                for k, v in val.items():
+                    nk = _replace(k, dtype.key_type)
+                    nv = _replace(v, dtype.item_type)
+                    if nk is not k or nv is not v:
+                        changed = True
+                    new_pairs.append((nk, nv))
+                if not changed:
+                    return val
+                localized = dict(new_pairs)
+                if len(localized) != len(new_pairs):
+                    raise ValueError("Timezone conversion produced a duplicate map key")
+                return localized
+            if isinstance(val, (list, tuple)) or _is_object_ndarray(val):
+                new_entries = []
+                changed = False
+                for entry in val:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        k, v = entry
+                        nk = _replace(k, dtype.key_type)
+                        nv = _replace(v, dtype.item_type)
+                        if nk is not k or nv is not v:
+                            changed = True
+                        new_entries.append(
+                            (nk, nv) if isinstance(entry, tuple) else [nk, nv]
+                        )
+                    else:
+                        new_entries.append(entry)
+                if not changed:
+                    return val
+                if _is_object_ndarray(val):
+                    return sys.modules["numpy"].array(new_entries, dtype=object)
+                return type(val)(new_entries)
+        return val
+
+    if is_rows:
+        out_rows = []
+        for row in data:
+            if isinstance(row, Mapping):
+                updated = None
+                for name, dtype in tz_fields.items():
+                    if name in row:
+                        old_v = row[name]
+                        new_v = _replace(old_v, dtype)
+                        if new_v is not old_v:
+                            if updated is None:
+                                updated = dict(row)
+                            updated[name] = new_v
+                out_rows.append(updated if updated is not None else row)
+            else:
+                out_rows.append(row)
+        return out_rows
+
+    if is_mapping:
+        updated_map = None
+        for name, dtype in tz_fields.items():
+            if name not in data:
+                continue
+            col_vals = data[name]
+            if not (
+                isinstance(col_vals, (list, tuple))
+                or _is_object_ndarray(col_vals)
+                or _is_object_series(col_vals)
+            ):
+                continue
+            old_items = list(col_vals)
+            new_items = [_replace(item, dtype) for item in old_items]
+            if any(new_i is not old_i for new_i, old_i in zip(new_items, old_items)):
+                if updated_map is None:
+                    updated_map = dict(data)
+                if _is_object_ndarray(col_vals):
+                    updated_map[name] = sys.modules["numpy"].array(
+                        new_items, dtype=object
+                    )
+                elif _is_object_series(col_vals):
+                    updated_map[name] = sys.modules["pandas"].Series(
+                        new_items,
+                        index=col_vals.index,
+                        name=col_vals.name,
+                        dtype=object,
+                    )
+                else:
+                    updated_map[name] = type(col_vals)(new_items)
+        return updated_map if updated_map is not None else data
+
+    updated_df = None
+    for name, dtype in tz_fields.items():
+        if name not in data.columns or data[name].dtype != object:
+            continue
+        old_items = data[name].tolist()
+        new_items = [_replace(item, dtype) for item in old_items]
+        if any(new_i is not old_i for new_i, old_i in zip(new_items, old_items)):
+            if updated_df is None:
+                updated_df = data.copy(deep=False)
+            updated_df[name] = sys.modules["pandas"].Series(
+                new_items, index=data.index, dtype=object
+            )
+    return updated_df if updated_df is not None else data
 
 
 def _validate_batch_extensions(
@@ -736,6 +1360,8 @@ def _from_iterable(
     first_item = next(data, None)
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
+    if target_schema is not None:
+        first_item = _localize_python_rows_naive_datetimes(first_item, target_schema)
     first = to_arrow(first_item)
     first_schema = first.schema
     normalized_lists = (
@@ -743,6 +1369,7 @@ def _from_iterable(
     )
     if normalized_lists:
         first = _without_list_views(first)
+    first = _localize_table_naive_timestamps(first, target_schema)
     resolved_nulls = False
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
@@ -754,6 +1381,8 @@ def _from_iterable(
     def iter():
         yield from first.to_batches()
         for item in data:
+            if target_schema is not None:
+                item = _localize_python_rows_naive_datetimes(item, target_schema)
             batch = to_arrow(item)
             _validate_batch_extensions(batch.schema, schema, target_schema)
             if target_schema is not None:
@@ -768,6 +1397,7 @@ def _from_iterable(
                 _check_no_added_children(batch.schema, schema)
             if resolved_nulls or batch.schema != schema:
                 batch = _without_list_views(batch)
+            batch = _localize_table_naive_timestamps(batch, target_schema)
             if batch.schema != schema:
                 try:
                     batch = _cast_table_with_blobs(batch, schema)

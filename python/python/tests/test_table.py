@@ -13564,6 +13564,431 @@ def test_create_table_from_lancemodel_instances_computes_embeddings(tmp_path):
     assert rows[2]["vector"] == list(func.compute_source_embeddings(["world"])[0])
 
 
+def test_naive_datetime_timezone_consistent_across_write_paths(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    ny_tz = ZoneInfo("America/New_York")
+    naive_dt = datetime(2026, 1, 2, 3, 4, 5)
+    expected = datetime(2026, 1, 2, 3, 4, 5, tzinfo=ny_tz)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+            pa.field(
+                "meta",
+                pa.struct([pa.field("t", pa.timestamp("us", tz="America/New_York"))]),
+            ),
+            pa.field("history", pa.list_(pa.timestamp("us", tz="America/New_York"))),
+        ]
+    )
+    row = {
+        "id": 1,
+        "ts": naive_dt,
+        "meta": {"t": naive_dt},
+        "history": [naive_dt],
+    }
+
+    db = lancedb.connect(tmp_path)
+    created = db.create_table("created", [row], schema=schema)
+    added = db.create_table("added", schema=schema)
+    added.add([row])
+    added_drop = db.create_table("added_drop", schema=schema)
+    added_drop.add([row], on_bad_vectors="drop")
+    merged = db.create_table("merged", schema=schema)
+    merged.merge_insert("id").when_not_matched_insert_all().execute([row])
+
+    for tbl in (created, added, added_drop, merged):
+        got = tbl.to_arrow().to_pylist()[0]
+        assert got["ts"] == expected
+        assert got["meta"]["t"] == expected
+        assert got["history"] == [expected]
+
+    # Timezone-aware datetimes are still stored as their exact instant.
+    aware_utc = datetime(2026, 1, 2, 8, 4, 5, tzinfo=timezone.utc)
+    merged.merge_insert("id").when_matched_update_all().execute(
+        [{"id": 1, "ts": aware_utc, "meta": {"t": aware_utc}, "history": [aware_utc]}]
+    )
+    got_aware = merged.to_arrow().to_pylist()[0]
+    assert got_aware["ts"] == expected
+    assert got_aware["meta"]["t"] == expected
+    assert got_aware["history"] == [expected]
+
+
+def test_naive_datetime_timezone_edge_cases(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    db = lancedb.connect(tmp_path)
+
+    # 1. Future DST beyond 2038 must use ZoneInfo rules, matching add().
+    ny_tz = ZoneInfo("America/New_York")
+    future_naive = datetime(2050, 7, 1, 12, 0, 0)
+    future_expected = datetime(2050, 7, 1, 12, 0, 0, tzinfo=ny_tz)
+    ny_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    t_add = db.create_table("future_add", schema=ny_schema)
+    t_add.add([{"id": 1, "ts": future_naive}])
+    t_create = db.create_table(
+        "future_create", [{"id": 1, "ts": future_naive}], schema=ny_schema
+    )
+    t_drop = db.create_table("future_drop", schema=ny_schema)
+    t_drop.add([{"id": 1, "ts": future_naive}], on_bad_vectors="drop")
+    t_merge = db.create_table("future_merge", schema=ny_schema)
+    t_merge.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 1, "ts": future_naive}]
+    )
+    for tbl in (t_add, t_create, t_drop, t_merge):
+        assert tbl.to_arrow().to_pylist()[0]["ts"] == future_expected
+
+    # 2. Pre-1970 and fixed-offset timezone strings work without tzdb failures.
+    offset_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="+00:00")),
+        ]
+    )
+    naive_ts = datetime(2026, 1, 2, 3, 4, 5)
+    t_offset = db.create_table("offset", schema=offset_schema)
+    t_offset.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 1, "ts": naive_ts}]
+    )
+    assert t_offset.to_arrow().to_pylist()[0]["ts"] == datetime(
+        2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc
+    )
+
+    # 3. High timestamp in ns that fits in target us must not overflow intermediate ns.
+    gmt5_us_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="Etc/GMT+5")),
+        ]
+    )
+    high_dt = datetime(2262, 4, 11, 23, 0, 0)
+    high_ns = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "ts": pa.array([high_dt], type=pa.timestamp("ns")),
+        }
+    )
+    t_high_add = db.create_table("high_add", schema=gmt5_us_schema)
+    t_high_add.add([{"id": 1, "ts": high_dt}])
+    t_high_create = db.create_table("high_create", high_ns, schema=gmt5_us_schema)
+    assert (
+        t_high_create.to_arrow().to_pylist()[0]["ts"]
+        == (t_high_add.to_arrow().to_pylist()[0]["ts"])
+    )
+
+    gmt5_ns_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("ns", tz="Etc/GMT+5")),
+        ]
+    )
+    t_high_ns = db.create_table("high_ns", schema=gmt5_ns_schema)
+    with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+        t_high_ns.add([{"id": 1, "ts": high_dt}])
+    with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+        t_high_ns.merge_insert("id").when_not_matched_insert_all().execute(high_ns)
+
+    # 4. Dictionary-encoded naive timestamps preserve values and nulls cleanly.
+    dict_ts = pa.array(
+        [naive_ts, None, naive_ts], type=pa.timestamp("us")
+    ).dictionary_encode()
+    dict_tbl = pa.table({"id": pa.array([1, 2, 3], type=pa.int64()), "ts": dict_ts})
+    t_dict = db.create_table("dict_ts", dict_tbl, schema=ny_schema)
+    ny_expected = datetime(2026, 1, 2, 3, 4, 5, tzinfo=ny_tz)
+    assert [row["ts"] for row in t_dict.to_arrow().to_pylist()] == [
+        ny_expected,
+        None,
+        ny_expected,
+    ]
+
+    # 5. Ambiguous and nonexistent DST wall-clock times fail consistently with add().
+    for bad_dt in (datetime(2026, 3, 8, 2, 30), datetime(2026, 11, 1, 1, 30)):
+        t_bad = db.create_table(f"bad_{bad_dt.month}", schema=ny_schema)
+        with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+            t_bad.add([{"id": 1, "ts": bad_dt}])
+        with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+            t_bad.merge_insert("id").when_not_matched_insert_all().execute(
+                [{"id": 1, "ts": bad_dt}]
+            )
+
+
+def test_naive_datetime_timezone_falls_back_without_tzdata(tmp_path):
+    import zoneinfo
+
+    orig_tzpath = zoneinfo.TZPATH
+    zoneinfo.reset_tzpath(())
+    zoneinfo.ZoneInfo.clear_cache()
+    try:
+        naive_dt = datetime(2026, 1, 2, 3, 4, 5)
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("ts", pa.timestamp("us", tz="Etc/UTC")),
+            ]
+        )
+        db = lancedb.connect(tmp_path)
+        created = db.create_table(
+            "fallback_utc", [{"id": 1, "ts": naive_dt}], schema=schema
+        )
+        assert created.to_arrow()["ts"].cast(pa.int64()).to_pylist() == [
+            1767323045000000
+        ]
+    finally:
+        zoneinfo.reset_tzpath(orig_tzpath)
+        zoneinfo.ZoneInfo.clear_cache()
+
+
+def test_mixed_naive_and_aware_datetime_write_paths(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    ny_tz = ZoneInfo("America/New_York")
+    instant = datetime(2026, 1, 2, 8, 0, 0, tzinfo=timezone.utc)
+    a = {"id": 1, "ts": datetime(2026, 1, 2, 3, 0, 0)}
+    b = {"id": 2, "ts": instant}
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+
+    for idx, (label, make_input) in enumerate(
+        [
+            ("list_naive_first", lambda: [a, b]),
+            ("list_aware_first", lambda: [b, a]),
+            ("iter_naive_first", lambda: iter([[a], [b]])),
+            ("iter_aware_first", lambda: iter([[b], [a]])),
+        ]
+    ):
+        created = db.create_table(f"create_{label}", make_input(), schema=schema)
+        added = db.create_table(f"add_{label}", schema=schema)
+        added.add(make_input())
+        added_drop = db.create_table(f"drop_{label}", schema=schema)
+        added_drop.add(make_input(), on_bad_vectors="drop")
+        merged = db.create_table(f"merge_{label}", schema=schema)
+        merged.merge_insert("id").when_not_matched_insert_all().execute(make_input())
+
+        for tbl in (created, added, added_drop, merged):
+            rows = sorted(tbl.to_arrow().to_pylist(), key=lambda r: r["id"])
+            actual_utc = [r["ts"].astimezone(timezone.utc) for r in rows]
+            assert actual_utc == [instant, instant], (idx, label, actual_utc)
+            assert all(
+                r["ts"].tzinfo == ny_tz or str(r["ts"].tzinfo) == "America/New_York"
+                for r in rows
+            )
+
+
+def _assert_mixed_awareness_roundtrip(db, prefix, schema, make_input, instant):
+    created = db.create_table(f"c_{prefix}", make_input(), schema=schema)
+    added = db.create_table(f"a_{prefix}", schema=schema)
+    added.add(make_input())
+    dropped = db.create_table(f"d_{prefix}", schema=schema)
+    dropped.add(make_input(), on_bad_vectors="drop")
+    merged = db.create_table(f"m_{prefix}", schema=schema)
+    merged.merge_insert("id").when_not_matched_insert_all().execute(make_input())
+
+    for tbl in (created, added, dropped, merged):
+        rows = sorted(tbl.to_arrow().to_pylist(), key=lambda r: r["id"])
+        assert [r["ts"].astimezone(timezone.utc) for r in rows] == [
+            instant,
+            instant,
+        ]
+
+
+def test_dataframe_mapping_map_pairs_and_precision_localization(tmp_path):
+    instant = datetime(2026, 1, 2, 8, 0, 0, tzinfo=timezone.utc)
+    naive = datetime(2026, 1, 2, 3, 0, 0)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+
+    _assert_mixed_awareness_roundtrip(
+        db,
+        "columnar_ndarray",
+        schema,
+        lambda: {
+            "id": np.array([1, 2]),
+            "ts": np.array([naive, instant], dtype=object),
+        },
+        instant,
+    )
+
+    map_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(pa.string(), pa.timestamp("us", "America/New_York"))),
+        ]
+    )
+    make_map_rows = lambda: [{"id": 1, "m": [("a", naive), ("b", instant)]}]  # noqa: E731
+    map_created = db.create_table(
+        "map_pairs_create", make_map_rows(), schema=map_schema
+    )
+    map_added = db.create_table("map_pairs_add", schema=map_schema)
+    map_added.add(make_map_rows(), on_bad_vectors="drop")
+    map_merged = db.create_table("map_pairs_merge", schema=map_schema)
+    map_merged.merge_insert("id").when_not_matched_insert_all().execute(make_map_rows())
+    for tbl in (map_created, map_added, map_merged):
+        entries = dict(tbl.to_arrow().to_pylist()[0]["m"])
+        assert entries["a"].astimezone(timezone.utc) == instant
+        assert entries["b"].astimezone(timezone.utc) == instant
+
+    multi_unit_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ms", pa.timestamp("ms", "UTC")),
+            pa.field("us", pa.timestamp("us", "UTC")),
+        ]
+    )
+    exact_dt = datetime(2026, 1, 2, 3, 4, 5)
+    multi = db.create_table(
+        "multi_unit",
+        [{"id": 1, "ms": exact_dt, "us": exact_dt}],
+        schema=multi_unit_schema,
+    )
+    assert multi.to_arrow()["ms"].cast(pa.int64()).to_pylist() == [1767323045000]
+    assert multi.to_arrow()["us"].cast(pa.int64()).to_pylist() == [1767323045000000]
+
+    lossy_dt = datetime(2026, 1, 2, 3, 4, 5, 123456)
+    for unit in ("ms", "s"):
+        narrow_schema = pa.schema(
+            [("id", pa.int64()), ("ts", pa.timestamp(unit, "UTC"))]
+        )
+        with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
+            db.create_table(
+                f"lossy_create_{unit}",
+                [{"id": 1, "ts": lossy_dt}],
+                schema=narrow_schema,
+            )
+        narrow_tbl = db.create_table(f"lossy_tbl_{unit}", schema=narrow_schema)
+        with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
+            narrow_tbl.merge_insert("id").when_not_matched_insert_all().execute(
+                [{"id": 1, "ts": lossy_dt}]
+            )
+
+
+def test_dataframe_and_pandas_timestamp_map_key_localization(tmp_path):
+    pd = pytest.importorskip("pandas")
+
+    instant = datetime(2026, 1, 2, 8, 0, 0, tzinfo=timezone.utc)
+    naive = datetime(2026, 1, 2, 3, 0, 0)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+    _assert_mixed_awareness_roundtrip(
+        db,
+        "dataframe_mixed",
+        schema,
+        lambda: pd.DataFrame({"id": [1, 2], "ts": [naive, instant]}),
+        instant,
+    )
+
+    ns_ts = pd.Timestamp("2026-01-02T03:04:05.000000123")
+    map_ns_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(pa.timestamp("ns", "UTC"), pa.string())),
+        ]
+    )
+    created = db.create_table(
+        "ns_map_create", [{"id": 1, "m": [(ns_ts, "event")]}], schema=map_ns_schema
+    )
+    added = db.create_table("ns_map_add", schema=map_ns_schema)
+    added.add([{"id": 1, "m": [(ns_ts, "event")]}])
+    dropped = db.create_table("ns_map_drop", schema=map_ns_schema)
+    dropped.add([{"id": 1, "m": [(ns_ts, "event")]}], on_bad_vectors="drop")
+    merged = db.create_table("ns_map_merge", schema=map_ns_schema)
+    merged.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 1, "m": [(ns_ts, "event")]}]
+    )
+    for tbl in (created, added, dropped, merged):
+        actual = tbl.to_arrow()["m"].combine_chunks().keys.cast(pa.int64())[0].as_py()
+        assert actual == ns_ts.value
+
+
+def test_nullable_map_fallback_and_lancemodel_mixed_merge(tmp_path):
+    from lancedb.pydantic import LanceModel
+    from lancedb.scannable import _build_nullable_map_array
+    import pyarrow.compute as pc
+
+    source_map = pa.array(
+        [[("event", datetime(2026, 1, 2, 3))], None],
+        pa.map_(pa.string(), pa.timestamp("us")),
+    )
+    start = source_map.offsets[0].as_py()
+    end = source_map.offsets[len(source_map)].as_py()
+    offsets = pc.subtract(
+        source_map.offsets.slice(0, len(source_map) + 1),
+        pa.scalar(start, type=pa.int32()),
+    )
+    rebuilt = _build_nullable_map_array(
+        source_map.type,
+        source_map.keys.slice(start, end - start),
+        source_map.items.slice(start, end - start),
+        offsets,
+        source_map.is_null(),
+        len(source_map),
+    )
+    assert rebuilt.to_pylist() == [[("event", datetime(2026, 1, 2, 3))], None]
+
+    db = lancedb.connect(tmp_path)
+    map_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(pa.string(), pa.timestamp("us", "UTC"))),
+        ]
+    )
+    tbl = db.create_table(
+        "nullable_map_tbl",
+        pa.table(
+            {
+                "id": pa.array([1, 2], pa.int64()),
+                "m": source_map,
+            }
+        ),
+        schema=map_schema,
+    )
+    stored = sorted(tbl.to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert stored[0]["m"] == [("event", datetime(2026, 1, 2, 3, tzinfo=timezone.utc))]
+    assert stored[1]["m"] is None
+
+    class Event(LanceModel):
+        id: int
+        ts: datetime
+
+    aware = datetime(2026, 1, 2, 8, 0, 0, tzinfo=timezone.utc)
+    naive = datetime(2026, 1, 2, 8, 0, 0)
+    expected_naive_utc = datetime(2026, 1, 2, 13, 0, 0, tzinfo=timezone.utc)
+    ev_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    ev_tbl = db.create_table("lancemodel_mixed", schema=ev_schema)
+    ev_tbl.merge_insert("id").when_not_matched_insert_all().execute(
+        [Event(id=1, ts=naive), Event(id=2, ts=aware)]
+    )
+    ev_rows = sorted(ev_tbl.to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert [r["ts"].astimezone(timezone.utc) for r in ev_rows] == [
+        expected_naive_utc,
+        aware,
+    ]
+
+
 def test_align_field_types_matches_by_name():
     from lancedb.table import _align_field_types
 
@@ -13583,3 +14008,99 @@ def test_align_field_types_matches_by_name():
     ]
     with pytest.raises(ValueError, match="Field 'c' not found in target schema"):
         _align_field_types([pa.field("c", pa.int64())], target)
+
+
+@pytest.mark.parametrize("target_list", [pa.large_list, lambda t: pa.list_(t, 1)])
+def test_mixed_datetime_model_list_target(mem_db, target_list):
+    from lancedb.pydantic import LanceModel
+
+    class Event(LanceModel):
+        times: list[datetime]
+
+    instant = datetime(2026, 1, 2, 8, tzinfo=timezone.utc)
+    schema = pa.schema({"times": target_list(pa.timestamp("us", "America/New_York"))})
+    rows = [Event(times=[datetime(2026, 1, 2, 3)]), Event(times=[instant])]
+    table = mem_db.create_table("events", rows, schema=schema)
+    assert table.to_arrow()["times"].to_pylist() == [[instant], [instant]]
+
+
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("naive_first", [True, False])
+def test_mixed_datetime_list_view_iterator(mem_db, view, naive_first):
+    instant = datetime(2026, 1, 2, 8, tzinfo=timezone.utc)
+    naive = datetime(2026, 1, 2, 3)
+    schema = pa.schema(
+        {
+            "event": pa.struct(
+                {"times": pa.list_(pa.timestamp("us", "America/New_York"))}
+            )
+        }
+    )
+
+    def batch(dt):
+        timestamps = pa.array(
+            [[dt]], type=view(pa.timestamp("us", "UTC" if dt.tzinfo else None))
+        )
+        return pa.table(
+            {"event": pa.StructArray.from_arrays([timestamps], names=["times"])}
+        )
+
+    values = [naive, instant] if naive_first else [instant, naive]
+    table = mem_db.create_table("events", map(batch, values), schema=schema)
+    assert table.to_arrow()["event"].to_pylist() == [{"times": [instant]}] * 2
+
+
+def test_localized_map_key_collision(mem_db):
+    schema = pa.schema(
+        {"events": pa.map_(pa.timestamp("us", "America/New_York"), pa.string())}
+    )
+    keys = {
+        datetime(2026, 1, 2, 3): "first",
+        datetime(2026, 1, 2, 8, tzinfo=timezone.utc): "second",
+    }
+    with pytest.raises(ValueError, match="duplicate map key"):
+        mem_db.create_table("events", [{"events": keys}], schema=schema)
+
+
+@pytest.mark.parametrize("nesting", ["map", "struct", "list"])
+def test_arrow_map_key_wall_clock(mem_db, nesting):
+    def column_type(timestamp):
+        events = pa.map_(timestamp, pa.string())
+        if nesting == "struct":
+            return pa.struct({"events": events})
+        if nesting == "list":
+            return pa.list_(events)
+        return events
+
+    def wrap(key):
+        events = [(key, "event")]
+        if nesting == "struct":
+            return {"events": events}
+        if nesting == "list":
+            return [events]
+        return events
+
+    wall_time = datetime(2026, 1, 2, 3)
+    instant = datetime(2026, 1, 2, 8, tzinfo=timezone.utc)
+    source = pa.table(
+        {
+            "id": [1],
+            "data": pa.array([wrap(wall_time)], column_type(pa.timestamp("us"))),
+        }
+    )
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "data": column_type(pa.timestamp("us", "America/New_York")),
+        }
+    )
+
+    table = mem_db.create_table("events", schema=schema)
+    table.add(source)
+    assert table.to_arrow()["data"].to_pylist() == [wrap(instant)]
+    table.merge_insert("id").when_matched_update_all().execute(source)
+    assert table.to_arrow()["data"].to_pylist() == [wrap(instant)]
+    created = mem_db.create_table("created", source, schema=schema)
+    assert created.to_arrow()["data"].to_pylist() == [wrap(instant)]
+    table.add(source, on_bad_vectors="drop")
+    assert table.to_arrow()["data"].to_pylist() == [wrap(instant)] * 2

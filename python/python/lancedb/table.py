@@ -51,6 +51,12 @@ from lancedb.scannable import (
     _duckdb_relation_to_arrow,
     _hf_batches,
     _is_duckdb_relation,
+    _localize_naive_timestamps,
+    _localized_model_schema,
+    _localize_python_rows_naive_datetimes,
+    _localize_reader_naive_timestamps,
+    _localize_table_naive_timestamps,
+    _needs_timezone_localization,
     _register_optional_converters,
     _resolve_null_types,
     _schema_without_list_views,
@@ -1453,6 +1459,10 @@ def _models_to_arrow(
     model_schema = models[0].__class__.to_arrow_schema()
     # Arrow matches keys to the field names used by _pydantic_model_to_fields.
     rows = [model_to_dict(model, by_alias=False) for model in models]
+    tz_hints = schema if overwrite_schema is None else overwrite_schema
+    if tz_hints is not None:
+        rows = _localize_python_rows_naive_datetimes(rows, tz_hints)
+        model_schema = _localized_model_schema(model_schema, tz_hints)
     if serialize_json:
         rows = _serialize_json_values(rows, schema or model_schema)
 
@@ -1807,6 +1817,8 @@ def _rows_to_reader(
     in_iterator: bool = False,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
+    if input_hints is not None:
+        data = _localize_python_rows_naive_datetimes(data, input_hints)
     data = _serialize_json_values(data, input_hints)
 
     def convert(data: Any) -> pa.Table:
@@ -1876,7 +1888,10 @@ def _into_pyarrow_reader(
         raise ValueError("Cannot add a single LanceModel to a table. Use a list.")
 
     if isinstance(data, Mapping):
-        table = _rows_to_arrow(data, schema, in_iterator=in_iterator)
+        tz_schema = schema if overwrite_schema is None else overwrite_schema
+        if tz_schema is not None:
+            data = _localize_python_rows_naive_datetimes(data, tz_schema)
+        table = _rows_to_arrow(data, tz_schema, in_iterator=in_iterator)
         return (to_arrow(data) if table is None else table).to_reader()
 
     if isinstance(data, list):
@@ -2273,6 +2288,7 @@ def _iterator_to_reader(
     # Each batch gets the target schema, so JSON, map and blob values in a batch
     # of rows are converted the same way as in a single list of rows.
     target_schema = schema
+    tz_hint_schema = target_schema if target_schema is not None else overwrite_schema
     defer_nulls = overwrite_schema is not None
     first = _into_pyarrow_reader(
         first_batch,
@@ -2291,6 +2307,8 @@ def _iterator_to_reader(
         first = pa.RecordBatchReader.from_batches(
             schema, map(_without_list_views, first)
         )
+    first = _localize_reader_naive_timestamps(first, tz_hint_schema)
+    schema = first.schema
     resolved_nulls = False
     if target_schema is not None and not defer_nulls:
         resolved = _resolve_null_types(schema, target_schema)
@@ -2319,6 +2337,10 @@ def _iterator_to_reader(
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=False,
             ).read_all()
+            next_schema = next_table.schema
+            if _iterator_list_schema(next_schema, tz_hint_schema) is not next_schema:
+                next_table = _without_list_views(next_table)
+            next_table = _localize_table_naive_timestamps(next_table, tz_hint_schema)
             schema = _unify_provisional_schema(schema, next_table.schema)
             buffered_tables.append(next_table)
             buffered_bytes += next_table.nbytes
@@ -2340,6 +2362,7 @@ def _iterator_to_reader(
                 _check_no_added_children(table.schema, schema)
             if resolved_nulls or not table.schema.equals(schema):
                 table = _without_list_views(table)
+            table = _localize_table_naive_timestamps(table, tz_hint_schema)
             if overwrite_schema is not None and not table.schema.equals(
                 schema, check_metadata=True
             ):
@@ -2422,9 +2445,9 @@ def _typed_batches(
         if isinstance(batch, list) and not batch:
             continue
         saw_data = True
-        batch = _serialize_json_values(
-            _rows_without_unit_multipliers(batch, schema), schema
-        )
+        batch = _rows_without_unit_multipliers(batch, schema)
+        batch = _localize_python_rows_naive_datetimes(batch, schema)
+        batch = _serialize_json_values(batch, schema)
         if _is_model_list(batch):
             table = _models_to_arrow(
                 batch, schema, serialize_json=serialize_models, in_iterator=True
@@ -2559,6 +2582,9 @@ async def _prepare_add_data(
         )
         needs_sanitizing = on_bad_vectors != "error" or has_embeddings
         data = await asyncio.to_thread(_rows_without_unit_multipliers, data, schema)
+        data = await asyncio.to_thread(
+            _localize_python_rows_naive_datetimes, data, schema
+        )
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
@@ -2931,6 +2957,11 @@ def _cast_to_target_schema(
         )
         reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
 
+    tz_localize_cols = [
+        (index, field)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if _needs_timezone_localization(source.type, field.type)
+    ]
     widened_decimals = [
         (index, field.with_type(widened_type))
         for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
@@ -2955,6 +2986,11 @@ def _cast_to_target_schema(
             column = _null_children_of_null_structs(batch.column(index), target_type)
             field = batch.schema.field(index).with_type(column.type)
             batch = batch.set_column(index, field, column)
+        for index, field in tz_localize_cols:
+            column = _localize_naive_timestamps(batch.column(index), field.type)
+            batch = batch.set_column(
+                index, batch.schema.field(index).with_type(column.type), column
+            )
         for index, field in widened_decimals:
             # Take, so the cast does not check list values outside a slice.
             rows = np.arange(batch.num_rows, dtype=np.int64)
@@ -3083,7 +3119,12 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
         if nulled is items and keys.type == key_type:
             return array
         # A key can hold maps too, whose own keys are cast first.
-        keys = _null_children_of_null_structs(keys, key_type).cast(key_type)
+        keys = _null_children_of_null_structs(keys, key_type)
+        # The map key cast runs before the batch's timezone conversion. A
+        # direct cast would label naive timestamps as UTC and hide the shift.
+        if _needs_timezone_localization(keys.type, key_type):
+            keys = _localize_naive_timestamps(keys, key_type)
+        keys = keys.cast(key_type)
         fields = [
             array.type.key_field.with_type(keys.type),
             array.type.item_field.with_type(nulled.type),
