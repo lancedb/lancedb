@@ -769,9 +769,8 @@ def _array_element_to_sql(value) -> str:
         and _list_of_times(value.type)
     ):
         value = value.cast(_with_nanosecond_times(value.type))
-    if isinstance(value, pa.StructScalar) and value.is_valid:
-        # Give the fields the types a Python dict next to it gets.
-        value = value.cast(_as_python_field_types(value.type))
+    if isinstance(value, (dict, pa.StructScalar)) or _is_struct_list(value):
+        return _struct_element_to_sql(value, set())
     return _nested_value_to_sql(value)
 
 
@@ -818,6 +817,10 @@ def _struct_element_to_sql(value, ns_fields, path=()) -> str:
         return _struct_to_sql(
             value, lambda k, v: _struct_element_to_sql(v, ns_fields, (*path, k))
         )
+    if _is_struct_list(value):
+        # Inside a Python list, normalize Arrow structs like their Python
+        # siblings. A standalone Arrow literal keeps its declared units.
+        return value_to_sql(list(value.values))
     if path in ns_fields:
         return _array_element_to_sql(value)
     return _nested_value_to_sql(value)
@@ -959,9 +962,7 @@ def _(value: pa.ListScalar):
     if not value.is_valid:
         return value_to_sql(None)
     child_type = value.type.value_type
-    if (pa.types.is_struct(child_type) or _list_of_times(value.type)) and len(
-        value.values
-    ) > 0:
+    if (_is_struct_list(value) or _list_of_times(value.type)) and len(value.values) > 0:
         # Arrow children already share a type. Preserve time units, including
         # inside structs, so a filter can compare the list with its column.
         if pa.types.is_time(child_type):
@@ -973,14 +974,26 @@ def _(value: pa.ListScalar):
     return value_to_sql(list(value.values))
 
 
+def _is_struct_list(value) -> bool:
+    return (
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
+        and value.is_valid
+        and pa.types.is_struct(_list_leaf_type(value.type))
+    )
+
+
 def _list_of_times(data_type: pa.DataType) -> bool:
+    return pa.types.is_time(_list_leaf_type(data_type))
+
+
+def _list_leaf_type(data_type: pa.DataType) -> pa.DataType:
     while (
         pa.types.is_list(data_type)
         or pa.types.is_large_list(data_type)
         or pa.types.is_fixed_size_list(data_type)
     ):
         data_type = data_type.value_type
-    return pa.types.is_time(data_type)
+    return data_type
 
 
 def _with_nanosecond_times(data_type: pa.DataType) -> pa.DataType:

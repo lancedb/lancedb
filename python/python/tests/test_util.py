@@ -766,6 +766,28 @@ def test_update_mixed_struct_times(mem_db, nested):
     )
 
 
+@pytest.mark.parametrize("unit", ["s", "ms"])
+@pytest.mark.parametrize("container", ["list", "dict", "struct"])
+def test_update_mixed_nested_struct_lists(mem_db, unit, container):
+    events = pa.list_(pa.struct([("at", pa.time32(unit))]))
+    dtype = events if container == "list" else pa.struct([("events", events)])
+    table = mem_db.create_table(
+        "appointments", pa.table({"days": pa.array([None], pa.list_(dtype))})
+    )
+
+    def day(second):
+        values = [{"at": time(0, 0, second)}]
+        return values if container == "list" else {"events": values}
+
+    first = pa.scalar(day(1), dtype)
+    if container == "dict":
+        first = {"events": first["events"]}
+    table.update(values={"days": [first, day(2)]})
+    stored = table.to_arrow()["days"][0]
+    assert stored.as_py() == [day(1), day(2)]
+    assert table.count_rows(f"days = {value_to_sql(stored)}") == 1
+
+
 def test_filter_mixed_struct_times_preserves_sibling_units(mem_db):
     event = pa.struct([("start", pa.time64("us")), ("end", pa.time64("ns"))])
     events = pa.array([[{"start": 1, "end": 42}]], pa.list_(event))
