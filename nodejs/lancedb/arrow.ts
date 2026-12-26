@@ -2693,8 +2693,8 @@ function checkedTimestampTicks(
   } else if (typeof value === "number" && Number.isInteger(value)) {
     ticks = millisToTimestampUnit(value, type.unit);
   } else {
-    // Fractional milliseconds go through Arrow's builder. Only its microsecond
-    // and nanosecond conversions can overflow for a finite fractional number.
+    // Arrow converts fractional milliseconds. Only its microsecond and
+    // nanosecond conversions can overflow for a finite fractional number.
     if (typeof value === "number" && Number.isFinite(value)) {
       if (
         type.unit === TimeUnit.MICROSECOND ||
@@ -2723,9 +2723,8 @@ function checkedTimestampTicks(
  *    second.  Here it is rounded down, like in `Table.update`.
  * The bytes written here are the same in every supported Arrow version.
  *
- * Returns undefined when a value is not a Date, an integer or (for
- * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
- * before.
+ * Fractional milliseconds use Arrow's conversion for that element only.
+ * Other unsupported inputs still defer to Arrow's builder.
  */
 export function makeSignedTimestampVector(
   values: unknown[],
@@ -2734,24 +2733,28 @@ export function makeSignedTimestampVector(
   const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
   let useArrowBuilder = false;
+  let fractionalRows: number[] | undefined;
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
       validity.push(false);
       continue;
     }
     const ticks = checkedTimestampTicks(value, type);
-    if (ticks === undefined) {
+    if (ticks !== undefined) {
+      data[i] = ticks;
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      fractionalRows ??= [];
+      fractionalRows.push(i);
+    } else {
       useArrowBuilder = true;
-      continue;
     }
-    data[i] = ticks;
     validity.push(true);
   }
   if (useArrowBuilder) {
     return undefined;
   }
   const nullCount = validity.filter((valid) => !valid).length;
-  return arrowMakeVector(
+  const vector = arrowMakeVector(
     makeData({
       type,
       length: values.length,
@@ -2761,6 +2764,10 @@ export function makeSignedTimestampVector(
       data: data as unknown as Timestamp["TArray"],
     }),
   );
+  if (fractionalRows !== undefined) {
+    for (const i of fractionalRows) vector.set(i, values[i] as number);
+  }
+  return vector;
 }
 
 /**

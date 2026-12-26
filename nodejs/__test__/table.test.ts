@@ -1283,6 +1283,24 @@ describe.each(arrowVersions)(
       expect(await found()).toBe(2);
     });
 
+    it("finds the same timestamp in mixed and separate writes", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("at", new arrow.TimestampNanosecond(), true),
+      ]);
+      const whole = { at: 1_700_000_000_123 };
+      const fractional = { at: whole.at + 0.5 };
+      const mixed = await db.createTable("mixed", [whole, fractional], {
+        schema,
+      });
+      const separate = await db.createTable("separate", [whole], { schema });
+      await separate.add([fractional]);
+
+      const filter = "at = timestamp '2023-11-14 22:13:20.123'";
+      expect(await separate.countRows(filter)).toBe(1);
+      expect(await mixed.countRows(filter)).toBe(1);
+    });
+
     it("rejects timestamp overflow in map values during createTable", async () => {
       const db = await connect(tmpDir.name);
       const schema = new arrow.Schema([
