@@ -23,6 +23,7 @@ from .utils import (
     TEXT,
     _file_uri_to_path,
     _is_float32_coordinate,
+    _series_to_list,
     api_key_not_found_help,
 )
 
@@ -140,6 +141,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
+        inputs = _series_to_list(inputs)
         if isinstance(inputs, (str, bytes, Path)):
             inputs = [inputs]
         elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):

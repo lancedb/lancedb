@@ -476,6 +476,189 @@ def test_direct_text_embeddings_preserve_array_result():
     assert result.shape == (2, 1)
 
 
+# Labels a DataFrame column has after `sort_values`, a slice and `concat`.
+SERIES_LABELS = [[1, 0, 2], [1, 2, 3], [0, 0, 1]]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("dtype", [None, object, "string", "large_string[pyarrow]"])
+@pytest.mark.parametrize("labels", SERIES_LABELS)
+def test_text_series_with_null_keeps_row_order(labels, dtype, method):
+    pd = pytest.importorskip("pandas")
+    func, calls, _ = make_function(max_retries=0)
+    texts = pd.Series(["a", "bb", None], index=labels, dtype=dtype)
+
+    assert lengths(getattr(func, method)(texts)) == [1, 2, None]
+    assert calls == [["a", "bb"]]
+
+
+def test_text_series_without_null_is_passed_on_unchanged():
+    pd = pytest.importorskip("pandas")
+    received = []
+    func, _, _ = make_function(embed=received.append)
+    texts = pd.Series(["a", "bb"], index=[1, 0])
+
+    assert lengths(func.compute_source_embeddings(texts)) == [1, 2]
+    assert received[0] is texts
+
+
+@pytest.mark.parametrize("provider", ["gemini-text", "oci-genai", "cohere-v1"])
+def test_request_provider_accepts_series_with_missing_string(provider, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    func = _make_fake_provider(
+        provider, monkeypatch, lambda batch: [[float(len(t)), 1.0] for t in batch]
+    )
+    texts = pd.Series(["a", "bb", None], index=[1, 0, 2], dtype="string")
+
+    assert lengths(func.compute_source_embeddings(texts)) == [1, 2, None]
+
+
+@pytest.mark.parametrize("labels", SERIES_LABELS)
+def test_series_with_skipped_empty_text_keeps_row_order(labels, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    func = _make_fake_provider(
+        "cohere-v1", monkeypatch, lambda batch: [[float(len(t)), 1.0] for t in batch]
+    )
+    texts = pd.Series(["a", "", "bb"], index=labels)
+
+    assert lengths(func.compute_source_embeddings(texts)) == [1, None, 2]
+
+
+@pytest.mark.parametrize("provider", ["jina", "ollama", "pylate"])
+@pytest.mark.parametrize("last", ["ccc", None])
+@pytest.mark.parametrize("labels", SERIES_LABELS)
+def test_provider_series_keeps_row_order(provider, last, labels, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    cls = get_registry().get(provider)
+
+    def embed(batch):
+        return [[float(len(text)), 1.0] for text in batch]
+
+    if provider == "jina":
+        monkeypatch.setattr(cls, "_generate_embeddings", lambda self, x: embed(x))
+    elif provider == "ollama":
+        monkeypatch.setattr(cls, "_compute_embedding", lambda self, x: embed(x))
+    else:
+        model = SimpleNamespace(
+            get_sentence_embedding_dimension=lambda: 2,
+            encode=lambda x, **_: [np.array([vector]) for vector in embed(x)],
+        )
+        monkeypatch.setattr(cls, "embedding_model", model)
+
+    func = cls.model_construct(name="model", max_retries=0)
+    result = func.compute_source_embeddings(pd.Series(["a", "bb", last], index=labels))
+    if provider == "pylate":
+        result = [None if tokens is None else tokens[0] for tokens in result]
+    assert lengths(result) == [1, 2, None if last is None else 3]
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize(
+    ("last", "dtype"),
+    [
+        (b"ccc", object),
+        (None, object),
+        (float("nan"), object),
+        (None, "binary[pyarrow]"),
+    ],
+)
+@pytest.mark.parametrize("labels", SERIES_LABELS)
+def test_image_series_keeps_row_order(provider, last, dtype, labels, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("PIL.Image")
+    func = get_registry().get(provider).model_construct(batch_size=2, max_retries=0)
+    monkeypatch.setattr(
+        type(func), "generate_image_embedding", lambda self, image: [float(len(image))]
+    )
+    images = pd.Series([b"a", b"bb", last], index=labels, dtype=dtype)
+
+    expected = [1, 2, 3 if last == b"ccc" else None]
+    assert lengths(func.compute_source_embeddings(images)) == expected
+
+
+@pytest.mark.parametrize("provider", ["cohere-v2", "colpali", "function-wrapper"])
+def test_series_with_float_labels_splits_by_position(provider, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    calls = []
+
+    def embed(batch):
+        calls.append(list(batch))
+        return [[float(len(text)), 1.0] for text in batch]
+
+    # pandas 1 and 2 slice these labels by value, with the end included.
+    texts = pd.Series(["a", "bb", "ccc"], index=[0.0, 1.0, 2.0])
+    if provider == "cohere-v2":
+        func = get_registry().get("cohere").model_construct(batch_size=2)
+        func.base_url, func.output_dimension = "https://example.invalid", 2
+        func.__dict__["_v2_client"] = SimpleNamespace(
+            embed=lambda *, texts, **_: SimpleNamespace(
+                embeddings=SimpleNamespace(float=embed(texts))
+            )
+        )
+        result = func.compute_source_embeddings(texts)
+    elif provider == "colpali":
+        from contextlib import nullcontext
+
+        from lancedb.embeddings import colpali
+
+        class Batch(dict):
+            def to(self, device):
+                return self
+
+        func = colpali.ColPaliEmbeddings.model_construct(batch_size=2)
+        func._model = MagicMock(side_effect=lambda vectors, **_: vectors)
+        func._processor = SimpleNamespace(
+            process_queries=lambda batch: Batch(vectors=embed(batch), attention_mask=[])
+        )
+        # Stands in for both torch and PIL.Image.
+        module = SimpleNamespace(
+            no_grad=nullcontext, nan_to_num=lambda x: x, Image=bytes
+        )
+        monkeypatch.setattr(colpali, "attempt_import_or_raise", lambda *_: module)
+        monkeypatch.setattr(type(func), "_process_embeddings", lambda self, x, _: x)
+        result = func.generate_text_embeddings(texts)
+    else:
+        result = utils.FunctionWrapper(embed).batch_size(2)(texts)
+
+    assert lengths(result) == [1, 2, 3]
+    assert calls == [["a", "bb"], ["ccc"]]
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize(
+    "arrow_type",
+    ["string", "large_string", "binary", "large_binary", "fixed_size_binary"],
+)
+def test_arrow_series_with_missing_value(arrow_type, dictionary):
+    pd = pytest.importorskip("pandas")
+    value_type = pa.binary(2) if arrow_type[0] == "f" else getattr(pa, arrow_type)()
+    value = "ab" if "string" in arrow_type else b"ab"
+    values = pa.array([value, None], value_type)
+    if dictionary:
+        values = values.dictionary_encode()
+    series = pd.Series(pd.arrays.ArrowExtensionArray(values), index=[1, 0])
+    func, _, _ = make_function()
+    assert func.sanitize_input(series) == [value, None]
+
+
+def test_sanitize_input_keeps_other_pandas_inputs():
+    pd = pytest.importorskip("pandas")
+    func, _, _ = make_function()
+    arrow = pd.arrays.ArrowExtensionArray
+    for value in (
+        pd.Series(arrow(pa.array([1, None]).dictionary_encode())),
+        pd.Series(arrow(pa.array([["a"], None]))),
+        pd.Series(arrow(pa.array([1, None], pa.decimal128(5, 2)))),
+        pd.Series([1.0, None]),
+        pd.Series([1.0, None], dtype="category"),
+        pd.DataFrame({"hasnans": ["a", None]}),
+        pd.Index(["a", None]),
+    ):
+        assert func.sanitize_input(value) is value
+
+
 @pytest.mark.parametrize("bad", [{"batch_size": 0}, {"max_concurrency": 0}])
 def test_invalid_settings_are_rejected(bad):
     with pytest.raises(ValueError):

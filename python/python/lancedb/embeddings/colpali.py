@@ -20,7 +20,13 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import _STRIPPED, ImageEmbeddingFunction, _strip_hardcoded_credentials
 from .registry import register
-from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
+from .utils import (
+    TEXT,
+    IMAGES,
+    _ImageDownloadError,
+    _series_to_list,
+    is_flash_attn_2_available,
+)
 
 _FLASH_ATTN_2_DTYPES = frozenset({"float16", "bfloat16"})
 _BACKEND_CONFIG_FIELDS = frozenset(
@@ -443,7 +449,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         Generate embeddings for text input.
         """
         torch = attempt_import_or_raise("torch", "torch")
-        text = self.sanitize_input(text)
+        text = _series_to_list(self.sanitize_input(text))
         backend = self._loaded_snapshot()
         all_embeddings = []
 
