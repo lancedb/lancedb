@@ -443,6 +443,33 @@ async def test_async_native_wal_hybrid_retries_without_learned_hint(tmp_path, us
         await hybrid.with_row_id().to_arrow()
 
 
+@pytest.mark.asyncio
+async def test_native_wal_hybrid_keeps_a_key_selected_in_backticks(tmp_path):
+    table = _native_rte_hybrid_table(tmp_path)
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table(table.name)
+    for columns, names in [(["`id`", "text"], ["id", "text"]), (["text"], ["text"])]:
+        vector = table.search([1.0, 0.0]).select(columns).to_arrow()
+        assert vector.column_names == [*names, "_distance"]
+        hybrid = table.search(query_type="hybrid", fts_columns=["text"])
+        hybrid = hybrid.vector([1.0, 0.0]).text("alpha").select(columns)
+        async_hybrid = async_table.vector_search([1.0, 0.0])
+        async_hybrid = async_hybrid.nearest_to_text("alpha", columns=["text"])
+        async_result = await async_hybrid.select(columns).to_arrow()
+        for result in [hybrid.to_arrow(), async_result]:
+            assert result.column_names == [*names, "_relevance_score"]
+            expected = vector.select(names).sort_by("text")
+            assert result.select(names).sort_by("text").equals(expected)
+
+
+def test_wal_hybrid_drops_the_injected_key_next_to_a_quoted_one():
+    """A server can return "`id`" under that name, as a base table does."""
+    fusion = PkFusion(["id"])
+    assert fusion.inject(["`id`", "text"]) == ["`id`", "text", "id"]
+    leg = pa.table({"`id`": ["a"], "text": ["x"], "id": ["a"]})
+    results, _ = fusion.stamp(leg, leg)
+    assert fusion.strip(results).column_names == ["`id`", "text"]
+
+
 @pytest.mark.parametrize("use_rte", [None, True, False])
 @pytest.mark.parametrize("terminal", ["explain_plan", "analyze_plan"])
 def test_sync_native_wal_hybrid_plans_keep_rte_routing(tmp_path, use_rte, terminal):
