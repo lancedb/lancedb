@@ -88,6 +88,8 @@ every index. Extra segments can slow queries, so use a positive
 recent segments. Omit the index options to use the default merge policy.
 LanceDB Enterprise rejects requests that include index options.
 
+Rust callers customize index maintenance through a separate `OptimizeAction::Index` action.
+
 For index maintenance alone on LanceDB Embedded, use `optimize_indices()` in
 Python or Rust, or `optimizeIndices()` in TypeScript. Pass index names to
 update a subset of indices. Omitting the names updates all indices.
