@@ -15,6 +15,11 @@ from lancedb.pydantic import LanceModel, model_to_dict
 from ._lancedb import RecordBatchStream
 
 
+def _empty_table_for_schema(schema: pa.Schema) -> pa.Table:
+    """Like ``schema.empty_table()``, which fails for nested extension types."""
+    return pa.Table.from_batches([], schema=schema)
+
+
 class AsyncRecordBatchReader:
     """
     An async iterator over a stream of RecordBatches.

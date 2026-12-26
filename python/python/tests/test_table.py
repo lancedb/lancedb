@@ -4419,6 +4419,27 @@ def test_to_lance_preserves_table_storage_options(tmp_path, entrypoint):
     assert db.open_table("t").to_lance().initial_storage_options["block_size"] == "4096"
 
 
+def test_to_lance_uses_location_from_manifest(tmp_path):
+    pytest.importorskip("lance")
+    lancedb.connect(tmp_path, manifest_enabled=True).create_table("t", [{"id": 1}])
+    db = lancedb.connect(
+        tmp_path,
+        manifest_enabled=True,
+        namespace_client_properties={"dir_listing_enabled": "false"},
+    )
+    db.rename_table("t", "old")
+    table = db.create_table("t", [{"id": 2}])
+
+    assert table.to_lance().to_table()["id"].to_pylist() == [2]
+    branch = table.branches.create("dev")
+    branch.add([{"id": 3}])
+    assert branch.to_lance().to_table()["id"].to_pylist() == [2, 3]
+
+    table.merge(pa.table({"id": [2], "label": ["new"]}), "id")
+    assert table.schema.names == ["id", "label"]
+    assert db.open_table("old").schema.names == ["id"]
+
+
 def test_to_lance_targets_branch_and_version(tmp_path):
     pytest.importorskip("lance")
     db = lancedb.connect(tmp_path)
@@ -4483,6 +4504,41 @@ async def test_async_to_lance_forwards_dataset_options(tmp_path):
     dataset = await table.to_lance(default_scan_options={"with_row_id": True})
 
     assert "_rowid" in dataset.schema.names
+
+
+@pytest.mark.asyncio
+async def test_async_to_lance_runs_off_event_loop(tmp_path, monkeypatch):
+    lance = pytest.importorskip("lance")
+    from lancedb import table as table_module
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"i": 1}])
+    branch = await table.branches.create("feature")
+
+    loop_thread = threading.get_ident()
+    dataset_threads = []
+    branch_threads = []
+
+    orig_dataset = lance.dataset
+    orig_branch_open = table_module._open_lance_dataset_at_branch
+
+    def recording_dataset(*args, **kwargs):
+        dataset_threads.append(threading.get_ident())
+        return orig_dataset(*args, **kwargs)
+
+    def recording_branch_open(*args, **kwargs):
+        branch_threads.append(threading.get_ident())
+        return orig_branch_open(*args, **kwargs)
+
+    monkeypatch.setattr(lance, "dataset", recording_dataset)
+    monkeypatch.setattr(
+        table_module, "_open_lance_dataset_at_branch", recording_branch_open
+    )
+
+    assert (await table.to_lance()).count_rows() == 1
+    assert (await branch.to_lance()).count_rows() == 1
+    assert dataset_threads and loop_thread not in dataset_threads
+    assert branch_threads and loop_thread not in branch_threads
 
 
 @pytest.mark.asyncio
@@ -5867,6 +5923,69 @@ def test_create_float16_vectors_uses_supported_nan_kernel(
 
     assert table.to_arrow().equals(data)
     assert scanned_types == [expected_type, expected_type]
+
+
+@pytest.mark.parametrize("force_legacy", [False, True], ids=["installed", "fallback"])
+@pytest.mark.parametrize(
+    "input_type",
+    [pa.list_(pa.float16(), 2), pa.list_(pa.float16()), pa.large_list(pa.float16())],
+    ids=["fixed_size_list", "list", "large_list"],
+)
+def test_fill_float16_vectors_without_half_float_kernels(
+    mem_db: DBConnection, monkeypatch, input_type, force_legacy
+):
+    if force_legacy:
+        if_else, is_nan = table_module.pc.if_else, table_module.pc.is_nan
+
+        def without_half_floats(kernel, column):
+            # PyArrow added these half-float kernels in 21.
+            def call(*args):
+                if pa.types.is_float16(args[column].type):
+                    raise pa.ArrowNotImplementedError("no half-float kernel")
+                return kernel(*args)
+
+            return call
+
+        monkeypatch.setattr(table_module, "_float16_is_nan_supported", lambda: False)
+        monkeypatch.setattr(table_module.pc, "is_nan", without_half_floats(is_nan, 0))
+        monkeypatch.setattr(table_module.pc, "if_else", without_half_floats(if_else, 2))
+
+    def half(*values):
+        # PyArrow 16 builds half floats from NumPy values only.
+        return [None if value is None else np.float16(value) for value in values]
+
+    vectors = [
+        half(1, np.nan),
+        half(None, -0.0),
+        None,
+        # The largest, smallest normal and smallest subnormal half floats.
+        half(65504, 2**-14),
+        half(np.inf, 2**-24),
+    ]
+    expected = [[1.0, 1 / 3], [1 / 3, -0.0], None, [65504.0, 2**-14], [np.inf, 2**-24]]
+    if not pa.types.is_fixed_size_list(input_type):
+        vectors += [half(4), half(5, 6, 7)]
+        expected += [[4.0, 1 / 3], [5.0, 6.0]]
+    schema = pa.schema([pa.field("vector", pa.list_(pa.float16(), 2))])
+
+    table = mem_db.create_table(
+        "fp16_fill",
+        pa.table({"vector": pa.array(vectors, type=input_type)}),
+        schema=schema,
+        on_bad_vectors="fill",
+        fill_value=1 / 3,
+    )
+
+    actual = table.to_arrow()["vector"].combine_chunks()
+    assert actual.type == schema.field("vector").type
+    assert actual.is_null().to_pylist() == [row is None for row in expected]
+    # Compare the bits so that rounding and the sign of zero count.
+    np.testing.assert_array_equal(
+        actual.flatten().to_numpy(zero_copy_only=False).view(np.uint16),
+        np.array([row for row in expected if row], dtype=np.float16)
+        .ravel()
+        .view(np.uint16),
+    )
 
 
 def test_add_with_nans(mem_db: DBConnection):
@@ -12501,6 +12620,24 @@ def test_append_reusable_row_batches_preserves_json_and_map(mem_db, on_bad_vecto
     ]
 
 
+@pytest.mark.parametrize("empty", [list, lambda: iter([]), lambda: iter([[]])])
+@pytest.mark.parametrize("with_blob", [False, True])
+def test_write_no_rows_with_nested_extension_column(
+    mem_db: DBConnection, empty, with_blob
+):
+    tensor = pa.fixed_shape_tensor(pa.float32(), [2])
+    schema = pa.schema([("id", pa.int64()), ("value", pa.struct([("t", tensor)]))])
+    if with_blob:
+        schema = schema.append(lancedb.blob("image"))
+
+    table = mem_db.create_table("t", empty(), schema=schema)
+    table.add(empty())
+    table.merge_insert("id").when_not_matched_insert_all().execute(empty())
+
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     """Test creating table with empty list data and schema
 
@@ -12757,6 +12894,122 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert len(init_threads) == 1
     assert init_threads[0][0] != loop_ident
     assert init_threads[0][1].startswith("lancedb-embedding")
+
+
+@pytest.mark.asyncio
+async def test_async_search_and_embedding_functions_skip_executor_without_embeddings(
+    tmp_path,
+):
+    from lancedb import background_loop
+
+    db = None
+    try:
+        background_loop.reset_background_loop()
+        db = await lancedb.connect_async(tmp_path)
+        tbl = await db.create_table(
+            "no_emb",
+            pa.table(
+                {
+                    "id": [1],
+                    "text": ["hello"],
+                    "vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+                },
+                schema=pa.schema(
+                    [
+                        pa.field("id", pa.int64()),
+                        pa.field("text", pa.string()),
+                        pa.field("vector", pa.list_(pa.float32(), 2)),
+                    ],
+                    metadata={b"custom_meta": b"yes"},
+                ),
+            ),
+        )
+        empty_emb_tbl = await db.create_table(
+            "empty_emb",
+            pa.table(
+                {"id": [1]},
+                schema=pa.schema(
+                    [pa.field("id", pa.int64())],
+                    metadata={b"embedding_functions": b"[]"},
+                ),
+            ),
+        )
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        await tbl.search("hello", query_type="auto", vector_column_name="vector")
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        with pytest.raises(ValueError, match="no registered embedding function"):
+            await tbl.search("hello", query_type="vector", vector_column_name="vector")
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        assert await tbl.embedding_functions() == {}
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        assert await empty_emb_tbl.embedding_functions() == {}
+        assert background_loop._EMBEDDING_EXECUTOR is None
+    finally:
+        if db is not None:
+            db.close()
+        background_loop.reset_background_loop()
+
+
+@pytest.mark.asyncio
+async def test_async_search_prunes_embedding_cache_when_lock_busy(tmp_path):
+    import threading
+    from lancedb import background_loop
+
+    db = None
+    locked = threading.Event()
+    release = threading.Event()
+    holder = None
+    try:
+        background_loop.reset_background_loop()
+        db = await lancedb.connect_async(tmp_path)
+        tbl = await db.create_table(
+            "stale_cache",
+            pa.table(
+                {
+                    "id": [1],
+                    "text": ["hello"],
+                    "vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+                }
+            ),
+        )
+        cache = tbl._embedding_function_cache
+
+        def hold_lock():
+            with cache._lock:
+                cache._entries["vector"] = object()
+                locked.set()
+                release.wait(timeout=5.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        assert locked.wait(timeout=5.0)
+
+        search_task = asyncio.create_task(
+            tbl.search("hello", query_type="auto", vector_column_name="vector")
+        )
+        for _ in range(200):
+            if background_loop._EMBEDDING_EXECUTOR is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert background_loop._EMBEDDING_EXECUTOR is not None
+
+        release.set()
+        holder.join(timeout=5.0)
+        assert not holder.is_alive()
+
+        await search_task
+        assert "vector" not in cache._entries
+    finally:
+        release.set()
+        if holder is not None:
+            holder.join(timeout=5.0)
+        if db is not None:
+            db.close()
+        background_loop.reset_background_loop()
 
 
 @pytest.mark.experimental_functions

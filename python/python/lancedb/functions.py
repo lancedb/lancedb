@@ -17,6 +17,7 @@ import base64
 import collections.abc
 import copy
 import dataclasses
+import dis
 import enum
 import functools
 import hashlib
@@ -2905,6 +2906,29 @@ def _loaded_submodules(
     return found
 
 
+def _read_before_assigned(module_source: str) -> set[str]:
+    """Names that a class body reads before it assigns them, as in
+    `limit: int = limit`. The first of these is the value in the module."""
+    found: set[str] = set()
+    pending = [compile(module_source, "<function>", "exec", dont_inherit=True)]
+    while pending:
+        code = pending.pop()
+        pending += [c for c in code.co_consts if isinstance(c, types.CodeType)]
+        if code.co_flags & inspect.CO_OPTIMIZED or code.co_name == "<module>":
+            continue  # not a class body
+        read: set[str] = set()
+        assigned: set[str] = set()
+        for instruction in dis.get_instructions(code):
+            if instruction.opname == "STORE_NAME":
+                assigned.add(instruction.argval)
+            elif instruction.opname == "LOAD_NAME" and (
+                instruction.argval not in assigned
+            ):
+                read.add(instruction.argval)
+        found |= read & assigned
+    return found
+
+
 def _module_references(module_source: str) -> set[str]:
     """Names `module_source` loads from module scope, by Python's own scope
     analysis on the exact text that ships: loads inside any definition, plus
@@ -2921,7 +2945,7 @@ def _module_references(module_source: str) -> set[str]:
         for child in table.get_children():
             visit(child, found)
 
-    found: set[str] = set()
+    found = _read_before_assigned(module_source)
     module = symtable.symtable(module_source, "<function>", "exec")
     for symbol in module.get_symbols():
         if (

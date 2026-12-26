@@ -85,6 +85,7 @@ from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
+    _empty_table_for_schema,
     _infer_row_table,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
@@ -1445,12 +1446,6 @@ def _pylist_to_arrow_with_blobs(
     return pa.Table.from_arrays(columns, schema=schema)
 
 
-def _empty_table_for_schema(schema: pa.Schema) -> pa.Table:
-    if not blob_v2_column_paths(schema):
-        return schema.empty_table()
-    return _pylist_to_arrow_with_blobs([], schema)
-
-
 def _models_to_arrow(
     models: list,
     schema: Optional[pa.Schema],
@@ -2517,6 +2512,15 @@ class _EmbeddingFunctionCache:
         with self._lock:
             for column in [c for c in self._entries if c not in keep]:
                 del self._entries[column]
+
+    def is_empty_if_unlocked(self) -> bool:
+        """Return True only when the lock is free and no entries are cached."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._entries
+        finally:
+            self._lock.release()
 
 
 async def _prepare_add_data(
@@ -7856,6 +7860,11 @@ class Table(ABC):
         This can be used to manually update a table when the read_consistency_interval
         is None
         It can also be used to undo a `[Self::checkout]` operation
+
+        In LanceDB Embedded, if the table was dropped and created again at the same
+        path, the handle can move to the new table, whose version can be lower. It
+        can also miss the new table, because this compares commit times. Open the
+        table again before writing to it.
         """
 
     @abstractmethod
@@ -8520,6 +8529,9 @@ class LanceTable(Table):
         # use that location directly instead of constructing from base URI
         if self._location is not None:
             return self._location
+        if getattr(self._conn, "_manifest_enabled", False):
+            # The manifest has the location, which need not contain the name.
+            return self.uri
         return _table_path(self._conn.uri, self.name)
 
     def to_lance(self, **kwargs) -> lance.LanceDataset:
@@ -8875,6 +8887,11 @@ class LanceTable(Table):
 
         The table will be set back into standard mode, and will track the latest
         version of the table.
+
+        In LanceDB Embedded, if the table was dropped and created again at the same
+        path, the handle can move to the new table, whose version can be lower. It
+        can also miss the new table, because this compares commit times. Open the
+        table again before writing to it.
         """
         try:
             LOOP.run(self._table.checkout_latest())
@@ -9004,11 +9021,8 @@ class LanceTable(Table):
         n = _validate_u32_query_option(n, "limit")
         query = Query(limit=n)
         if self._uses_python_query_pushdown(query):
-            return self._execute_query(query).read_all()
+            return self._execute_python_query_pushdown(query).read_all()
         if self._can_scan_directly():
-            # Validate like AsyncTable.head: the sync limit accepts values that
-            # the async limit rejects.
-            n = _validate_u32_query_option(n, "limit")
             return self.search().limit(n).to_arrow()
         return LOOP.run(self._table.head(n))
 
@@ -11529,15 +11543,20 @@ def _fill_bad_vector_values(
     sliced = pc.list_slice(arr, 0, dim, return_fixed_size_list=True)
 
     values = sliced.values
-    needs_fill = pc.is_null(values)
-    if pa.types.is_floating(values.type):
-        values_for_nan_check = (
-            values.cast(pa.float32()) if pa.types.is_float16(values.type) else values
-        )
-        needs_fill = pc.or_kleene(needs_fill, pc.is_nan(values_for_nan_check))
+    value_type = values.type
+    # Round the fill value to the column type before any widening below.
+    fill_scalar = pa.scalar(fill_value).cast(value_type)
+    if pa.types.is_float16(value_type):
+        # PyArrow before 21 has no half-float is_nan or if_else kernel. Every
+        # half float is exact in float32, so the cast back changes nothing.
+        values = values.cast(pa.float32())
+        fill_scalar = fill_scalar.cast(pa.float32())
 
-    fill_scalar = pa.scalar(fill_value).cast(values.type)
-    filled_values = pc.if_else(needs_fill, fill_scalar, values)
+    needs_fill = pc.is_null(values)
+    if pa.types.is_floating(value_type):
+        needs_fill = pc.or_kleene(needs_fill, pc.is_nan(values))
+
+    filled_values = pc.if_else(needs_fill, fill_scalar, values).cast(value_type)
     filled = pa.FixedSizeListArray.from_arrays(filled_values, dim)
     return filled.cast(arr.type)
 
@@ -12085,7 +12104,7 @@ class AsyncTable:
             ),
         )
 
-    def _uses_python_query_pushdown(self, query: Query) -> bool:
+    async def _uses_python_query_pushdown(self, query: Query) -> bool:
         # Branch and pinned-version handles push down too: the request
         # carries the handle's branch and explicitly pinned version, so the
         # server authorizes and reads the selected snapshot.
@@ -12094,7 +12113,10 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
+            and not _requires_local_namespace_execution(
+                query, self, check_rte_spec=False
+            )
+            and not await _table_has_rte_spec(self)
         )
 
     def __repr__(self):
@@ -12121,20 +12143,20 @@ class AsyncTable:
     async def set_unenforced_primary_key(
         self, columns: Union[str, Iterable[str]]
     ) -> None:
-        """Set the unenforced primary key for this table to the given
-        ordered list of columns.
+        """Set the unenforced primary key for this table to a single column.
 
         "Unenforced" means LanceDB does not check uniqueness on writes; the
-        columns are recorded in the schema as the primary key so that
-        features such as `merge_insert` can use them. Calling this again
-        replaces any previously-set primary key.
+        column is recorded in the schema as the primary key so that
+        features such as `merge_insert` can use it. Only single-column
+        primary keys are supported, and the key cannot be changed once set.
 
         Parameters
         ----------
         columns : str or Iterable[str]
-            Either a single column name (single-column key) or an ordered
-            iterable of column names (composite key). Each column dtype
-            must be one of: int32, int64, utf8, large_utf8, binary,
+            The primary key column name (a one-element iterable is also
+            accepted; passing more than one column is rejected). The column
+            must be non-nullable (`nullable=False`) and have one of the
+            supported dtypes: int32, int64, utf8, large_utf8, binary,
             large_binary, fixed_size_binary.
         """
         if isinstance(columns, str):
@@ -12359,7 +12381,7 @@ class AsyncTable:
             or empty dict if not configured.
         """
         schema = await self.schema()
-        if not schema.metadata:
+        if not _parse_embedding_function_metadata(schema.metadata):
             return {}
         registry = EmbeddingFunctionRegistry.get_instance()
         return await asyncio.get_running_loop().run_in_executor(
@@ -12377,7 +12399,7 @@ class AsyncTable:
         """
         sql = _filter_to_sql(filter)
         query = _count_query(sql)
-        if self._uses_python_query_pushdown(query):
+        if await self._uses_python_query_pushdown(query):
             # Count on the namespace server (scalar count operation,
             # payload-free QueryTable fallback) with the handle's
             # branch/pinned-version selectors; namespace errors
@@ -12414,8 +12436,8 @@ class AsyncTable:
             self._inner.query()
         n = _validate_u32_query_option(n, "limit")
         query = Query(limit=n)
-        if self._uses_python_query_pushdown(query):
-            return (await self._execute_query(query)).read_all()
+        if await self._uses_python_query_pushdown(query):
+            return (await self._execute_python_query_pushdown(query)).read_all()
         return await self.query().limit(n).to_arrow()
 
     def query(self) -> AsyncQuery:
@@ -12505,7 +12527,8 @@ class AsyncTable:
 
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
-            return _open_lance_dataset_from_namespace(
+            return await asyncio.to_thread(
+                _open_lance_dataset_from_namespace,
                 lance,
                 namespace_client,
                 table_id,
@@ -12518,7 +12541,8 @@ class AsyncTable:
         root_uri = await self.uri()
         storage_options = await self.latest_storage_options()
         if branch is not None:
-            return _open_lance_dataset_at_branch(
+            return await asyncio.to_thread(
+                _open_lance_dataset_at_branch,
                 lance,
                 root_uri,
                 branch,
@@ -12526,7 +12550,8 @@ class AsyncTable:
                 storage_options=storage_options,
                 **kwargs,
             )
-        return lance.dataset(
+        return await asyncio.to_thread(
+            lance.dataset,
             root_uri,
             version=table_version,
             storage_options=storage_options,
@@ -13534,12 +13559,20 @@ class AsyncTable:
                     function=function,
                 )
 
-            loop = asyncio.get_running_loop()
-            # Restoring embedding functions (and pruning the shared cache) can
-            # wait on the cache lock while another search or write loads
-            # weights, so run both on the dedicated embedding executor instead
-            # of blocking the event loop.
-            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
+            if (
+                matched is None
+                and self._embedding_function_cache.is_empty_if_unlocked()
+            ):
+                func = None
+            else:
+                loop = asyncio.get_running_loop()
+                # Restoring embedding functions (and pruning the shared cache) can
+                # wait on the cache lock while another search or write loads
+                # weights, so run both on the dedicated embedding executor instead
+                # of blocking the event loop.
+                func = await loop.run_in_executor(
+                    embedding_executor(), resolve_embedding
+                )
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
@@ -13850,16 +13883,7 @@ class AsyncTable:
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(
-                query, self, check_rte_spec=False
-            )
-            and not await _table_has_rte_spec(self)
-        ):
+        if await self._uses_python_query_pushdown(query):
             return await self._execute_python_query_pushdown(query)
 
         # The sync table calls into this method, so we need to map the
@@ -13882,16 +13906,7 @@ class AsyncTable:
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(
-                query, self, check_rte_spec=False
-            )
-            and not await _table_has_rte_spec(self)
-        ):
+        if await self._uses_python_query_pushdown(query):
             return (await self._execute_python_query_pushdown(query)).read_all()
 
         async_query = self._sync_query_to_async(query)
@@ -15194,6 +15209,11 @@ class AsyncTable:
         This can be used to manually update a table when the read_consistency_interval
         is None
         It can also be used to undo a `[Self::checkout]` operation
+
+        In LanceDB Embedded, if the table was dropped and created again at the same
+        path, the handle can move to the new table, whose version can be lower. It
+        can also miss the new table, because this compares commit times. Open the
+        table again before writing to it.
         """
         try:
             await self._inner.checkout_latest()

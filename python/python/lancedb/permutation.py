@@ -845,8 +845,12 @@ def _table_to_pickle_state(
     if not isinstance(table, LanceTable):
         raise ValueError(f"Cannot pickle table of type {type(table)!r}")
 
-    if table._conn.uri.startswith("memory://") and permutation_table is not None:
-        version, branch = _extract_plan_base_pin(permutation_table)
+    if table._conn.uri.startswith("memory://") and (
+        permutation_table is not None or preserve_memory_row_ids
+    ):
+        version, branch = None, None
+        if permutation_table is not None:
+            version, branch = _extract_plan_base_pin(permutation_table)
         if version is not None or preserve_memory_row_ids:
             # Export from an independent handle, so a concurrent RTE enable
             # or write cannot race the check.

@@ -52,7 +52,7 @@ from lancedb._lancedb import (
 )
 from lancedb.background_loop import LOOP
 from . import __version__
-from .arrow import AsyncRecordBatchReader
+from .arrow import AsyncRecordBatchReader, _empty_table_for_schema
 from .dependencies import pandas as pd
 from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
@@ -3164,7 +3164,7 @@ class LanceQueryBuilder(ABC):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
@@ -3182,6 +3182,9 @@ class LanceQueryBuilder(ABC):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        if flatten is False:
+            # The same as None. The checks below compare with None.
+            flatten = None
         self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
@@ -5970,7 +5973,7 @@ def _empty_hybrid_results(
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
-    empty = combined_schema.empty_table()
+    empty = _empty_table_for_schema(combined_schema)
     empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:
         empty = empty.drop(["_rowid"])
@@ -6461,7 +6464,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             if payload["_rowid"].to_pylist() != row_ids:
                 raise RuntimeError("Hybrid search could not fetch the ranked rows")
         else:
-            payload = take.output_schema().empty_table()
+            payload = _empty_table_for_schema(take.output_schema())
 
         result = payload.drop(["_rowid"])
         for field, column in zip(ranked.schema, ranked.columns):
@@ -6495,28 +6498,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 ["_rowid"]
             )
         return self._apply_arrow_blob_mode(results, blob_mode, blob_sources)
-
-    @staticmethod
-    def _distance_indices(
-        original_row_ids: pa.ChunkedArray,
-        original_query_indices: Optional[pa.ChunkedArray],
-        results: pa.Table,
-    ):
-        if original_query_indices is None or "query_index" not in results.column_names:
-            return pc.index_in(results["_rowid"], original_row_ids, skip_nulls=True)
-
-        # A row can have a different distance to each vector in a batch.
-        positions: dict[tuple[Any, Any], int] = {}
-        for i, key in enumerate(
-            zip(original_row_ids.to_pylist(), original_query_indices.to_pylist())
-        ):
-            if key[0] is not None and key[1] is not None:
-                positions.setdefault(key, i)
-
-        result_keys = zip(
-            results["_rowid"].to_pylist(), results["query_index"].to_pylist()
-        )
-        return pa.array([positions.get(key) for key in result_keys], pa.int64())
 
     @staticmethod
     def _combine_hybrid_results(
@@ -6655,10 +6636,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             and original_distance_row_ids is not None
         ):
             # restore the original distances
-            indices = LanceHybridQueryBuilder._distance_indices(
-                original_distance_row_ids,
-                None,
-                results,
+            indices = pc.index_in(
+                results["_rowid"], original_distance_row_ids, skip_nulls=True
             )
             original_distances = pc.take(original_distances, indices)
             distance_i = results.column_names.index("_distance")
@@ -8477,7 +8456,7 @@ class AsyncQueryBase(object):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
@@ -8496,6 +8475,9 @@ class AsyncQueryBase(object):
             Forwarded to pyarrow.Table.to_pandas after query execution and
             optional flattening.
         """
+        if flatten is False:
+            # The same as None. The checks below compare with None.
+            flatten = None
         self._reject_paginated_terminal()
         validate_blob_mode(blob_mode)
         self._ensure_scan_memory_bounds_supported()
@@ -9440,8 +9422,8 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             # width (mirrors the Rust FTS count projection).
             query.columns = ["_score"]
             query.with_row_id = False
-            if self._table._uses_python_query_pushdown(query):
-                reader = await self._table._execute_query(query)
+            if await self._table._uses_python_query_pushdown(query):
+                reader = await self._table._execute_python_query_pushdown(query)
                 return sum(batch.num_rows for batch in reader)
         try:
             return await self._inner.count_rows()
@@ -11150,7 +11132,7 @@ class BaseQueryBuilder(object):
             If flatten is True, flatten all nested columns.
             If flatten is an integer, flatten the nested columns up to the
             specified depth.
-            If unspecified, do not flatten the nested columns.
+            If unspecified or False, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
