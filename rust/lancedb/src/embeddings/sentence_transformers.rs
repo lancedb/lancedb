@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::{EmbeddingFunction, embed_present_texts};
 use arrow::{
@@ -15,9 +19,12 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use candle_core::{CpuStorage, Device, Layout, Storage, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::bert::{BertModel, DTYPE};
-use hf_hub::{Repo, RepoType, api::sync::Api};
-use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
+use candle_transformers::models::bert::{BertModel, Config, DTYPE};
+use hf_hub::{
+    Repo, RepoType,
+    api::sync::{Api, ApiError},
+};
+use tokenizers::{Encoding, PaddingParams, TruncationParams, tokenizer::Tokenizer};
 
 /// Compute embeddings using huggingface sentence-transformers.
 ///
@@ -29,11 +36,14 @@ use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
 /// with `normalize(false)`. Before you search a table filled by one of those versions, or add
 /// rows to it, recompute its embeddings with this version.
 ///
+/// 0.43.0-beta.16 cut texts at the limit in `tokenizer.json` instead of the model's
+/// `max_seq_length`: at 128 tokens instead of 256 with the default model. In tables filled by it,
+/// recompute the embeddings of texts longer than the smaller of the two limits.
+///
 /// The Python and TypeScript SDKs don't run this function. To search a table filled by this
 /// version from them, use query vectors that match the table's: with the default model and
 /// `normalize(true)`, the Python SDK's `sentence-transformers` function computes the same vectors
-/// as this version for texts of up to 128 tokens. Longer texts are cut off at 128 tokens here and
-/// at 256 in Python.
+/// as this version.
 pub struct SentenceTransformersEmbeddingsBuilder {
     /// The sentence-transformers model to use.
     /// Defaults to 'all-MiniLM-L6-v2'
@@ -102,6 +112,8 @@ impl SentenceTransformersEmbeddingsBuilder {
     /// Defaults to `all-MiniLM-L6-v2`
     ///
     /// A name without an organization is looked up under `sentence-transformers/`.
+    ///
+    /// Texts longer than the model's `max_seq_length` are cut off, as in the Python package.
     ///
     /// Note: the model has to be a BERT model that averages its token embeddings (mean pooling).
     /// The pooling set in the model's repository is not read.
@@ -182,22 +194,23 @@ impl SentenceTransformersEmbeddingsBuilder {
         let device = self.device.unwrap_or(Device::Cpu);
 
         let repo = if let Some(revision) = self.revision {
-            Repo::with_revision(model_id, RepoType::Model, revision)
+            Repo::with_revision(model_id.clone(), RepoType::Model, revision)
         } else {
-            Repo::new(model_id, RepoType::Model)
+            Repo::new(model_id.clone(), RepoType::Model)
         };
 
-        let (config_filename, tokenizer_filename, weights_filename) = {
-            let api = Api::new()?;
-            let api = api.repo(repo);
-            let config = api.get(config)?;
+        let (config_filename, tokenizer_filename, weights_filename, max_seq_length) = {
+            let hub = Api::new()?;
+            let api = hub.repo(repo);
+            let config_filename = api.get(config)?;
             let tokenizer = api.get(tokenizer)?;
             let weights = api.get(model_path)?;
+            let max_seq_length = max_seq_length(&hub, &model_id, &config_filename, config)?;
 
-            (config, tokenizer, weights)
+            (config_filename, tokenizer, weights, max_seq_length)
         };
 
-        let config = std::fs::read_to_string(config_filename)
+        let config: Config = std::fs::read_to_string(config_filename)
             .map_err(|e| crate::Error::Runtime {
                 message: format!("Error reading config file: {}", e),
             })
@@ -213,6 +226,11 @@ impl SentenceTransformersEmbeddingsBuilder {
         if self.padding.is_some() {
             tokenizer.with_padding(self.padding.take());
         }
+        limit_tokens(
+            &mut tokenizer,
+            max_seq_length,
+            config.max_position_embeddings,
+        )?;
 
         let vb =
             unsafe { VarBuilder::from_mmaped_safetensors(&[weights_filename], DTYPE, &device)? };
@@ -225,6 +243,99 @@ impl SentenceTransformersEmbeddingsBuilder {
             n_dims: self.n_dims,
         })
     }
+}
+
+const SENTENCE_CONFIG: &str = "sentence_bert_config.json";
+
+/// The commit that `cached_file` comes from, its folder `snapshots/<commit>` in the cache, and
+/// the file that marks `SENTENCE_CONFIG` as missing from it. The marker is the one that Python's
+/// `huggingface_hub` uses: `.no_exist/<commit>/<file>`, next to `snapshots`.
+fn cached_commit<'a>(cached_file: &'a Path, name: &str) -> Option<(&'a str, &'a Path, PathBuf)> {
+    let snapshot = cached_file
+        .ancestors()
+        .nth(Path::new(name).components().count())?;
+    let commit = snapshot.file_name()?.to_str()?;
+    let model_dir = snapshot.ancestors().nth(2)?;
+    let missing = model_dir
+        .join(".no_exist")
+        .join(commit)
+        .join(SENTENCE_CONFIG);
+    Some((commit, snapshot, missing))
+}
+
+/// The model's `max_seq_length`, which sentence-transformers keeps in its own config file.
+///
+/// It comes from the commit that `config_file` was cached from, so that a 404 holds for exactly
+/// that commit. hf-hub doesn't cache that a file is missing, so the 404 is recorded for later
+/// offline builds.
+fn max_seq_length(
+    hub: &Api,
+    model_id: &str,
+    config_file: &Path,
+    config_name: &str,
+) -> crate::Result<Option<usize>> {
+    let (commit, snapshot, missing) =
+        cached_commit(config_file, config_name).ok_or_else(|| crate::Error::Runtime {
+            message: format!(
+                "Unexpected path of a cached file: {}",
+                config_file.display()
+            ),
+        })?;
+    let cached = snapshot.join(SENTENCE_CONFIG);
+    let path = if cached.exists() {
+        cached
+    } else if missing.exists() {
+        return Ok(None);
+    } else {
+        let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, commit.to_string());
+        match hub.repo(repo).get(SENTENCE_CONFIG) {
+            Ok(path) => path,
+            Err(ApiError::RequestError(e)) if matches!(&*e, ureq::Error::Status(404, _)) => {
+                if let Err(e) = std::fs::create_dir_all(missing.parent().unwrap_or(&missing))
+                    .and_then(|_| std::fs::write(&missing, ""))
+                {
+                    log::warn!("Could not cache that {} is missing: {}", SENTENCE_CONFIG, e);
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let config: serde_json::Value = std::fs::read_to_string(path)
+        .map_err(|e| crate::Error::Runtime {
+            message: format!("Error reading sentence-transformers config file: {}", e),
+        })
+        .and_then(|s| {
+            serde_json::from_str(&s).map_err(|e| crate::Error::Runtime {
+                message: format!(
+                    "Error deserializing sentence-transformers config file: {}",
+                    e
+                ),
+            })
+        })?;
+    Ok(config["max_seq_length"].as_u64().map(|n| n as usize))
+}
+
+/// Cut texts at `max_seq_length` tokens, or at the tokenizer's own limit if the model sets none,
+/// and never beyond the positions the model has embeddings for.
+fn limit_tokens(
+    tokenizer: &mut Tokenizer,
+    max_seq_length: Option<usize>,
+    max_positions: usize,
+) -> crate::Result<()> {
+    let truncation = tokenizer.get_truncation().cloned();
+    let max_length = max_seq_length
+        .or(truncation.as_ref().map(|t| t.max_length))
+        .map_or(max_positions, |n| n.min(max_positions));
+    tokenizer
+        .with_truncation(Some(TruncationParams {
+            max_length,
+            ..truncation.unwrap_or_default()
+        }))
+        .map_err(|e| crate::Error::Runtime {
+            message: format!("Error limiting texts to {} tokens: {}", max_length, e),
+        })?;
+    Ok(())
 }
 
 impl SentenceTransformersEmbeddings {
@@ -547,10 +658,15 @@ fn from_cpu_storage<T: ArrowPrimitiveType>(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
     use super::*;
     use arrow_array::StringArray;
     use candle_nn::VarMap;
-    use candle_transformers::models::bert::Config;
+    use hf_hub::{Cache, api::sync::ApiBuilder};
     use tokenizers::{
         PaddingStrategy, models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace,
     };
@@ -686,6 +802,118 @@ mod tests {
                 &expected_second,
             );
         }
+    }
+
+    #[test]
+    fn long_texts_are_cut_at_the_token_limit() {
+        let weights = VarMap::new();
+        // The test model has 16 positions. "red apple" is two tokens.
+        for (max_seq_length, tokenizer_limit, expected) in [
+            (None, None, 16),
+            (None, Some(8), 8),
+            (Some(12), Some(8), 12),
+            (Some(4), None, 4),
+            (Some(64), None, 16),
+        ] {
+            let mut model = test_model(&weights, 2, false);
+            model
+                .tokenizer
+                .with_truncation(tokenizer_limit.map(|max_length| TruncationParams {
+                    max_length,
+                    ..Default::default()
+                }))
+                .unwrap();
+            limit_tokens(&mut model.tokenizer, max_seq_length, 16).unwrap();
+
+            let long = embed(&model, &"red apple ".repeat(20));
+            let cut = embed(&model, &"red apple ".repeat(expected / 2));
+            assert_close(&long, &cut);
+            let shorter = embed(&model, &"red apple ".repeat(expected / 2 - 1));
+            assert!(long != shorter, "cut before {expected} tokens");
+        }
+    }
+
+    /// A cache with these files of `org/model`, whose `main` was at commit `aaa`.
+    fn cached_model(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let cache = tempfile::tempdir().unwrap();
+        let model_dir = cache.path().join("models--org--model");
+        for (file, content) in [("refs/main", "aaa")].iter().chain(files) {
+            let file = model_dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+        (cache, model_dir)
+    }
+
+    fn hub(cache: &tempfile::TempDir, endpoint: String) -> Api {
+        ApiBuilder::from_cache(Cache::new(cache.path().into()))
+            .with_endpoint(endpoint)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_sentence_config_is_remembered_offline() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (cache, model_dir) = cached_model(&[("snapshots/aaa/sub/config.json", "{}")]);
+        let hub = hub(&cache, format!("http://{}", server.local_addr().unwrap()));
+        let config = hub
+            .model("org/model".into())
+            .get("sub/config.json")
+            .unwrap();
+        let limit = || max_seq_length(&hub, "org/model", &config, "sub/config.json");
+        let missing = model_dir.join(".no_exist/aaa/sentence_bert_config.json");
+
+        // The server closes this connection without an answer, which says nothing about the file.
+        let failing = std::thread::spawn(move || {
+            drop(server.accept().unwrap());
+            server
+        });
+        assert!(limit().is_err());
+        assert!(!missing.exists());
+
+        let server = failing.join().unwrap();
+        let not_found = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            request
+        });
+        assert_eq!(limit().unwrap(), None);
+        // The 404 is about the cached commit, not about whatever `main` is now.
+        let request = not_found.join().unwrap();
+        assert!(request.contains("/org/model/resolve/aaa/sentence_bert_config.json"));
+        assert!(missing.exists());
+
+        // The server is gone now.
+        assert_eq!(limit().unwrap(), None);
+        std::fs::remove_file(&missing).unwrap();
+        assert!(limit().is_err());
+    }
+
+    #[test]
+    fn cached_sentence_config_is_read_offline() {
+        let (cache, _) = cached_model(&[
+            ("snapshots/aaa/config.json", "{}"),
+            (
+                "snapshots/aaa/sentence_bert_config.json",
+                r#"{"max_seq_length": 256}"#,
+            ),
+        ]);
+        let gone = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let hub = hub(&cache, format!("http://{gone}"));
+        let config = hub.model("org/model".into()).get("config.json").unwrap();
+        assert_eq!(
+            max_seq_length(&hub, "org/model", &config, "config.json").unwrap(),
+            Some(256)
+        );
     }
 
     #[test]
