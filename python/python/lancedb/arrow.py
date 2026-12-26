@@ -169,7 +169,9 @@ def _convert_rows(data: Any, convert: Callable[[Any], pa.Table]) -> pa.Table:
     else:
         # The converted types tell which columns may hold such times.
         rows = _rows_without_unit_multipliers(data, table.schema)
-    return table if rows is data else convert(rows)
+        if rows is data:
+            return table
+    return convert(rows)
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:
