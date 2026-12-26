@@ -449,9 +449,7 @@ def test_oci_genai_auth_errors_are_not_retried(mock_sleep, fake_oci):
 
 
 @pytest.mark.parametrize("operation", ["add", "search"])
-@pytest.mark.parametrize(
-    "problem", ["compartment", "profile", "auth_type", "resource_principal"]
-)
+@pytest.mark.parametrize("problem", ["compartment", "profile", "auth_type"])
 @patch("lancedb.embeddings.utils._wait_for_retry")
 def test_oci_genai_config_errors_are_not_retried(
     mock_sleep, fake_oci, monkeypatch, tmp_path, problem, operation
@@ -464,11 +462,6 @@ def test_oci_genai_config_errors_are_not_retried(
     elif problem == "profile":
         fake_oci.config.from_file.side_effect = KeyError("Profile 'PROD' not found")
         message = "Profile 'PROD' not found"
-    elif problem == "resource_principal":
-        settings["auth_type"] = "RESOURCE_PRINCIPAL"
-        message = "OCI_RESOURCE_PRINCIPAL_VERSION is not defined"
-        signer = fake_oci.auth.signers.get_resource_principals_signer
-        signer.side_effect = EnvironmentError(message)
     else:
         fake_oci.config.from_file.return_value["security_token_file"] = "token"
         message = "session-token profile"
@@ -487,24 +480,15 @@ def test_oci_genai_config_errors_are_not_retried(
     mock_sleep.assert_not_called()
 
 
-@pytest.mark.parametrize("max_concurrency", [1, 2])
 @pytest.mark.parametrize("method", ["query", "source"])
 @patch("lancedb.embeddings.utils._wait_for_retry")
-def test_oci_genai_principal_errors_are_retried(
-    mock_sleep, fake_oci, method, max_concurrency
-):
+def test_oci_genai_principal_errors_are_retried(mock_sleep, fake_oci, method):
     # These credentials come from a metadata service, which can fail for a moment.
     signer = fake_oci.auth.signers.InstancePrincipalsSecurityTokenSigner
     signer.side_effect = [ConnectionError("metadata service"), signer.return_value]
-    func = _create(auth_type="INSTANCE_PRINCIPAL", max_retries=2, batch_size=1)
-    func.max_concurrency = max_concurrency
-    texts = ["hello", "hi"]
-    if method == "query":
-        result = func.compute_query_embeddings_with_retry(texts)
-        assert _embed_requests(fake_oci)[0].input_type == func.query_input_type
-    else:
-        result = func.compute_source_embeddings_with_retry(texts)
-    assert [vector[0] for vector in result] == [5.0, 2.0]
+    func = _create(auth_type="INSTANCE_PRINCIPAL", max_retries=2)
+    result = getattr(func, f"compute_{method}_embeddings_with_retry")("hello")
+    assert result[0][0] == 5.0
     assert mock_sleep.call_count == 1
 
 

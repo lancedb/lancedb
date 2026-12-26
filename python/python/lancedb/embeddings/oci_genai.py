@@ -50,12 +50,8 @@ class OCIGenAIServiceError(ValueError):
         self.status_code = status_code
 
 
-def _service_error(error) -> OCIGenAIServiceError:
-    return OCIGenAIServiceError(
-        f"OCI Generative AI embed_text failed with HTTP {error.status} "
-        f"({error.code}): {error.message}\n{_SERVICE_ERROR_HELP}",
-        status_code=error.status,
-    )
+# These read the credentials from local files.
+_LOCAL_AUTH_TYPES = ("API_KEY", "SECURITY_TOKEN")
 
 
 @register("oci-genai")
@@ -266,11 +262,12 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         return self.generate_embeddings(texts, **kwargs)
 
     # Retry each OCI request rather than the whole call, so a setting that is
-    # missing or wrong is reported at once.
+    # missing or wrong is reported at once. Principals fetch credentials over the
+    # network, so their setup stays in the retry loop.
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Union[List[float], None]]:
-        if self._overrides(
+        if self.auth_type not in _LOCAL_AUTH_TYPES or self._overrides(
             OCIGenAIEmbeddings,
             "compute_query_embeddings",
             "compute_source_embeddings",
@@ -330,9 +327,9 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
 
         batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
         bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
-        # Create the cached client before any request or worker thread needs it.
-        self._resolve_compartment_id()
-        self._init_client(max_retries)
+        if self.max_concurrency > 1 and len(bounds) > 1:
+            # Initialize the cached client before starting worker threads.
+            _ = self._client
         failed = threading.Event()
 
         fixed_expected_dims = (
@@ -410,12 +407,20 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         }
         if self.output_dimensions is not None:
             details["output_dimensions"] = self.output_dimensions
+        if self.auth_type in _LOCAL_AUTH_TYPES:
+            # Read the local files before the retry loop: a wrong setting in them
+            # fails the same way each time.
+            _ = self._client
 
         def call_embed_text():
             try:
                 return self._client.embed_text(models.EmbedTextDetails(**details))
             except oci.exceptions.ServiceError as e:
-                raise _service_error(e) from e
+                raise OCIGenAIServiceError(
+                    f"OCI Generative AI embed_text failed with HTTP {e.status} "
+                    f"({e.code}): {e.message}\n{_SERVICE_ERROR_HELP}",
+                    status_code=e.status,
+                ) from e
 
         request = call_embed_text
         if max_retries > 0:
@@ -432,28 +437,6 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         ):
             raise ValueError("OCI response is missing embeddings")
         return embeddings
-
-    def _init_client(self, max_retries: int) -> None:
-        oci = attempt_import_or_raise("oci")
-
-        def init():
-            try:
-                _ = self._client
-            except oci.exceptions.ServiceError as e:
-                # Keep the status, so that a refused principal is not retried.
-                raise _service_error(e) from e
-
-        # These types only read local files, so a wrong profile or path fails the
-        # same way each time. The others fetch credentials over the network.
-        if max_retries > 0 and self.auth_type not in ("API_KEY", "SECURITY_TOKEN"):
-            init = retry_with_exponential_backoff(
-                init,
-                max_retries=max_retries,
-                # The SDK raises these for a missing environment variable. Network
-                # errors are subclasses.
-                do_not_retry=lambda e: type(e) in (OSError, ValueError),
-            )
-        init()
 
     def _resolve_compartment_id(self) -> str:
         compartment_id = self.compartment_id or os.environ.get("OCI_COMPARTMENT_ID")
