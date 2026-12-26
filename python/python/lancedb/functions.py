@@ -69,7 +69,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    create_model,
     TypeAdapter,
     conint,
     field_validator,
@@ -4211,47 +4210,10 @@ class _SourcePackager:
                 return f"{emit_generic(origin)}[[{parameters}], {result}]"
             return f"{emit_generic(origin)}[{emit_types(arguments)}]"
 
-        def emit_call(
-            function: Any,
-            arguments: Mapping[str, Any],
-            *,
-            positional: Sequence[Any] = (),
-        ) -> str:
+        def emit_call(function: Any, arguments: Mapping[str, Any]) -> str:
             called = emit_name(function)
-            listed = ", ".join(
-                [
-                    *(emit_value(v) for v in positional),
-                    *(f"{k}={emit_value(v)}" for k, v in arguments.items()),
-                ]
-            )
+            listed = ", ".join(f"{k}={emit_value(v)}" for k, v in arguments.items())
             return f"{called}({listed})"
-
-        def _is_valid_alias_path(obj: Any) -> bool:
-            if type(obj) is not AliasPath:
-                return False
-            path = obj.path
-            return (
-                (type(path) is list or type(path) is tuple)
-                and bool(path)
-                and type(path[0]) is str
-                and all(type(part) is str or type(part) is int for part in path[1:])
-            )
-
-        def _is_valid_alias_object(obj: Any) -> bool:
-            obj_type = type(obj)
-            if obj_type is AliasPath:
-                return _is_valid_alias_path(obj)
-            if obj_type is AliasChoices:
-                choices = obj.choices
-                return (
-                    (type(choices) is list or type(choices) is tuple)
-                    and bool(choices)
-                    and all(
-                        type(item) is str or _is_valid_alias_path(item)
-                        for item in choices
-                    )
-                )
-            return False
 
         def emit_value(value: Any) -> str:
             """An argument of `Literal`, or what `Annotated` adds to a type."""
@@ -4271,6 +4233,9 @@ class _SourcePackager:
             cls = type(value)
             if cls.__module__.partition(".")[0] not in ("pydantic", "annotated_types"):
                 return self._captured_source(name, value, builtin=emit_name)
+            if cls is AliasChoices or cls is AliasPath:  # take positional arguments
+                items = value.choices if cls is AliasChoices else value.path
+                return f"{emit_name(cls)}({', '.join(map(emit_value, items))})"
             # Rebuild the object here first, to be sure that it comes out the same.
             if isinstance(value, FieldInfo):
                 # Before 2.11, models that use it add names to `_attributes_set`.
@@ -4281,29 +4246,6 @@ class _SourcePackager:
                         arguments[key] = argument
                 for constraint in value.metadata:
                     arguments.update(_constraint_arguments(constraint))
-                for argument in (
-                    *arguments.values(),
-                    value.alias,
-                    value.validation_alias,
-                    value.serialization_alias,
-                    *value.metadata,
-                ):
-                    if isinstance(
-                        argument, (AliasChoices, AliasPath)
-                    ) and not _is_valid_alias_object(argument):
-                        raise unsupported(argument)
-            elif isinstance(value, (AliasChoices, AliasPath)):
-                if not _is_valid_alias_object(value):
-                    raise unsupported(value)
-                positional = value.choices if cls is AliasChoices else value.path
-                try:
-                    rebuilt = cls(*positional)
-                    if repr(rebuilt) != repr(value):
-                        raise unsupported(value)
-                    create_model("_", value=(int, Field(validation_alias=rebuilt)))
-                except Exception:
-                    raise unsupported(value) from None
-                return emit_call(cls, {}, positional=positional)
             elif dataclasses.is_dataclass(value):
                 defaults = {f.name: f.default for f in dataclasses.fields(value)}
                 arguments = {
