@@ -302,7 +302,9 @@ impl PermutationBuilder {
         let reads_only_row_ids = self.config.filter.is_none()
             && !matches!(
                 self.config.split_strategy,
-                SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. }
+                SplitStrategy::Hash { .. }
+                    | SplitStrategy::Calculated { .. }
+                    | SplitStrategy::Weighted { .. }
             );
         if reads_only_row_ids {
             options.max_batch_length = ROW_ID_SCAN_BATCH_ROWS;
@@ -579,12 +581,20 @@ mod tests {
         let calculated = SplitStrategy::Calculated {
             calculation: "id % 2".to_string(),
         };
+        let weighted = SplitStrategy::Weighted {
+            weight: "id".to_string(),
+            num_samples: 5,
+            replacement: true,
+            sizes: SplitSizes::Fixed(1),
+            seed: None,
+        };
         let short = QueryExecutionOptions::default().max_batch_length;
         for (strategy, filter, expected) in [
             (SplitStrategy::NoSplit, None, ROW_ID_SCAN_BATCH_ROWS),
             (SplitStrategy::NoSplit, Some("id > 3"), short),
             (hash, None, short),
             (calculated, None, short),
+            (weighted, None, short),
         ] {
             let mut builder =
                 PermutationBuilder::new(table.clone()).with_split_strategy(strategy.clone(), None);
