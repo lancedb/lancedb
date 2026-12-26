@@ -8,7 +8,7 @@ from __future__ import annotations
 import io
 import operator
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -24,6 +24,7 @@ from .schema import (
     blob_column_paths,
     row_addressable_blob_paths,
     row_addressable_blob_v2_paths,
+    struct_field_names,
 )
 from .types import BlobMode, QueryProjection, QueryProjectionSpec
 
@@ -76,13 +77,126 @@ class _BlobRowIdSelection:
     snapshot_identity: Optional[str] = None
 
 
+def _is_bool_like(value: object) -> bool:
+    if isinstance(value, bool):
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, np.bool_)
+
+
 def _validate_blob_buffer_size(size: Optional[int]) -> Optional[int]:
     if size is None:
         return None
+    if _is_bool_like(size):
+        raise TypeError("buffer_size must be an integer or None")
     size = operator.index(size)
     if size < 0:
         raise ValueError("buffer_size must be non-negative")
     return size
+
+
+def _normalize_int_sequence(values: Iterable[int], name: str) -> list[int]:
+    if isinstance(values, (str, bytes, bytearray, memoryview)):
+        raise TypeError(f"{name} must be an iterable of integers")
+    normalized: list[int] = []
+    for value in values:
+        if _is_bool_like(value):
+            raise TypeError(f"{name} elements must be integers, not bool")
+        normalized.append(operator.index(value))
+    return normalized
+
+
+def _normalize_blob_range_requests(
+    requests: Iterable[Sequence[int]],
+) -> list[list[int]]:
+    if isinstance(requests, (str, bytes, bytearray, memoryview)):
+        raise TypeError("requests must be an iterable of (row_id, offset, length)")
+    normalized: list[list[int]] = []
+    for request in requests:
+        if isinstance(request, (str, bytes, bytearray, memoryview)):
+            raise TypeError(
+                "each blob range request must be a sequence of three integers"
+            )
+        normalized.append(_normalize_int_sequence(request, "blob range request"))
+    return normalized
+
+
+_BLOB_DESCRIPTOR_REQUIRED_FIELDS = frozenset(
+    {"kind", "position", "size", "blob_id", "blob_uri"}
+)
+_BLOB_DESCRIPTOR_OPTIONAL_FIELDS = frozenset({"_lance_row_id", "source"})
+_BLOB_DESCRIPTOR_ALLOWED_FIELDS = (
+    _BLOB_DESCRIPTOR_REQUIRED_FIELDS | _BLOB_DESCRIPTOR_OPTIONAL_FIELDS
+)
+_BLOB_DESCRIPTOR_ERROR = (
+    "Blob query descriptors cannot be used as Blob values or written to a blob column. "
+    "Read blob payloads with blob_mode='bytes' (or open_blob_files() for lazy "
+    "handles), or use to_arrow()/to_list() for descriptors."
+)
+
+
+def _is_blob_descriptor_int(value: object) -> bool:
+    if value is None:
+        return True
+    if _is_bool_like(value):
+        return False
+    if isinstance(value, int):
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, np.integer)
+
+
+def _is_blob_descriptor_dict(value: object) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    keys = set(value.keys())
+    if not (
+        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= keys <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
+    ):
+        return False
+    return (
+        all(
+            _is_blob_descriptor_int(value[name])
+            for name in ("kind", "position", "size", "blob_id")
+        )
+        and (value["blob_uri"] is None or isinstance(value["blob_uri"], str))
+        and (
+            "_lance_row_id" not in value
+            or _is_blob_descriptor_int(value["_lance_row_id"])
+        )
+        and (
+            "source" not in value
+            or value["source"] is None
+            or isinstance(value["source"], Mapping)
+        )
+    )
+
+
+def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
+    if not pa.types.is_struct(data_type):
+        return False
+    names = set(struct_field_names(data_type))
+    if not (
+        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
+    ):
+        return False
+    validators = {
+        "kind": pa.types.is_integer,
+        "position": pa.types.is_integer,
+        "size": pa.types.is_integer,
+        "blob_id": pa.types.is_integer,
+        "blob_uri": lambda dt: (
+            pa.types.is_string(dt)
+            or pa.types.is_large_string(dt)
+            or pa.types.is_string_view(dt)
+        ),
+        "_lance_row_id": pa.types.is_integer,
+        "source": pa.types.is_struct,
+    }
+    return all(
+        pa.types.is_null(field.type) or validators[field.name](field.type)
+        for field in data_type
+    )
 
 
 def _normalize_blob_descriptor(value):
@@ -193,13 +307,29 @@ class BlobFile(io.RawIOBase):
     def read_range(self, offset: int, length: int) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
-        return self._inner.read_range(offset, length)
+        if _is_bool_like(offset) or _is_bool_like(length):
+            raise TypeError("offset and length must be integers, not bool")
+        return self._inner.read_range(operator.index(offset), operator.index(length))
 
-    def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
+    def read_ranges(self, ranges: Iterable[Sequence[int]]) -> list[bytes]:
         """Read ``(offset, length)`` pairs without moving the cursor."""
         if self.closed:
             raise ValueError("read of closed file")
-        return self._inner.read_ranges(ranges)
+        if isinstance(ranges, (str, bytes, bytearray, memoryview)):
+            raise TypeError("ranges must be an iterable of (offset, length) pairs")
+        normalized: list[tuple[int, int]] = []
+        for item in ranges:
+            if isinstance(item, (str, bytes, bytearray, memoryview)):
+                raise TypeError(
+                    "each range must be an (offset, length) pair of integers"
+                )
+            pair = _normalize_int_sequence(item, "range")
+            if len(pair) != 2:
+                raise TypeError(
+                    "each range must be an (offset, length) pair of integers"
+                )
+            normalized.append((pair[0], pair[1]))
+        return self._inner.read_ranges(normalized)
 
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:
@@ -234,8 +364,8 @@ def projection_includes_blob_column(
         return False
     if projection is None:
         return True
-    for output, source in _iter_projection_pairs(projection):
-        if output in columns or any(
+    for _, source in _iter_projection_pairs(projection):
+        if any(
             column == source or column.startswith(f"{source}.") for column in columns
         ):
             return True
@@ -430,7 +560,7 @@ def _hit_row_ids(tbl: pa.Table, blob_sources: dict[str, str]) -> list[int]:
     for output in blob_sources:
         descriptor = _leaf_struct_column(tbl, output)
         if pa.types.is_struct(descriptor.type) and (
-            ROW_ID_FIELD_NAME in descriptor.type.names
+            ROW_ID_FIELD_NAME in struct_field_names(descriptor.type)
         ):
             return descriptor.field(ROW_ID_FIELD_NAME).to_pylist()
     raise ValueError(
@@ -464,7 +594,9 @@ def read_row_ids_from_hits(hits: pa.Table, blob_column: str) -> list[int]:
 
     try:
         leaf = _leaf_struct_column(hits, blob_column)
-        if pa.types.is_struct(leaf.type) and ROW_ID_FIELD_NAME in leaf.type.names:
+        if pa.types.is_struct(leaf.type) and ROW_ID_FIELD_NAME in struct_field_names(
+            leaf.type
+        ):
             return leaf.field(ROW_ID_FIELD_NAME).to_pylist()
     except KeyError:
         pass
@@ -509,7 +641,7 @@ def _type_has_row_id(data_type: pa.DataType) -> bool:
 def _find_row_id_in_struct(array: pa.Array) -> Optional[list[int]]:
     if not pa.types.is_struct(array.type):
         return None
-    if ROW_ID_FIELD_NAME in array.type.names:
+    if ROW_ID_FIELD_NAME in struct_field_names(array.type):
         return array.field(ROW_ID_FIELD_NAME).to_pylist()
     for i in range(array.type.num_fields):
         row_ids = _find_row_id_in_struct(array.field(i))
@@ -765,11 +897,18 @@ def _normalize_blob_row_ids(
             # Unsigned values without nulls are already non-negative Python
             # ints, so the per-value checks below cannot reject or change them.
             return _BlobRowIdSelection(values, None, None)
+    elif isinstance(row_ids, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            "row_ids must be an iterable of integers, an Arrow integer array, "
+            "or a query table"
+        )
     else:
         values = list(row_ids)
 
     normalized = []
     for value in values:
+        if _is_bool_like(value):
+            raise ValueError("row ids must be integers without nulls")
         try:
             row_id = operator.index(value)
         except TypeError as exc:

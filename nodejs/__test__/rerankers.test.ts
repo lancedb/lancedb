@@ -16,8 +16,12 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 import {
+  BooleanQuery,
+  BoostQuery,
   Connection,
   Index,
+  MatchQuery,
+  Occur,
   Table,
   TimeoutError,
   connect,
@@ -399,6 +403,42 @@ describe("rerankers", function () {
     );
     expect(rerankFts).toHaveBeenCalledTimes(1);
     expect(rerankHybrid).not.toHaveBeenCalled();
+  });
+
+  it("passes the text of a boolean query to custom rerankers", async () => {
+    const rrf = await RRFReranker.create();
+    const received: string[] = [];
+    const reranker = {
+      rerankHybrid: async (
+        query: string,
+        vecResults: RecordBatch,
+        ftsResults: RecordBatch,
+      ) => {
+        received.push(query);
+        return rrf.rerankHybrid(query, vecResults, ftsResults);
+      },
+      rerankFts: async (query: string, results: RecordBatch) => {
+        received.push(query);
+        return rrf.rerankFts(query, results);
+      },
+    };
+    const boolean = new BooleanQuery([
+      [Occur.Should, new MatchQuery("cat", "text")],
+      [Occur.MustNot, new MatchQuery("bird", "text")],
+      [Occur.Must, new MatchQuery("dog", "text")],
+    ]);
+    const boost = new BoostQuery(boolean, new MatchQuery("bird", "text"));
+
+    for (const query of [boolean, boost]) {
+      await table.query().fullTextSearch(query).rerank(reranker).toArray();
+      await table
+        .query()
+        .nearestTo([0.1, 0.1])
+        .fullTextSearch(query)
+        .rerank(reranker)
+        .toArray();
+    }
+    expect(received).toEqual(Array(4).fill("dog cat"));
   });
 
   it("preserves the reranked schema for an empty full-text result", async () => {
@@ -1056,15 +1096,18 @@ describe("MRRReranker", function () {
   });
 
   it("fuses multi-vector rankings across batches with consensus scoring and returnScore", async () => {
-    const ranking = (ids: bigint[], dists: number[]) =>
+    const ranking = (ids: bigint[], dists: number[], scores: number[]) =>
       tableFromArrays({
         _rowid: new BigUint64Array(ids),
         _distance: new Float32Array(dists),
+        _score: new Int32Array(scores),
       });
 
-    const first = ranking([1n, 1n], [0.1, 0.2]).concat(ranking([2n], [0.3]));
-    const second = ranking([2n, 3n], [0.05, 0.15]).batches[0];
-    const third = ranking([2n, 4n], [0.01, 0.11]);
+    const first = ranking([1n, 1n], [0.1, 0.2], [95, 95]).concat(
+      ranking([2n], [0.3], [80]),
+    );
+    const second = ranking([2n, 3n], [0.05, 0.15], [80, 70]).batches[0];
+    const third = ranking([2n, 4n], [0.01, 0.11], [80, 60]);
 
     const rel = await MRRReranker.create({
       weightVector: 1.0,
@@ -1079,9 +1122,20 @@ describe("MRRReranker", function () {
       3n,
       4n,
     ]);
+    expect(Array.from(fused.getChild("_score")?.toArray() ?? [])).toEqual([
+      80, 95, 70, 60,
+    ]);
     expect(fused.getChild("_relevance_score")?.toArray()).toEqual(
       new Float32Array([(1 / 3 + 1 + 1) / 3, 1 / 3, 0.5 / 3, 0.5 / 3]),
     );
+
+    const empty = await rel.rerankMultivector([
+      second.slice(0, 0),
+      third.batches[0].slice(0, 0),
+    ]);
+    expect(empty.numRows).toBe(0);
+    expect(empty.getChild("_distance")).toBeNull();
+    expect(empty.getChild("_score")).not.toBeNull();
 
     const all = await MRRReranker.create({ returnScore: "all" });
     const withDupes = await all.rerankMultivector([first, second, third], {

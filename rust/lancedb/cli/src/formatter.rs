@@ -5,6 +5,7 @@ use crate::client::{IndexInfo, IndexStats, TableInfo};
 use crate::sql_executor::SqlResult;
 use crate::table_writer::TableWriter;
 use anyhow::Result;
+use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray,
@@ -13,7 +14,7 @@ use arrow_array::{
     LargeStringArray, ListArray, PrimitiveArray, RecordBatch, StringArray, StringViewArray,
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_json::writer::{make_encoder, Encoder, EncoderFactory, EncoderOptions, NullableEncoder};
 use arrow_schema::{DataType, Field, Schema};
@@ -27,6 +28,8 @@ use tracing::warn;
 pub enum QueryResult {
     /// SQL query result
     SqlResult(SqlResult),
+    /// Result of an EXPLAIN statement
+    Explain(SqlResult),
     /// List of table names
     TableList(Vec<String>),
     /// List of tables with detailed stats
@@ -105,6 +108,7 @@ impl ResultFormatter {
     pub fn format_to_writer<W: Write>(&self, result: &QueryResult, writer: &mut W) -> Result<()> {
         match result {
             QueryResult::SqlResult(sql_result) => self.format_sql_result(sql_result, writer),
+            QueryResult::Explain(sql_result) => self.format_explain(sql_result, writer),
             QueryResult::TableList(tables) => self.format_table_list(tables, writer),
             QueryResult::TableListDetailed(tables) => {
                 self.format_table_list_detailed(tables, writer)
@@ -124,6 +128,10 @@ impl ResultFormatter {
     fn format_sql_result<W: Write>(&self, result: &SqlResult, writer: &mut W) -> Result<()> {
         match result {
             SqlResult::Query(batches) => self.format_record_batches(batches, writer),
+            // Programs read the other formats, so they get a row instead of a sentence.
+            SqlResult::Dml(dml) if !matches!(self.output_format, OutputFormat::Table) => {
+                self.format_record_batches(&[dml.to_record_batch()], writer)
+            }
             SqlResult::Dml(dml) => {
                 writeln!(
                     writer,
@@ -166,14 +174,6 @@ impl ResultFormatter {
         let schema = first.schema();
         let column_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
 
-        // Check if this is an EXPLAIN query (has plan_type and plan columns)
-        let is_explain =
-            column_names.len() == 2 && column_names[0] == "plan_type" && column_names[1] == "plan";
-
-        if is_explain && batches.iter().any(|batch| batch.num_rows() > 0) {
-            return self.format_explain_results(batches, writer);
-        }
-
         let mut rows = Vec::new();
         let mut total_rows = 0;
 
@@ -203,6 +203,21 @@ impl ResultFormatter {
         Ok(())
     }
 
+    /// Format the result of an EXPLAIN statement
+    fn format_explain<W: Write>(&self, result: &SqlResult, writer: &mut W) -> Result<()> {
+        if let (OutputFormat::Table, SqlResult::Query(batches)) = (self.output_format, result) {
+            let has_plans = batches.iter().any(|batch| {
+                let schema = batch.schema();
+                let names = schema.fields().iter().map(|field| field.name().as_str());
+                batch.num_rows() > 0 && names.eq(["plan_type", "plan"])
+            });
+            if has_plans {
+                return self.format_explain_results(batches, writer);
+            }
+        }
+        self.format_sql_result(result, writer)
+    }
+
     /// Format EXPLAIN query results
     fn format_explain_results<W: Write>(
         &self,
@@ -215,11 +230,9 @@ impl ResultFormatter {
         )?;
         writeln!(writer, "---------------------------------------------------------------------------------------------------")?;
 
-        let mut logical_plan = String::new();
-        let mut physical_plan = String::new();
-        let mut plan_with_metrics = String::new();
-
-        // Extract the plans from the batches
+        // Keep the row order: EXPLAIN VERBOSE reports an unchanged plan as
+        // "SAME TEXT AS ABOVE", which refers to the row before it.
+        let mut wrote_plan = false;
         for batch in batches {
             for row_idx in 0..batch.num_rows() {
                 if batch.num_columns() >= 2 {
@@ -232,43 +245,35 @@ impl ResultFormatter {
                     let Some(plan) = explain_string_value(plan_col, row_idx) else {
                         continue;
                     };
+                    if plan.is_empty() {
+                        continue;
+                    }
 
-                    match plan_type {
-                        "logical_plan" => logical_plan = plan.to_string(),
-                        "physical_plan" => physical_plan = plan.to_string(),
-                        "Plan with Metrics" => plan_with_metrics = plan.to_string(),
-                        _ => {}
+                    if wrote_plan {
+                        writeln!(writer)?;
+                    }
+                    wrote_plan = true;
+
+                    let indent = match plan_type {
+                        "logical_plan" => {
+                            writeln!(writer, "Logical Plan:")?;
+                            "  "
+                        }
+                        "physical_plan" => {
+                            writeln!(writer, "Physical Plan:")?;
+                            "  "
+                        }
+                        // EXPLAIN ANALYZE prints its plan without a heading
+                        "Plan with Metrics" => "",
+                        other => {
+                            writeln!(writer, "{}:", other)?;
+                            "  "
+                        }
+                    };
+                    for line in plan.lines() {
+                        writeln!(writer, "{}{}", indent, line)?;
                     }
                 }
-            }
-        }
-
-        // Display logical plan
-        if !logical_plan.is_empty() {
-            writeln!(writer, "Logical Plan:")?;
-            for line in logical_plan.lines() {
-                writeln!(writer, "  {}", line)?;
-            }
-        }
-
-        // Display physical plan
-        if !physical_plan.is_empty() {
-            if !logical_plan.is_empty() {
-                writeln!(writer)?;
-            }
-            writeln!(writer, "Physical Plan:")?;
-            for line in physical_plan.lines() {
-                writeln!(writer, "  {}", line)?;
-            }
-        }
-
-        // Display plan with metrics (EXPLAIN ANALYZE)
-        if !plan_with_metrics.is_empty() {
-            if !logical_plan.is_empty() || !physical_plan.is_empty() {
-                writeln!(writer)?;
-            }
-            for line in plan_with_metrics.lines() {
-                writeln!(writer, "{}", line)?;
             }
         }
 
@@ -385,6 +390,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
+            .with_encoder_factory(Arc::new(JsonEncoderFactory))
             .build::<_, arrow_json::writer::JsonArray>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -407,6 +413,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
+            .with_encoder_factory(Arc::new(JsonEncoderFactory))
             .build::<_, arrow_json::writer::LineDelimited>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -983,6 +990,49 @@ fn write_csv_value<W: Write>(writer: &mut W, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Writes a dictionary key that points to a null value as null. Arrow's default
+/// encoder checks only the keys and writes the empty value behind the null.
+///
+/// Also writes maps whose keys aren't text, which Arrow's default encoder rejects.
+/// Nested keys are still rejected, because different keys can have the same text.
+#[derive(Debug)]
+struct JsonEncoderFactory;
+
+impl EncoderFactory for JsonEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a arrow_schema::FieldRef,
+        array: &'a dyn arrow_array::Array,
+        options: &'a EncoderOptions,
+    ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
+        if let Some(map) = array.as_map_opt() {
+            let key_type = map.keys().data_type();
+            if key_type.is_string() || key_type.is_nested() {
+                return Ok(None);
+            }
+            return Ok(Some(NullableEncoder::new(
+                Box::new(JsonMapEncoder {
+                    offsets: map.offsets(),
+                    keys: ArrayFormatter::try_new(map.keys(), &FormatOptions::default())?,
+                    values: make_encoder(field, map.values(), options)?,
+                }),
+                map.nulls().cloned(),
+            )));
+        }
+        downcast_dictionary_array! {
+            array => {
+                let values = make_encoder(field, array.values().as_ref(), options)?;
+                // Parent encoders must see keys pointing to null values as nulls.
+                Ok(Some(NullableEncoder::new(
+                    Box::new(JsonDictionaryEncoder { dictionary: array, values }),
+                    array.logical_nulls(),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CsvJsonEncoderFactory;
 
@@ -993,16 +1043,8 @@ impl EncoderFactory for CsvJsonEncoderFactory {
         array: &'a dyn arrow_array::Array,
         options: &'a EncoderOptions,
     ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
-        downcast_dictionary_array! {
-            array => {
-                let values = make_encoder(field, array.values().as_ref(), options)?;
-                // Parent encoders must see keys pointing to null values as nulls.
-                return Ok(Some(NullableEncoder::new(
-                    Box::new(CsvJsonDictionaryEncoder { dictionary: array, values }),
-                    array.logical_nulls(),
-                )));
-            }
-            _ => {}
+        if let Some(encoder) = JsonEncoderFactory.make_default_encoder(field, array, options)? {
+            return Ok(Some(encoder));
         }
         if !matches!(
             array.data_type(),
@@ -1018,15 +1060,43 @@ impl EncoderFactory for CsvJsonEncoderFactory {
     }
 }
 
-struct CsvJsonDictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
+struct JsonDictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
     dictionary: &'a DictionaryArray<K>,
     values: NullableEncoder<'a>,
 }
 
-impl<K: ArrowDictionaryKeyType> Encoder for CsvJsonDictionaryEncoder<'_, K> {
+impl<K: ArrowDictionaryKeyType> Encoder for JsonDictionaryEncoder<'_, K> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
         self.values
             .encode(self.dictionary.keys().value(idx).as_usize(), out);
+    }
+}
+
+/// Writes map keys as their text, since JSON object keys are always strings.
+struct JsonMapEncoder<'a> {
+    offsets: &'a OffsetBuffer<i32>,
+    keys: ArrayFormatter<'a>,
+    values: NullableEncoder<'a>,
+}
+
+impl Encoder for JsonMapEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        out.push(b'{');
+        let entries = self.offsets[idx].as_usize()..self.offsets[idx + 1].as_usize();
+        for (position, entry) in entries.enumerate() {
+            if position > 0 {
+                out.push(b',');
+            }
+            let key = serde_json::Value::String(self.keys.value(entry).to_string());
+            out.extend_from_slice(key.to_string().as_bytes());
+            out.push(b':');
+            if self.values.is_null(entry) {
+                out.extend_from_slice(b"null");
+            } else {
+                self.values.encode(entry, out);
+            }
+        }
+        out.push(b'}');
     }
 }
 
@@ -1047,8 +1117,8 @@ impl Encoder for CsvJsonFloatEncoder<'_> {
     }
 }
 
-/// Longest string rendered in full when a column has not opted out of
-/// truncation.
+/// Longest string, in characters, rendered in full when a column has not opted
+/// out of truncation.
 const MAX_UNTRUNCATED_STRING_LEN: usize = 50;
 
 /// Arrow field metadata key marking a column that must be rendered in full.
@@ -1139,11 +1209,12 @@ fn mark_batch_columns(batch: RecordBatch, columns: &[&str]) -> RecordBatch {
 
 /// Render a string cell, abbreviating it unless the field opts out.
 fn format_string_value(value: &str, field: &Field) -> String {
-    if value.len() <= MAX_UNTRUNCATED_STRING_LEN || field_opts_out_of_truncation(field) {
-        return value.to_string();
+    match value.char_indices().nth(MAX_UNTRUNCATED_STRING_LEN) {
+        Some((end, _)) if !field_opts_out_of_truncation(field) => {
+            format!("{}...({} chars)", &value[..end], value.chars().count())
+        }
+        _ => value.to_string(),
     }
-    let end = value.floor_char_boundary(MAX_UNTRUNCATED_STRING_LEN);
-    format!("{}...({} chars)", &value[..end], value.chars().count())
 }
 
 fn format_primitive_list<T>(array: &PrimitiveArray<T>) -> String
@@ -1151,33 +1222,28 @@ where
     T: ArrowPrimitiveType,
     T::Native: std::fmt::Display,
 {
-    let fmt_elem = |i: usize| -> String {
+    format_list_elements(array.len(), |i| {
         if array.is_null(i) {
             "NULL".to_string()
         } else {
             array.value(i).to_string()
         }
-    };
-    if array.len() > 10 {
-        format!(
-            "[{}, {}, ...{} more]",
-            fmt_elem(0),
-            fmt_elem(1),
-            array.len() - 2
-        )
+    })
+}
+
+/// Format every element of a short list, or the first two of a long one.
+fn format_list_elements(len: usize, fmt_elem: impl Fn(usize) -> String) -> String {
+    if len > 10 {
+        format!("[{}, {}, ...{} more]", fmt_elem(0), fmt_elem(1), len - 2)
     } else {
-        let values: Vec<String> = (0..array.len()).map(fmt_elem).collect();
+        let values: Vec<String> = (0..len).map(fmt_elem).collect();
         format!("[{}]", values.join(", "))
     }
 }
 
-/// Format elements of a primitive list or fixed-size list value.
-fn format_primitive_list_values(
-    element_type: &DataType,
-    values: &dyn arrow_array::Array,
-    size: usize,
-) -> String {
-    match element_type {
+/// Format the elements of a list or fixed-size list value.
+fn format_list_values(element: &Field, values: &dyn arrow_array::Array) -> String {
+    match element.data_type() {
         DataType::Float16 => {
             format_primitive_list(values.as_any().downcast_ref::<Float16Array>().unwrap())
         }
@@ -1229,13 +1295,18 @@ fn format_primitive_list_values(
                 .downcast_ref::<arrow_array::UInt64Array>()
                 .unwrap(),
         ),
-        _ => format!("[{} items]", size),
+        _ => format_list_elements(values.len(), |i| format_arrow_value(values, i, element)),
     }
 }
 
 /// Format arrow value as string
 fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &Field) -> String {
-    if column.is_null(row_idx) {
+    // Logical nulls include null dictionary values and Null arrays.
+    if column
+        .slice(row_idx, 1)
+        .logical_nulls()
+        .is_some_and(|nulls| nulls.is_null(0))
+    {
         return "NULL".to_string();
     }
 
@@ -1302,52 +1373,21 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             let array = column.as_any().downcast_ref::<BooleanArray>().unwrap();
             array.value(row_idx).to_string()
         }
-        DataType::FixedSizeList(inner_field, size) => {
+        DataType::FixedSizeList(inner_field, _) => {
             let list_array = column
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .unwrap();
-            let values = list_array.value(row_idx);
-            format_primitive_list_values(inner_field.data_type(), values.as_ref(), *size as usize)
+            format_list_values(inner_field, list_array.value(row_idx).as_ref())
         }
         DataType::List(inner_field) => {
             let list_array = column.as_any().downcast_ref::<ListArray>().unwrap();
-            let values = list_array.value(row_idx);
-            let size = values.len();
-            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
+            format_list_values(inner_field, list_array.value(row_idx).as_ref())
         }
         DataType::LargeList(inner_field) => {
             // Handle variable size lists with 64-bit offsets
             let list_array = column.as_any().downcast_ref::<LargeListArray>().unwrap();
-            let values = list_array.value(row_idx);
-            let size = values.len();
-
-            // Format as [value1, value2, ...] for short vectors, truncated for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Int32 => {
-                    let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                DataType::Int64 => {
-                    let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                _ => {
-                    format!("[{} items]", size)
-                }
-            }
+            format_list_values(inner_field, list_array.value(row_idx).as_ref())
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -1492,7 +1532,8 @@ fn format_bytes(bytes: u64) -> String {
     let mut size = bytes as f64;
     let mut unit_index = 0;
 
-    while size >= 1024.0 && unit_index < UNITS.len() - 1 {
+    // Sizes from 1023.95 are shown as 1024.0, so they belong to the next unit
+    while size >= 1023.95 && unit_index < UNITS.len() - 1 {
         size /= 1024.0;
         unit_index += 1;
     }
@@ -1679,6 +1720,131 @@ mod tests {
         assert!(output.ends_with("(3 rows)\n"), "{output}");
     }
 
+    fn format_explain(rows: &[(&str, &str)]) -> String {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::Utf8, false),
+            Field::new("plan", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let result = QueryResult::Explain(SqlResult::Query(vec![batch]));
+        let output = ResultFormatter::new(OutputFormat::Table)
+            .format(&result)
+            .unwrap();
+        // Drop the "QUERY PLAN" title and its rule
+        output.splitn(3, '\n').nth(2).unwrap().to_string()
+    }
+
+    #[test]
+    fn test_explain_output() {
+        assert_eq!(
+            format_explain(&[
+                ("logical_plan", "Filter: id < 3\n  TableScan: t"),
+                ("physical_plan", "FilterExec: id@0 < 3\n  LanceScan"),
+            ]),
+            concat!(
+                "Logical Plan:\n",
+                "  Filter: id < 3\n",
+                "    TableScan: t\n",
+                "\n",
+                "Physical Plan:\n",
+                "  FilterExec: id@0 < 3\n",
+                "    LanceScan\n",
+                "(2 rows)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_verbose_shows_intermediate_plans_in_order() {
+        assert_eq!(
+            format_explain(&[
+                ("initial_logical_plan", "Projection: t.id\n  TableScan: t"),
+                ("logical_plan after type_coercion", "SAME TEXT AS ABOVE"),
+                (
+                    "logical_plan after optimize_projections",
+                    "TableScan: t projection=[id]",
+                ),
+                ("logical_plan", "TableScan: t projection=[id]"),
+                ("initial_physical_plan", "LanceScan"),
+                ("physical_plan", "LanceScan"),
+            ]),
+            concat!(
+                "initial_logical_plan:\n",
+                "  Projection: t.id\n",
+                "    TableScan: t\n",
+                "\n",
+                "logical_plan after type_coercion:\n",
+                "  SAME TEXT AS ABOVE\n",
+                "\n",
+                "logical_plan after optimize_projections:\n",
+                "  TableScan: t projection=[id]\n",
+                "\n",
+                "Logical Plan:\n",
+                "  TableScan: t projection=[id]\n",
+                "\n",
+                "initial_physical_plan:\n",
+                "  LanceScan\n",
+                "\n",
+                "Physical Plan:\n",
+                "  LanceScan\n",
+                "(6 rows)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_shows_physical_plan_error() {
+        assert_eq!(
+            format_explain(&[
+                ("logical_plan", "TableScan: t"),
+                ("physical_plan_error", "This feature is not implemented"),
+            ]),
+            concat!(
+                "Logical Plan:\n",
+                "  TableScan: t\n",
+                "\n",
+                "physical_plan_error:\n",
+                "  This feature is not implemented\n",
+                "(2 rows)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_analyze_verbose_shows_every_row() {
+        assert_eq!(
+            format_explain(&[
+                ("Plan with Metrics", "LanceScan, metrics=[output_rows=1]"),
+                (
+                    "Plan with Full Metrics",
+                    "LanceScan, metrics=[output_rows{partition=0}=1]",
+                ),
+                ("Output Rows", "1"),
+                ("Duration", "6.9ms"),
+            ]),
+            concat!(
+                "LanceScan, metrics=[output_rows=1]\n",
+                "\n",
+                "Plan with Full Metrics:\n",
+                "  LanceScan, metrics=[output_rows{partition=0}=1]\n",
+                "\n",
+                "Output Rows:\n",
+                "  1\n",
+                "\n",
+                "Duration:\n",
+                "  6.9ms\n",
+                "(4 rows)\n",
+            )
+        );
+    }
+
     #[test]
     fn test_table_format() {
         let formatter = ResultFormatter::new(OutputFormat::Table);
@@ -1826,6 +1992,151 @@ mod tests {
         assert_eq!(json[0]["row_offset"], 1);
         assert_eq!(json[0]["attempt"], 3);
         assert_eq!(json[1]["row_offset"], 2);
+    }
+
+    #[test]
+    fn test_json_and_ndjson_keep_null_dictionary_values() {
+        let keys = Int8Array::from(vec![Some(0), Some(1), None]);
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let dictionary = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
+        let nested = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), true)),
+            dictionary.clone(),
+        )])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("value", dictionary), ("nested", nested)]);
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch.unwrap()]));
+        let expected = serde_json::json!([
+            {"value": "a", "nested": {"d": "a"}},
+            {"value": null, "nested": {"d": null}},
+            {"value": null, "nested": {"d": null}},
+        ]);
+
+        let json = ResultFormatter::new(OutputFormat::Json)
+            .format(&result)
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(rows, expected);
+
+        let ndjson = ResultFormatter::new(OutputFormat::Ndjson)
+            .format(&result)
+            .unwrap();
+        let rows: Vec<serde_json::Value> = ndjson
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(serde_json::Value::from(rows), expected);
+    }
+
+    #[test]
+    fn test_map_keys_of_any_type_are_written_as_text() {
+        let map = |keys: arrow_array::ArrayRef, values: arrow_array::ArrayRef, ends: Vec<i32>| {
+            let entries = arrow_array::StructArray::from(vec![
+                (
+                    Arc::new(Field::new("key", keys.data_type().clone(), false)),
+                    keys,
+                ),
+                (
+                    Arc::new(Field::new("value", values.data_type().clone(), true)),
+                    values,
+                ),
+            ]);
+            let nulls = ends.windows(2).map(|ends| ends[0] != ends[1]).collect();
+            arrow_array::MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(ends.into()),
+                entries,
+                Some(nulls),
+                false,
+            )
+        };
+        let ids = map(
+            Arc::new(Int64Array::from(vec![5, -6, 7])),
+            Arc::new(StringArray::from(vec![Some("x"), None, Some("a\"b")])),
+            vec![0, 2, 2, 3],
+        );
+        let quoted =
+            DictionaryArray::<arrow_array::types::Int32Type>::from_iter(["a\"b", "c", "d"]);
+        let quoted = map(
+            Arc::new(quoted),
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            vec![0, 1, 2, 3],
+        );
+        let nested = arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("days", ids.data_type().clone(), true)),
+            Arc::new(ids.clone()) as arrow_array::ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("ids", Arc::new(ids) as arrow_array::ArrayRef, true),
+            ("quoted", Arc::new(quoted), true),
+            ("nested", Arc::new(nested), true),
+        ])
+        .unwrap();
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+
+        let rows = [
+            r#"{"ids":{"5":"x","-6":null},"quoted":{"a\"b":1},"nested":{"days":{"5":"x","-6":null}}}"#,
+            r#"{"ids":null,"quoted":{"c":2},"nested":{"days":null}}"#,
+            r#"{"ids":{"7":"a\"b"},"quoted":{"d":3},"nested":{"days":{"7":"a\"b"}}}"#,
+        ];
+        let json = ResultFormatter::new(OutputFormat::Json)
+            .format(&result)
+            .unwrap();
+        assert_eq!(json, format!("[{}]\n", rows.join(",")));
+        let ndjson = ResultFormatter::new(OutputFormat::Ndjson)
+            .format(&result)
+            .unwrap();
+        assert_eq!(ndjson, format!("{}\n", rows.join("\n")));
+        let csv = ResultFormatter::new(OutputFormat::Csv)
+            .format(&result)
+            .unwrap();
+        assert_eq!(
+            csv.lines().nth(1).unwrap(),
+            r#""{""5"":""x"",""-6"":null}","{""a\""b"":1}","{""days"":{""5"":""x"",""-6"":null}}""#
+        );
+        assert_eq!(
+            csv.lines().nth(2).unwrap(),
+            r#"\N,"{""c"":2}","{""days"":null}""#
+        );
+    }
+
+    #[test]
+    fn test_nested_map_keys_with_the_same_text_are_rejected() {
+        let texts = StringArray::from(vec!["a, b", "a", "b"]);
+        let lists: arrow_array::ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            OffsetBuffer::new(vec![0, 1, 3].into()),
+            Arc::new(texts),
+            None,
+        ));
+        let indices = arrow_array::Int32Array::from(vec![0, 1]);
+        let encoded = DictionaryArray::new(indices, lists.clone());
+
+        for keys in [lists, Arc::new(encoded)] {
+            let entries = arrow_array::StructArray::from(vec![
+                (
+                    Arc::new(Field::new("key", keys.data_type().clone(), false)),
+                    keys,
+                ),
+                (
+                    Arc::new(Field::new("value", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+                ),
+            ]);
+            let map = arrow_array::MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0, 2].into()),
+                entries,
+                None,
+                false,
+            );
+            let batch = RecordBatch::try_from_iter([("m", Arc::new(map) as arrow_array::ArrayRef)])
+                .unwrap();
+            let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+            for format in [OutputFormat::Json, OutputFormat::Ndjson, OutputFormat::Csv] {
+                let error = ResultFormatter::new(format).format(&result).unwrap_err();
+                assert!(error.to_string().contains("Only UTF8 keys supported"));
+            }
+        }
     }
 
     #[test]
@@ -2301,6 +2612,30 @@ mod tests {
     }
 
     #[test]
+    fn test_table_shows_logical_nulls() {
+        let keys = arrow_array::Int8Array::from(vec![Some(0), Some(1), None]);
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let dictionary = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
+        let nulls = Arc::new(arrow_array::NullArray::new(3)) as ArrayRef;
+        let nested = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), true)),
+            dictionary.clone(),
+        )])) as ArrayRef;
+
+        for (column, expected) in [
+            (nulls, ["NULL", "NULL", "NULL"]),
+            (dictionary, ["a", "NULL", "NULL"]),
+            (nested, ["{d: a}", "{d: NULL}", "{d: NULL}"]),
+        ] {
+            let field = Field::new("value", column.data_type().clone(), true);
+            let cells: Vec<_> = (0..3)
+                .map(|row_idx| format_arrow_value(&column, row_idx, &field))
+                .collect();
+            assert_eq!(cells, expected);
+        }
+    }
+
+    #[test]
     fn test_csv_distinguishes_nulls_from_empty_values() {
         use arrow_array::types::{Float64Type, Int8Type};
         let dictionary = arrow_array::DictionaryArray::<Int8Type>::try_new(
@@ -2486,6 +2821,9 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
         assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+        assert_eq!(format_bytes(1024 * 1024 - 52), "1023.9 KB");
+        assert_eq!(format_bytes(1024 * 1024 - 51), "1.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024 - 1), "1.0 GB");
     }
 
     #[test]
@@ -2663,6 +3001,29 @@ mod tests {
 
         let output = formatter.format(&result).unwrap();
         assert_eq!(output, "DELETE 0 row(s), version 4\n");
+    }
+
+    #[test]
+    fn test_sql_result_dml_follows_the_output_format() {
+        for (format, expected) in [
+            (
+                OutputFormat::Csv,
+                "table,operation,rows_affected,version\nfoo,UPDATE,2,5\n",
+            ),
+            (
+                OutputFormat::Json,
+                "[{\"table\":\"foo\",\"operation\":\"UPDATE\",\"rows_affected\":2,\"version\":5}]\n",
+            ),
+            (
+                OutputFormat::Ndjson,
+                "{\"table\":\"foo\",\"operation\":\"UPDATE\",\"rows_affected\":2,\"version\":5}\n",
+            ),
+        ] {
+            let dml = DmlResult::new("foo", DmlOperation::Update, 2, 5);
+            let result = QueryResult::SqlResult(SqlResult::Dml(dml));
+            let output = ResultFormatter::new(format).format(&result).unwrap();
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]
@@ -2971,6 +3332,22 @@ Size: 2.0 MB
     }
 
     #[test]
+    fn test_string_truncation_counts_characters() {
+        let field = Field::new("text", DataType::Utf8, false);
+
+        // 50 characters, 150 bytes
+        let at_limit = "漢".repeat(MAX_UNTRUNCATED_STRING_LEN);
+        assert_eq!(format_string_value(&at_limit, &field), at_limit);
+
+        let over_limit = format!("{at_limit}字");
+        assert_eq!(
+            format_string_value(&over_limit, &field),
+            format!("{at_limit}...(51 chars)")
+        );
+        assert_eq!(format_string_value("", &field), "");
+    }
+
+    #[test]
     fn test_struct_formatting() {
         let formatter = ResultFormatter::new(OutputFormat::Table).with_terminal_width(200);
 
@@ -3244,5 +3621,169 @@ Size: 2.0 MB
         );
         let u64_field = Field::new("ids", DataType::List(u64_item), false);
         assert_eq!(format_arrow_value(&u64_list, 0, &u64_field), "[10, 20]");
+    }
+
+    #[test]
+    fn test_format_arrow_value_string_lists() {
+        let item = Arc::new(Field::new("item", DataType::Utf8, false));
+        let long = "x".repeat(MAX_UNTRUNCATED_STRING_LEN + 1);
+        let values = Arc::new(StringArray::from(vec!["red", "blue", "green", &long]));
+        let list = FixedSizeListArray::try_new(item, 2, values, None).unwrap();
+        let field = Field::new("tags", list.data_type().clone(), false);
+        assert_eq!(format_arrow_value(&list, 0, &field), "[red, blue]");
+        // Elements are shortened like any other string.
+        assert_eq!(
+            format_arrow_value(&list, 1, &field),
+            format!(
+                "[green, {}...(51 chars)]",
+                "x".repeat(MAX_UNTRUNCATED_STRING_LEN)
+            )
+        );
+    }
+
+    #[test]
+    fn test_list_and_large_list_format_values_consistently() {
+        let cases: Vec<(&str, ArrayRef, &str)> = vec![
+            (
+                "Float16",
+                Arc::new(Float16Array::from(vec![
+                    Some(half::f16::from_f32(1.0)),
+                    None,
+                    Some(half::f16::from_f32(3.0)),
+                ])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Float32",
+                Arc::new(Float32Array::from(vec![Some(1.0), None, Some(3.0)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Float64",
+                Arc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int8",
+                Arc::new(Int8Array::from((0_i8..12).map(Some).collect::<Vec<_>>())),
+                "[0, 1, ...10 more]",
+            ),
+            (
+                "Int16",
+                Arc::new(Int16Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int32",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int64",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt8",
+                Arc::new(UInt8Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt16",
+                Arc::new(UInt16Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt32",
+                Arc::new(UInt32Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt64",
+                Arc::new(UInt64Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Utf8",
+                Arc::new(StringArray::from(vec![Some("one"), None, Some("three")])),
+                "[one, NULL, three]",
+            ),
+            (
+                "LargeUtf8",
+                Arc::new(arrow_array::LargeStringArray::from(vec!["tag"; 12])),
+                "[tag, tag, ...10 more]",
+            ),
+            (
+                "Boolean",
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+                "[true, NULL, false]",
+            ),
+            (
+                "Date32",
+                Arc::new(arrow_array::Date32Array::from(vec![Some(0), None])),
+                "[1970-01-01, NULL]",
+            ),
+            (
+                "Decimal128",
+                Arc::new(
+                    arrow_array::Decimal128Array::from(vec![Some(150), None])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                "[1.50, NULL]",
+            ),
+            (
+                "List",
+                Arc::new(ListArray::from_iter_primitive::<
+                    arrow_array::types::Int32Type,
+                    _,
+                    _,
+                >(vec![Some(vec![Some(1), None]), None])),
+                "[[1, NULL], NULL]",
+            ),
+            (
+                "Struct",
+                Arc::new(arrow_array::StructArray::from(vec![(
+                    Arc::new(Field::new("name", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+                )])),
+                "[{name: a}, {name: NULL}]",
+            ),
+        ];
+        let mut failures = Vec::new();
+
+        for (name, values, expected) in cases {
+            let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let len = values.len();
+            let list = ListArray::new(
+                item.clone(),
+                arrow_buffer::OffsetBuffer::new(vec![0_i32, len as i32].into()),
+                values.clone(),
+                None,
+            );
+            let large_list = LargeListArray::new(
+                item,
+                arrow_buffer::OffsetBuffer::new(vec![0_i64, len as i64].into()),
+                values,
+                None,
+            );
+            let list_field = Field::new("items", list.data_type().clone(), false);
+            let large_list_field = Field::new("items", large_list.data_type().clone(), false);
+            let list_text = format_arrow_value(&list, 0, &list_field);
+            let large_list_text = format_arrow_value(&large_list, 0, &large_list_field);
+
+            if list_text != expected || large_list_text != expected || list_text != large_list_text
+            {
+                failures.push(format!(
+                    "{name}: List={list_text:?}, LargeList={large_list_text:?}, expected={expected:?}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "List/LargeList formatting mismatches:\n{}",
+            failures.join("\n")
+        );
     }
 }

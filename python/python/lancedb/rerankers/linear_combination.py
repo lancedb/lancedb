@@ -137,17 +137,10 @@ class LinearCombinationReranker(Reranker):
     @staticmethod
     def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
         col_index = table.schema.get_field_index(col_name)
+        nulls = pa.nulls(len(table), type=pa.float32())
         if col_index >= 0:
-            col_field = table.schema.field(col_index).with_nullable(True)
-            return table.set_column(
-                col_index,
-                col_field,
-                pa.nulls(len(table), type=col_field.type),
-            )
-        return table.append_column(
-            col_name,
-            pa.nulls(len(table), type=pa.float32()),
-        )
+            return table.set_column(col_index, col_name, nulls)
+        return table.append_column(col_name, nulls)
 
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
@@ -221,18 +214,16 @@ class LinearCombinationReranker(Reranker):
 
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.
+        has_vector_distance = bool(
+            vector_results.schema.get_all_field_indices("_distance")
+        )
+        has_fts_score = bool(fts_results.schema.get_all_field_indices("_score"))
         vector_scores = vector_results.select(
-            [
-                name
-                for name in ("_rowid", "_distance")
-                if name in vector_results.column_names
-            ]
+            ["_rowid", "_distance"] if has_vector_distance else ["_rowid"]
         )
         fts_scores = fts_results.select(
-            [name for name in ("_rowid", "_score") if name in fts_results.column_names]
+            ["_rowid", "_score"] if has_fts_score else ["_rowid"]
         )
-        has_vector_distance = "_distance" in vector_results.column_names
-        has_fts_score = "_score" in fts_results.column_names
 
         # Track vector and FTS membership separately so duplicate _rowids keep
         # their first occurrence and pre-existing opposite-side columns cannot
@@ -280,28 +271,7 @@ class LinearCombinationReranker(Reranker):
                 self._combine_score(self._invert_score(distance), fts_score)
             )
 
-        # Drop conflicting stale scores before Arrow unifies the schemas.
-        # Leave compatible columns in place to preserve their order.
-        if (
-            has_fts_score
-            and "_score" in vector_results.column_names
-            and vector_results["_score"].type != fts_results["_score"].type
-        ):
-            vector_results = vector_results.drop(["_score"])
-        if (
-            has_vector_distance
-            and "_distance" in fts_results.column_names
-            and fts_results["_distance"].type != vector_results["_distance"].type
-        ):
-            fts_results = fts_results.drop(["_distance"])
-
-        combined = pa.concat_tables(
-            [
-                self._drop_relevance_scores(vector_results),
-                self._drop_relevance_scores(fts_results),
-            ],
-            **self._concat_tables_args,
-        )
+        combined = self._concat_hybrid_results(vector_results, fts_results)
         tbl = self._take_rows(combined, [index for index, _, _ in results.values()])
         if self.score == "all":
             for col_name, entry_idx in (("_distance", 1), ("_score", 2)):

@@ -177,6 +177,50 @@ def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):
         _normalize_local_uri("file://server/tmp/db")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_uri",
+    [
+        "gs://my-bucket/prefix",
+        "s3://my-bucket/prefix",
+        "db://my-db",
+        "memory://",
+        "file:///tmp/db",
+    ],
+)
+async def test_connect_rejects_uri_passed_as_path(tmp_path, monkeypatch, raw_uri):
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="pass it as a str"):
+        lancedb.connect(Path(raw_uri))
+    with pytest.raises(ValueError, match="pass it as a str"):
+        await lancedb.connect_async(Path(raw_uri))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        Path("data/db"),
+        Path("."),
+        Path("a:b/c"),
+        Path("C:/data/db"),
+        Path("123:/foo"),
+    ],
+)
+def test_normalize_local_uri_allows_plain_paths_with_colons(
+    tmp_path, monkeypatch, raw_path
+):
+    from lancedb.db import _normalize_local_uri
+
+    monkeypatch.chdir(tmp_path)
+    normalized, local_dir = _normalize_local_uri(raw_path)
+    expected = raw_path.expanduser().absolute()
+    assert normalized == expected
+    assert local_dir == expected
+
+
 def test_basic(tmp_path):
     db = lancedb.connect(tmp_path)
 
@@ -530,6 +574,24 @@ async def test_local_table_exists_without_listing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("impl", [None, "dir", "lance.namespace.DirectoryNamespace"])
+async def test_table_exists_without_any_namespaces(tmp_path, impl):
+    if impl is None:
+        db = lancedb.connect(tmp_path)
+        adb = await lancedb.connect_async(tmp_path)
+    else:
+        pytest.importorskip("lance.namespace")
+        db = lancedb.connect_namespace(impl, {"root": str(tmp_path)})
+        adb = lancedb.connect_namespace_async(impl, {"root": str(tmp_path)})
+
+    for _ in range(2):
+        assert db.table_exists(["analytics", "events"]) is False
+        assert await adb.table_exists(["analytics", "nested", "events"]) is False
+        db.create_table("events", data=[{"id": 1}], exist_ok=True)
+    assert db.table_exists(["events"]) is True
+
+
+@pytest.mark.asyncio
 async def test_table_names_async(tmp_path):
     db = lancedb.connect(tmp_path)
     data = pd.DataFrame(
@@ -779,6 +841,18 @@ def test_sync_close(sync_db):
         sync_db.list_tables()
     with pytest.raises(RuntimeError, match="Connection is closed"):
         sync_db.open_table("test")
+
+
+def test_table_outlives_its_connection(tmp_path):
+    with lancedb.connect(tmp_path) as db:
+        table = db.create_table("t", [{"id": 1, "text": "a dog"}])
+
+    assert db.uri == str(tmp_path)
+    assert repr(db) == f"LanceDBConnection(uri={str(tmp_path)!r})"
+    assert repr(table).startswith("LanceTable(name='t', _conn=LanceDBConnection(")
+    table.create_fts_index("text")
+    assert table.search("dog", query_type="fts").to_list()[0]["id"] == 1
+    assert pickle.loads(pickle.dumps(table)).count_rows() == 1
 
 
 @pytest.mark.parametrize("raise_error", [False, True])

@@ -11,6 +11,7 @@ import {
   validateCleanupOptions,
 } from "./cleanup";
 import { CompactionResult, decodeCompactionResult } from "./compaction";
+import { closeHandle, withHandle } from "./handle";
 import {
   PrewarmDataPlan,
   PrewarmDataResult,
@@ -235,6 +236,7 @@ import {
   RecordBatchIterator,
   TakeQuery,
   VectorQuery,
+  closeNativeBatches,
   createAutoQuery,
   createEmbeddingQuery,
   instanceOfFullTextQuery,
@@ -286,6 +288,8 @@ export interface AddDataOptions {
    * If "append" (the default) then the new data will be added to the table
    *
    * If "overwrite" then the new data will replace the existing data in the table.
+   * Data without rows empties the table: `[]` keeps the table's schema, and an
+   * Arrow table brings its own.
    */
   mode: "append" | "overwrite";
 
@@ -386,6 +390,16 @@ export interface OptimizeOptions {
    */
   compactionOptions?: CompactionOptions;
   /**
+   * Settings for the index step on LanceDB Embedded. Omit to update all
+   * indexes with Lance's default merge policy. Compaction and cleanup still
+   * apply to the whole table.
+   * @example
+   * await tbl.optimize({
+   *   indexOptions: { indexNames: ["vector_idx"], numIndicesToMerge: 0 },
+   * });
+   */
+  indexOptions?: OptimizeIndicesOptions;
+  /**
    * If set then all versions older than the given date
    * be removed.  The current version will never be removed.
    * The default is 7 days
@@ -415,6 +429,8 @@ export interface OptimizeOptions {
 
 /** Settings for index maintenance on LanceDB Embedded. */
 export interface OptimizeIndicesOptions {
+  /** Positive safe integer limiting parallel workers for index builds. This is not a process-wide thread limit. */
+  numThreads?: number;
   /** Number of recent segments to merge, from 0 to 4294967295. Zero requests a new delta segment. Omit to let Lance select how to merge segments. */
   numIndicesToMerge?: number;
   /** Allow IVF partition rebalancing with an explicit merge count. Defaults to false. */
@@ -636,7 +652,9 @@ export abstract class Table {
    *
    * It is safe to call this method multiple times.
    *
-   * Any attempt to use the table after it is closed will result in an error.
+   * Calls that are still running finish normally, and the resources are released
+   * after the last of them. Any attempt to use the table after it is closed will
+   * result in an error.
    */
   abstract close(): void;
   /** Return a brief description of the table */
@@ -680,8 +698,8 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
-   * with finite elements, and the Arrow vectors that queries return for vector
+   * Direct column values also accept 64-bit `bigint`, `Float32Array` with
+   * finite elements, and the Arrow vectors that queries return for vector
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
    * maps is rejected.
    *
@@ -808,7 +826,9 @@ export abstract class Table {
    *
    * @example
    * // If the column has a vector (fixed size list) data type then
-   * // an IvfPq vector index will be created.
+   * // an IvfPq vector index will be created. A multivector column gets one
+   * // with cosine distance, and a binary (uint8) vector column gets an
+   * // IvfFlat index with hamming distance.
    * const table = await conn.openTable("my_table");
    * await table.createIndex("vector");
    * @example
@@ -1717,6 +1737,8 @@ export abstract class Table {
   /**
    * Freeze every table shard's active memtable into a new SSTable.
    *
+   * This operation is available on LanceDB Enterprise tables only.
+   *
    * Returns once the freeze is committed. Freezing an empty memtable is a no-op,
    * so this is safe to call repeatedly.
    * @returns {Promise<void>}
@@ -1724,6 +1746,8 @@ export abstract class Table {
   abstract flushRTE(): Promise<void>;
   /**
    * Trigger a background SSTable compaction pass per table shard.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Returns once the passes are *dispatched*, not once they finish — watch
    * {@link Table#getRTEStats} for progress, or use
@@ -1733,6 +1757,8 @@ export abstract class Table {
   abstract compactRTE(): Promise<void>;
   /**
    * Converge this table's RTE write path into its base table.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Freezes once, then triggers compaction and polls until the SSTables that existed
    * at the start is gone. The target set is fixed at the start, so
@@ -1755,6 +1781,8 @@ export abstract class Table {
   abstract checkpointRTE(): Promise<void>;
   /**
    * Read live per-table-shard RTE state.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Answers "how far behind is my fresh tier", "which table shard is hot", and
    * "why is my fresh-tier vector search brute-force". Mutates no table state.
@@ -1779,6 +1807,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * Any operation that modifies the table fails while the handle is checked
+   * out, including when a concurrent `checkout()` lands before a mutation
+   * captures its snapshot. Call `checkoutLatest()` before retrying on the same
+   * handle, or open a separate table handle with `db.openTable(...)` for time
+   * travel alongside writes.
    *
    * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
    * `checkoutLatest()` returns to this handle's original branch. Restoring a
@@ -2019,11 +2053,10 @@ export abstract class Table {
    * to store row addresses and support fragment reuse. Vector indexes store
    * stable row IDs by default, and older indexes may also be incompatible.
    *
-   * On a LanceDB Enterprise (remote) table, only compaction is currently
-   * supported. Pruning old versions and index optimization are silently
-   * skipped there instead of being attempted, so this call resolves
-   * successfully, with zeroed pruning statistics, once the compaction job
-   * has been submitted; it does not wait for that job to finish.
+   * LanceDB Enterprise supports only compaction. Supplying `indexOptions`,
+   * `cleanupOlderThan` or `deleteUnverified: true` rejects the call before
+   * submission. Otherwise the call resolves with zeroed pruning statistics
+   * when the compaction job is submitted.
    * `compactionOptions` can tune the four per-job settings documented in
    * {@link CompactionOptions}. Older-server errors are propagated without
    * retrying with the settings removed.
@@ -2166,7 +2199,7 @@ function wrapIndexProgress(
 }
 
 export class LocalTable extends Table {
-  private readonly inner: _NativeTable;
+  private inner: _NativeTable;
   private readonly embeddingCache = new TableEmbeddingFunctionCache();
 
   constructor(inner: _NativeTable) {
@@ -2182,7 +2215,7 @@ export class LocalTable extends Table {
 
   close(): void {
     this.embeddingCache.clear();
-    this.inner.close();
+    this.inner = bindErrorTranslator(closeHandle(this.inner));
   }
 
   display(): string {
@@ -2197,6 +2230,16 @@ export class LocalTable extends Table {
   }
 
   async add(data: Data, options?: Partial<AddDataOptions>): Promise<AddResult> {
+    return await withHandle(this.inner, (inner) =>
+      this.addTo(inner, data, options),
+    );
+  }
+
+  private async addTo(
+    inner: _NativeTable,
+    data: Data,
+    options?: Partial<AddDataOptions>,
+  ): Promise<AddResult> {
     if (
       options?.retries !== undefined &&
       (!Number.isInteger(options.retries) ||
@@ -2209,7 +2252,7 @@ export class LocalTable extends Table {
     const buffer = await addDataToBuffer(
       data,
       mode,
-      () => this.inner.schema(),
+      () => inner.schema(),
       this.embeddingCache,
     );
     // Wrap the user callback so a thrown error doesn't surface as an
@@ -2231,7 +2274,7 @@ export class LocalTable extends Table {
           }
         }
       : undefined;
-    return await this.inner.add(
+    return await inner.add(
       buffer,
       mode,
       progress,
@@ -2267,6 +2310,16 @@ export class LocalTable extends Table {
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
         } & Partial<UpdateOptions>),
+    options?: Partial<UpdateOptions>,
+  ): Promise<UpdateResult> {
+    return await withHandle(this.inner, (inner) =>
+      this.updateIn(inner, optsOrUpdates, options),
+    );
+  }
+
+  private async updateIn(
+    inner: _NativeTable,
+    optsOrUpdates: Parameters<LocalTable["update"]>[0],
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
     const isMapObject = (obj: unknown): obj is Map<string, string> => {
@@ -2336,7 +2389,7 @@ export class LocalTable extends Table {
         columns = Object.entries(optsOrUpdates as Record<string, string>);
         predicate = options?.where;
     }
-    return await this.inner.update(predicate, columns);
+    return await inner.update(predicate, columns);
   }
 
   async countRows(filter?: string): Promise<number> {
@@ -2419,8 +2472,8 @@ export class LocalTable extends Table {
     options?: PrewarmDataOptions,
   ): Promise<Job<PrewarmDataResult>> {
     return new Job(
-      await this.inner.prewarmDataAsync(
-        await toNativePrewarmDataOptions(options),
+      await withHandle(this.inner, async (inner) =>
+        inner.prewarmDataAsync(await toNativePrewarmDataOptions(options)),
       ),
       decodePrewarmDataResult,
     );
@@ -2430,8 +2483,8 @@ export class LocalTable extends Table {
     options?: PrewarmDataOptions,
   ): Promise<PrewarmDataPlan> {
     return decodePrewarmDataPlan(
-      await this.inner.explainPrewarmData(
-        await toNativePrewarmDataOptions(options),
+      await withHandle(this.inner, async (inner) =>
+        inner.explainPrewarmData(await toNativePrewarmDataOptions(options)),
       ),
     );
   }
@@ -2496,9 +2549,8 @@ export class LocalTable extends Table {
     requests: readonly BlobRangeRequest[],
     options?: BlobReadOptions,
   ): Promise<(Buffer | null)[]> {
-    const rowIds = rowIdsToBigInts(requests.map((request) => request.rowId));
-    const ranges = requests.map((request, i) => ({
-      rowId: rowIds[i],
+    const ranges = requests.map((request) => ({
+      rowId: rowIdToBigInt(request.rowId),
       offset: request.offset,
       length: request.length,
     }));
@@ -2682,8 +2734,8 @@ export class LocalTable extends Table {
           "Adding columns from an Arrow Table requires LanceDB Embedded",
         );
       }
-      return this.inner.addColumnsFromData(
-        await fromDataToBuffer(newColumnTransforms),
+      return await withHandle(this.inner, async (inner) =>
+        inner.addColumnsFromData(await fromDataToBuffer(newColumnTransforms)),
       );
     }
 
@@ -2711,8 +2763,9 @@ export class LocalTable extends Table {
     if (schema !== undefined) {
       // Convert schema to buffer using Arrow IPC format
       const emptyTable = makeEmptyTable(schema);
-      const schemaBuf = await fromTableToBuffer(emptyTable);
-      return await this.inner.addColumnsWithSchema(schemaBuf);
+      return await withHandle(this.inner, async (inner) =>
+        inner.addColumnsWithSchema(await fromTableToBuffer(emptyTable)),
+      );
     }
 
     // Handle SQL expressions (existing functionality)
@@ -3061,6 +3114,7 @@ export class LocalTable extends Table {
 
   async optimize(options?: Partial<OptimizeOptions>): Promise<OptimizeStats> {
     validateCompactionOptions(options?.compactionOptions);
+    validateIndexOptions(options?.indexOptions);
     const cleanupOlderThan = options?.cleanupOlderThan;
     let cleanupOlderThanMs: number | undefined;
     if (cleanupOlderThan !== undefined) {
@@ -3073,19 +3127,12 @@ export class LocalTable extends Table {
       cleanupOlderThanMs,
       options?.deleteUnverified,
       options?.compactionOptions,
+      options?.indexOptions,
     );
   }
 
   async optimizeIndices(options?: OptimizeIndicesOptions): Promise<void> {
-    await this.inner.optimizeIndices(
-      options?.numIndicesToMerge,
-      options?.enablePartitionRebalancing,
-      options?.indexNames,
-      options?.retrain,
-      options?.maxRowsPerTask,
-      options?.maxRowsPerSegment,
-      options?.maxRowsToConsolidate,
-    );
+    await this.inner.optimizeIndices(options);
   }
 
   async listIndices(): Promise<IndexConfig[]> {
@@ -3136,7 +3183,7 @@ export class LocalTable extends Table {
     return createMergeInsertBuilder(
       this.inner.mergeInsert(on),
       undefined,
-      this.inner.schema(),
+      undefined,
       this.embeddingCache,
     );
   }
@@ -3704,8 +3751,13 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 
   async #release(): Promise<void> {
     const iterator = this.#iterator;
+    const setup = this.#setup;
     this.#iterator = undefined;
     this.#setup = undefined;
+    if (iterator === undefined && setup !== undefined) {
+      // `schema()` opened the stream, but no batch was read.
+      await closeNativeBatches(setup);
+    }
     if (iterator?.return !== undefined) {
       try {
         await iterator.return();
@@ -3917,21 +3969,41 @@ function toBlobFiles(
 }
 
 function rowIdsToBigInts(rowIds: readonly (bigint | number)[]): bigint[] {
-  return rowIds.map((id) => {
-    if (typeof id === "bigint") {
-      return id;
+  return rowIds.map(rowIdToBigInt);
+}
+
+function rowIdToBigInt(id: bigint | number): bigint {
+  if (typeof id === "bigint") {
+    return id;
+  }
+  if (!Number.isInteger(id)) {
+    throw new Error("Row id must be an integer (or bigint)");
+  }
+  if (id < 0) {
+    throw new Error("Row id cannot be negative");
+  }
+  if (!Number.isSafeInteger(id)) {
+    throw new Error("Row id is too large for number; use bigint instead");
+  }
+  return BigInt(id);
+}
+
+function validateIndexOptions(options?: OptimizeIndicesOptions): void {
+  const supported = new Set([
+    "numThreads",
+    "numIndicesToMerge",
+    "enablePartitionRebalancing",
+    "indexNames",
+    "retrain",
+    "maxRowsPerTask",
+    "maxRowsPerSegment",
+    "maxRowsToConsolidate",
+  ]);
+  for (const key of Object.keys(options ?? {})) {
+    if (!supported.has(key)) {
+      throw new Error(`Unsupported index option: ${key}`);
     }
-    if (!Number.isInteger(id)) {
-      throw new Error("Row id must be an integer (or bigint)");
-    }
-    if (id < 0) {
-      throw new Error("Row id cannot be negative");
-    }
-    if (!Number.isSafeInteger(id)) {
-      throw new Error("Row id is too large for number; use bigint instead");
-    }
-    return BigInt(id);
-  });
+  }
 }
 
 function validateCompactionOptions(options?: CompactionOptions): void {

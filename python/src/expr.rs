@@ -12,7 +12,7 @@ use std::ops::{Add, Div, Mul, Neg, Not, Rem, Sub};
 use arrow::{datatypes::DataType, pyarrow::PyArrowType};
 use datafusion_common::ScalarValue;
 use lancedb::expr::{
-    DfExpr, abs, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, abs, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
 };
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt, PyType};
@@ -64,11 +64,11 @@ impl PyExpr {
     // ── logical ──────────────────────────────────────────────────────────────
 
     fn and_(&self, other: &Self) -> Self {
-        Self(self.0.clone().and(other.0.clone()))
+        Self(and(self.0.clone(), other.0.clone()))
     }
 
     fn or_(&self, other: &Self) -> Self {
-        Self(self.0.clone().or(other.0.clone()))
+        Self(or(self.0.clone(), other.0.clone()))
     }
 
     /// Logical NOT.

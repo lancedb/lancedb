@@ -3,12 +3,14 @@
 
 import contextlib
 import logging
+import warnings
 from typing import Any, List, Optional, Tuple, Union, Literal
 
 import pyarrow as pa
 import pyarrow.dataset
 
 from ..table import Table
+from ..util import polars_enums_to_widen, polars_schema, to_polars_arrow
 
 Filter = Union[str, pa.compute.Expression]
 Keys = Union[str, List[str]]
@@ -110,11 +112,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             getattr(self.table, "_namespace_client", None) is not None
             and "QueryTable" in pushdown_ops
         ):
-            if getattr(self.table, "_route_pushdown_to_rust", False):
-                return False
-            current_branch = getattr(self.table, "current_branch", None)
-            if current_branch is None or current_branch() is None:
-                return False
+            return False
         inner = self.table._table._inner
         if hasattr(inner, "_has_rte_spec_sync") and inner._has_rte_spec_sync():
             return False
@@ -180,7 +178,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def from_fragment(self, **kwargs):
         raise NotImplementedError
 
-    def _expression_source_schema(self) -> pa.Schema:
+    def _source_schema(self) -> pa.Schema:
         query = self.table.search()
         output_schema = getattr(query, "output_schema", None)
         if output_schema is None:
@@ -201,9 +199,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         if num_rows == 0:
             if isinstance(self.filter, pa.compute.Expression):
                 with _closing_preserving_error(
-                    pa.RecordBatchReader.from_batches(
-                        self._expression_source_schema(), iter(())
-                    )
+                    pa.RecordBatchReader.from_batches(self._source_schema(), iter(()))
                 ) as source_reader:
                     scanner = pa.dataset.Scanner.from_batches(
                         source_reader,
@@ -217,8 +213,17 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             return reader.read_all()
 
     @property
+    def dataset_schema(self):
+        return self._source_schema()
+
+    @property
     def projected_schema(self):
         return self.head(0).schema
+
+    # Without this method, `pyarrow.dataset.write_dataset` reads the C++ scanner
+    # that this adapter doesn't have, and crashes the process.
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None):
+        return self.to_reader().__arrow_c_stream__(requested_schema)
 
     def scan_batches(self):
         return self.to_reader()
@@ -253,7 +258,24 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.select(self.columns)
         if self.filter is not None:
             query = query.where(self.filter, prefilter=True)
-        return self._to_batches_with_readahead_fallback(query)
+        return self._select_columns(self._to_batches_with_readahead_fallback(query))
+
+    def _select_columns(self, reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+        # Blob scans put the row ids last, whether or not they were requested.
+        names = reader.schema.names if self.columns is None else list(self.columns)
+        if reader.schema.names == names:
+            return reader
+        schema = pa.schema(
+            [reader.schema.field(name) for name in names],
+            metadata=reader.schema.metadata,
+        )
+
+        def batches():
+            with _closing_preserving_error(reader):
+                for batch in reader:
+                    yield batch.select(names)
+
+        return pa.RecordBatchReader.from_batches(schema, batches())
 
     def _scanner_with_expression(self):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
@@ -304,6 +326,9 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
 class PyarrowDatasetAdapter(pa.dataset.Dataset):
     def __init__(self, table: Table):
         self.table = table
+
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None):
+        return self.scanner().__arrow_c_stream__(requested_schema)
 
     def count_rows(self, filter: Optional[Filter] = None):
         return self.scanner(filter=filter).count_rows()
@@ -390,7 +415,8 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
 
     @property
     def schema(self):
-        return self.table.schema
+        # Scans return blob descriptors and row ids instead of the stored blobs.
+        return self.scanner()._source_schema()
 
     def sort_by(self, sorting: Union[str, List[Tuple[str, bool]]]):
         raise NotImplementedError
@@ -452,3 +478,38 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
             use_threads,
             memory_pool,
         ).to_table()
+
+
+def _to_polars_scan(data: Any) -> Any:
+    """Convert scanned data, and warn about values that a Polars Enum loses.
+
+    A lazy scan has its schema before it reads data, so the type cannot change here.
+    """
+    data = to_polars_arrow(data)
+    lossy = [series.name for series in polars_enums_to_widen(data)]
+    if lossy:
+        warnings.warn(
+            f"Columns {lossy} have values outside the categories of their Polars Enum. "
+            "A lazy scan reads those values as null. Use table.search().to_polars() to "
+            "read them as Categorical.",
+            stacklevel=2,
+        )
+    return data
+
+
+class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
+    """A dataset for Polars, which has no extension types and reads their storage."""
+
+    @property
+    def schema(self):
+        return polars_schema(super().schema)
+
+    def head(self, *args, **kwargs):
+        return _to_polars_scan(super().head(*args, **kwargs))
+
+    def to_table(self, *args, **kwargs):
+        return _to_polars_scan(super().to_table(*args, **kwargs))
+
+    def to_batches(self, *args, **kwargs):
+        # Polars 1.40 and later scan the batches instead of calling to_table().
+        return map(_to_polars_scan, super().to_batches(*args, **kwargs))

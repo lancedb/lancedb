@@ -11,9 +11,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
+use lance_io::storage::Path;
 use lance_table::format::{Fragment, pb};
-use object_store::ObjectStoreExt;
-use object_store::path::Path;
 use prost::Message;
 use uuid::Uuid;
 
@@ -382,7 +381,7 @@ impl NativeStagedWrite {
                 let base = base.clone();
                 async move {
                     let (store, path) = base.resolve_data_file_location(&file).await?;
-                    store.inner.head(&path).await?;
+                    store.stat(&path).await?;
                     Ok::<_, Error>(())
                 }
             })
@@ -470,13 +469,13 @@ impl NativeStagedWrite {
         }
         self.journal
             .store
-            .put(path, part.encode_to_vec().into())
+            .put_payload(path, part.encode_to_vec().into())
             .await?;
         Ok(())
     }
 
     async fn read_part(&self, path: &Path) -> Result<Transaction> {
-        let bytes = self.journal.store.get(path).await?.bytes().await?;
+        let bytes = self.journal.store.read_object(path).await?.bytes().await?;
         let mut part = pb::Transaction::decode(bytes).map_err(lance::Error::from)?;
         // Restore the map that Lance's conversion would otherwise discard
         // before checking agreement across the overwrite parts.
@@ -507,7 +506,7 @@ impl NativeStagedWrite {
         let paths: Vec<_> = self
             .journal
             .store
-            .list(Some(&prefix))
+            .list_objects(Some(&prefix))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await?;
@@ -519,7 +518,7 @@ impl NativeStagedWrite {
                 let transaction = match self.read_part(&path).await {
                     Ok(transaction) => transaction,
                     Err(Error::ObjectStore {
-                        source: object_store::Error::NotFound { .. },
+                        source: lance_io::storage::Error::NotFound { .. },
                     }) => continue,
                     Err(error) => return Err(error),
                 };
@@ -583,11 +582,11 @@ impl NativeStagedWrite {
                     .take(data_path.parts_count() - 1)
                     .collect();
                 let blobs = parent.join(stem);
-                let mut blob_paths = store.inner.list(Some(&blobs));
+                let mut blob_paths = store.list_objects(Some(&blobs));
                 while let Some(blob) = blob_paths.try_next().await? {
-                    delete_if_present(&store.inner, &blob.location).await?;
+                    delete_if_present(&store, &blob.location).await?;
                 }
-                delete_if_present(&store.inner, &data_path).await?;
+                delete_if_present(&store, &data_path).await?;
             }
         }
         // Keep the reference until all data and its sidecars are safe.
@@ -608,7 +607,7 @@ async fn open_journal(dataset: &Dataset, id: &StagedWriteId) -> Result<Journal> 
         .data_dir()
         .join("_transactions")
         .join(id.upload.to_string());
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     // Lance excludes COS from put-if-absent because bucket versioning can
     // make it accept a conflicting creation. On filesystems the pinned
     // object_store publishes Create with a hard link and hides its temp file
@@ -620,8 +619,5 @@ async fn open_journal(dataset: &Dataset, id: &StagedWriteId) -> Result<Journal> 
                     .into(),
         });
     }
-    Ok(Journal {
-        store: store.inner.clone(),
-        prefix,
-    })
+    Ok(Journal { store, prefix })
 }
