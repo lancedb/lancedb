@@ -193,6 +193,9 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
             return value
         return _without_unit_multiplier(np.array([value]), name)[0]
     if isinstance(value, np.ndarray) and value.dtype.kind in "mM":
+        # Arrow requires native byte order, as for top-level columns.
+        if not value.dtype.isnative:
+            value = value.astype(value.dtype.newbyteorder("="))
         return _without_unit_multiplier(value, name)
     if isinstance(value, dict):
         # A map may be given as a dict, so its keys may be NumPy times too.
@@ -211,11 +214,15 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
         return dict(items)
     if isinstance(value, np.ndarray) and value.dtype == object:
         elements = list(np.asarray(value).flat)
+        if {type(v) for v in elements}.issubset(_PLAIN_TYPES):
+            return value
         items = [_value_without_unit_multiplier(v, name) for v in elements]
         if all(new is old for new, old in zip(items, elements)):
             return value
         array = np.empty(value.shape, dtype=object)
-        array.flat[:] = items
+        # Assigned one at a time, so a cell holding a list stays one cell.
+        for i, item in enumerate(items):
+            array.flat[i] = item
         if np.ma.isMaskedArray(value):
             return np.ma.array(array, mask=np.ma.getmaskarray(value))
         return array
@@ -307,6 +314,21 @@ def _rows_without_unit_multipliers(data: Any, schema: pa.Schema) -> Any:
     return data
 
 
+def _object_column_without_unit_multiplier(
+    col: np.ndarray, name: str
+) -> Union[np.ndarray, pa.Array]:
+    if col.ndim == 1:
+        # The inferred type tells whether the cells may hold NumPy times, so
+        # other columns, such as strings, are not walked.
+        try:
+            inferred = pa.array(col)
+        except (pa.ArrowException, TypeError, ValueError):
+            inferred = None
+        if inferred is not None and not _has_temporal(inferred.type):
+            return inferred
+    return _value_without_unit_multiplier(col, name)
+
+
 @to_arrow.register(Mapping)
 def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
     if not is_columnar_mapping(data):
@@ -331,7 +353,7 @@ def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
         if isinstance(col, np.ndarray) and col.dtype.kind in "mM":
             col = _without_unit_multiplier(col, name)
         elif isinstance(col, np.ndarray) and col.dtype == object:
-            col = _value_without_unit_multiplier(col, name)
+            col = _object_column_without_unit_multiplier(col, name)
         if isinstance(col, (pa.Array, pa.ChunkedArray)):
             arr: Union[pa.Array, pa.ChunkedArray] = col
         elif isinstance(col, np.ndarray) and col.ndim == 1:

@@ -1212,6 +1212,26 @@ def test_numpy_time_unit_multipliers_in_other_sequences(mem_db: DBConnection):
     assert table.to_arrow()["at"].cast(pa.int64()).to_pylist() == [6]
 
 
+@pytest.mark.parametrize("cell", ["list", "tuple", "array", "big_endian"])
+def test_object_column_cells_keep_numpy_time_unit_multipliers(
+    mem_db: DBConnection, cell
+):
+    counts = [0, 2]
+    stamps = list(np.array(counts, dtype="datetime64[3ms]"))
+    values = {
+        "list": stamps,
+        "tuple": tuple(stamps),
+        "array": np.array(counts, dtype="datetime64[3ms]"),
+        "big_endian": np.array(counts, dtype=">M8[3ms]"),
+    }[cell]
+    events = np.empty(1, dtype=object)
+    events[0] = values
+    table = mem_db.create_table("t", {"events": events})
+    result = table.to_arrow()["events"].combine_chunks()
+    assert result.value_lengths().to_pylist() == [2]
+    assert result.values.cast(pa.int64()).to_pylist() == [0, 6]
+
+
 def test_rows_with_numpy_time_unit_multipliers_overflow(mem_db: DBConnection):
     stamp = np.array([2**62], dtype="datetime64[3ms]")[0]
     with pytest.raises(OverflowError, match="Column 'at'"):
