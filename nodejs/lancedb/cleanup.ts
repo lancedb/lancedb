@@ -72,7 +72,10 @@ export function validateCleanupOptions(options?: CleanupOptions): void {
       throw new Error(`Unknown cleanup option: ${key}`);
   }
   const age = options?.minAgeSeconds;
-  if (age !== undefined && (!Number.isSafeInteger(age) || age < 0)) {
+  if (
+    age !== undefined &&
+    (typeof age !== "number" || !Number.isSafeInteger(age) || age < 0)
+  ) {
     throw new Error("minAgeSeconds must be a nonnegative safe integer");
   }
 }
