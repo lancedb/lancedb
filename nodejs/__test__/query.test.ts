@@ -20,6 +20,7 @@ import {
   Float32,
   Int32,
   Int64,
+  List,
   Schema,
   Struct,
   Utf8,
@@ -30,6 +31,7 @@ import { EmbeddingFunction, getRegistry } from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
 import { RecordBatchIterator as NativeBatchIterator } from "../lancedb/native";
 import type { VectorQuery } from "../lancedb/query";
+import { arrowVersions } from "./arrow_versions";
 
 describe("Query column array snapshots", () => {
   let table: Table;
@@ -591,6 +593,165 @@ describe("vectorSearch with promised additional vectors", () => {
     } finally {
       getRegistry().reset();
     }
+  });
+});
+
+describe("vectorSearch with vectors read back from a query", () => {
+  const vectorType = new FixedSizeList(
+    2,
+    new Field("item", new Float32(), true),
+  );
+  let single: Table;
+  let multi: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    single = await db.createTable("single", [
+      { id: 1, vector: [1, 0] },
+      { id: 2, vector: [0, 1] },
+    ]);
+    const rows = [
+      {
+        id: 1,
+        vector: [
+          [1, 0],
+          [0, 1],
+        ],
+      },
+      {
+        id: 2,
+        vector: [
+          [0, 1],
+          [1, 1],
+        ],
+      },
+    ];
+    multi = await db.createTable("multi", rows, {
+      schema: new Schema([
+        new Field("id", new Int32()),
+        new Field("vector", new List(new Field("item", vectorType, true))),
+      ]),
+    });
+  });
+
+  // biome-ignore lint/suspicious/noExplicitAny: rows of `toArray` are untyped
+  const readVectors = async (table: Table): Promise<any[]> => {
+    const rows = await table.query().toArray();
+    return rows.sort((a, b) => a.id - b.id).map((row) => row.vector);
+  };
+
+  // biome-ignore lint/suspicious/noExplicitAny: rows of `toArray` are untyped
+  const hits = async (table: Table, vector: any, method = "vectorSearch") => {
+    const query =
+      method === "search"
+        ? (table.search(vector) as VectorQuery)
+        : table.vectorSearch(vector);
+    const rows = await query.distanceType("cosine").toArray();
+    return rows.map((row) => [row.query_index, row.id, row._distance]);
+  };
+
+  it.each(["vectorSearch", "search"])(
+    "%s accepts a multivector row",
+    async (method) => {
+      const [, vector] = await readVectors(multi);
+      const expected = await hits(multi, [
+        [0, 1],
+        [1, 1],
+      ]);
+      expect(expected.map(([, id]) => id)).toEqual([2, 1]);
+
+      expect(await hits(multi, vector, method)).toEqual(expected);
+      expect(await hits(multi, [...vector], method)).toEqual(expected);
+    },
+  );
+
+  it.each(["vectorSearch", "search"])(
+    "%s accepts a batch of row vectors",
+    async (method) => {
+      const [first, second] = await readVectors(single);
+      const expected = await hits(single, [
+        [1, 0],
+        [0, 1],
+      ]);
+      expect(expected).toHaveLength(4);
+
+      for (const batch of [
+        [first, second],
+        [first, [0, 1]],
+        [[1, 0], second],
+        [first, new Float32Array([0, 1])],
+        [first, Promise.resolve([0, 1])],
+      ]) {
+        expect(await hits(single, batch, method)).toEqual(expected);
+      }
+      expect(await hits(single, second, method)).toEqual(
+        await hits(single, [0, 1]),
+      );
+    },
+  );
+
+  it.each(arrowVersions.map((arrow, i) => ({ major: 15 + i, arrow })))(
+    "accepts vectors built with Arrow $major",
+    // biome-ignore lint/suspicious/noExplicitAny: each Arrow version has its own types
+    async ({ arrow }: { arrow: any }) => {
+      const float = new arrow.Field("item", new arrow.Float32(), true);
+      const vectors = [
+        [0, 1],
+        [1, 1],
+      ];
+      const multivector = arrow.vectorFromArray(
+        vectors,
+        new arrow.FixedSizeList(2, float),
+      );
+      const batch = vectors.map((vector) =>
+        arrow.vectorFromArray(vector, new arrow.Float32()),
+      );
+
+      expect(await hits(multi, multivector)).toEqual(
+        await hits(multi, vectors),
+      );
+      expect(await hits(single, batch)).toEqual(await hits(single, vectors));
+    },
+  );
+
+  const readNullRows = async () => {
+    const db = await connect("memory://");
+    const rows = [
+      { id: 1, vector: [[1, null]] },
+      { id: 2, vector: [null, [0, 1]] },
+      { id: 3, vector: [null, null] },
+    ];
+    const table = await db.createTable("nulls", rows, {
+      schema: await multi.schema(),
+    });
+    return readVectors(table);
+  };
+
+  it("rejects nulls in a multivector row or a batch", async () => {
+    const [nullComponent, nullVector] = await readNullRows();
+    const [first] = await readVectors(single);
+
+    await expect(hits(multi, nullComponent)).rejects.toThrow(
+      "Query vector component at index 1 must be a number",
+    );
+    await expect(hits(multi, nullVector)).rejects.toThrow(
+      "Query vector component at index 0 must be a number",
+    );
+    await expect(hits(single, [first, nullComponent.get(0)])).rejects.toThrow(
+      "Query vector component at index 1 must be a number",
+    );
+  });
+
+  it("still reads a multivector row with only nulls as zeros", async () => {
+    const [, , onlyNulls] = await readNullRows();
+    const search = async (vector: number[]) =>
+      (await multi.vectorSearch(vector).distanceType("l2").toArray()).map(
+        (row) => [row.id, row._distance],
+      );
+
+    const rows = await search(onlyNulls);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(await search([0, 0]));
   });
 });
 
