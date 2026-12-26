@@ -8192,7 +8192,7 @@ class LanceTable(Table):
         if self._conn.uri.startswith("memory://"):
             # In-memory databases cannot be reopened by name in another process.
             # Keep the established behavior of exporting the visible table.
-            return {"kind": "memory", "name": self.name, "data": self.to_arrow()}
+            return self._memory_state(self.to_arrow(blob_mode="bytes"))
 
         return {
             "kind": "lance",
@@ -8200,6 +8200,14 @@ class LanceTable(Table):
             "namespace_client": self._namespace_client_for_pickle(),
             **self._reopen_state(),
         }
+
+    def _memory_state(self, data: pa.Table) -> dict[str, Any]:
+        """State of a table in memory. `data` has the bytes of blob columns."""
+        state = {"kind": "memory", "name": self.name, "data": data}
+        if schema_has_blob_field(self.schema):
+            # The bytes don't have the blob type, so it is saved with the schema.
+            state["schema"] = self.schema
+        return state
 
     def _caller_storage_options(self) -> Optional[Dict[str, str]]:
         merged: Dict[str, str] = {}
@@ -8261,7 +8269,9 @@ class LanceTable(Table):
         if state.get("kind") == "memory":
             from . import connect
 
-            rebuilt = connect("memory://").create_table(state["name"], state["data"])
+            rebuilt = connect("memory://").create_table(
+                state["name"], state["data"], schema=state.get("schema")
+            )
             self.__dict__.update(rebuilt.__dict__)
             return
 
