@@ -9,14 +9,16 @@ use crate::expr::PyExpr;
 use crate::runtime::future_into_py;
 use crate::sync_stream::SyncRecordBatchStream;
 use crate::util::parse_distance_type;
-use crate::{arrow::RecordBatchStream, util::PyLanceDB};
+use crate::{
+    arrow::{RecordBatchStream, reader_to_pyarrow, schema_to_pyarrow},
+    util::PyLanceDB,
+};
 use crate::{error::PythonErrorExt, index::class_name};
 use arrow::array::{Array, ArrayData, ArrayRef, AsArray, make_array};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::DataType;
 use arrow::pyarrow::FromPyArrow;
 use arrow::pyarrow::IntoPyArrow;
-use arrow::pyarrow::ToPyArrow;
 use futures::TryStreamExt;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
@@ -160,7 +162,7 @@ where
     let reader = py.detach(move || {
         crate::arrow::execute_to_reader_sync(query, max_batch_length, timeout, scan_memory)
     })?;
-    Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
+    Python::attach(|py| reader_to_pyarrow(reader, py).map(Bound::unbind))
 }
 
 pub(crate) fn query_execution_options(
@@ -1073,7 +1075,7 @@ impl Query {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
             let schema = inner.output_schema_with_options(opts).await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 
@@ -1274,7 +1276,7 @@ impl TakeQuery {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
             let schema = inner.output_schema_with_options(opts).await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 
@@ -1565,7 +1567,7 @@ impl FTSQuery {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
             let schema = inner.output_schema_with_options(opts).await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 
@@ -2020,7 +2022,7 @@ impl VectorQuery {
             let mut opts = QueryExecutionOptions::default();
             scan_memory.apply_to(&mut opts);
             let schema = inner.output_schema_with_options(opts).await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 

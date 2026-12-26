@@ -8,20 +8,147 @@ use crate::error::PythonErrorExt;
 use crate::runtime::{block_on_interruptible, future_into_py};
 use arrow::{
     array::RecordBatch,
-    datatypes::{Schema, SchemaRef},
-    pyarrow::{IntoPyArrow, PyArrowType, ToPyArrow},
+    datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef},
+    pyarrow::{IntoPyArrow, PyArrowType, Table as PyArrowTable, ToPyArrow},
     record_batch::{RecordBatchIterator, RecordBatchReader as ArrowRecordBatchReader},
 };
 use futures::{TryStreamExt, stream::StreamExt};
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
 use lancedb::{
     arrow::SendableRecordBatchStream,
     query::{ExecutableQuery, QueryExecutionOptions},
 };
 use pyo3::{
     Bound, Py, PyAny, PyRef, PyResult, Python,
-    exceptions::{PyRuntimeError, PyStopAsyncIteration},
+    exceptions::{PyRuntimeError, PyStopAsyncIteration, PyValueError},
     pyclass, pyfunction, pymethods,
+    sync::PyOnceLock,
+    types::PyAnyMethods,
 };
+
+fn with_extension_metadata(fields: &Fields) -> Option<Fields> {
+    let mut updated = None;
+    for (index, field) in fields.iter().enumerate() {
+        if let Some(field) = field_with_extension_metadata(field) {
+            updated.get_or_insert_with(|| fields.to_vec())[index] = field;
+        }
+    }
+    updated.map(Fields::from)
+}
+
+fn field_with_extension_metadata(field: &Field) -> Option<FieldRef> {
+    let data_type = type_with_extension_metadata(field.data_type());
+    let needs_metadata = field
+        .metadata()
+        .get(ARROW_EXT_NAME_KEY)
+        .is_some_and(|name| !name.is_empty())
+        && !field.metadata().contains_key(ARROW_EXT_META_KEY);
+    if data_type.is_none() && !needs_metadata {
+        return None;
+    }
+
+    let mut field = field.clone();
+    if let Some(data_type) = data_type {
+        field = field.with_data_type(data_type);
+    }
+    if needs_metadata {
+        field
+            .metadata_mut()
+            .insert(ARROW_EXT_META_KEY.to_owned(), String::new());
+    }
+    Some(Arc::new(field))
+}
+
+fn type_with_extension_metadata(data_type: &DataType) -> Option<DataType> {
+    Some(match data_type {
+        DataType::Struct(fields) => DataType::Struct(with_extension_metadata(fields)?),
+        DataType::List(field) => DataType::List(field_with_extension_metadata(field)?),
+        DataType::LargeList(field) => DataType::LargeList(field_with_extension_metadata(field)?),
+        DataType::ListView(field) => DataType::ListView(field_with_extension_metadata(field)?),
+        DataType::LargeListView(field) => {
+            DataType::LargeListView(field_with_extension_metadata(field)?)
+        }
+        DataType::FixedSizeList(field, size) => {
+            DataType::FixedSizeList(field_with_extension_metadata(field)?, *size)
+        }
+        DataType::Map(field, sorted) => {
+            DataType::Map(field_with_extension_metadata(field)?, *sorted)
+        }
+        DataType::Dictionary(key, value) => {
+            DataType::Dictionary(key.clone(), Box::new(type_with_extension_metadata(value)?))
+        }
+        _ => return None,
+    })
+}
+
+fn schema_with_extension_metadata(schema: &Schema) -> Option<SchemaRef> {
+    with_extension_metadata(schema.fields())
+        .map(|fields| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+}
+
+fn pyarrow_export_schema(py: Python<'_>, schema: &Schema) -> PyResult<Option<SchemaRef>> {
+    static NEEDS_EXTENSION_METADATA: PyOnceLock<bool> = PyOnceLock::new();
+    let needs_metadata = NEEDS_EXTENSION_METADATA.get_or_try_init(py, || {
+        let major: u32 = py
+            .import("pyarrow")?
+            .getattr("cpp_version_info")?
+            .getattr("major")?
+            .extract()?;
+        PyResult::Ok(major == 16)
+    })?;
+    // PyArrow 16's C importer deletes the missing metadata key at index -1.
+    Ok(if *needs_metadata {
+        schema_with_extension_metadata(schema)
+    } else {
+        None
+    })
+}
+
+pub(crate) fn schema_to_pyarrow<'py>(
+    schema: &Schema,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let export = pyarrow_export_schema(py, schema)?;
+    export.as_deref().unwrap_or(schema).to_pyarrow(py)
+}
+
+pub(crate) fn batch_to_pyarrow(batch: RecordBatch, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    let batch = match pyarrow_export_schema(py, batch.schema_ref())? {
+        Some(schema) => batch
+            .with_schema(schema)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?,
+        None => batch,
+    };
+    batch.to_pyarrow(py)
+}
+
+pub(crate) fn reader_to_pyarrow(
+    reader: Box<dyn ArrowRecordBatchReader + Send>,
+    py: Python<'_>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let Some(schema) = pyarrow_export_schema(py, &reader.schema())? else {
+        return reader.into_pyarrow(py);
+    };
+    // The C stream advertises the schema once. Each batch exports only data.
+    let reader: Box<dyn ArrowRecordBatchReader + Send> =
+        Box::new(RecordBatchIterator::new(reader, schema));
+    reader.into_pyarrow(py)
+}
+
+pub(crate) fn table_to_pyarrow(table: PyArrowTable, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    let Some(schema) = pyarrow_export_schema(py, &table.schema())? else {
+        return table.into_pyarrow(py);
+    };
+    let (batches, _) = table.into_inner();
+    let batches = batches
+        .into_iter()
+        .map(|batch| batch.with_schema(schema.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    PyArrowTable::try_new(batches, schema)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?
+        .into_pyarrow(py)
+}
 
 #[pyfunction]
 pub(crate) fn _validate_arrow_extensions(
@@ -69,10 +196,7 @@ impl RecordBatchStream {
 impl RecordBatchStream {
     #[getter]
     pub fn schema(&self, py: Python) -> PyResult<Py<PyAny>> {
-        (*self.schema)
-            .clone()
-            .into_pyarrow(py)
-            .map(|obj| obj.unbind())
+        schema_to_pyarrow(&self.schema, py).map(Bound::unbind)
     }
 
     pub fn __aiter__(self_: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -83,7 +207,7 @@ impl RecordBatchStream {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
             let batch = Self::next_batch(&inner).await?;
-            Python::attach(|py| batch.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| batch_to_pyarrow(batch, py).map(Bound::unbind))
         })
     }
 }
@@ -110,7 +234,7 @@ where
 {
     future_into_py(py, async move {
         let reader = collect_to_reader(query, max_batch_length, timeout, scan_memory).await?;
-        Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
+        Python::attach(|py| reader_to_pyarrow(reader, py).map(Bound::unbind))
     })
 }
 
@@ -163,11 +287,69 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::Schema;
     use futures::{FutureExt, stream};
     use lancedb::arrow::SimpleRecordBatchStream;
-    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
+    use pyo3::types::{PyDict, PyDictMethods};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn extension_metadata_preserves_nested_batch_schema_and_buffers() {
+        let schema = |metadata| {
+            let item = Field::new("item", DataType::Int8, false).with_metadata(metadata);
+            let tuple = DataType::FixedSizeList(Arc::new(item), 2);
+            let dictionary = DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Struct(
+                    vec![Field::new("pair", tuple, false)].into(),
+                )),
+            );
+            let list = DataType::List(Arc::new(Field::new("item", dictionary, true)));
+            let entries = Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", list, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            );
+            let already_serialized = Field::new("other", DataType::Int32, true).with_metadata(
+                [
+                    (ARROW_EXT_NAME_KEY.to_owned(), "example.other".to_owned()),
+                    (ARROW_EXT_META_KEY.to_owned(), "existing".to_owned()),
+                ]
+                .into(),
+            );
+            Schema::new_with_metadata(
+                vec![
+                    Field::new("labels", DataType::Map(Arc::new(entries), true), false),
+                    already_serialized,
+                    Field::new("plain", DataType::Int64, true),
+                ],
+                [("source".to_owned(), "test".to_owned())].into(),
+            )
+        };
+        let mut metadata: std::collections::HashMap<_, _> = [
+            (ARROW_EXT_NAME_KEY.to_owned(), "example.tag".to_owned()),
+            ("unrelated".to_owned(), "preserved".to_owned()),
+        ]
+        .into();
+        let original = Arc::new(schema(metadata.clone()));
+        metadata.insert(ARROW_EXT_META_KEY.to_owned(), String::new());
+        let expected = schema(metadata);
+
+        let exported = schema_with_extension_metadata(&original).unwrap();
+        assert_eq!(exported.as_ref(), &expected);
+        assert!(schema_with_extension_metadata(&expected).is_none());
+
+        let batch = RecordBatch::new_empty(original);
+        let updated = batch.clone().with_schema(exported).unwrap();
+        assert_eq!(updated.schema().as_ref(), &expected);
+        assert!(Arc::ptr_eq(batch.column(0), updated.column(0)));
+        assert_ne!(batch.schema(), updated.schema());
+    }
 
     struct NotifyOnDrop(Py<PyAny>);
 

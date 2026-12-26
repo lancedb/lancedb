@@ -4,12 +4,15 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use arrow::pyarrow::ToPyArrow;
 use lancedb::query::metadata_reader::QueryResultReader;
 use lancedb::query::{ExecutableQuery, MetadataRequest, TrackTotalHits};
 use pyo3::{Bound, PyAny, PyResult, Python, exceptions::PyRuntimeError, pyclass, pymethods};
 
-use crate::{error::PythonErrorExt, runtime::future_into_py};
+use crate::{
+    arrow::{batch_to_pyarrow, schema_to_pyarrow},
+    error::PythonErrorExt,
+    runtime::future_into_py,
+};
 
 #[pyclass]
 pub struct NativeQueryResult(Arc<QueryResultReader>);
@@ -47,7 +50,7 @@ impl NativeQueryResult {
             let batch = reader.next().await.infer_error()?;
             Python::attach(|py| {
                 batch
-                    .map(|batch| batch.to_pyarrow(py).map(Bound::unbind))
+                    .map(|batch| batch_to_pyarrow(batch, py).map(Bound::unbind))
                     .transpose()
             })
         })
@@ -73,7 +76,7 @@ impl NativeQueryResult {
     }
 
     fn schema(&self, py: Python<'_>) -> PyResult<pyo3::Py<PyAny>> {
-        self.0.schema().to_pyarrow(py).map(Bound::unbind)
+        schema_to_pyarrow(&self.0.schema(), py).map(Bound::unbind)
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

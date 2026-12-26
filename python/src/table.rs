@@ -15,7 +15,7 @@ use crate::runtime::{
     spawn_background,
 };
 use crate::{
-    arrow::RecordBatchStream,
+    arrow::{RecordBatchStream, schema_to_pyarrow},
     connection::Connection,
     error::{PythonErrorExt, blob_read_error, blob_source_not_found},
     expr::PyExpr,
@@ -1663,7 +1663,7 @@ impl Table {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let schema = inner.schema().await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 
@@ -1674,7 +1674,7 @@ impl Table {
             // the runtime hand-off when it is.
             block_on_ready_or_interruptible(async move { inner.schema().await.infer_error() })
         })?;
-        Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+        Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
     }
 
     fn __datafusion_table_provider__<'py>(
@@ -3915,7 +3915,7 @@ impl StagedWrite {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
             let schema = inner.input_schema().await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 

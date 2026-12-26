@@ -8,12 +8,15 @@ use std::{
 };
 
 use crate::{
-    arrow::RecordBatchStream, error::PythonErrorExt, runtime::future_into_py, table::Table,
+    arrow::{RecordBatchStream, batch_to_pyarrow, schema_to_pyarrow},
+    error::PythonErrorExt,
+    runtime::future_into_py,
+    table::Table,
 };
 use arrow::{
     array::{Array, ArrayData, RecordBatch, UInt64Array},
     datatypes::DataType,
-    pyarrow::{PyArrowType, ToPyArrow},
+    pyarrow::PyArrowType,
 };
 use lance_table::{
     format::RowIdMeta,
@@ -516,7 +519,7 @@ impl PyPermutationReader {
         let reader = slf.reader.clone();
         future_into_py(slf.py(), async move {
             let schema = reader.output_schema(selection).await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 
@@ -577,7 +580,7 @@ impl PyPermutationReader {
                 .take_offsets(&indices, selection)
                 .await
                 .infer_error()?;
-            Ok(PyArrowType(batch))
+            Python::attach(|py| batch_to_pyarrow(batch, py).map(Bound::unbind))
         })
     }
 
