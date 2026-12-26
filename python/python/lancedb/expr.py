@@ -70,6 +70,14 @@ def _coerce(value: "ExprLike") -> "Expr":
     return lit(value)
 
 
+def _is_signed_literal(value: object) -> bool:
+    """Whether Python can change the sign of a literal before it is sent.
+
+    The query engine cannot negate a duration.
+    """
+    return isinstance(value, (int, float, timedelta)) and not isinstance(value, bool)
+
+
 # Type alias used in annotations.
 ExprLike = Union[
     "Expr",
@@ -114,6 +122,9 @@ class Expr:
     As in a SQL filter, a literal takes the type of the column it is compared
     with, so ``col("score") > 0.3`` does not match a ``float32`` 0.3. Use
     ``col("score").cast("float64")`` to compare in another type.
+
+    The result of ``%`` takes the sign of the left side, as in SQL: where ``x`` is
+    -7, ``col("x") % 3`` is -1, not 2 as in Python.
     """
 
     # Make Expr unhashable so that == returns an Expr rather than being used
@@ -225,6 +236,30 @@ class Expr:
     def __rtruediv__(self, other: ExprLike) -> "Expr":
         """Right-hand divide (``1 / col("x")``)."""
         return Expr(_coerce(other)._inner.div(self._inner))
+
+    def __mod__(self, other: ExprLike) -> "Expr":
+        """Remainder (``col("x") % 2``), with the sign of the left side."""
+        return Expr(self._inner.modulo(_coerce(other)._inner))
+
+    def __rmod__(self, other: ExprLike) -> "Expr":
+        """Right-hand remainder (``10 % col("x")``)."""
+        return Expr(_coerce(other)._inner.modulo(self._inner))
+
+    def __neg__(self) -> "Expr":
+        """Negate (``-col("x")``)."""
+        # Keep a negated number a literal, so that it still takes the type of
+        # the column it is compared with.
+        value = self._literal_value
+        if _is_signed_literal(value):
+            return lit(-value)
+        return Expr(self._inner.neg())
+
+    def __abs__(self) -> "Expr":
+        """Absolute value (``abs(col("x"))``)."""
+        value = self._literal_value
+        if _is_signed_literal(value):
+            return lit(abs(value))
+        return Expr(self._inner.abs())
 
     # ── string methods ───────────────────────────────────────────────────────
 
@@ -403,7 +438,8 @@ def lit(
     -----
     A timezone-aware ``datetime`` is compared as an instant, whatever timezone
     the column has. A naive one is compared as wall-clock time in the column's
-    timezone.
+    timezone. If a clock change skips or repeats that time, the filter raises an
+    error, so pass an aware ``datetime`` there.
 
     Selecting an aware ``datetime`` literal returns ``timestamp[us, tz=UTC]``.
     Cast the literal for another type: ``pa.timestamp("us", tz="Asia/Tokyo")``

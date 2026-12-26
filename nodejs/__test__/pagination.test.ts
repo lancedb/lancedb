@@ -843,6 +843,15 @@ describe("Cursor pagination", () => {
         [...p1Ids, ...p2AfterAppend.toArray().map((r) => r.id)].sort(),
       ).toEqual([1, 2, 3]);
 
+      // Closing the table lets a page that is still being prepared finish.
+      const closing = await embDb.openTable(tName);
+      const p2WhileClosing = closing
+        .search("query", route)
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      closing.close();
+      expect((await p2WhileClosing).toArray()).toHaveLength(1);
+
       // Intervening overwrite with a plain Arrow table WITHOUT embedding_functions
       // metadata: verify metadata removal, then verify a fresh Page 2 builder
       // resolves the pinned snapshot schema and succeeds.
@@ -1024,6 +1033,86 @@ describe("pagination argument validation atomicity", () => {
 
         const emptyTok = await make().paginate(1, { pageToken: "" }).toPage();
         expect(emptyTok.toArray().length).toBe(1);
+      }
+    } finally {
+      dir.removeCallback();
+    }
+  });
+
+  it("preserves pagination state across Query.nearestTo", async () => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connect(dir.name);
+      const table = await db.createTable("nearest_to_pagination", [
+        { id: 1, vector: [1, 0] },
+        { id: 2, vector: [0.9, 0.1] },
+        { id: 3, vector: [0, 1] },
+      ]);
+
+      // Single-vector pagination and continuation through Query.nearestTo
+      const p1 = await table.query().paginate(1).nearestTo([1, 0]).toPage();
+      expect(p1.toArray().map((row) => row.id)).toEqual([1]);
+      expect(p1.nextPageToken).toBeDefined();
+
+      const p2 = await table
+        .query()
+        .paginate(1)
+        .pageToken(p1.nextPageToken!)
+        .nearestTo(Promise.resolve([1, 0]))
+        .toPage();
+      expect(p2.toArray().map((row) => row.id)).toEqual([2]);
+
+      // Multi-vector batch queries after paginate()/maxResults().nearestTo()
+      // must fail with PaginationError("unsupported") rather than InvalidInputError
+      // or waiting on a rejecting/pending vector promise.
+      for (const build of [
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo([1, 0])
+            .addQueryVector([0, 1])
+            .toArrow(),
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo(Promise.resolve([1, 0]))
+            .addQueryVector([0, 1])
+            .toPage(),
+        () =>
+          table
+            .query()
+            .maxResults(1)
+            .nearestTo([1, 0])
+            .addQueryVector([0, 1])
+            .toArrow(),
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo([1, 0])
+            .addQueryVector(Promise.reject(new Error("vec boom")))
+            .toPage(),
+        () =>
+          table
+            .query()
+            .paginate(1)
+            .nearestTo([1, 0])
+            .addQueryVector(
+              new Promise<number[]>(() => {
+                // Intentionally never settles; pagination guard must reject first.
+              }),
+            )
+            .toPage(),
+      ]) {
+        try {
+          await build();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("unsupported");
+        }
       }
     } finally {
       dir.removeCallback();

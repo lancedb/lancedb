@@ -1033,6 +1033,7 @@ mod tests {
         access_tokens_issued: Arc<AtomicUsize>,
         current_refresh: Arc<std::sync::Mutex<Option<String>>>,
         fail_refreshes: Arc<AtomicBool>,
+        interaction_required: Arc<AtomicBool>,
         issue_refresh_tokens: Arc<AtomicBool>,
     }
 
@@ -1050,6 +1051,7 @@ mod tests {
                 access_tokens_issued: Arc::new(AtomicUsize::new(0)),
                 current_refresh: Arc::new(std::sync::Mutex::new(None)),
                 fail_refreshes: Arc::new(AtomicBool::new(false)),
+                interaction_required: Arc::new(AtomicBool::new(false)),
                 issue_refresh_tokens: Arc::new(AtomicBool::new(true)),
             };
             let requests = Arc::clone(&server.requests);
@@ -1059,6 +1061,7 @@ mod tests {
             let access_tokens_issued = Arc::clone(&server.access_tokens_issued);
             let current_refresh = Arc::clone(&server.current_refresh);
             let fail_refreshes = Arc::clone(&server.fail_refreshes);
+            let interaction_required = Arc::clone(&server.interaction_required);
             let issue_refresh_tokens = Arc::clone(&server.issue_refresh_tokens);
 
             tokio::spawn(async move {
@@ -1073,6 +1076,7 @@ mod tests {
                     let access_tokens_issued = Arc::clone(&access_tokens_issued);
                     let current_refresh = Arc::clone(&current_refresh);
                     let fail_refreshes = Arc::clone(&fail_refreshes);
+                    let interaction_required = Arc::clone(&interaction_required);
                     let issue_refresh_tokens = Arc::clone(&issue_refresh_tokens);
                     tokio::spawn(async move {
                         let (request_line, body) = read_http_request(&mut stream).await;
@@ -1098,6 +1102,15 @@ mod tests {
                                         &mut stream,
                                         "503 Service Unavailable",
                                         r#"{"error":"temporarily_unavailable"}"#,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                if interaction_required.load(Ordering::SeqCst) {
+                                    write_json_response(
+                                        &mut stream,
+                                        "400 Bad Request",
+                                        r#"{"error":"interaction_required"}"#,
                                     )
                                     .await;
                                     return;
@@ -1358,6 +1371,32 @@ mod tests {
 
         let record = cache.load().await.unwrap().unwrap();
         assert_eq!(record.refresh_token, "refresh-2");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_interaction_required_replaces_record_and_reauthenticates() {
+        suppress_browser();
+        let dir = cache_tempdir();
+        let idp = MockIdp::start().await;
+
+        let priming = OAuthHeaderProvider::new(idp.config(dir.path())).unwrap();
+        priming.get_headers().await.unwrap();
+
+        idp.interaction_required.store(true, Ordering::SeqCst);
+        let second = OAuthHeaderProvider::new(idp.config(dir.path())).unwrap();
+        let headers = second.get_headers().await.unwrap();
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer access-2");
+        assert_eq!(idp.refresh_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(idp.device_authorizations.load(Ordering::SeqCst), 2);
+
+        // The new session is the cached one, so the next process refreshes it
+        // without another login.
+        idp.interaction_required.store(false, Ordering::SeqCst);
+        let third = OAuthHeaderProvider::new(idp.config(dir.path())).unwrap();
+        let headers = third.get_headers().await.unwrap();
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer access-3");
+        assert_eq!(idp.device_authorizations.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

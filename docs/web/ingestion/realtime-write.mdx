@@ -141,6 +141,12 @@ frames.wait_for_index(["embedding_idx", "caption_idx", "frame_id_idx"], timeout=
 
 ### 3\. Enable RTE {#enable}
 
+<Warning>
+On Embedded, `disable_rte()` is only supported before the first RTE write.
+After rows have been written through RTE, Embedded cannot checkpoint them into
+the base table, so enabling RTE is not reversible for that table.
+</Warning>
+
 <CodeGroup>
 ```python Python icon="python"
 frames.enable_rte(RTEWriteSpec.unsharded())
@@ -241,8 +247,9 @@ immediately hidden on [RTE-enabled reads](/search/realtime-read), and return
 the count of live rows removed. On Embedded:
 
 - Supported primary-key types are signed and unsigned integers (`Int8`–`Int64`,
-  `UInt8`–`UInt64`), UTF-8 strings (`Utf8`, `LargeUtf8`, `Utf8View`), and
-  `Boolean`.
+  `UInt8`–`UInt64`), UTF-8 strings (`Utf8`, `LargeUtf8`, `Utf8View`), binary
+  (`Binary`, `LargeBinary`), and `Boolean`. Write a binary key as a hex literal,
+  such as `pk = X'0A1B'`.
 - Memtable mode (`enable_memtable = true`, the default) is required; WAL-only
   mode does not support deletes.
 - On a sharded table (`bucket` or `identity`), the sharding column must be part
@@ -260,11 +267,11 @@ frames.delete("frame_id IN (2000, 2001)")
 
 ### Disabling RTE {#disable}
 
-Stop writes and wait for in-flight writes to finish, then flush pending writes
-into the base table and disable. `checkpoint_rte()` only drains writes that
-existed when it started, so anything written during the checkpoint can be left
-behind. `disable_rte()` is rejected while the write-ahead log still holds rows,
-so run `checkpoint_rte()` first.
+On **Enterprise**, stop writes and wait for in-flight writes to finish, then
+flush pending writes into the base table and disable. `checkpoint_rte()` only
+drains writes that existed when it started, so anything written during the
+checkpoint can be left behind. `disable_rte()` is rejected while the
+write-ahead log still holds rows, so run `checkpoint_rte()` first.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -272,6 +279,10 @@ frames.checkpoint_rte()
 frames.disable_rte()
 ```
 </CodeGroup>
+
+On **Embedded**, `checkpoint_rte()` is not supported. You can disable RTE only
+before any rows have been written through it. After the first RTE write, keep
+RTE enabled or create a new non-RTE table and copy the current rows into it.
 
 ## Write throughput {#write-throughput}
 

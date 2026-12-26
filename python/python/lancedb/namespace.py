@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import operator
 import sys
 import warnings
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -306,7 +307,9 @@ def _query_to_namespace_request(
             full_text_query_request = QueryTableRequestFullTextQuery(
                 structured_query=StructuredFtsQuery.from_dict({"query": payload})
             )
-        elif getattr(fts_query, "operator", None) is not None:
+        elif fts_query.operator is not None or _is_single_quoted_phrase(
+            fts_query.query
+        ):
             columns = fts_query.columns or []
             text = fts_query.query
             if _is_single_quoted_phrase(text):
@@ -336,8 +339,10 @@ def _query_to_namespace_request(
                 )
             )
 
+    # A namespace may filter after the search if this is missing, but the default
+    # here is to filter before it.
     prefilter = None
-    if query.postfilter is not None:
+    if query.filter is not None or query.postfilter is not None:
         prefilter = not query.postfilter
 
     if query.limit is not None:
@@ -448,8 +453,16 @@ def _execute_server_side_query(
     request = _query_to_namespace_request(
         table_id, query, branch=branch, version=version
     )
-    ipc_bytes = namespace_client.query_table(request)
-    return _arrow_ipc_to_record_batch_reader(ipc_bytes)
+    response = namespace_client.query_table(request)
+    # ``QueryTableResponse`` holds the bytes in its ``data`` field.
+    return _arrow_ipc_to_record_batch_reader(getattr(response, "data", response))
+
+
+def _coerce_count_int(value: Any) -> int:
+    np = sys.modules.get("numpy")
+    if isinstance(value, bool) or (np is not None and isinstance(value, np.bool_)):
+        raise TypeError(f"count_table_rows returned a boolean, not a count: {value!r}")
+    return operator.index(value)
 
 
 def _normalize_count_table_rows_response(response: Any) -> int:
@@ -468,20 +481,20 @@ def _normalize_count_table_rows_response(response: Any) -> int:
             f"count_table_rows returned a boolean, not a count: {response!r}"
         )
     if isinstance(response, int):
-        return response
+        return int(response)
     count = getattr(response, "count", None)
-    if count is not None:
-        return int(count)
+    if count is not None and not callable(count):
+        return _coerce_count_int(count)
     if isinstance(response, dict) and response.get("count") is not None:
-        return int(response["count"])
+        return _coerce_count_int(response["count"])
     model_dump = getattr(response, "model_dump", None)
     if callable(model_dump):
         dumped = model_dump()
         if isinstance(dumped, dict) and dumped.get("count") is not None:
-            return int(dumped["count"])
+            return _coerce_count_int(dumped["count"])
     # Integral scalars (for example numpy integers) convert directly;
     # everything else is malformed and must not fall back silently.
-    return int(response)
+    return _coerce_count_int(response)
 
 
 def _is_unsupported_count_error(exc: BaseException) -> bool:
@@ -1237,6 +1250,7 @@ class LanceNamespaceDBConnection(DBConnection):
             self,
             target_table_name,
             namespace_path=target_namespace_path,
+            storage_options=self.storage_options or None,
             namespace_client=self._namespace_client,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
@@ -1469,7 +1483,7 @@ class LanceNamespaceDBConnection(DBConnection):
         try:
             self._namespace_client.table_exists(request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     @override
@@ -2263,7 +2277,7 @@ class AsyncLanceNamespaceDBConnection:
         try:
             await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     def list_tables(

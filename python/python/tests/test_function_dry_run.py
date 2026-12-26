@@ -344,6 +344,65 @@ def test_dry_run_validates_full_arrow_output():
     assert result.values is None
 
 
+def test_dry_run_accepts_a_pandas_batch():
+    pd = pytest.importorskip("pandas")
+    batch = pa.RecordBatch.from_pandas(pd.DataFrame({"count": [1, 2]}))
+    assert batch.schema.metadata
+
+    @function
+    def double(count: int | None) -> int:
+        return count * 2
+
+    assert double.dry_run(batch).values.to_pylist() == [2, 4]
+
+
+@pytest.mark.parametrize(
+    ("make_type", "value"),
+    [
+        (lambda item, key: item.type, 1),
+        (lambda item, key: pa.struct([item]), {"item": 1}),
+        (lambda item, key: pa.list_(item), [1]),
+        (lambda item, key: pa.large_list(item), [1]),
+        (lambda item, key: pa.list_(item, 1), [1]),
+        (lambda item, key: pa.map_(key, item), [("a", 1)]),
+        (lambda item, key: pa.list_(pa.struct([item])), [{"item": 1}]),
+    ],
+    ids=["field", "struct", "list", "large-list", "fixed-size", "map", "nested"],
+)
+def test_dry_run_ignores_field_metadata(make_type, value):
+    def schema(metadata):
+        item = pa.field("item", pa.int64(), metadata=metadata)
+        key = pa.field("key", pa.string(), nullable=False, metadata=metadata)
+        return pa.schema(
+            [pa.field("value", make_type(item, key), metadata=metadata)],
+            metadata=metadata,
+        )
+
+    @function(input_schema=schema(None), output_schema=pa.string())
+    def show(value: pa.Array) -> pa.Array:
+        return pa.array([str(item) for item in value.to_pylist()])
+
+    data = schema({"unit": "m"})
+    batch = pa.record_batch([pa.array([value, None], data.field(0).type)], schema=data)
+
+    assert show.dry_run(batch).values.to_pylist() == [str(value), "None"]
+    assert batch.schema.equals(data, check_metadata=True)
+
+
+def test_dry_run_ignores_metadata_of_null_rows_with_required_values():
+    items = pa.list_(pa.field("item", pa.int64(), nullable=False), 1)
+    schema = pa.schema([("value", items)])
+
+    @function(input_schema=schema, output_schema=pa.string())
+    def show(value: pa.Array) -> pa.Array:
+        return pa.array([str(item) for item in value.to_pylist()])
+
+    batch = pa.record_batch([pa.array([None, [1]], items)], schema=schema)
+    result = show.dry_run(batch.replace_schema_metadata({"unit": "m"}))
+
+    assert result.values.to_pylist() == ["None", "[1]"]
+
+
 def test_dry_run_rejects_nested_arrow_extension_metadata():
     @function(
         input_schema=pa.schema([("text", pa.list_(pa.string()))]),

@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn test_apply_session_to_read_params() {
-        let store_registry = Arc::new(lance::io::ObjectStoreRegistry::default());
+        let store_registry = Arc::new(lance::io::StorageRegistry::default());
         let base_session = Arc::new(
             Session::new(1024, 2048, store_registry.clone())
                 .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny),
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn explicit_cache_overrides_on_disabled_session() {
         let default_index_bytes = ReadParams::default().index_cache_size_bytes;
-        let disabled = Session::new(0, 0, Arc::new(lance::io::ObjectStoreRegistry::default()));
+        let disabled = Session::new(0, 0, Arc::new(lance::io::StorageRegistry::default()));
 
         let mut index_only_req = OpenTableRequest {
             name: "t".to_string(),

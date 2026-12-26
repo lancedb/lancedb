@@ -620,3 +620,17 @@ def test_oci_model_copy_preserves_var_sanitization_and_execution_cache(
     assert "auth_profile" not in dumped
     assert "Authorization" not in dumped.get("extra_headers", {})
     assert dumped["extra_headers"] == {"tag": ["v1"]}
+
+
+def test_oci_masked_sdk_vector(fake_oci):
+    vector = np.ma.array([1.0, 2.0], mask=[False, True])
+    _client(fake_oci).embed_text.return_value = SimpleNamespace(
+        data=SimpleNamespace(embeddings=[vector])
+    )
+    _client(fake_oci).embed_text.side_effect = None
+    func = _create()
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        func.ndims()
+    assert "_resolved_ndims" not in func.__dict__
+    vector.mask = False
+    assert func.ndims() == 2

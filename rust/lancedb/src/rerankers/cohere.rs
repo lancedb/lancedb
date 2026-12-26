@@ -176,11 +176,11 @@ impl CohereReranker {
         })
     }
 
-    fn build_output_schema(&self, input: &Schema) -> SchemaRef {
+    fn build_output_schema(&self, input: &Schema, drop_cols: &[&str]) -> SchemaRef {
         let mut fields = Vec::with_capacity(input.fields().len() + 1);
         for field in input.fields() {
             if matches!(self.return_score, ReturnScore::Relevance)
-                && (field.name() == DIST_COL || field.name() == SCORE_COL)
+                && drop_cols.contains(&field.name().as_str())
             {
                 continue;
             }
@@ -190,7 +190,17 @@ impl CohereReranker {
         Arc::new(Schema::new_with_metadata(fields, input.metadata().clone()))
     }
 
-    async fn rerank_batch(&self, query: &str, batch: RecordBatch) -> Result<RecordBatch> {
+    fn mode_output_schema(&self, input: &Schema, drop_cols: &[&str]) -> Option<SchemaRef> {
+        matches!(self.return_score, ReturnScore::Relevance)
+            .then(|| self.build_output_schema(input, drop_cols))
+    }
+
+    async fn rerank_batch(
+        &self,
+        query: &str,
+        batch: RecordBatch,
+        drop_cols: &[&str],
+    ) -> Result<RecordBatch> {
         if batch.schema().column_with_name(RELEVANCE_SCORE).is_some() {
             return Err(Error::InvalidInput {
                 message: format!("input already contains {RELEVANCE_SCORE}"),
@@ -215,7 +225,7 @@ impl CohereReranker {
             batch
         };
 
-        let output_schema = self.build_output_schema(&batch.schema());
+        let output_schema = self.build_output_schema(&batch.schema(), drop_cols);
         if batch.num_rows() == 0 {
             return Ok(RecordBatch::new_empty(output_schema));
         }
@@ -299,7 +309,7 @@ impl CohereReranker {
         let mut columns = Vec::with_capacity(output_schema.fields().len());
         for (field, col) in batch.schema().fields().iter().zip(batch.columns().iter()) {
             if matches!(self.return_score, ReturnScore::Relevance)
-                && (field.name() == DIST_COL || field.name() == SCORE_COL)
+                && drop_cols.contains(&field.name().as_str())
             {
                 continue;
             }
@@ -454,11 +464,19 @@ fn extract_documents(array: &dyn Array, column_name: &str) -> Result<Vec<String>
 
 #[async_trait]
 impl Reranker for CohereReranker {
+    /// Drops both `_distance` and `_score` in [`ReturnScore::Relevance`] because
+    /// this method has no search mode; prefer [`Reranker::vector_output_schema`]
+    /// or [`Reranker::fts_output_schema`] for single-mode queries.
     async fn output_schema(&self, input: &SchemaRef) -> Result<Option<SchemaRef>> {
-        if matches!(self.return_score, ReturnScore::All) {
-            return Ok(None);
-        }
-        Ok(Some(self.build_output_schema(input)))
+        Ok(self.mode_output_schema(input, &[DIST_COL, SCORE_COL]))
+    }
+
+    async fn vector_output_schema(&self, input: &SchemaRef) -> Result<Option<SchemaRef>> {
+        Ok(self.mode_output_schema(input, &[DIST_COL]))
+    }
+
+    async fn fts_output_schema(&self, input: &SchemaRef) -> Result<Option<SchemaRef>> {
+        Ok(self.mode_output_schema(input, &[SCORE_COL]))
     }
 
     fn restore_original_scores(&self) -> bool {
@@ -466,11 +484,11 @@ impl Reranker for CohereReranker {
     }
 
     async fn rerank_vector(&self, query: &str, vector_results: RecordBatch) -> Result<RecordBatch> {
-        self.rerank_batch(query, vector_results).await
+        self.rerank_batch(query, vector_results, &[DIST_COL]).await
     }
 
     async fn rerank_fts(&self, query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
-        self.rerank_batch(query, fts_results).await
+        self.rerank_batch(query, fts_results, &[SCORE_COL]).await
     }
 
     async fn rerank_hybrid(
@@ -494,7 +512,8 @@ impl Reranker for CohereReranker {
         }
 
         let merged = self.merge_results(vector_results, fts_results)?;
-        self.rerank_batch(query, merged).await
+        self.rerank_batch(query, merged, &[DIST_COL, SCORE_COL])
+            .await
     }
 }
 
