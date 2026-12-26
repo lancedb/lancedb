@@ -3001,8 +3001,12 @@ def _field_annotations(
     for statement in definition.body:
         if isinstance(statement, ast.AnnAssign):
             annotations.append(statement.annotation)
-        elif isinstance(statement, ast.FunctionDef) and statement.name in computed:
-            annotations.extend([statement.returns] if statement.returns else [])
+        elif (
+            isinstance(statement, ast.FunctionDef)
+            and statement.returns
+            and _class_attribute(statement.name, definition) in computed
+        ):
+            annotations.append(statement.returns)
     return annotations
 
 
@@ -3094,11 +3098,10 @@ def _field_type_references(
     }
 
 
-def _class_attribute(target: ast.expr, definition: ast.ClassDef) -> str | None:
-    """The name that the class has for `target`. Python renames private ones."""
-    name = target.id if isinstance(target, ast.Name) else None
+def _class_attribute(name: str, definition: ast.ClassDef) -> str:
+    """The attribute that `name` is in the class. Python renames private ones."""
     owner = definition.name.lstrip("_")
-    if name and owner and name.startswith("__") and not name.endswith("__"):
+    if owner and name.startswith("__") and not name.endswith("__"):
         return f"_{owner}{name}"
     return name
 
@@ -3140,7 +3143,11 @@ def _restore_field_markers(
         else:
             continue
         # In a script that postpones annotations too, some of these are fields.
-        if _class_attribute(statement.target, definition) in fields:
+        target = statement.target
+        if (
+            isinstance(target, ast.Name)
+            and _class_attribute(target.id, definition) in fields
+        ):
             continue
         if owner is not None and owner is not module:
             while namespace.get(name, marker) is not marker:

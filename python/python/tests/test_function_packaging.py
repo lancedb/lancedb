@@ -3756,6 +3756,7 @@ def test_main_models_keep_the_names_serializers_return(tmp_path):
             from decimal import Decimal
             from fractions import Fraction
             from typing import Annotated, Any, Optional
+            from uuid import UUID
 
             from lancedb import function
             from pydantic import BaseModel, PlainSerializer, computed_field
@@ -3786,7 +3787,7 @@ def test_main_models_keep_the_names_serializers_return(tmp_path):
                     return Total(value=self.price)
 
                 @field_serializer("day")
-                def as_date(self, day) -> date:
+                def __as_date(self, day) -> date | tuple[UUID, ...]:
                     return date(2024, 1, day)
 
                 def plain(self) -> Fraction:
