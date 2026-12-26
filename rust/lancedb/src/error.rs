@@ -66,7 +66,8 @@ impl RemoteResourceIdentity {
 pub struct RemoteErrorMetadata {
     /// Build of the executable that produced the error, when reported.
     pub server: Option<crate::server_info::ServerBuildInfo>,
-    /// Machine-readable input error code, when available.
+    /// Machine-readable input error code, when available. A 400 response whose
+    /// body reports only the Lance Namespace error code 13 has `invalid_input`.
     pub error_code: Option<String>,
     /// SQL job that failed, when the request ran in an isolated job.
     pub job_id: Option<String>,
@@ -134,6 +135,7 @@ pub(crate) struct HttpErrorSource {
 #[cfg(feature = "remote")]
 impl HttpErrorSource {
     pub(crate) fn new(
+        status: reqwest::StatusCode,
         message: String,
         response_body: Option<&str>,
         mut metadata: RemoteErrorMetadata,
@@ -146,6 +148,13 @@ impl HttpErrorSource {
                 .as_ref()
                 .and_then(|body| body.get("server").cloned())
                 .and_then(|server| serde_json::from_value(server).ok());
+        }
+        // An explicit error code from the server takes precedence.
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && metadata.error_code.is_none()
+            && body.as_ref().is_some_and(reports_invalid_input)
+        {
+            metadata.error_code = Some("invalid_input".to_owned());
         }
         let message = if metadata.error_code.is_some() {
             body.as_ref()
@@ -205,6 +214,14 @@ fn parse_http_error_details(response_body: &str) -> Option<HttpErrorDetails> {
         resource_name: body.resource.name,
         namespace_path: body.resource.namespace_path,
     })
+}
+
+/// Whether a Lance Namespace error body reports invalid input (code 13) and
+/// names no error code of its own.
+#[cfg(feature = "remote")]
+fn reports_invalid_input(body: &serde_json::Value) -> bool {
+    body.get("error_code").is_none()
+        && body.get("code").and_then(serde_json::Value::as_u64) == Some(13)
 }
 
 // reqwest's Display omits the timeout cause. Add guidance at display time so

@@ -276,12 +276,14 @@ def test_sql_errors_use_only_server_codes(code, category, type_name):
     [
         (400, "column_not_found", "ColumnNotFoundError"),
         (400, "schema_mismatch", "SchemaMismatchError"),
+        (400, "invalid_input", "InvalidInputError"),
         (404, "table_not_found", "TableNotFoundError"),
         (404, "reference_not_found", "ReferenceNotFoundError"),
         (409, None, "ConflictError"),
         (409, "conflict", "ConflictError"),
         (500, "conflict", "HttpError"),
         (500, "column_not_found", "HttpError"),
+        (500, "invalid_input", "HttpError"),
         (503, "table_not_found", "HttpError"),
     ],
 )
