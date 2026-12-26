@@ -34,6 +34,7 @@ describe("embedding function registry", () => {
       expect(registry.get("openai")).toBeDefined();
       expect(registry.get("huggingface")).toBeDefined();
       expect(registry.get("voyageai")).toBeDefined();
+      expect(registry.get("ollama")).toBeDefined();
     });
   });
 
