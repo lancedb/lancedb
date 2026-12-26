@@ -56,8 +56,7 @@ from lancedb.scannable import (
     _schema_without_list_views,
     _table_from_batches,
     _to_scannable_for_append,
-    _widen,
-    _wider_schema,
+    _widen_reader,
     _without_list_views,
     to_scannable,
 )
@@ -2306,9 +2305,8 @@ def _iterator_to_reader(
             first = _cast_table_with_blobs(first.read_all(), resolved).to_reader()
             schema = resolved
             resolved_nulls = True
-        if not _wider_schema(schema, target_schema).equals(schema):
-            table, widened = _widen(first.read_all(), target_schema)
-            first, schema = table.to_reader(), table.schema
+        first, widened = _widen_reader(first, target_schema)
+        schema = first.schema
     buffered_tables: Optional[deque[pa.Table]] = None
     provisional_columns: set[str] = set()
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):

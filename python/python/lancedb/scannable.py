@@ -4,6 +4,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
+from itertools import islice
 import sys
 import threading
 from typing import Callable, Iterable, Iterator, Optional, Union
@@ -113,38 +114,53 @@ def _resolve_null_types(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schem
     )
 
 
-def _wider_type(inferred: pa.DataType, target: pa.DataType) -> pa.DataType:
-    """The type of the target column, or of its items, if it also has room for all
-    values of the inferred type. Otherwise the inferred type."""
+def _replace_type(
+    data_type: pa.DataType,
+    target: pa.DataType,
+    replace: Callable[[pa.DataType, pa.DataType], pa.DataType],
+) -> pa.DataType:
+    """Call `replace` with a type and its target, or with each type inside of them."""
     types = pa.types
-    if types.is_struct(inferred) and types.is_struct(target):
+    if types.is_struct(data_type) and types.is_struct(target):
         children = {field.name: field.type for field in target}
         return pa.struct(
             [
                 field.with_type(
-                    _wider_type(field.type, children.get(field.name, field.type))
+                    _replace_type(
+                        field.type, children.get(field.name, field.type), replace
+                    )
                 )
-                for field in inferred
+                for field in data_type
             ]
         )
-    if types.is_map(inferred) and types.is_map(target):
-        item = inferred.item_field
-        item = item.with_type(_wider_type(item.type, target.item_type))
-        return pa.map_(inferred.key_field, item)
+    if types.is_map(data_type) and types.is_map(target):
+        item = data_type.item_field
+        item = item.with_type(_replace_type(item.type, target.item_type, replace))
+        return pa.map_(data_type.key_field, item)
     for is_list, make in (
         (types.is_list, pa.list_),
         (types.is_large_list, pa.large_list),
     ):
-        if is_list(inferred) and _is_list_like(target):
-            item = inferred.value_field
-            return make(item.with_type(_wider_type(item.type, target.value_type)))
+        if is_list(data_type) and _is_list_like(target):
+            item = data_type.value_field
+            return make(
+                item.with_type(_replace_type(item.type, target.value_type, replace))
+            )
+    return replace(data_type, target)
+
+
+def _wider_type(inferred: pa.DataType, target: pa.DataType) -> pa.DataType:
+    """The target type if it also has room for all values of the inferred type.
+    Otherwise the inferred type."""
+    types = pa.types
     if types.is_date(inferred) and types.is_timestamp(target):
         return pa.timestamp("ns" if target.unit == "ns" else "us", target.tz)
     if types.is_boolean(inferred) and types.is_integer(target):
         return pa.int64()
     if types.is_boolean(inferred) or types.is_integer(inferred):
         if types.is_floating(target):
-            return pa.float64()
+            # Older PyArrow versions can't cast to half floats.
+            return pa.float64() if types.is_float16(target) else target
         if types.is_uint64(target):
             return target
     if types.is_integer(inferred):
@@ -164,36 +180,87 @@ def _wider_type(inferred: pa.DataType, target: pa.DataType) -> pa.DataType:
     return inferred
 
 
-def _wider_schema(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schema:
+def _wider_append_type(inferred: pa.DataType, target: pa.DataType) -> pa.DataType:
+    # An append reads dates as midnight in the time zone of the column, not in UTC.
+    if pa.types.is_date(inferred) and getattr(target, "tz", None) is not None:
+        return inferred
+    return _wider_type(inferred, target)
+
+
+def _float_for_integer(data_type: pa.DataType, target: pa.DataType) -> pa.DataType:
+    is_rounded = pa.types.is_integer(data_type) and pa.types.is_floating(target)
+    return target if is_rounded else data_type
+
+
+def _round_integers(table: pa.Table, schema: pa.Schema, names: set[str]) -> pa.Table:
+    """Cast integers to the floats of the schema. An append rounds those that a float
+    can't store exactly, while a cast to the schema would reject them."""
+    for i, field in enumerate(table.schema):
+        if field.name not in names:
+            continue
+        data_type = _replace_type(
+            field.type, schema.field(field.name).type, _float_for_integer
+        )
+        if data_type != field.type:
+            options = pc.CastOptions(data_type, allow_float_truncate=True)
+            column = pc.cast(table.column(i), options=options)
+            table = table.set_column(i, field.with_type(data_type), column)
+    return table
+
+
+def _widen(
+    first: pa.Table, target_schema: pa.Schema, *, append: bool = False
+) -> tuple[pa.Table, set[str]]:
     """Give the columns in the first batch of an iterator a type with room for all
-    values of the target column.
+    values of the target column. Also returns the names of the changed columns.
 
     The first batch decides the type of the stream, so without this a column of
     floats rejects 1.5 after a batch that only has 1.
     """
     targets = {field.name: field.type for field in target_schema}
-    return pa.schema(
+    replace = _wider_append_type if append else _wider_type
+    wider = pa.schema(
         [
             field.with_type(
-                _wider_type(field.type, targets.get(field.name, field.type))
+                _replace_type(field.type, targets.get(field.name, field.type), replace)
             )
-            for field in schema
+            for field in first.schema
         ],
-        metadata=schema.metadata,
+        metadata=first.schema.metadata,
     )
-
-
-def _widen(first: pa.Table, target_schema: pa.Schema) -> tuple[pa.Table, set[str]]:
-    """Cast the first batch to its wider schema. Also returns the changed columns."""
-    wider = _wider_schema(first.schema, target_schema)
     changed = {
         new.name for new, old in zip(wider, first.schema) if new.type != old.type
     }
+    if not changed:
+        return first, changed
     try:
-        return (first.cast(wider) if changed else first), changed
+        table = _round_integers(first, wider, changed) if append else first
+        return table.cast(wider), changed
     except pa.ArrowInvalid:
-        # A value doesn't fit exactly, such as 2**53 + 1 as a float.
+        # A value doesn't fit, such as -1 in a column of unsigned integers.
         return first, set()
+
+
+def _widen_reader(
+    reader: pa.RecordBatchReader, target_schema: pa.Schema
+) -> tuple[pa.RecordBatchReader, set[str]]:
+    """Like `_widen`, but only reads the first record batch of the reader."""
+    batches = iter(reader)
+    head = list(islice(batches, 1))
+    first, changed = _widen(
+        pa.Table.from_batches(head, schema=reader.schema), target_schema
+    )
+
+    def gen():
+        yield from first.to_batches()
+        for batch in batches:
+            if changed:
+                table = pa.Table.from_batches([batch]).cast(first.schema)
+                yield from table.to_batches()
+            else:
+                yield batch
+
+    return pa.RecordBatchReader.from_batches(first.schema, gen()), changed
 
 
 def _is_list_like(data_type: pa.DataType) -> bool:
@@ -787,7 +854,7 @@ def _from_iterable(
         if not resolved.equals(first.schema):
             first = _cast_table_with_blobs(first, resolved)
             resolved_nulls = True
-        first, widened = _widen(first, target_schema)
+        first, widened = _widen(first, target_schema, append=True)
     schema = first.schema
 
     def iter():
@@ -812,6 +879,7 @@ def _from_iterable(
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
+                    batch = _round_integers(batch, schema, widened)
                     batch = _cast_table_with_blobs(batch, schema)
                 except pa.ArrowInvalid as error:
                     raise ValueError(
