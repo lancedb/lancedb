@@ -294,8 +294,8 @@ impl PermutationBuilder {
     ///
     /// The default batches are so short that handling them dominates a scan of nothing but row
     /// ids. Longer ones are used only when no other column is read, because a long batch of
-    /// text or vectors could take a lot of memory. Enterprise tables choose their own batch
-    /// length.
+    /// text or vectors could take a lot of memory. Tables that are not Embedded choose their own
+    /// batch length.
     fn scan_execution_options(&self) -> QueryExecutionOptions {
         // What `ExecutableQuery::execute` uses
         let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
