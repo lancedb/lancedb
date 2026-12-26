@@ -156,15 +156,17 @@ nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vec
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
-When you create a table from typed Arrow list batches without a schema, Python looks for a
-vector to determine the dimension. It reads at most eight batches and stops looking once the
+When you create a table from typed Arrow list batches without a schema and the first batches
+hold only null or empty vectors, the `"drop"`, `"fill"` and `"null"` policies make Python look
+for a later vector to determine the dimension. Python reads at most eight batches and stops looking once the
 buffer reaches 4 MiB. The last batch can take the buffer over that limit.
 
-Once Python finds the dimension, the default `on_bad_vectors="error"` rejects leading null
-or empty vectors. Use `"null"` to keep those rows with null vectors or `"drop"` to skip them.
-To preserve null vectors with a known dimension, pass an explicit schema with a nullable
-fixed-size list field. Also pass a schema if the first usable vector can arrive after the
-sampling limit or if you use `"drop"` with multiple vector columns, which disables lookahead.
+Once Python finds the dimension, `"null"` keeps the leading rows with null vectors, `"drop"`
+skips them and `"fill"` pads them. The default `on_bad_vectors="error"` does not look ahead.
+It keeps such a column as a variable-length list, which vector search cannot use. To preserve
+null vectors with a known dimension, pass an explicit schema with a nullable fixed-size list
+field. Also pass a schema if the first usable vector can arrive after the sampling limit or if
+you use `"drop"` with multiple vector columns, which disables lookahead.
 
 Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
 whose vectors contain infinity, and vector search rejects query vectors with infinite components.
