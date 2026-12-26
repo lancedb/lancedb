@@ -58,6 +58,7 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
+from .pydantic import _hashable_map_key
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -83,6 +84,7 @@ from .util import (
     inf_vector_column_query,
 )
 from . import _wal_hybrid  # WAL-PK-FUSION: delete.
+from ._map_keys import MapModelReader, collection_maps, has_list_keys
 from ._blob import (
     BLOB_MODE_TO_HANDLING,
     FetchBlobsAsync,
@@ -254,7 +256,7 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     if pa.types.is_map(arrow_type):
         result = {}
         for key, item in value:
-            key = _maps_to_dicts(key, arrow_type.key_type)
+            key = _hashable_map_key(_maps_to_dicts(key, arrow_type.key_type))
             if key in result:
                 raise ValueError(
                     "Cannot convert Arrow map with a duplicate map key to a dict"
@@ -275,14 +277,22 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     return value
 
 
-def _table_to_rows(table: pa.Table) -> List[dict]:
-    """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
+def _table_to_models(model: type[T], table: pa.Table) -> List[T]:
+    """Read the rows of `table` as models, with maps as the dicts Pydantic expects."""
     rows = table.to_pylist()
     map_fields = [field for field in table.schema if type_contains_map(field.type)]
+    list_keys = [field.name for field in map_fields if has_list_keys(field.type)]
+    checked = []
     for row in rows:
         for field in map_fields:
             row[field.name] = _maps_to_dicts(row[field.name], field.type)
-    return rows
+        checked.append(any(collection_maps(row[name]) for name in list_keys))
+    _rename_to_aliases(model, rows)
+    reader = MapModelReader()
+    return [
+        reader.read(model, row) if check else model(**row)
+        for row, check in zip(rows, checked)
+    ]
 
 
 # Columns a query adds to its results next to the table's own columns.
@@ -332,20 +342,20 @@ def _unread_generated_columns(model: type[T], columns: List[str]) -> set[str]:
     return (_GENERATED_COLUMNS & set(columns)) - read
 
 
-def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
-    """Build ``model`` instances from result rows.
+def _rename_to_aliases(model: type[T], rows: List[dict]) -> None:
+    """Give the values in result rows the names that ``model`` reads.
 
     A table created from a LanceModel stores each field under its name. Use a
     flat validation alias for a stored value when no supplied alias resolves.
     """
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
-        return [model(**row) for row in rows]
+        return
     # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
     if model.model_config.get(
         "validate_by_name", model.model_config.get("populate_by_name", False)
     ):
-        return [model(**row) for row in rows]
+        return
 
     aliases = {
         name: _alias_choices(field.validation_alias or field.alias)
@@ -393,7 +403,6 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
                     continue
                 row[target] = row.pop(name)
                 break
-    return [model(**row) for row in rows]
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
@@ -3571,7 +3580,7 @@ class LanceQueryBuilder(ABC):
         if generated:
             # A table may store its own column under one of these names.
             generated -= set(self._table.schema.names)
-        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
+        return _table_to_models(model, tbl.drop_columns(list(generated)))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -8752,7 +8761,7 @@ class AsyncQueryBase(object):
         if generated and self._table is not None:
             # A table may store its own column under one of these names.
             generated -= set((await self._table.schema()).names)
-        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
+        return _table_to_models(model, tbl.drop_columns(list(generated)))
 
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
