@@ -252,6 +252,43 @@ If you already have a sampler that produces batches of offsets, you can
 [group several training batches into one take](/curation/selective-sampling#group-training-batches)
 against a fixed table version.
 
+### Fetching blob bytes {#fetching-blobs}
+
+<Note>`blob_columns` is experimental, and the API may change.</Note>
+
+A [Blob column](/management/table#managed-blobs) normally reaches your transform as small descriptors. Name it in `blob_columns` to get its bytes instead. Each read batch fetches the column with one call, in the background along with the rest of the batch, so the transform doesn't have to fetch blobs one row at a time.
+
+Pass a list to fetch whole blobs. Pass a dictionary to read a byte range of each blob, giving the names of the integer columns that hold each row's offset and length:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+from PIL import Image
+
+def decode(batch: pa.RecordBatch) -> list[dict]:
+    return [
+        {"label": row["label"], "image": Image.open(io.BytesIO(row["image"]))}
+        for row in batch.to_pylist()
+    ]
+
+# Whole images
+ds = StreamingDataset(
+    images, columns=["label"], blob_columns=["image"], transform=decode
+)
+
+# One clip from each video, at the byte range stored in the row
+ds = StreamingDataset(
+    clips,
+    columns=["label", "clip_offset", "clip_length"],
+    blob_columns={"video": ("clip_offset", "clip_length")},
+)
+```
+</CodeGroup>
+
+A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them.
+
+Up to `io_queue_depth * read_batch_size` rows of bytes are held in memory per split. Lower both for large blobs, or open file handles in the transform to read only parts of each file, as in the video example below.
+
 ## Transforming {#transforming}
 
 To compute columns while reading, pass a dictionary of output names and SQL expressions to `columns`. For a sales table with `price` and `quantity` columns, `StreamingDataset(sales, columns={"total": "price * quantity"})` yields rows with a single `total` field. If you also pass a Python `transform`, its input batch contains the projected columns.
