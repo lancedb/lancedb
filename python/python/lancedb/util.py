@@ -487,6 +487,21 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
     return None
 
 
+def _with_column_names(config: dict) -> dict:
+    """Add the Python names of the columns to a config that Node.js wrote.
+
+    Node.js writes `sourceColumn` and `vectorColumn`. A config that Python wrote
+    is returned as is.
+    """
+    for name, node_name in (
+        ("source_column", "sourceColumn"),
+        ("vector_column", "vectorColumn"),
+    ):
+        if name not in config and node_name in config:
+            config = {**config, name: config[node_name]}
+    return config
+
+
 def _has_embedding_vector_column(schema: pa.Schema) -> bool:
     """Check for embedding metadata on a vector column without restoring models."""
     metadata = schema.metadata or {}
@@ -501,7 +516,7 @@ def _has_embedding_vector_column(schema: pa.Schema) -> bool:
     field_names = set(schema.names)
     embedding_paths = set()
     for config in json.loads(serialized):
-        name = config["vector_column"]
+        name = _with_column_names(config)["vector_column"]
         embedding_paths.add(_format_field_path([name]) if name in field_names else name)
     return any(
         path in embedding_paths
