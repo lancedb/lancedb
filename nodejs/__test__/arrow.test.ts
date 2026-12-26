@@ -1168,6 +1168,30 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       );
     });
 
+    it("keeps exact nanoseconds when a list also contains fractional milliseconds", () => {
+      const type = new Timestamp(TimeUnit.NANOSECOND, "UTC");
+      const schema = new Schema([
+        new Field("times", new List(new Field("item", type, true)), true),
+      ]);
+      const ms = 1_700_000_000_123;
+      const fraction = ms + 0.5;
+      const child = (values: (number | Date | null)[]) =>
+        makeArrowTable([{ times: values }], { schema }).batches[0].data
+          .children[0].children[0];
+      const ticks = (data: ReturnType<typeof child>, i: number) =>
+        new DataView(data.values.buffer, data.values.byteOffset).getBigInt64(
+          i * 8,
+          true,
+        );
+      const fractionalTicks = ticks(child([fraction]), 0);
+      const mixed = child([fraction, ms, null, new Date(-ms), fraction]);
+      expect(mixed.getValid(2)).toBe(false);
+      expect(ticks(mixed, 0)).toBe(fractionalTicks);
+      expect(ticks(mixed, 1)).toBe(BigInt(ms) * 1_000_000n);
+      expect(ticks(mixed, 3)).toBe(BigInt(-ms) * 1_000_000n);
+      expect(ticks(mixed, 4)).toBe(fractionalTicks);
+    });
+
     it("keeps missing timestamps null on the fractional builder path", () => {
       const item = new Field("item", new Timestamp(TimeUnit.NANOSECOND), false);
       const schema = new Schema([
