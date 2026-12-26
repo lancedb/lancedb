@@ -7,6 +7,7 @@ pub(crate) mod direct_take;
 mod fast_search;
 pub(crate) mod lsm;
 pub(crate) mod subquery_filter;
+mod subquery_names;
 mod tokenizer_models;
 
 pub(crate) use subquery_filter::PreparedSubquery;
