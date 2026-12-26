@@ -71,6 +71,22 @@ test("toSQL serializes a Uint8Array from another realm", () => {
   expect(toSQL(bytes)).toBe("X'0080ff'");
 });
 
+test("toSQL casts bigints inside a list like direct ones", () => {
+  expect(toSQL([1n, null, 2])).toBe("make_array(CAST('1' AS BIGINT), NULL, 2)");
+  expect(toSQL([1n << 63n])).toBe(
+    "make_array(CAST('9223372036854775808' AS BIGINT UNSIGNED))",
+  );
+});
+
+test("toSQL keeps bigints exact in a list with floats", () => {
+  expect(toSQL([(1n << 53n) + 1n, -0, 1.5, 1e21])).toBe(
+    "make_array('9007199254740993', '-0', '1.5', '1000000000000000000000')",
+  );
+  expect(toSQL([[1n], Float32Array.of(2), [3, "a"]])).toBe(
+    "make_array(make_array('1'), ['2'], ['3', 'a'])",
+  );
+});
+
 test("toSQL rejects other typed arrays", () => {
   expect(() => toSQL(new Int16Array([1]) as unknown as IntoSql)).toThrow(
     "Unsupported value type",

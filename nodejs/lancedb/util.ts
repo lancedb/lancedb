@@ -19,7 +19,7 @@ export type IntoSql =
   | ArrayBufferLike
   | Buffer
   | Uint8Array
-  | IntoSql[];
+  | (IntoSql | bigint | Float32Array | Vector)[];
 
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
@@ -34,16 +34,79 @@ export function containsExtendedDate(value: unknown): boolean {
   return Array.isArray(value) && value.some(containsExtendedDate);
 }
 
+/**
+ * Whether a list holds both bigints and numbers that SQL reads as doubles, at
+ * any depth. The common type of the two is a double, which rounds the bigints.
+ */
+function mixesBigintsAndFloats(list: unknown[]): boolean {
+  let hasBigint = false;
+  let hasFloat = false;
+  const visitType = (type: DataType) => {
+    if (DataType.isDictionary(type)) {
+      visitType(type.dictionary);
+    } else if (DataType.isInt(type)) {
+      hasBigint ||= type.bitWidth === 64;
+    } else if (DataType.isFloat(type)) {
+      hasFloat = true;
+    } else {
+      // The item type of a list.
+      for (const child of type.children ?? []) {
+        visitType(child.type);
+      }
+    }
+  };
+  const visit = (value: unknown) => {
+    if (typeof value === "bigint") {
+      hasBigint = true;
+    } else if (typeof value === "number") {
+      hasFloat ||= !Number.isSafeInteger(value) || Object.is(value, -0);
+    } else if (isFloat32Array(value)) {
+      hasFloat = true;
+    } else if (isArrowVector(value)) {
+      visitType((value as Vector).type);
+    } else if (Array.isArray(value)) {
+      value.forEach(visit);
+    }
+  };
+  list.forEach(visit);
+  return hasBigint && hasFloat;
+}
+
+/** The exact value of a number as SQL text, which casts to any numeric type. */
+function toNumericText(value: number | bigint): string {
+  if (typeof value === "bigint") {
+    return `'${value}'`;
+  }
+  if (Number.isInteger(value)) {
+    return Object.is(value, -0) ? "'-0'" : `'${BigInt(value)}'`;
+  }
+  // Text with an exponent, such as 1.5e-7, does not cast to a decimal.
+  const text = String(value).replace(
+    /(\d)\.?(\d*)e-(\d+)/,
+    (_, whole, fraction, exponent) =>
+      `0.${"0".repeat(Number(exponent) - 1)}${whole}${fraction}`,
+  );
+  return `'${text}'`;
+}
+
+/**
+ * @param numbersAsText Write numbers inside a list as text, see
+ *   {@link mixesBigintsAndFloats}.
+ */
 export function toSQL(
   value: IntoSql | bigint | Float32Array | Vector,
   type?: DataType,
+  numbersAsText = false,
 ): string {
   if (isArrowVector(value)) {
-    return arrowVectorToSql(value as Vector);
+    return arrowVectorToSql(value as Vector, numbersAsText);
   }
   if (typeof value === "bigint") {
     if (value < INT64_MIN || value > UINT64_MAX) {
       throw new RangeError("bigint update value must fit in a 64-bit integer");
+    }
+    if (numbersAsText) {
+      return toNumericText(value);
     }
     // Casting decimal text also keeps Int64's minimum out of the SQL float path.
     return `CAST('${value}' AS ${value > INT64_MAX ? "BIGINT UNSIGNED" : "BIGINT"})`;
@@ -57,12 +120,12 @@ export function toSQL(
             "Float32Array update values must contain only finite numbers",
           );
         }
-        return toFloatLiteral(element);
+        return numbersAsText ? toNumericText(element) : toFloatLiteral(element);
       },
     );
     return `[${elements.join(", ")}]`;
   }
-  return toSqlLiteral(value, type);
+  return toSqlLiteral(value, type, numbersAsText);
 }
 
 /** A float literal for every element keeps SQL array inference independent of magnitude. */
@@ -128,7 +191,7 @@ function typeBinaryNulls(elements: string[]): boolean {
  * The type decides what is rejected, so that a list which is empty or holds only
  * nulls is treated like any other list of the column.
  */
-function arrowVectorToSql(vector: Vector): string {
+function arrowVectorToSql(vector: Vector, numbersAsText: boolean): string {
   const type = DataType.isDictionary(vector.type)
     ? vector.type.dictionary
     : vector.type;
@@ -145,7 +208,14 @@ function arrowVectorToSql(vector: Vector): string {
   const elements = Array.from(vector as Iterable<unknown>, (item) => {
     if (isArrowVector(item)) {
       hasExpression = true;
-      return arrowVectorToSql(item as Vector);
+      return arrowVectorToSql(item as Vector, numbersAsText);
+    }
+    if (
+      numbersAsText &&
+      (typeof item === "bigint" || typeof item === "number") &&
+      (DataType.isInt(type) || DataType.isFloat(type))
+    ) {
+      return toNumericText(item);
     }
     if (typeof item === "bigint" && DataType.isInt(type)) {
       hasExpression = true;
@@ -198,10 +268,17 @@ function temporalCastType(type: DataType | undefined): string | undefined {
   return undefined;
 }
 
-function toSqlLiteral(value: IntoSql, type?: DataType): string {
+function toSqlLiteral(
+  value: IntoSql,
+  type?: DataType,
+  numbersAsText = false,
+): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
+    if (numbersAsText) {
+      return toNumericText(value);
+    }
     // toString() gives "NaN" / "Infinity", which SQL reads as column names.
     if (Number.isNaN(value)) {
       return "CAST('NaN' AS DOUBLE)";
@@ -240,8 +317,9 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         ? type.children[0].type
         : undefined;
     const temporalType = temporalCastType(childType);
+    const asText = numbersAsText || mixesBigintsAndFloats(value);
     const elements = value.map((item) => {
-      const literal = toSqlLiteral(item, childType);
+      const literal = toSQL(item, childType, asText);
       // make_array needs a common type even when a date list mixes typed
       // Date expressions, ISO strings, and nulls.
       return temporalType === undefined
@@ -249,13 +327,16 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`;
     });
     // Lance only accepts literals inside brackets. Nested arrays and casts
-    // for non-finite numbers or binary nulls are expressions.
+    // for bigints, non-finite numbers or binary nulls are expressions.
     const hasExpression =
       temporalType !== undefined ||
       typeBinaryNulls(elements) ||
       value.some(
         (item) =>
           Array.isArray(item) ||
+          typeof item === "bigint" ||
+          isFloat32Array(item) ||
+          isArrowVector(item) ||
           (typeof item === "number" && !Number.isFinite(item)),
       );
     const rendered = elements.join(", ");
