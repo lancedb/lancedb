@@ -268,9 +268,10 @@ def test_nested_masked_sql_parameters():
         }
     ]
     assert batch.schema.field("direct").type == pa.list_(pa.int16(), 2)
-    assert batch.schema.field("record").type == pa.struct(
-        [("values", pa.list_(pa.int16())), ("missing", pa.null())]
-    )
+    # PyArrow 16 infers struct fields in alphabetical order.
+    record_type = batch.schema.field("record").type
+    assert record_type.field("values").type == pa.list_(pa.int16())
+    assert record_type.field("missing").type == pa.null()
     assert objects[0] is values
     assert values.data.tolist() == [1, 99]
 
