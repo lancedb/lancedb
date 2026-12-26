@@ -5318,7 +5318,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     async fn merge_insert(
         &self,
         mut params: MergeInsertBuilder,
-        mut new_data: Box<dyn Scannable>,
+        new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
         params.canonicalize_filters()?;
         self.check_mutable().await?;
@@ -5336,8 +5336,29 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         }
 
         let timeout = params.timeout;
+        let on_bad_vector_values = params.on_bad_vector_values;
+        let embedding_registry = params.embedding_registry.clone();
         let client = self.client.with_retries(params.retries);
         let query = MergeInsertRequest::try_from(params)?;
+
+        let table_def = self.table_definition().await?;
+        let table_schema = &table_def.schema;
+        let has_table_fields = !table_schema.fields().is_empty();
+        let new_data = if has_table_fields {
+            crate::table::merge::validate_merge_source_fields(
+                new_data.schema().fields(),
+                table_schema.fields(),
+                "",
+            )?;
+            crate::data::scannable::scannable_with_partial_embeddings(
+                new_data,
+                &table_def,
+                embedding_registry.as_ref(),
+            )?
+        } else {
+            new_data
+        };
+        let mut new_data = new_data;
 
         // Drive merge_insert through the same RemoteWriteExec streaming path as
         // add(). This routes the request body through the error side-channel so
@@ -5364,22 +5385,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let rescannable = source.rescannable();
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(crate::table::datafusion::scannable_exec::ScannableExec::new(source, None));
-        let table_schema = self.schema().await?;
-        let needs_cast = crate::blob::has_blob_columns(&table_schema)
-            || table_schema
-                .fields()
-                .iter()
-                .any(|field| lance_arrow::json::has_json_fields(field));
-        let input = if needs_cast {
-            crate::table::merge::validate_merge_source_fields(
-                input.schema().fields(),
-                table_schema.fields(),
-                "",
-            )?;
-            crate::table::datafusion::cast::cast_to_table_schema(input, &table_schema)?
+        let input = if has_table_fields {
+            crate::table::datafusion::cast::cast_to_table_schema_for_merge(input, table_schema)?
         } else {
             input
         };
+        let input = crate::table::merge::apply_merge_bad_vector_handling(
+            input,
+            Some(table_schema.as_ref()),
+            on_bad_vector_values,
+        )?;
         let freshness_request = self.snapshot_freshness_headers();
 
         let mut merge: Arc<dyn ExecutionPlan> = Arc::new(
@@ -8573,6 +8588,120 @@ mod tests {
             matches!(err, Error::InvalidInput { .. }),
             "expected InvalidInput for unlabelled LargeBinary JSON input, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_preprocessing_casts_and_rejects_nan() {
+        use arrow_array::{FixedSizeListArray, Float32Array};
+
+        let table_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+        ]);
+        let describe_body = describe_response(&table_schema);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let table = Table::new_with_handler("my_table", move |mut request| {
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body.clone())
+                    .unwrap(),
+                "/v1/table/my_table/merge_insert/" => {
+                    let mut body_out = reqwest::Body::from(Vec::new());
+                    std::mem::swap(request.body_mut().as_mut().unwrap(), &mut body_out);
+                    sender.send(body_out).unwrap();
+                    http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version": 2, "num_deleted_rows": 0, "num_inserted_rows": 1, "num_updated_rows": 0}"#.to_string())
+                    .unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        // Int32 id cast to Int64 for valid vector row
+        let cast_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new(
+                    "vec",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                    ),
+                    true,
+                ),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, 2.0])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(cast_batch)],
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new(
+                        "vec",
+                        DataType::FixedSizeList(
+                            Arc::new(Field::new("item", DataType::Float32, true)),
+                            2,
+                        ),
+                        true,
+                    ),
+                ])),
+            )))
+            .await
+            .unwrap();
+        let body = collect_body(receiver.recv().unwrap()).await;
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(body), None).unwrap();
+        let sent_batch = reader.next().unwrap().unwrap();
+        assert_eq!(sent_batch.schema().field(0).data_type(), &DataType::Int64);
+
+        // NaN vector rejected
+        let nan_batch = RecordBatch::try_new(
+            Arc::new(table_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(nan_batch.clone())],
+                nan_batch.schema(),
+            )))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("NaN or null"));
     }
 
     #[rstest]

@@ -32,9 +32,32 @@ use super::blob_coerce::{coerce_blob_expr, coerce_blob_list_expr};
 use crate::data::list_cast::AlignListCast;
 use crate::{Error, Result};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CastMode {
+    All,
+    MergeSafe,
+}
+
 pub fn cast_to_table_schema(
     input: Arc<dyn ExecutionPlan>,
     table_schema: &Schema,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    cast_to_table_schema_with_mode(input, table_schema, CastMode::All)
+}
+
+/// Cast input batches to match the target table schema. Reject casts that can
+/// lose precision, including in nested columns, before writing any data.
+pub fn cast_to_table_schema_for_merge(
+    input: Arc<dyn ExecutionPlan>,
+    table_schema: &Schema,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    cast_to_table_schema_with_mode(input, table_schema, CastMode::MergeSafe)
+}
+
+fn cast_to_table_schema_with_mode(
+    input: Arc<dyn ExecutionPlan>,
+    table_schema: &Schema,
+    cast_mode: CastMode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
 
@@ -42,11 +65,12 @@ pub fn cast_to_table_schema(
         return Ok(input);
     }
 
-    let exprs = build_field_exprs(
+    let exprs = build_field_exprs_with_mode(
         input_schema.fields(),
         table_schema.fields(),
         &|idx| Arc::new(Column::new(input_schema.field(idx).name(), idx)) as Arc<dyn PhysicalExpr>,
         &[],
+        cast_mode,
     )?;
 
     let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = exprs
@@ -57,6 +81,85 @@ pub fn cast_to_table_schema(
     let projection = ProjectionExec::try_new(exprs, input).map_err(crate::Error::from)?;
 
     Ok(Arc::new(projection))
+}
+
+fn is_lossless_numeric_widening(input: &DataType, target: &DataType) -> bool {
+    matches!(
+        (input, target),
+        (
+            DataType::Int8,
+            DataType::Int16 | DataType::Int32 | DataType::Int64
+        ) | (DataType::Int16, DataType::Int32 | DataType::Int64)
+            | (DataType::Int32, DataType::Int64)
+            | (
+                DataType::UInt8,
+                DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+            )
+            | (
+                DataType::UInt16,
+                DataType::UInt32 | DataType::UInt64 | DataType::Int32 | DataType::Int64
+            )
+            | (DataType::UInt32, DataType::UInt64 | DataType::Int64)
+            | (DataType::Float16, DataType::Float32 | DataType::Float64)
+            | (DataType::Float32, DataType::Float64)
+    )
+}
+
+fn is_safe_merge_cast(input: &DataType, target: &DataType) -> bool {
+    match (input, target) {
+        (DataType::Dictionary(_, inp), tbl) => is_safe_merge_cast(inp, tbl),
+        (inp, DataType::Dictionary(_, tbl)) => is_safe_merge_cast(inp, tbl),
+        (DataType::Null, _) => true,
+        (inp, tbl) if inp == tbl => true,
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        )
+        | (
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_),
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_),
+        )
+        | (DataType::Boolean, DataType::Boolean) => true,
+        (
+            DataType::List(inp)
+            | DataType::LargeList(inp)
+            | DataType::FixedSizeList(inp, _)
+            | DataType::ListView(inp)
+            | DataType::LargeListView(inp),
+            DataType::List(tbl)
+            | DataType::LargeList(tbl)
+            | DataType::FixedSizeList(tbl, _)
+            | DataType::ListView(tbl)
+            | DataType::LargeListView(tbl),
+        ) => is_safe_merge_cast(inp.data_type(), tbl.data_type()),
+        (DataType::Map(inp, _), DataType::Map(tbl, _)) => {
+            is_safe_merge_cast(inp.data_type(), tbl.data_type())
+        }
+        (DataType::Struct(in_children), DataType::Struct(tbl_children)) => {
+            (!in_children.is_empty() || tbl_children.is_empty())
+                && in_children.iter().all(|in_child| {
+                    tbl_children
+                        .iter()
+                        .find(|tbl_child| tbl_child.name() == in_child.name())
+                        .is_some_and(|tbl_child| {
+                            is_safe_merge_cast(in_child.data_type(), tbl_child.data_type())
+                        })
+                })
+        }
+        (DataType::Date32, DataType::Date64) => true,
+        _ => is_lossless_numeric_widening(input, target),
+    }
 }
 
 /// Build expressions to project input fields to match the table schema.
@@ -72,6 +175,22 @@ pub(super) fn build_field_exprs(
     table_fields: &Fields,
     get_input_expr: &dyn Fn(usize) -> Arc<dyn PhysicalExpr>,
     ancestors: &[Arc<dyn PhysicalExpr>],
+) -> Result<Vec<(Arc<dyn PhysicalExpr>, FieldRef)>> {
+    build_field_exprs_with_mode(
+        input_fields,
+        table_fields,
+        get_input_expr,
+        ancestors,
+        CastMode::All,
+    )
+}
+
+fn build_field_exprs_with_mode(
+    input_fields: &Fields,
+    table_fields: &Fields,
+    get_input_expr: &dyn Fn(usize) -> Arc<dyn PhysicalExpr>,
+    ancestors: &[Arc<dyn PhysicalExpr>],
+    cast_mode: CastMode,
 ) -> Result<Vec<(Arc<dyn PhysicalExpr>, FieldRef)>> {
     let config = Arc::new(ConfigOptions::default());
     let mut result = Vec::new();
@@ -110,6 +229,18 @@ pub(super) fn build_field_exprs(
         if let Some(target) = json_target
             && can_cast_write_types(input_field.data_type(), target.data_type())
         {
+            if cast_mode == CastMode::MergeSafe
+                && !is_safe_merge_cast(input_field.data_type(), target.data_type())
+            {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "cannot safely cast merge field '{}' from {} to {}",
+                        table_field.name(),
+                        input_field.data_type(),
+                        target.data_type(),
+                    ),
+                });
+            }
             // The label goes on the cast's target field rather than the field returned
             // alongside it, because DataFusion derives the projection's output schema from
             // `PhysicalExpr::return_field`.
@@ -181,7 +312,7 @@ pub(super) fn build_field_exprs(
             {
                 let mut child_ancestors = ancestors.to_vec();
                 child_ancestors.push(input_expr.clone());
-                let mut sub_exprs = build_field_exprs(
+                let mut sub_exprs = build_field_exprs_with_mode(
                     in_children,
                     tbl_children,
                     &|child_idx| {
@@ -198,11 +329,20 @@ pub(super) fn build_field_exprs(
                         )) as Arc<dyn PhysicalExpr>
                     },
                     &child_ancestors,
+                    cast_mode,
                 )?;
 
                 // An empty dict has no children to read, and `named_struct` panics
                 // without arguments, so write a null for every child.
                 if sub_exprs.is_empty() {
+                    if cast_mode == CastMode::MergeSafe {
+                        return Err(Error::InvalidInput {
+                            message: format!(
+                                "cannot safely merge empty struct field '{}' into non-empty table struct",
+                                table_field.name(),
+                            ),
+                        });
+                    }
                     for child in tbl_children {
                         if !child.is_nullable() {
                             return Err(Error::InvalidInput {
@@ -286,6 +426,18 @@ pub(super) fn build_field_exprs(
             // Types differ: cast.
             // safe: false (the default) means overflow/truncation errors surface at execution time.
             (_, tbl) if can_cast_write_types(input_field.data_type(), tbl) => {
+                if cast_mode == CastMode::MergeSafe
+                    && !is_safe_merge_cast(input_field.data_type(), tbl)
+                {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "cannot safely cast merge field '{}' from {} to {}",
+                            table_field.name(),
+                            input_field.data_type(),
+                            tbl,
+                        ),
+                    });
+                }
                 // DataFusion refuses at planning time to cast a nullable struct child to a
                 // non-nullable one, which rejects every list<struct> write whose input was
                 // inferred as nullable (e.g. from Python dicts). Cast to the table type with

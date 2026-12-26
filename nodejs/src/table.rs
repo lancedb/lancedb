@@ -1762,8 +1762,10 @@ impl Table {
     pub fn merge_insert(&self, on: Vec<String>) -> napi::Result<NativeMergeInsertBuilder> {
         let on: Vec<_> = on.iter().map(String::as_str).collect();
         let table = self.inner_ref()?;
+        let mut builder = table.merge_insert(on.as_slice());
+        builder.keep_bad_vector_values();
         Ok(NativeMergeInsertBuilder::new(
-            table.merge_insert(on.as_slice()),
+            builder,
             table.base_table().clone(),
         ))
     }

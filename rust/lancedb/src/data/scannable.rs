@@ -23,7 +23,7 @@ use crate::{Error, Result};
 use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader,
 };
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::stream::once;
 use futures::{Stream, StreamExt};
@@ -824,6 +824,84 @@ pub(crate) fn scannable_with_embeddings_for_write(
     }
 
     Ok(inner)
+}
+
+/// Apply embeddings defined in `table_definition` whose source columns exist in
+/// `inner`'s schema and whose destination columns are not already present.
+///
+/// Unlike [`scannable_with_embeddings`], omitted table columns remain omitted
+/// from the output schema, allowing partial-column writes such as `merge_insert`.
+pub fn scannable_with_partial_embeddings(
+    inner: Box<dyn Scannable>,
+    table_definition: &TableDefinition,
+    registry: Option<&Arc<dyn EmbeddingRegistry>>,
+) -> Result<Box<dyn Scannable>> {
+    let Some(registry) = registry else {
+        return Ok(inner);
+    };
+
+    let input_schema = inner.schema();
+    let mut embeddings = Vec::new();
+    let mut extra_fields = Vec::new();
+
+    for cd in &table_definition.column_definitions {
+        if let ColumnKind::Embedding(embedding_def) = &cd.kind {
+            if input_schema
+                .field_with_name(&embedding_def.source_column)
+                .is_err()
+            {
+                continue;
+            }
+            let dest_name = embedding_def
+                .dest_column
+                .clone()
+                .unwrap_or_else(|| format!("{}_embedding", embedding_def.source_column));
+            if input_schema.field_with_name(&dest_name).is_ok() {
+                continue;
+            }
+            let func = registry
+                .get(&embedding_def.embedding_name)
+                .ok_or_else(|| Error::EmbeddingFunctionNotFound {
+                    name: embedding_def.embedding_name.clone(),
+                    reason: format!(
+                        "Table was defined with an embedding column `{}` but no embedding function was found with that name within the registry.",
+                        embedding_def.embedding_name
+                    ),
+                })?;
+            let dest_field = table_definition
+                .schema
+                .field_with_name(&dest_name)
+                .map_err(|_| Error::Schema {
+                    message: format!(
+                        "Embedding destination column '{}' not found in table schema",
+                        dest_name
+                    ),
+                })?;
+            extra_fields.push(dest_field.clone());
+            embeddings.push((embedding_def.clone(), func));
+        }
+    }
+
+    if embeddings.is_empty() {
+        return Ok(inner);
+    }
+
+    let mut fields: Vec<Field> = input_schema
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.extend(extra_fields);
+    let partial_output_schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        input_schema.metadata().clone(),
+    ));
+
+    Ok(Box::new(WithEmbeddingsScannable::with_schema(
+        inner,
+        embeddings,
+        partial_output_schema,
+    )?))
 }
 
 /// A wrapper that buffers the first RecordBatch from a Scannable so we can

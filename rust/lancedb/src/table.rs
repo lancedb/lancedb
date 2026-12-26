@@ -636,6 +636,14 @@ impl Table {
     /// operation.  This is because updated rows will be deleted from the
     /// dataset and then reinserted at the end with the new values.
     ///
+    /// Registered embeddings are computed automatically for destination vector
+    /// columns omitted from the source input when their source column is
+    /// present. Safe schema conversions (such as lossless numeric widening,
+    /// string/binary normalization, JSON/blob coercion, and list-to-vector
+    /// casting) run automatically, and NaN or null vector elements are
+    /// rejected unless overridden with [`MergeInsertBuilder::on_bad_vector_values`]
+    /// or [`MergeInsertBuilder::keep_bad_vector_values`].
+    ///
     /// # Arguments
     ///
     /// * `on` One or more columns to join on.  This is how records from the
@@ -693,6 +701,7 @@ impl Table {
         MergeInsertBuilder::new(
             self.inner.clone(),
             on.iter().map(|s| s.to_string()).collect(),
+            Some(self.embedding_registry.clone()),
         )
         .with_default_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
