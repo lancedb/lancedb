@@ -535,18 +535,17 @@ class Reranker(ABC):
         if combined["_rowid"].null_count:
             raise ValueError("'_rowid' must not contain nulls for deduplication")
         row_ids = combined["_rowid"].to_pylist()
-        vector_indices = {
-            row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
-        }
-        # Keep the first-seen ID order. A row with several matching list elements
-        # occurs more than once in the FTS results: keep the best, which is first.
-        # For shared IDs the payload comes from vector search and the score from FTS.
-        score_indices = {row_id: i for i, row_id in enumerate(row_ids)}
+        # Vector hits come first. Keep the payload and distance of the first
+        # hit, matching the rank used for fusion and relevance-only results.
+        rows_by_id = {}
+        for i, row_id in enumerate(row_ids):
+            rows_by_id.setdefault(row_id, i)
+
+        # A row with several matching list elements occurs more than once in
+        # the FTS results. Keep the best score, which is first.
+        score_indices = rows_by_id.copy()
         for i in reversed(range(len(vector_results), len(row_ids))):
             score_indices[row_ids[i]] = i
-        rows_by_id = {
-            row_id: vector_indices.get(row_id, i) for row_id, i in score_indices.items()
-        }
         score_rows = list(score_indices.values())
         if relevance_scores is None:
             result = self._take_rows(combined, list(rows_by_id.values()))
