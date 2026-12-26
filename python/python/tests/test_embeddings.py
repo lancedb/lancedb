@@ -3714,19 +3714,27 @@ def test_assigned_settings_are_used_by_the_table(monkeypatch, mem_db):
         def ndims(self):
             return self.dim
 
+        @cached_property
+        def _model(self):
+            return [self.scale] * self.dim
+
         def generate_embeddings(self, texts):
-            return [[len(text) * self.scale] * self.dim for text in texts]
+            return [[len(text) * scale for scale in self._model] for text in texts]
 
     registry.set_var("assigned_key", "secret-one")
     registry.set_var("assigned_scale", "10", secret=False)
     func = AssignedSettings.create(scale=5.0)
+    assert func.compute_query_embeddings("abc") == [[15.0, 15.0]]
+    model = func._model
+    func.batch_size = 8
+    assert func._model is model
     func.dim = 3
     func.scale = "$var:assigned_scale"
     func.api_key = "$var:assigned_key"
     assert (func.dim, float(func.scale), func.api_key) == (3, 10.0, "secret-one")
     func.api_key = "sk-secret-two"
     saved = {"dim": 3, "scale": "$var:assigned_scale", "api_key": "$var:assigned_key"}
-    assert func.safe_model_dump() == saved
+    assert func.safe_model_dump() == {"batch_size": 8, **saved}
 
     func.scale = 10.0
 
@@ -3736,7 +3744,8 @@ def test_assigned_settings_are_used_by_the_table(monkeypatch, mem_db):
 
     table = mem_db.create_table("docs", schema=Doc)
     table.add([{"text": "abc"}])
-    assert table.to_arrow()["vector"].to_pylist() == [[30.0, 30.0, 30.0]]
+    vectors = table.to_arrow()["vector"].to_pylist()
+    assert vectors == func.compute_query_embeddings("abc") == [[30.0, 30.0, 30.0]]
 
 
 def test_model_copy_keeps_credentials_out_of_metadata(monkeypatch):

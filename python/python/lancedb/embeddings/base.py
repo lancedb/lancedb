@@ -729,12 +729,26 @@ class EmbeddingFunction(BaseModel, ABC):
             args[meta_key] = copy.deepcopy(v)
         return args
 
+    def _drop_cached(self) -> None:
+        """Drop the clients and models that were made with the old settings, so that
+        the function creates embeddings with those that it saves."""
+        for cls in type(self).__mro__:
+            if "__setattr__" in vars(cls):
+                break  # this class knows which settings its own ones depend on
+            for name, member in vars(cls).items():
+                if isinstance(member, cached_property):
+                    self.__dict__.pop(member.attrname or name, None)
+
     def __setattr__(self, name, value):
-        if name not in type(self).model_fields or not self._saves_settings():
+        if name not in type(self).model_fields:
             super().__setattr__(name, value)
             return
-        super().__setattr__(name, self._runtime_values({name: value})[name])
-        args = self._updated_args({name: value})
+        saved = self._saves_settings()
+        runtime_value = self._runtime_values({name: value})[name] if saved else value
+        super().__setattr__(name, runtime_value)
+        if name not in _EXECUTION_CONFIG_FIELDS:
+            self._drop_cached()
+        args = self._updated_args({name: value}) if saved else None
         if args is not None:
             self._original_args = args
 
