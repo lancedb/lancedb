@@ -880,6 +880,10 @@ class CompactionOptions(TypedDict, total=False):
     defaults. The server must support these SQL options. These settings do not
     change table policy.
 
+    Use booleans only for ``materialize_deletions`` and ``defer_index_remap``.
+    Numeric options and entries in ``excluded_fragment_ids`` reject Python
+    booleans. Pass integers for counts, byte limits and fragment IDs.
+
     Compaction planning is row based. Lowering ``target_rows_per_fragment``
     based on the expected row size can bound later compaction passes once
     oversized fragments have been rewritten. It does not split an existing

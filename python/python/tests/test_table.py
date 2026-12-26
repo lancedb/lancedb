@@ -11905,6 +11905,43 @@ def test_optimize_compaction_options_sync(mem_db: DBConnection):
         table.optimize(compaction_options={"target_rows_per_fragment": 0})
 
 
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "num_threads",
+        "binary_copy_read_batch_bytes",
+        "max_source_fragments",
+        "max_source_bytes",
+        "max_overlays_per_fragment",
+        "excluded_fragment_ids",
+        "materialize_deletions_threshold",
+    ],
+)
+def test_optimize_rejects_compaction_boolean_numbers(mem_db, option, value):
+    table = mem_db.create_table("test", data=[{"x": 1}])
+    if option == "excluded_fragment_ids":
+        value = [2, value]
+    with pytest.raises(ValueError, match=rf"{option}.*not a bool"):
+        table.optimize(compaction_options={option: value})
+
+
+def test_optimize_compaction_boolean_flags(mem_db):
+    table = mem_db.create_table("test", data=[{"x": 1}])
+    table.add([{"x": 2}])
+    stats = table.optimize(
+        compaction_options={
+            "materialize_deletions": True,
+            "defer_index_remap": False,
+            "num_threads": 1,
+            "excluded_fragment_ids": [2],
+        }
+    )
+    assert stats.compaction.fragments_removed == 2
+
+
 @pytest.mark.parametrize("option", ["max_source_rows", "max_source_bytes"])
 @pytest.mark.asyncio
 async def test_optimize_compaction_source_limits(

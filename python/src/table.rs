@@ -428,10 +428,15 @@ fn optional_positive_u64(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Optio
 
 fn u32_list(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u32>> {
     value
-        .extract::<Vec<i64>>()?
+        .extract::<Vec<Bound<'_, PyAny>>>()?
         .into_iter()
         .map(|value| {
-            u32::try_from(value).map_err(|_| {
+            if value.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must contain integers, not a bool"
+                )));
+            }
+            u32::try_from(value.extract::<i64>()?).map_err(|_| {
                 PyValueError::new_err(format!(
                     "{name} must contain values between 0 and {}",
                     u32::MAX
@@ -460,15 +465,28 @@ fn parse_compaction_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<Com
 
     for (key, value) in options.iter() {
         let key: String = key.extract()?;
-        // Python bool is an int subclass: never turn True into a one-row budget.
-        if matches!(
-            key.as_str(),
-            "target_rows_per_fragment" | "max_source_rows" | "io_buffer_size" | "batch_size"
-        ) && value.is_instance_of::<PyBool>()
-        {
-            return Err(PyValueError::new_err(format!(
-                "{key} must be an integer, not a bool"
-            )));
+        // Python bool is an int subclass. Reject it before numeric extraction.
+        if value.is_instance_of::<PyBool>() {
+            let expected = match key.as_str() {
+                "target_rows_per_fragment"
+                | "max_rows_per_group"
+                | "max_bytes_per_file"
+                | "num_threads"
+                | "batch_size"
+                | "io_buffer_size"
+                | "binary_copy_read_batch_bytes"
+                | "max_source_fragments"
+                | "max_source_rows"
+                | "max_source_bytes"
+                | "max_overlays_per_fragment" => Some("an integer"),
+                "materialize_deletions_threshold" => Some("a number"),
+                _ => None,
+            };
+            if let Some(expected) = expected {
+                return Err(PyValueError::new_err(format!(
+                    "{key} must be {expected}, not a bool"
+                )));
+            }
         }
         match key.as_str() {
             "target_rows_per_fragment" => {

@@ -10552,7 +10552,14 @@ def test_remote_compaction_rejects_ambiguous_receipt_without_resubmission(ids):
 @pytest.mark.parametrize("method", ["compact_async", "optimize"])
 @pytest.mark.parametrize(
     "option",
-    ["target_rows_per_fragment", "max_source_rows", "io_buffer_size", "batch_size"],
+    [
+        "target_rows_per_fragment",
+        "max_source_rows",
+        "io_buffer_size",
+        "batch_size",
+        "max_source_bytes",
+        "max_source_fragments",
+    ],
 )
 @pytest.mark.parametrize("value", [False, True])
 def test_remote_compaction_rejects_boolean_budgets_without_submitting(
