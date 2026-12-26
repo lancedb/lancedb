@@ -23,7 +23,7 @@ from typing import (
     Tuple,
     Union,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from uuid import UUID
 import warnings
 
@@ -203,7 +203,8 @@ class RemoteDBConnection(DBConnection):
         self.sql_host_override = sql_host_override
         self.storage_options = storage_options
         self._read_consistency_interval = read_consistency_interval
-        self.db_name = parsed.netloc
+        # A name with a slash is encoded in the URL, as in db://team%2Fsearch.
+        self.db_name = unquote(parsed.netloc)
 
         self.client_config = client_config
 
