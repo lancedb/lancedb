@@ -792,10 +792,81 @@ def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
     return data_type
 
 
+def _as_number(value) -> Union[int, float, Decimal, None]:
+    if type(value) in (int, float):
+        return value
+    if isinstance(value, Enum):
+        return _as_number(value.value)
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _as_number(value.value if value.is_valid else None)
+    if isinstance(value, pa.Scalar) and (
+        pa.types.is_integer(value.type)
+        or pa.types.is_floating(value.type)
+        or pa.types.is_decimal(value.type)
+    ):
+        value = value.as_py()
+    if isinstance(value, np.generic) and value.dtype.kind in "iuf":
+        return float(value) if value.dtype.kind == "f" else int(value)
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _number_text(value: Union[int, float, Decimal]) -> str:
+    """The exact text of a number, without the ".0" and exponents of a float.
+
+    An integer column does not take "2.0", and a decimal column not "1e-07".
+    """
+    if isinstance(value, Decimal):
+        return _decimal_text(value)
+    if isinstance(value, int) or not math.isfinite(value):
+        return str(value)
+    if value.is_integer():
+        return "-0" if str(value) == "-0.0" else str(int(value))
+    return _decimal_text(Decimal(str(value)))
+
+
+def _unify_numbers(values: list) -> list:
+    """Write numbers as text where one SQL type can't hold them all.
+
+    The elements of an SQL array share a type, and so do the elements of the lists
+    and the fields of the structs in it. A decimal is written as text, which doesn't
+    mix with other numbers, and an integer next to a float becomes a float, which
+    rounds it above 2**53. Text is cast to the type of the column.
+    """
+    values = [
+        v.tolist() if isinstance(v, np.ndarray) and v.dtype.kind not in "mM" else v
+        for v in values
+    ]
+    numbers = [_as_number(v) for v in values]
+    has_int = any(isinstance(n, int) for n in numbers)
+    has_float = any(isinstance(n, float) for n in numbers)
+    if (any(isinstance(n, Decimal) for n in numbers) and (has_int or has_float)) or (
+        has_float and any(isinstance(n, int) and abs(n) > 2**53 for n in numbers)
+    ):
+        values = [v if n is None else _number_text(n) for v, n in zip(values, numbers)]
+
+    lists = [v for v in values if isinstance(v, (list, tuple))]
+    if lists:
+        elements = iter(_unify_numbers([e for v in lists for e in v]))
+        values = [
+            [next(elements) for _ in v] if isinstance(v, (list, tuple)) else v
+            for v in values
+        ]
+    values = [dict(v) if isinstance(v, dict) else v for v in values]
+    structs = [v for v in values if isinstance(v, dict)]
+    for name in {name for struct in structs for name in struct}:
+        having = [struct for struct in structs if name in struct]
+        fields = _unify_numbers([struct[name] for struct in having])
+        for struct, field in zip(having, fields):
+            struct[name] = field
+    return values
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [_array_element_to_sql(v) for v in value]
+    elements = [_array_element_to_sql(v) for v in _unify_numbers(list(value))]
     numbers = [e for e in elements if e != "NULL"]
     if (
         numbers
