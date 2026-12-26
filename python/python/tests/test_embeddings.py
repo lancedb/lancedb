@@ -3428,6 +3428,83 @@ def test_imagebind_accepts_float16_and_unmasked_array(fake_imagebind, monkeypatc
     np.testing.assert_array_equal(out[0], [1.0, 2.0])
 
 
+@pytest.mark.parametrize(
+    ("modality_attr", "loader_attr", "inputs"),
+    [
+        ("TEXT", "load_and_transform_text", ["large", "small", "zero"]),
+        ("VISION", "load_and_transform_vision_data", ["a.png", "b.png", "c.png"]),
+        ("AUDIO", "load_and_transform_audio_data", ["a.wav", "b.wav", "c.wav"]),
+    ],
+)
+def test_imagebind_normalize_handles_extreme_scales_and_zeros(
+    monkeypatch, modality_attr, loader_attr, inputs
+):
+    from contextlib import nullcontext
+    from lancedb.embeddings.imagebind import ImageBindEmbeddings
+
+    class FakeTensor:
+        def __init__(self, array):
+            self.array = array
+
+        def norm(self, dim=-1, keepdim=False):
+            return np.linalg.norm(self.array, axis=dim, keepdims=keepdim)
+
+        def __itruediv__(self, other):
+            self.array /= other
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.array
+
+    raw = np.array(
+        [[3e25, 4e25], [3e-25, 4e-25], [0.0, 0.0]],
+        dtype=np.float32,
+    )
+    raw_copy = raw.copy()
+    tensor = FakeTensor(raw)
+
+    emb = ImageBindEmbeddings.create(normalize=True)
+    emb._ndims = 2
+    emb.__dict__["embedding_model"] = lambda batch: {modality_attr: tensor}
+    emb.__dict__["_data"] = SimpleNamespace(**{loader_attr: lambda vals, device: vals})
+    emb.__dict__["_ModalityType"] = SimpleNamespace(**{modality_attr: modality_attr})
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.imagebind.attempt_import_or_raise",
+        lambda module, *args: SimpleNamespace(no_grad=nullcontext),
+    )
+
+    out = emb.compute_source_embeddings(inputs)
+    expected = np.array([[0.6, 0.8], [0.6, 0.8], [0.0, 0.0]], dtype=np.float32)
+    for actual, want in zip(out, expected):
+        assert actual.dtype == np.float32
+        np.testing.assert_allclose(actual, want, rtol=1e-6, atol=1e-6)
+    # Normalization must not mutate the tensor returned by the model.
+    np.testing.assert_array_equal(tensor.array, raw_copy)
+    np.testing.assert_array_equal(raw, raw_copy)
+
+    # Benign float32 underflow during scaling/norm must not raise under errstate.
+    underflow_tensor = FakeTensor(np.array([[1.5, 1e-30]], dtype=np.float32))
+    emb.__dict__["embedding_model"] = lambda batch, t=underflow_tensor: {
+        modality_attr: t
+    }
+    with np.errstate(under="raise"):
+        underflow_out = emb.compute_query_embeddings(inputs[0])
+    np.testing.assert_allclose(
+        underflow_out, np.array([[1.0, 0.0]], dtype=np.float32), rtol=1e-6, atol=1e-6
+    )
+
+    # Non-finite model outputs must still be rejected when normalize=True.
+    for bad in (np.inf, -np.inf, np.nan):
+        bad_tensor = FakeTensor(np.array([[bad, 1.0]], dtype=np.float32))
+        emb.__dict__["embedding_model"] = lambda batch, t=bad_tensor: {modality_attr: t}
+        with pytest.raises(ValueError, match="ImageBind.*non-finite"):
+            emb.compute_query_embeddings(inputs[0])
+
+
 def test_transformers_rejects_out_of_range_masked_and_bool(monkeypatch):
     from lancedb.embeddings import transformers as hf_mod
 
@@ -3561,6 +3638,23 @@ def test_imagebind_rejects_invalid_bytes(fake_imagebind, method, value):
     with pytest.raises(ValueError, match="image or audio path"):
         getattr(fake_imagebind, method)(["bird", value])
     fake_imagebind.embedding_model.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+@pytest.mark.parametrize("name", ["cat.webp", "voice.m4a", "cat"])
+def test_imagebind_rejects_unsupported_path_objects(fake_imagebind, method, name):
+    from pathlib import Path
+
+    embed = getattr(fake_imagebind, method)
+    for value in (Path(name), ["bird", Path(name)]):
+        with pytest.raises(ValueError, match="image or audio path"):
+            embed(value)
+    fake_imagebind.embedding_model.assert_not_called()
+
+    # A string with the same name is still text.
+    np.testing.assert_array_equal(embed(name)[0], [len(name), 0])
 
 
 def test_model_copy_update_written_to_metadata(monkeypatch):

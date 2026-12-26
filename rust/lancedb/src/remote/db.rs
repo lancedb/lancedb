@@ -1736,6 +1736,9 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             version,
             self.sql_client.clone(),
         ));
+        // A query node may still cache the table this one replaced. Ask for a time,
+        // not a version, because a table that was dropped can start over at 1.
+        table.checkout_latest().await?;
         Ok(table)
     }
 
@@ -1792,6 +1795,8 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             version,
             self.sql_client.clone(),
         ));
+        // As in `create_table`: the target name may have held another table.
+        table.checkout_latest().await?;
         Ok(table)
     }
 
@@ -2997,6 +3002,73 @@ mod tests {
         .unwrap();
         let table = conn.create_table("table1", data).execute().await.unwrap();
         assert_eq!(table.name(), "table1");
+    }
+
+    /// The mock query node still caches the table or branch that had this name before. As
+    /// with `checkout_latest`, only a time floor later than the call makes it refresh.
+    #[rstest]
+    #[tokio::test]
+    async fn test_new_table_reads_skip_older_cached_table(
+        #[values("create", "overwrite", "exist_ok", "empty", "clone", "branch")] operation: &str,
+    ) {
+        use lance::dataset::refs::Ref;
+
+        let created_at = Arc::new(OnceLock::new());
+        let floors = Arc::new(Mutex::new(Vec::new()));
+        let seen = floors.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            let body = match request.url().path() {
+                "/v1/table/table1/describe/" => r#"{"version":1,"schema":{"fields":[]}}"#,
+                "/v1/table/table1/create/"
+                | "/v1/table/table1/clone"
+                | "/v1/table/table1/branches/create/" => {
+                    created_at.set(std::time::SystemTime::now()).unwrap();
+                    ""
+                }
+                "/v1/table/table1/count_rows/" => {
+                    let floor = request
+                        .headers()
+                        .get("x-lancedb-min-timestamp")
+                        .map(|time| {
+                            let time = chrono::DateTime::parse_from_rfc3339(time.to_str().unwrap());
+                            std::time::SystemTime::from(time.unwrap())
+                        });
+                    seen.lock().unwrap().push(floor);
+                    let refreshed = floor.is_some_and(|floor| floor >= *created_at.get().unwrap());
+                    if refreshed { "1" } else { "3" }
+                }
+                path => panic!("unexpected request path: {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let data = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let create = |mode| conn.create_table("table1", data).mode(mode).execute();
+        let table = match operation {
+            "empty" => conn.create_empty_table("table1", schema).execute().await,
+            "clone" => {
+                conn.clone_table("table1", "s3://bucket/source")
+                    .execute()
+                    .await
+            }
+            "branch" => {
+                let main = conn.open_table("table1").execute().await.unwrap();
+                main.create_branch("exp", Ref::Version(None, None)).await
+            }
+            "overwrite" => create(CreateTableMode::Overwrite).await,
+            "exist_ok" => create(CreateTableMode::exist_ok(|request| request)).await,
+            _ => create(CreateTableMode::Create).await,
+        }
+        .unwrap();
+
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        // A floor that moved with each read would make every read refresh.
+        let floors = floors.lock().unwrap();
+        assert_eq!(floors.len(), 2);
+        assert_eq!(floors[0], floors[1]);
     }
 
     #[tokio::test]

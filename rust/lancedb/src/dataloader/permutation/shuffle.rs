@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use arrow::compute::concat_batches;
+use arrow::compute::{BatchCoalescer, concat_batches};
 use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
 use futures::{StreamExt, TryStreamExt};
 use lance::io::Storage;
@@ -13,7 +13,7 @@ use lance_file::{
     reader::{FileReader, FileReaderOptions},
     version::ConcreteFileVersion,
     versions,
-    writer::FileWriterOptions,
+    writer::{FileWriter, FileWriterOptions},
 };
 use lance_io::{
     ReadBatchParams,
@@ -29,6 +29,9 @@ use crate::{
 };
 
 pub(super) const PERMUTATION_SHUFFLE_RUN_ROWS: u64 = 10 * 1024 * 1024;
+
+/// Rows gathered in memory before they are scattered to the temporary files.
+const SCATTER_ROWS: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ShufflerConfig {
@@ -151,6 +154,35 @@ impl Shuffler {
         )))
     }
 
+    /// Writes each clump of `rows` to a random file.
+    ///
+    /// `rows` must start at a clump boundary. One file is drawn per clump, in stream order, so
+    /// a seeded shuffle does not depend on how the input stream was divided into batches.
+    async fn scatter(
+        rows: &RecordBatch,
+        clump_size: u64,
+        rng: &mut (dyn RngCore + Send),
+        file_writers: &mut [FileWriter],
+    ) -> Result<()> {
+        let num_rows = rows.num_rows() as u64;
+        let num_files = file_writers.len() as u64;
+        let mut offsets_for_files = vec![Vec::<u64>::new(); file_writers.len()];
+        for clump_index in 0..num_rows.div_ceil(clump_size) {
+            let clump_start = clump_index * clump_size;
+            let clump_end = clump_start + clump_size.min(num_rows - clump_start);
+            let file_index = rng.random_range(0..num_files);
+            offsets_for_files[file_index as usize].extend(clump_start..clump_end);
+        }
+        for (writer, offsets) in file_writers.iter_mut().zip(offsets_for_files) {
+            if offsets.is_empty() {
+                continue;
+            }
+            let partition = arrow::compute::take_record_batch(rows, &UInt64Array::from(offsets))?;
+            writer.write_batch(&partition).await?;
+        }
+        Ok(())
+    }
+
     async fn do_shuffle(
         &self,
         mut data: SendableRecordBatchStream,
@@ -187,16 +219,19 @@ impl Shuffler {
             file_writers.push(writer);
         }
 
+        // Every scatter does work for every file, so its cost per row depends on how many
+        // rows it covers. Gather whole clumps up to this many rows first. A file's worth of
+        // rows is held in memory by the second pass anyway, so never gather more than that
+        // (unless a single clump is larger).
+        let scatter_rows = SCATTER_ROWS
+            .min(self.config.max_rows_per_file)
+            .div_ceil(clump_size)
+            .saturating_mul(clump_size)
+            .min(num_rows) as usize;
+        let mut coalescer = BatchCoalescer::new(arrow_schema.clone(), scatter_rows);
         let mut num_rows_seen = 0;
-        let mut pending_tail: Option<RecordBatch> = None;
 
-        // Randomly distribute clumps to files, carrying any partial clump (< clump_size
-        // rows) across consecutive batch boundaries so streams with byte-bounded or
-        // uneven batch sizes preserve exact clump alignment.
-        while let Some(mut batch) = data.try_next().await? {
-            if batch.num_rows() == 0 {
-                continue;
-            }
+        while let Some(batch) = data.try_next().await? {
             num_rows_seen += batch.num_rows() as u64;
             if num_rows_seen > num_rows {
                 return Err(Error::Runtime {
@@ -204,66 +239,18 @@ impl Shuffler {
                 });
             }
 
-            if clump_size > 1 {
-                let clump_usize = usize::try_from(clump_size).unwrap_or(usize::MAX);
-                if let Some(tail) = pending_tail.take() {
-                    let need = clump_usize - tail.num_rows();
-                    if batch.num_rows() < need {
-                        pending_tail = Some(arrow::compute::concat_batches(
-                            &arrow_schema,
-                            &[tail, batch],
-                        )?);
-                        continue;
-                    }
-                    let head = batch.slice(0, need);
-                    let completed_clump =
-                        arrow::compute::concat_batches(&arrow_schema, &[tail, head])?;
-                    let file_index = rng.random_range(0..num_files);
-                    file_writers[file_index as usize]
-                        .write_batch(&completed_clump)
-                        .await?;
-                    let remaining = batch.num_rows() - need;
-                    if remaining == 0 {
-                        continue;
-                    }
-                    batch = batch.slice(need, remaining);
+            // Pushing at most `scatter_rows` at a time completes at most one batch.
+            for start in (0..batch.num_rows()).step_by(scatter_rows) {
+                let len = scatter_rows.min(batch.num_rows() - start);
+                coalescer.push_batch(batch.slice(start, len))?;
+                if let Some(rows) = coalescer.next_completed_batch() {
+                    Self::scatter(&rows, clump_size, &mut rng, &mut file_writers).await?;
                 }
-
-                let rem = (batch.num_rows() as u64) % clump_size;
-                if rem > 0 {
-                    let aligned_rows = batch.num_rows() - rem as usize;
-                    pending_tail = Some(batch.slice(aligned_rows, rem as usize));
-                    if aligned_rows == 0 {
-                        continue;
-                    }
-                    batch = batch.slice(0, aligned_rows);
-                }
-            }
-
-            let num_clumps = (batch.num_rows() as u64).div_ceil(clump_size);
-            let mut batch_offsets_for_files =
-                vec![Vec::<u64>::with_capacity(batch.num_rows()); num_files as usize];
-            // Partition the batch randomly and write to the appropriate accumulator
-            for clump_offset in 0..num_clumps {
-                let clump_start = clump_offset * clump_size;
-                let num_rows_in_clump = clump_size.min(batch.num_rows() as u64 - clump_start);
-                let clump_end = clump_start + num_rows_in_clump;
-                let file_index = rng.random_range(0..num_files);
-                batch_offsets_for_files[file_index as usize].extend(clump_start..clump_end);
-            }
-            for (file_index, batch_offsets) in batch_offsets_for_files.into_iter().enumerate() {
-                if batch_offsets.is_empty() {
-                    continue;
-                }
-                let indices = UInt64Array::from(batch_offsets);
-                let partition = arrow::compute::take_record_batch(&batch, &indices)?;
-                file_writers[file_index].write_batch(&partition).await?;
             }
         }
-
-        if let Some(tail) = pending_tail.take() {
-            let file_index = rng.random_range(0..num_files);
-            file_writers[file_index as usize].write_batch(&tail).await?;
+        coalescer.finish_buffered_batch()?;
+        if let Some(rows) = coalescer.next_completed_batch() {
+            Self::scatter(&rows, clump_size, &mut rng, &mut file_writers).await?;
         }
 
         // Finish writing files
@@ -371,11 +358,13 @@ mod tests {
 
     use super::*;
     use arrow::{array::AsArray, datatypes::Int32Type};
+    use arrow_array::{ArrayRef, Int32Array};
     use datafusion::prelude::SessionContext;
     use datafusion_expr::col;
     use futures::TryStreamExt;
     use lance_datagen::{BatchCount, BatchGeneratorBuilder, ByteCount, RowCount, Seed};
     use rand::{SeedableRng, rngs::SmallRng};
+    use rstest::rstest;
 
     fn test_gen() -> BatchGeneratorBuilder {
         lance_datagen::gen_batch()
@@ -565,6 +554,78 @@ mod tests {
                 assert_eq!(next, expected_next);
             }
         }
+    }
+
+    /// The order a seeded external shuffle must produce: one file drawn per clump in stream
+    /// order, then each file shuffled in turn.
+    fn expected_external_shuffle(
+        num_rows: u64,
+        max_rows_per_file: u64,
+        clump_size: u64,
+        seed: u64,
+    ) -> Vec<i32> {
+        let mut rng = non_crypto_rng(&Some(seed));
+        let num_files = num_rows.div_ceil(max_rows_per_file);
+        let mut files = vec![Vec::<i32>::new(); num_files as usize];
+        for start in (0..num_rows).step_by(clump_size as usize) {
+            let end = (start + clump_size).min(num_rows);
+            files[rng.random_range(0..num_files) as usize].extend(start as i32..end as i32);
+        }
+        let mut order = Vec::with_capacity(num_rows as usize);
+        for ids in files.into_iter().filter(|ids| !ids.is_empty()) {
+            let ids: ArrayRef = Arc::new(Int32Array::from(ids));
+            let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+            let shuffled = Shuffler::shuffle_batch(&batch, &mut rng, clump_size).unwrap();
+            order.extend_from_slice(shuffled["id"].as_primitive::<Int32Type>().values());
+        }
+        order
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_external_shuffle_order_only_depends_on_seed(
+        #[values(1, 16, 150)] clump_size: u64,
+        // Batches smaller than, unaligned with, and larger than what one scatter covers.
+        #[values(vec![1], vec![7, 0, 64, 129], vec![100], vec![2005])] batch_sizes: Vec<usize>,
+    ) {
+        const NUM_ROWS: usize = 2005;
+        let data = create_test_batch(RowCount::from(NUM_ROWS as u64));
+        let mut batches = Vec::new();
+        let mut start = 0;
+        for size in batch_sizes.into_iter().cycle() {
+            if start == NUM_ROWS {
+                break;
+            }
+            let len = size.min(NUM_ROWS - start);
+            batches.push(Ok(data.slice(start, len)));
+            start += len;
+        }
+        let stream = Box::pin(SimpleRecordBatchStream::new(
+            futures::stream::iter(batches),
+            data.schema(),
+        ));
+
+        let shuffler = Shuffler::new(ShufflerConfig {
+            seed: Some(42),
+            max_rows_per_file: 100,
+            clump_size: Some(clump_size),
+            ..Default::default()
+        });
+        let batches = shuffler
+            .shuffle(stream, NUM_ROWS as u64)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let shuffled = concat_batches(&data.schema(), &batches).unwrap();
+
+        let ids = shuffled["id"].as_primitive::<Int32Type>();
+        assert_eq!(
+            ids.values().to_vec(),
+            expected_external_shuffle(NUM_ROWS as u64, 100, clump_size, 42)
+        );
+        assert_eq!(sort_batch(shuffled).await, data);
     }
 
     #[tokio::test]

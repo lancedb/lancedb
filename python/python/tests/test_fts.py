@@ -404,6 +404,24 @@ def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score)
     assert positions == {0: [0], 1: [1], 2: None, 3: [1]}
     assert result.schema.field("_doc_index").nullable
 
+    # The columns don't depend on whether both searches match a row.
+    def search(word):
+        return (
+            table.search(query_type="hybrid")
+            .vector([0.0, 0.0])
+            .text(MatchQuery(word, "docs", document_granularity=granularity))
+            .rerank(reranker(return_score=return_score))
+        )
+
+    no_text_match = search("missing").to_arrow()
+    no_vector_match = search("alpha").distance_range(lower_bound=100.0).to_arrow()
+    assert no_text_match["_doc_index"].to_pylist() == [None] * 4
+    assert no_vector_match["_doc_index"].null_count == 0
+    for one_sided in (no_text_match, no_vector_match):
+        assert len(one_sided) > 0
+        assert set(one_sided.schema.names) == set(result.schema.names)
+        assert one_sided.schema.field("_doc_index") == result.schema.field("_doc_index")
+
 
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):
@@ -565,6 +583,50 @@ async def test_fts_select_async(async_table):
     )
     assert len(results) == 5
     assert len(results[0]) == 3  # id, text, _score
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["auto", "hybrid", "vector"])
+async def test_async_search_full_text_query_coerces_query_type(tmp_path, query_type):
+    data = [
+        {"id": 1, "text": "a puppy runs fast", "text2": "yard", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "a puppy sleeps", "text2": "house", "vector": [0.0, 1.0]},
+        {"id": 3, "text": "a cat runs fast", "text2": "puppy", "vector": [0.5, 0.5]},
+    ]
+    sync_db = ldb.connect(tmp_path)
+    sync_tbl = sync_db.create_table("items", data)
+    sync_tbl.create_index("text", config=FTS())
+    sync_tbl.create_index("text2", config=FTS())
+
+    async_db = await ldb.connect_async(tmp_path)
+    async_tbl = await async_db.open_table("items")
+
+    queries = [
+        MatchQuery("puppy", "text"),
+        MatchQuery("puppy", "text") & MatchQuery("runs", "text"),
+        MultiMatchQuery("puppy", ["text", "text2"]),
+    ]
+    for query in queries:
+        expected = [
+            row["id"]
+            for row in sync_tbl.search(query, query_type=query_type)
+            .select(["id"])
+            .to_list()
+        ]
+        fts_ids = [
+            row["id"]
+            for row in await (await async_tbl.search(query, query_type="fts"))
+            .select(["id"])
+            .to_list()
+        ]
+        actual = [
+            row["id"]
+            for row in await (await async_tbl.search(query, query_type=query_type))
+            .select(["id"])
+            .to_list()
+        ]
+        assert actual == expected
+        assert actual == fts_ids
 
 
 def test_search_fts_phrase_query(table):

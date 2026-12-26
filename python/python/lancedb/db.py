@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from dataclasses import asdict
 import json
+import re
 import sys
 import warnings
 from typing import (
@@ -1966,6 +1967,9 @@ class DBConnection(EnforceOverrides):
         )
 
 
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+$")
+
+
 def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     """Normalize local filesystem paths and explicit ``file:`` URIs.
 
@@ -1975,6 +1979,18 @@ def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     filesystem paths keep literal percent sequences.
     """
     if isinstance(uri, Path):
+        if (
+            not uri.is_absolute()
+            and not uri.drive
+            and uri.parts
+            and uri.parts[0].endswith(":")
+            and _URI_SCHEME_RE.match(uri.parts[0][:-1])
+        ):
+            scheme = uri.parts[0][:-1]
+            raise ValueError(
+                f"URI with scheme {scheme!r} cannot be passed as a Path ({uri!r}); "
+                "pass it as a str instead."
+            )
         path = uri.expanduser().absolute()
         return path, path
 

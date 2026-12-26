@@ -226,6 +226,19 @@ fn http_timeout_hint(source: &(dyn std::error::Error + 'static)) -> &'static str
     }
 }
 
+// The SDKs surface only the message, so the way out of a stale handle has to be
+// in it. Some paths refresh the handle themselves, hence "may".
+fn commit_conflict_hint(source: &lance::Error) -> &'static str {
+    match source.find_root() {
+        lance::Error::RetryableCommitConflict { .. } => {
+            "; before you retry, call checkout_latest() (checkoutLatest() in Node.js). Then \
+             compute again any input that you read from the table. Another writer committed \
+             first, and this table handle may still read an earlier version"
+        }
+        _ => "",
+    }
+}
+
 /// The error that ended a streamed response.
 ///
 /// It is shared so that a copy of [`Error::ResponseInterrupted`] keeps it:
@@ -468,7 +481,7 @@ pub enum Error {
     // 3rd party / external errors
     #[snafu(display("object_store error: {source}"))]
     ObjectStore { source: lance_io::storage::Error },
-    #[snafu(display("lance error: {source}"))]
+    #[snafu(display("lance error: {source}{}", commit_conflict_hint(source)))]
     Lance { source: lance::Error },
     #[cfg(feature = "remote")]
     #[snafu(display(

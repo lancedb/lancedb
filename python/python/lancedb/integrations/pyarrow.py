@@ -3,13 +3,15 @@
 
 import contextlib
 import logging
+import warnings
 from typing import Any, List, Optional, Tuple, Union, Literal
 
 import pyarrow as pa
 import pyarrow.dataset
 
+from ..arrow import _empty_table_for_schema
 from ..table import Table
-from ..util import polars_schema, to_polars_arrow
+from ..util import polars_enums_to_widen, polars_schema, to_polars_arrow
 
 Filter = Union[str, pa.compute.Expression]
 Keys = Union[str, List[str]]
@@ -205,9 +207,9 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
                         columns=self.columns,
                         filter=self.filter,
                     )
-                    return scanner.projected_schema.empty_table()
+                    return _empty_table_for_schema(scanner.projected_schema)
             with _closing_preserving_error(self.to_reader(limit=1)) as reader:
-                return reader.schema.empty_table()
+                return _empty_table_for_schema(reader.schema)
         with _closing_preserving_error(self.to_reader(limit=num_rows)) as reader:
             return reader.read_all()
 
@@ -479,6 +481,23 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
         ).to_table()
 
 
+def _to_polars_scan(data: Any) -> Any:
+    """Convert scanned data, and warn about values that a Polars Enum loses.
+
+    A lazy scan has its schema before it reads data, so the type cannot change here.
+    """
+    data = to_polars_arrow(data)
+    lossy = [series.name for series in polars_enums_to_widen(data)]
+    if lossy:
+        warnings.warn(
+            f"Columns {lossy} have values outside the categories of their Polars Enum. "
+            "A lazy scan reads those values as null. Use table.search().to_polars() to "
+            "read them as Categorical.",
+            stacklevel=2,
+        )
+    return data
+
+
 class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
     """A dataset for Polars, which has no extension types and reads their storage."""
 
@@ -487,11 +506,11 @@ class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
         return polars_schema(super().schema)
 
     def head(self, *args, **kwargs):
-        return to_polars_arrow(super().head(*args, **kwargs))
+        return _to_polars_scan(super().head(*args, **kwargs))
 
     def to_table(self, *args, **kwargs):
-        return to_polars_arrow(super().to_table(*args, **kwargs))
+        return _to_polars_scan(super().to_table(*args, **kwargs))
 
     def to_batches(self, *args, **kwargs):
         # Polars 1.40 and later scan the batches instead of calling to_table().
-        return map(to_polars_arrow, super().to_batches(*args, **kwargs))
+        return map(_to_polars_scan, super().to_batches(*args, **kwargs))

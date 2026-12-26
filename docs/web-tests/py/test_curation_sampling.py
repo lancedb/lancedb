@@ -90,3 +90,84 @@ def test_grouped_training_takes_reject_invalid_group(tmp_db, offset_batches, mes
 
     with pytest.raises(ValueError, match=message):
         next(batches)
+
+
+# --8<-- [start:read_window]
+def read_window(table, segment, position, length, columns):
+    if position < 0 or length < 1 or position + length > segment["length"]:
+        raise ValueError("The window is not inside the segment")
+
+    rows = (
+        table.search()
+        .offset(segment["first_row"] + position)
+        .limit(length)
+        .scan_in_order(True)
+        .use_rte(False)
+        .select(columns)
+        .to_arrow()
+    )
+    if rows.num_rows != length:
+        raise ValueError(f"Expected {length} rows, got {rows.num_rows}")
+    return rows
+
+
+# --8<-- [end:read_window]
+
+
+@pytest.fixture
+def frames(tmp_db):
+    """Two sessions over three fragments, and the version their segments describe."""
+    writer = tmp_db.create_table("frames", [{"id": i} for i in range(10)])
+    writer.add([{"id": i} for i in range(10, 20)])
+    writer.add([{"id": i} for i in range(20, 30)])
+    writer.delete("id IN (3, 12)")
+    segments = tmp_db.create_table(
+        "segments",
+        [
+            {"segment_id": 0, "first_row": 0, "length": 18, "split": "train"},
+            {"segment_id": 1, "first_row": 18, "length": 10, "split": "test"},
+        ],
+    )
+    version = writer.version
+    # Later writes shift the offsets of the latest version, not the pinned one.
+    writer.delete("id < 5")
+    return tmp_db.open_table("frames"), version, segments
+
+
+def test_read_window(frames):
+    table, version, segments = frames
+
+    # --8<-- [start:read_window_usage]
+    table.checkout(version)
+    segment = segments.search().where("segment_id = 0").to_list()[0]
+    window = read_window(table, segment, position=2, length=12, columns=["id"])
+    # --8<-- [end:read_window_usage]
+
+    # Crosses the first two fragments and skips the deleted rows 3 and 12.
+    expected = [2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+    assert window["id"].to_pylist() == expected
+
+    take = table.take_offsets(list(range(2, 14)), preserve_order=True)
+    assert take.select(["id"]).to_arrow()["id"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    ("position", "length"), [(10, 9), (17, 2), (18, 1), (-1, 4), (0, 0)]
+)
+def test_read_window_stays_inside_its_segment(frames, position, length):
+    table, version, segments = frames
+    table.checkout(version)
+    segment = segments.search().where("segment_id = 0").to_list()[0]
+
+    with pytest.raises(ValueError, match="not inside the segment"):
+        read_window(table, segment, position, length, ["id"])
+
+
+def test_read_window_rejects_missing_rows(frames):
+    table, version, _ = frames
+    table.checkout(version)
+    # The table has 28 rows, so this segment does not describe this version.
+    segment = {"first_row": 18, "length": 12}
+
+    with pytest.raises(ValueError, match="Expected 12 rows, got 10"):
+        read_window(table, segment, 0, 12, ["id"])

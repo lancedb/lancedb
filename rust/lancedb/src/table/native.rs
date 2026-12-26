@@ -630,7 +630,7 @@ impl NativeTable {
 
     /// Build a sibling `NativeTable` with the same identity but a different
     /// (independent) dataset wrapper — used to hand out branch-scoped handles.
-    pub(super) fn with_dataset(&self, dataset: dataset::DatasetConsistencyWrapper) -> Self {
+    pub(crate) fn with_dataset(&self, dataset: dataset::DatasetConsistencyWrapper) -> Self {
         Self {
             name: self.name.clone(),
             namespace: self.namespace.clone(),
@@ -1689,6 +1689,8 @@ impl BaseTable for NativeTable {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
         // With QueryTable pushdown configured, count through the namespace
         // server so the count is authorized on the handle's branch/pinned
         // snapshot. Filters that require Embedded execution fall through
@@ -1705,6 +1707,17 @@ impl BaseTable for NativeTable {
             return Ok(count);
         }
         let dataset = self.dataset.get().await?;
+        // Queries on an RTE table return the rows that are not in the base
+        // table yet, so the count has to include them too. A handle checked out
+        // to a version keeps counting the base table at that version.
+        if !matches!(filter, Some(Filter::Datafusion(_)))
+            && self.dataset.time_travel_version().is_none()
+            && let Some(details) = dataset.mem_wal_index_details().await?
+        {
+            let filter = sql.map(crate::query::QueryFilter::Sql);
+            let count = super::query::lsm::count_lsm_rows(self, &dataset, &details, filter).await?;
+            return Ok(count as usize);
+        }
         match filter {
             None => Ok(dataset.count_rows(None).await?),
             Some(Filter::Sql(_)) => Ok(dataset.count_rows(sql).await?),
@@ -1925,7 +1938,15 @@ impl BaseTable for NativeTable {
     async fn drop_index(&self, index_name: &str) -> Result<()> {
         let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         dataset.drop_index(index_name).await?;
-        self.dataset.update(dataset);
+        self.dataset.update(dataset.clone());
+        // A writer already open keeps building index files for the dropped index
+        // on every later flush unless its maintained index set is refreshed.
+        // Do not wait for the outgoing memtable flush: it still holds every
+        // surviving index, so dropping cannot make reads wait on flush retries.
+        self.dataset
+            .shard_writer()
+            .refresh_maintained_indexes_no_wait(&dataset)
+            .await;
         Ok(())
     }
 

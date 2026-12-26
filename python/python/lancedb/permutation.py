@@ -845,8 +845,12 @@ def _table_to_pickle_state(
     if not isinstance(table, LanceTable):
         raise ValueError(f"Cannot pickle table of type {type(table)!r}")
 
-    if table._conn.uri.startswith("memory://") and permutation_table is not None:
-        version, branch = _extract_plan_base_pin(permutation_table)
+    if table._conn.uri.startswith("memory://") and (
+        permutation_table is not None or preserve_memory_row_ids
+    ):
+        version, branch = None, None
+        if permutation_table is not None:
+            version, branch = _extract_plan_base_pin(permutation_table)
         if version is not None or preserve_memory_row_ids:
             # Export from an independent handle, so a concurrent RTE enable
             # or write cannot race the check.
@@ -866,14 +870,11 @@ def _table_to_pickle_state(
             if preserve_memory_row_ids:
                 # Arrow materialization omits deleted rows and repacks fragments.
                 # Keep the IDs matched to their rows in this one snapshot scan.
-                data = plan_base.search().with_row_id(True).use_rte(False).to_arrow()
+                query = plan_base.search().with_row_id(True).use_rte(False)
+                data = query.to_arrow(blob_mode="bytes")
                 return {
                     "kind": "memory",
-                    "state": {
-                        "kind": "memory",
-                        "name": table.name,
-                        "data": data.drop_columns(["_rowid"]),
-                    },
+                    "state": plan_base._memory_state(data.drop_columns(["_rowid"])),
                     "row_ids": data["_rowid"],
                 }
 
@@ -1620,7 +1621,8 @@ class Permutation:
 
         A list selects names from the current output, including renamed or
         computed columns. A path such as ``meta.a`` selects a field inside a
-        struct column and keeps the path as its name. A dictionary replaces the
+        struct column and keeps the path as its name. After that,
+        ``meta.a.b`` selects a field inside ``meta.a``. A dictionary replaces the
         projection and maps output names to SQL expressions over the base table.
         The reader evaluates the expressions before applying the Python transform
         or output format.
@@ -1673,25 +1675,45 @@ class Permutation:
         schema is `schema`, or None if the output has no such field
         """
         try:
-            column, *fields = _parse_field_path(path)
+            parts = _parse_field_path(path)
         except ValueError:
             return None
-        if column not in self.selection:
-            return None
-
-        data_type = schema.field(column).type
-        if self.permutation_table is not None and _is_window_plan(
+        windowed = self.permutation_table is not None and _is_window_plan(
             self.permutation_table.schema
-        ):
-            # A window holds a list of rows, but the SQL runs on each row
-            data_type = data_type.value_type
-        for field in fields:
-            if not pa.types.is_struct(data_type):
+        )
+
+        def has_fields(column: str, fields: list[str]) -> bool:
+            data_type = schema.field(column).type
+            if windowed:
+                # A window holds a list of rows, but the SQL runs on each row
+                data_type = data_type.value_type
+            for field in fields:
+                if not pa.types.is_struct(data_type):
+                    return False
+                index = data_type.get_field_index(field)
+                if index < 0:
+                    return False
+                data_type = data_type.field(index).type
+            return True
+
+        def path_length(name: str) -> int:
+            """The number of parts of `path` that the output column `name` covers,
+            if its name is a path too, such as `meta.a`"""
+            if not path.startswith(f"{name}."):
+                return 0
+            try:
+                head = _parse_field_path(name)
+            except ValueError:
+                return 0
+            return len(head) if len(head) > 1 and parts[: len(head)] == head else 0
+
+        column, fields = parts[0], parts[1:]
+        if column not in self.selection or not has_fields(column, fields):
+            column = max(self.selection, key=path_length, default="")
+            covered = path_length(column)
+            fields = parts[covered:]
+            if not covered or not has_fields(column, fields):
                 return None
-            index = data_type.get_field_index(field)
-            if index < 0:
-                return None
-            data_type = data_type.field(index).type
 
         def quote(name: str) -> str:
             return "`" + name.replace("`", "``") + "`"

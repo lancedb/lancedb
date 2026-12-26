@@ -135,6 +135,26 @@ class LinearCombinationReranker(Reranker):
         return Reranker._take_rows(table, keep_indices)
 
     @staticmethod
+    def _add_missing_columns(results: pa.Table, empty: pa.Table) -> pa.Table:
+        """Give the hits of one search the columns they have when both searches match.
+
+        The callers handle the score columns and `_rowid`.
+        """
+        handled = {"_rowid", "_distance", "_score", "_relevance_score"}
+        index = results.schema.get_field_index("_doc_index")
+        if index >= 0:
+            # Hits that only the vector search finds have no matching element.
+            field = results.schema.field(index).with_nullable(True)
+            results = results.set_column(index, field, results.column(index))
+        for field in empty.schema:
+            if field.name not in handled and field.name not in results.column_names:
+                results = results.append_column(
+                    field.with_nullable(True),
+                    pa.nulls(len(results), type=field.type),
+                )
+        return results
+
+    @staticmethod
     def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
         col_index = table.schema.get_field_index(col_name)
         nulls = pa.nulls(len(table), type=pa.float32())
@@ -158,7 +178,7 @@ class LinearCombinationReranker(Reranker):
                 else [missing_fts_score] * len(fts_results)
             )
             results = self._set_relevance_scores(
-                fts_results,
+                self._add_missing_columns(fts_results, vector_results),
                 pa.array(
                     [
                         None
@@ -188,7 +208,7 @@ class LinearCombinationReranker(Reranker):
             )
             # invert the distance to relevance score
             results = self._set_relevance_scores(
-                vector_results,
+                self._add_missing_columns(vector_results, fts_results),
                 pa.array(
                     [
                         None
@@ -214,18 +234,16 @@ class LinearCombinationReranker(Reranker):
 
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.
+        has_vector_distance = bool(
+            vector_results.schema.get_all_field_indices("_distance")
+        )
+        has_fts_score = bool(fts_results.schema.get_all_field_indices("_score"))
         vector_scores = vector_results.select(
-            [
-                name
-                for name in ("_rowid", "_distance")
-                if name in vector_results.column_names
-            ]
+            ["_rowid", "_distance"] if has_vector_distance else ["_rowid"]
         )
         fts_scores = fts_results.select(
-            [name for name in ("_rowid", "_score") if name in fts_results.column_names]
+            ["_rowid", "_score"] if has_fts_score else ["_rowid"]
         )
-        has_vector_distance = "_distance" in vector_results.column_names
-        has_fts_score = "_score" in fts_results.column_names
 
         # Track vector and FTS membership separately so duplicate _rowids keep
         # their first occurrence and pre-existing opposite-side columns cannot

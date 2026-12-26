@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ pub(super) struct ManifestIoTracker {
     in_flight_shards: Mutex<HashMap<Uuid, usize>>,
     peak_in_flight_shards: AtomicUsize,
     fail_shards: Mutex<HashMap<Uuid, Duration>>,
+    fail_writes: AtomicBool,
 }
 
 impl ManifestIoTracker {
@@ -45,6 +46,7 @@ impl ManifestIoTracker {
             in_flight_shards: Mutex::new(HashMap::new()),
             peak_in_flight_shards: AtomicUsize::new(0),
             fail_shards: Mutex::new(HashMap::new()),
+            fail_writes: AtomicBool::new(false),
         })
     }
 
@@ -64,6 +66,20 @@ impl ManifestIoTracker {
 
     pub(super) fn fail_shard_after(&self, shard_id: Uuid, delay: Duration) {
         self.fail_shards.lock().unwrap().insert(shard_id, delay);
+    }
+
+    pub(super) fn fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    fn check_write(&self) -> storage::Result<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(storage::Error::Generic {
+                store: "test",
+                source: "injected write failure".into(),
+            });
+        }
+        Ok(())
     }
 
     fn fail_delay(&self, shard_id: Uuid) -> Option<Duration> {
@@ -209,6 +225,7 @@ impl StorageBackend for ManifestIoStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> storage::Result<PutResult> {
+        self.tracker.check_write()?;
         self.inner.put_opts(path, payload, options).await
     }
 
@@ -217,6 +234,7 @@ impl StorageBackend for ManifestIoStore {
         path: &ObjectPath,
         options: PutMultipartOptions,
     ) -> storage::Result<Box<dyn MultipartUpload>> {
+        self.tracker.check_write()?;
         self.inner.put_multipart_opts(path, options).await
     }
 
@@ -280,6 +298,7 @@ impl StorageBackend for ManifestIoStore {
         to: &ObjectPath,
         options: CopyOptions,
     ) -> storage::Result<()> {
+        self.tracker.check_write()?;
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -289,6 +308,7 @@ impl StorageBackend for ManifestIoStore {
         to: &ObjectPath,
         options: RenameOptions,
     ) -> storage::Result<()> {
+        self.tracker.check_write()?;
         self.inner.rename_opts(from, to, options).await
     }
 }
