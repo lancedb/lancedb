@@ -2306,30 +2306,32 @@ impl Table {
     /// Pin the selected version and find out which commit made it.
     ///
     /// Returns the version and, if the table can identify its commits, the
-    /// arguments that `_require_snapshot` takes after the version.
-    pub fn _identify_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    /// arguments that `_require_snapshot` takes after the version. If `strict`,
+    /// a table that cannot is an error.
+    pub fn _identify_snapshot(self_: PyRef<'_, Self>, strict: bool) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
-            let (snapshot, id) = inner.identified_snapshot().await.infer_error()?;
+            let (snapshot, id) = inner.identified_snapshot(strict).await.infer_error()?;
             let version = snapshot.version().await.infer_error()?;
             Ok((version, id.map(|id| (id.identity, id.commit))))
         })
     }
 
     /// Return an independent handle whose reads fail unless they reach the commit
-    /// that `_identify_snapshot` found.
+    /// that `_identify_snapshot` found. A server that does not say which one it
+    /// read is an error only if `strict`.
     pub fn _require_snapshot(
         self_: PyRef<'_, Self>,
         version: u64,
         identity: String,
         commit: Option<String>,
+        strict: bool,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let id = SnapshotId { identity, commit };
-            Ok(Self::new(
-                inner.require_snapshot(version, &id).await.infer_error()?,
-            ))
+            let snapshot = inner.require_snapshot(version, &id, strict).await;
+            Ok(Self::new(snapshot.infer_error()?))
         })
     }
 

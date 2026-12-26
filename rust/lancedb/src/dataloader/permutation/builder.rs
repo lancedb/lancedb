@@ -4,7 +4,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::RecordBatch;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::ROW_ID;
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
         },
     },
     query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
+    table::snapshot::replaced_error,
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -89,6 +90,8 @@ pub struct PermutationConfig {
     windows: Option<WindowSpec>,
     /// Optional filter to apply to the base table
     filter: Option<String>,
+    /// Whether every response must say which snapshot it read
+    strict_snapshot: bool,
     /// Whether the filtered scan may use scalar indexes; `None` keeps the default
     use_scalar_index: Option<bool>,
     /// Directory to use for temporary files
@@ -227,6 +230,34 @@ impl PermutationBuilder {
         self
     }
 
+    /// Requires every response to confirm which snapshot of the base table it read.
+    ///
+    /// The permutation is always planned against one version of the base table,
+    /// and building fails if a response says that the table was dropped and
+    /// created again. By default, a server that does not say which snapshot it
+    /// read is trusted to have read that version. With `true`, that is an
+    /// [`Error::SnapshotVerification`], and so is a base table whose snapshots
+    /// cannot be identified, such as one in memory.
+    ///
+    /// This applies to building. To read the permutation strictly too, use
+    /// [`PermutationReader::try_from_tables_strict`](super::reader::PermutationReader::try_from_tables_strict).
+    ///
+    /// ```
+    /// use lancedb::dataloader::permutation::builder::PermutationBuilder;
+    ///
+    /// # async fn strict(table: lancedb::Table) -> lancedb::Result<()> {
+    /// let plan = PermutationBuilder::new(table)
+    ///     .with_strict_snapshot(true)
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_strict_snapshot(mut self, strict: bool) -> Self {
+        self.config.strict_snapshot = strict;
+        self
+    }
+
     /// Configures the directory to use for temporary files.
     ///
     /// The default is to use the operating system's default temporary directory.
@@ -290,6 +321,35 @@ impl PermutationBuilder {
         }))
     }
 
+    /// Fail at the end of `rows` unless there were `counted` of them.
+    ///
+    /// The server counts and scans in separate requests, and a count does not say
+    /// which snapshot it is for.
+    fn check_scanned_rows(
+        &self,
+        rows: SendableRecordBatchStream,
+        counted: u64,
+        version: u64,
+    ) -> SendableRecordBatchStream {
+        let schema = rows.schema();
+        let table = self.base_table.name().to_string();
+        let branch = self.base_table.current_branch();
+        let mut scanned = 0;
+        let end = stream::once(std::future::ready(None));
+        let stream = rows.map(Some).chain(end).filter_map(move |batch| {
+            std::future::ready(match batch {
+                Some(Ok(batch)) => {
+                    scanned += batch.num_rows() as u64;
+                    Some(Ok(batch))
+                }
+                Some(error) => Some(error),
+                None if scanned == counted => None,
+                None => Some(Err(replaced_error(&table, branch.as_deref(), version))),
+            })
+        });
+        Box::pin(SimpleRecordBatchStream { schema, stream })
+    }
+
     /// Options for the scan that loads row ids.
     ///
     /// The default batches are so short that handling them dominates a scan of nothing but row
@@ -338,7 +398,10 @@ impl PermutationBuilder {
         // Use a separate pinned handle so count, projection, and scan all refer
         // to one snapshot without changing the caller's table checkout state. Pin
         // before anything is counted, so that all of it describes the same commit.
-        let (base_table, base_snapshot) = self.base_table.identified_snapshot().await?;
+        let (base_table, base_snapshot) = self
+            .base_table
+            .identified_snapshot(self.config.strict_snapshot)
+            .await?;
         self.base_table = base_table;
 
         // The handle above is already pinned to one version.  Record which one, so a
@@ -391,10 +454,15 @@ impl PermutationBuilder {
             let rows = scan.apply(self.base_table.query().select(Select::columns(&[ROW_ID])));
             // Might need to load additional columns to calculate splits (e.g. hash columns or
             // calculated split id)
-            splitter
+            let rows = splitter
                 .project(rows)
                 .execute_with_options(self.scan_execution_options())
-                .await?
+                .await?;
+            if base_snapshot.is_some() && self.base_table.as_native().is_none() {
+                self.check_scanned_rows(rows, num_rows, base_version)
+            } else {
+                rows
+            }
         };
         // Splits are assigned by position, so the scan has to arrive in a fixed order.
         let rows =

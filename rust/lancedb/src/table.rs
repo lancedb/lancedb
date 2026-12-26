@@ -369,23 +369,33 @@ impl Table {
         })
     }
 
-    /// Pin the selected version and find out which commit made it.
+    /// Pin the selected version and find out which commit made it. If `strict`,
+    /// not finding out is an error.
     ///
     /// See [`BaseTable::identified_snapshot`].
     #[doc(hidden)]
-    pub async fn identified_snapshot(&self) -> Result<(Self, Option<SnapshotId>)> {
-        let inner = match self.inner.identified_snapshot().await? {
+    pub async fn identified_snapshot(&self, strict: bool) -> Result<(Self, Option<SnapshotId>)> {
+        let inner = match self.inner.identified_snapshot(strict).await? {
             Some(snapshot) => snapshot,
             None => self.inner.clone(),
         };
         let id = inner.snapshot_id().await?;
+        if strict && id.is_none() {
+            return Err(snapshot::unidentified_error(self.name()));
+        }
         Ok((self.with_inner(inner), id))
     }
 
     /// Bind this pinned handle to a commit. See [`BaseTable::require_snapshot`].
     #[doc(hidden)]
-    pub async fn require_snapshot(&self, version: u64, id: &SnapshotId) -> Result<Self> {
-        Ok(self.with_inner(self.inner.require_snapshot(version, id).await?))
+    pub async fn require_snapshot(
+        &self,
+        version: u64,
+        id: &SnapshotId,
+        strict: bool,
+    ) -> Result<Self> {
+        let inner = self.inner.require_snapshot(version, id, strict).await?;
+        Ok(self.with_inner(inner))
     }
 
     fn with_inner(&self, inner: Arc<dyn BaseTable>) -> Self {

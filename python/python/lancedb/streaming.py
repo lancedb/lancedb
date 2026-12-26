@@ -1948,6 +1948,18 @@ class StreamingDataset(IterableDataset):
         loads them in the worker, for example from the environment, instead of
         capturing them.  ``None`` (the default) pickles the table's own reopen
         state instead.
+    strict_snapshot:
+        Whether every read has to confirm that it reached the snapshot of the
+        table that the dataset was planned for.  Reads always use one version
+        of the table, and raise
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        if a server reports that the table was dropped and created again.  With
+        ``False`` (the default), a server that does not report which snapshot
+        it read, for example during a rolling upgrade, is trusted to have read
+        that version.  With ``True``, that is an error too, and so is a table or
+        ``permutation_table`` that does not identify its snapshot, such as a
+        table in memory or a permutation built by an earlier release.  Workers
+        use the same setting.
     worker_info_override:
         If set, used in place of ``torch.utils.data.get_worker_info()`` to
         determine the DataLoader worker assignment.  Intended for unit tests
@@ -2013,6 +2025,7 @@ class StreamingDataset(IterableDataset):
         repair: Optional[Callable[[Exception, pa.RecordBatch], Any]] = None,
         transform_queue_depth: Optional[int] = None,
         connection_factory: Optional[Callable[[str], Any]] = None,
+        strict_snapshot: bool = False,
         worker_info_override=None,
         policy_fingerprint: Optional[str] = None,
         metrics_history_size: int = DEFAULT_METRICS_HISTORY_SIZE,
@@ -2288,6 +2301,7 @@ class StreamingDataset(IterableDataset):
         self._block_size = block_size
         self._filter = filter
         self._use_scalar_index = use_scalar_index
+        self._strict_snapshot = strict_snapshot
         self._transform = transform
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
@@ -2443,7 +2457,9 @@ class StreamingDataset(IterableDataset):
             _ensure_tables_open(table)
             # A table created again under the same name reuses version numbers, so
             # also record the commit, and have every reader check it.
-            self._pinned_version, self._pinned_snapshot = _identify_snapshot(table)
+            self._pinned_version, self._pinned_snapshot = _identify_snapshot(
+                table, strict=strict_snapshot
+            )
             # Captured once, now, rather than recomputed on every
             # _open_pinned_table() call: for a memory table, the "pickle
             # state" below IS the row data (to_arrow()), not just reopen
@@ -2702,7 +2718,7 @@ class StreamingDataset(IterableDataset):
 
     def _build_plan(self, table, split_strategy=None):
         """Build the 1-phase permutation table over ``table``'s current version."""
-        builder = permutation_builder(table)
+        builder = permutation_builder(table).strict_snapshot(self._strict_snapshot)
         if self._filter is not None:
             builder = builder.filter(self._filter)
         if self._use_scalar_index is not None:
@@ -2804,7 +2820,9 @@ class StreamingDataset(IterableDataset):
         # Absent from datasets pickled before the commit was recorded.
         snapshot = getattr(self, "_pinned_snapshot", None)
         if snapshot is not None:
-            _require_snapshot(table, self._pinned_version, snapshot)
+            _require_snapshot(
+                table, self._pinned_version, snapshot, strict=self._strict_snapshot
+            )
         return table
 
     def _pinned_lance_dataset(self, pinned_table):
@@ -3123,7 +3141,10 @@ class StreamingDataset(IterableDataset):
         else:
             for split in range(self._num_splits):
                 permutation = Permutation.from_tables(
-                    self._table, self._perm_table, split=split
+                    self._table,
+                    self._perm_table,
+                    split=split,
+                    strict_snapshot=self._strict_snapshot,
                 )
                 permutation = permutation.select_columns(self._columns)
                 permutation = permutation.with_transform(Transforms.arrow2arrow)
@@ -3244,7 +3265,10 @@ class StreamingDataset(IterableDataset):
             initial_positions: list[int] = []
             for split_idx in my_splits:
                 perm = Permutation.from_tables(
-                    self._table, self._perm_table, split=split_idx
+                    self._table,
+                    self._perm_table,
+                    split=split_idx,
+                    strict_snapshot=self._strict_snapshot,
                 )
                 if self._columns is not None:
                     perm = perm.select_columns(self._columns)
@@ -4186,6 +4210,7 @@ class StreamingDataset(IterableDataset):
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
+        self._strict_snapshot = getattr(self, "_strict_snapshot", False)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(

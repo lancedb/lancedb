@@ -296,6 +296,10 @@ impl PyAsyncPermutationBuilder {
         slf.modify(|builder| builder.with_use_scalar_index(enabled))
     }
 
+    pub fn strict_snapshot(slf: PyRefMut<'_, Self>, enabled: bool) -> PyResult<Self> {
+        slf.modify(|builder| builder.with_strict_snapshot(enabled))
+    }
+
     /// Store the permutation table in a database.
     ///
     /// This is only supported for embedded databases. The destination table is
@@ -472,12 +476,19 @@ impl PyPermutationReader {
     }
 
     #[classmethod]
+    #[pyo3(signature = (base_table, permutation_table, split, *, strict_snapshot=false))]
     pub fn from_tables<'py>(
         cls: &Bound<'py, PyType>,
         base_table: Bound<'py, PyAny>,
         permutation_table: Option<Bound<'py, PyAny>>,
         split: u64,
+        strict_snapshot: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if strict_snapshot && permutation_table.is_none() {
+            return Err(PyValueError::new_err(
+                "strict_snapshot requires a permutation table",
+            ));
+        }
         let base_table = table_from_py(base_table)?;
         let permutation_table = permutation_table.map(table_from_py).transpose()?;
 
@@ -488,9 +499,13 @@ impl PyPermutationReader {
 
         future_into_py(cls.py(), async move {
             let reader = if let Some(permutation_table) = permutation_table {
-                PermutationReader::try_from_tables(base_table, permutation_table, split)
-                    .await
-                    .infer_error()?
+                let reader = if strict_snapshot {
+                    PermutationReader::try_from_tables_strict(base_table, permutation_table, split)
+                        .await
+                } else {
+                    PermutationReader::try_from_tables(base_table, permutation_table, split).await
+                };
+                reader.infer_error()?
             } else {
                 PermutationReader::identity(base_table)
                     .await

@@ -50,9 +50,16 @@ async fn plan(base: &Table, entries: Entries) -> Result<Table> {
 
 /// Read every row of the plan, one batch per eight entries.
 async fn read(base: &Table, plan: &Table) -> Result<Vec<i32>> {
-    let reader =
-        PermutationReader::try_from_tables(base.base_table().clone(), plan.base_table().clone(), 0)
-            .await?;
+    let (base, plan) = (base.base_table().clone(), plan.base_table().clone());
+    read_all(PermutationReader::try_from_tables(base, plan, 0).await?).await
+}
+
+async fn read_strict(base: &Table, plan: &Table) -> Result<Vec<i32>> {
+    let (base, plan) = (base.base_table().clone(), plan.base_table().clone());
+    read_all(PermutationReader::try_from_tables_strict(base, plan, 0).await?).await
+}
+
+async fn read_all(reader: PermutationReader) -> Result<Vec<i32>> {
     let options = QueryExecutionOptions {
         max_batch_length: 8,
         batch_readahead: Some(2),
@@ -95,6 +102,15 @@ async fn legacy(plan: &Table) -> Table {
     with_metadata(plan, metadata).await
 }
 
+fn assert_unidentified<T: std::fmt::Debug>(result: Result<T>) {
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, Error::SnapshotVerification { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("none was identified"), "{error}");
+}
+
 fn assert_replaced<T: std::fmt::Debug>(result: Result<T>) {
     let error = result.unwrap_err().to_string();
     assert!(error.contains("dropped and created again"), "{error}");
@@ -117,6 +133,10 @@ async fn recreated_native_table_is_rejected(
         read(&base, &plan).await.unwrap(),
         (0..ROWS).collect::<Vec<_>>()
     );
+    assert_eq!(
+        read_strict(&base, &plan).await.unwrap(),
+        (0..ROWS).collect::<Vec<_>>()
+    );
 
     db.drop_table("t", &[]).await.unwrap();
     let replacement = db
@@ -129,6 +149,8 @@ async fn recreated_native_table_is_rejected(
         metadata(&plan).await[BASE_VERSION_CONFIG_KEY]
     );
     assert_replaced(read(&replacement, &plan).await);
+    assert_replaced(read_strict(&replacement, &plan).await);
+    assert_unidentified(read_strict(&base, &legacy(&plan).await).await);
 
     // A plan from an earlier release has nothing to compare, and reads as before.
     let rows = read(&replacement, &legacy(&plan).await).await.unwrap();
@@ -188,6 +210,9 @@ async fn in_memory_tables_are_pinned_by_version_only() {
     assert!(metadata.contains_key(BASE_VERSION_CONFIG_KEY));
     assert!(!metadata.contains_key(BASE_SNAPSHOT_CONFIG_KEY));
     assert!(!metadata.contains_key(BASE_COMMIT_CONFIG_KEY));
+
+    let strict = PermutationBuilder::new(base).with_strict_snapshot(true);
+    assert_unidentified(strict.build().await);
 }
 
 #[rstest]
@@ -391,7 +416,6 @@ mod remote {
     #[rstest]
     #[case::recreated(RECREATED, "dropped and created again")]
     #[case::other_version(Hosted { version: 3, ..ORIGINAL }, "dropped and created again")]
-    #[case::no_identity(Hosted { identity: None, ..RECREATED }, "did not say which snapshot")]
     #[tokio::test]
     async fn reads_of_a_replacement_fail(
         #[case] replacement: Hosted,
@@ -401,8 +425,117 @@ mod remote {
         let server = Server::new(ORIGINAL);
         let plan = plan(&server.open(), entries).await.unwrap();
         server.replace_after(0, replacement);
-        let error = read(&server.open(), &plan).await.unwrap_err().to_string();
-        assert!(error.contains(message), "{error}");
+        for result in [
+            read(&server.open(), &plan).await,
+            read_strict(&server.open(), &plan).await,
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    /// The snapshot stays the same, but from some read on the server, or a proxy,
+    /// no longer says so, as during a rolling upgrade.
+    #[rstest]
+    #[tokio::test]
+    async fn omitted_identity_is_an_error_only_if_strict(
+        #[values(Entries::Rows, Entries::Windows)] entries: Entries,
+    ) {
+        const SILENT: Hosted = Hosted {
+            identity: None,
+            ..ORIGINAL
+        };
+        let server = Server::new(ORIGINAL);
+        let strict_plan = || {
+            let builder = PermutationBuilder::new(server.open()).with_strict_snapshot(true);
+            match entries {
+                Entries::Rows => builder,
+                Entries::Windows => builder.with_windows(WindowSpec::fixed(4, 4)),
+            }
+        };
+        let plan_reads = server.reads();
+        let plan = strict_plan().build().await.unwrap();
+        let plan_reads = server.reads() - plan_reads;
+        let reads = server.reads();
+        read_strict(&server.open(), &plan).await.unwrap();
+        let reads = server.reads() - reads;
+
+        for after in 0..reads {
+            *server.table.lock().unwrap() = ORIGINAL;
+            server.replace_after(after, SILENT);
+            let rows = read(&server.open(), &plan).await.unwrap();
+            assert_eq!(rows, (0..ROWS).collect::<Vec<_>>());
+
+            *server.table.lock().unwrap() = ORIGINAL;
+            server.replace_after(after, SILENT);
+            let error = read_strict(&server.open(), &plan).await.unwrap_err();
+            assert!(
+                matches!(error, Error::SnapshotVerification { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains("did not say"), "{error}");
+        }
+        for after in 0..plan_reads {
+            *server.table.lock().unwrap() = ORIGINAL;
+            server.replace_after(after, SILENT);
+            super::plan(&server.open(), entries).await.unwrap();
+
+            *server.table.lock().unwrap() = ORIGINAL;
+            server.replace_after(after, SILENT);
+            let error = strict_plan().build().await.unwrap_err();
+            assert!(
+                matches!(error, Error::SnapshotVerification { .. }),
+                "{error}"
+            );
+        }
+        assert_unidentified(read_strict(&server.open(), &legacy(&plan).await).await);
+    }
+
+    /// A filtered plan takes its count from the server, not from the row ids.
+    #[rstest]
+    #[tokio::test]
+    async fn filtered_plan_checks_the_count(#[values(false, true)] strict: bool) {
+        let server = Server::new(ORIGINAL);
+        let build = || {
+            PermutationBuilder::new(server.open())
+                .with_filter("id >= 0".to_string())
+                .with_strict_snapshot(strict)
+                .build()
+        };
+        let plan = build().await.unwrap();
+        assert_eq!(plan.count_rows(None).await.unwrap(), ROWS as usize);
+        let requests = server.requests.lock().unwrap().reads.clone();
+        let full_scans = requests
+            .iter()
+            .filter(|(path, body)| path == "query/" && body["k"] != 1)
+            .count();
+        assert_eq!(full_scans, 1, "{requests:?}");
+
+        for after in 1..requests.len() {
+            for rows in [ROWS, ROWS - 1, ROWS + 1, 0] {
+                *server.table.lock().unwrap() = ORIGINAL;
+                server.replace_after(after, Hosted { rows, ..RECREATED });
+                assert_replaced(build().await);
+            }
+        }
+
+        // The scan does not say what it read, but the number of rows does not fit.
+        for rows in [ROWS - 1, ROWS + 1] {
+            *server.table.lock().unwrap() = ORIGINAL;
+            server.replace_after(
+                requests.len() - 1,
+                Hosted {
+                    identity: None,
+                    rows,
+                    ..RECREATED
+                },
+            );
+            let error = build().await.unwrap_err();
+            assert!(
+                matches!(error, Error::SnapshotVerification { .. }),
+                "{error}"
+            );
+        }
     }
 
     /// Whichever batch is the first to reach the replacement, the read fails.
@@ -421,7 +554,8 @@ mod remote {
         for after in 1..reads {
             *server.table.lock().unwrap() = ORIGINAL;
             server.replace_after(after, replacement);
-            let error = read(&server.open(), &plan).await.unwrap_err().to_string();
+            let error = read_strict(&server.open(), &plan).await.unwrap_err();
+            let error = error.to_string();
             assert!(
                 error.contains("dropped and created again") || error.contains("did not say"),
                 "{error}"
@@ -434,7 +568,7 @@ mod remote {
     async fn replacement_between_concurrent_takes_fails() {
         let rows = 5 * 4096;
         let server = Server::new(Hosted { rows, ..ORIGINAL });
-        let (pinned, id) = server.open().identified_snapshot().await.unwrap();
+        let (pinned, id) = server.open().identified_snapshot(false).await.unwrap();
         assert_eq!(id.unwrap().identity, identity(ORIGINAL));
         for after in 1..5 {
             *server.table.lock().unwrap() = Hosted { rows, ..ORIGINAL };
@@ -487,7 +621,7 @@ mod remote {
     async fn counts_are_verified(#[case] rows: i32) {
         let original = Hosted { rows, ..ORIGINAL };
         let server = Server::new(original);
-        let (pinned, _) = server.open().identified_snapshot().await.unwrap();
+        let (pinned, _) = server.open().identified_snapshot(false).await.unwrap();
         assert_eq!(pinned.count_rows(None).await.unwrap(), rows as usize);
         let filter = || Some("id >= 0".to_string());
         assert_eq!(pinned.count_rows(filter()).await.unwrap(), rows as usize);
@@ -501,14 +635,14 @@ mod remote {
     #[tokio::test]
     async fn derived_handles_keep_the_identity() {
         let server = Server::new(ORIGINAL);
-        let (pinned, id) = server.open().identified_snapshot().await.unwrap();
+        let (pinned, id) = server.open().identified_snapshot(false).await.unwrap();
         server.replace_after(0, RECREATED);
         let pinned = pinned.base_table();
         let derived = [
             pinned.query_snapshot().await.unwrap(),
             pinned.checkout_current().await.unwrap(),
             pinned.snapshot_at_current_version().await.unwrap().unwrap(),
-            pinned.identified_snapshot().await.unwrap().unwrap(),
+            pinned.identified_snapshot(false).await.unwrap().unwrap(),
         ];
         assert_eq!(server.reads(), 1);
         for handle in derived {
@@ -524,7 +658,7 @@ mod remote {
         let server = Server::new(ORIGINAL);
         let table = server.open();
         table.checkout(VERSION).await.unwrap();
-        table.identified_snapshot().await.unwrap();
+        table.identified_snapshot(false).await.unwrap();
         let requests = server.requests.lock().unwrap().reads.clone();
         assert_eq!(requests[0].1["version"], VERSION);
 
@@ -535,7 +669,11 @@ mod remote {
                 ..RECREATED
             },
         );
-        let error = table.identified_snapshot().await.unwrap_err().to_string();
+        let error = table
+            .identified_snapshot(false)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("read version 3"), "{error}");
     }
 

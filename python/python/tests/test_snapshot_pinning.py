@@ -13,7 +13,7 @@ import lancedb
 import pyarrow as pa
 import pytest
 from lancedb.exceptions import SnapshotVerificationError
-from lancedb.permutation import Permutation, permutation_builder
+from lancedb.permutation import Permutation, Permutations, permutation_builder
 
 from utils import TableServer, mock_remote_table
 
@@ -75,16 +75,20 @@ def source(request, tmp_path):
     return request.getfixturevalue("remote")
 
 
-def _row_plan(table):
-    return permutation_builder(table).execute()
+def _row_plan(table, strict=False):
+    return permutation_builder(table).strict_snapshot(strict).execute()
 
 
-def _window_plan(table):
-    return permutation_builder(table).windows(4).execute()
+def _window_plan(table, strict=False):
+    return permutation_builder(table).windows(4).strict_snapshot(strict).execute()
 
 
-def _read(table, plan):
-    permutation = Permutation.from_tables(table, plan).with_format("arrow")
+def _read(table, plan, strict=False):
+    return _ids(Permutation.from_tables(table, plan, strict_snapshot=strict))
+
+
+def _ids(permutation):
+    permutation = permutation.with_format("arrow")
     ids = []
     for batch in permutation.iter(4, skip_last_batch=False):
         for entry in batch.column("id").to_pylist():
@@ -100,8 +104,10 @@ MODES = {
 }
 
 
-def _dataset(table, mode):
-    return StreamingDataset(table, num_splits=2, shuffle_seed=1, **MODES[mode])
+def _dataset(table, mode, **kwargs):
+    return StreamingDataset(
+        table, num_splits=2, shuffle_seed=1, **MODES[mode], **kwargs
+    )
 
 
 def _worker_ids(dataset):
@@ -176,11 +182,79 @@ def test_replacement_during_an_epoch_is_rejected(remote, mode):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_response_without_a_snapshot_is_rejected(remote, mode):
+def test_response_without_a_snapshot(remote, mode):
+    """As when some servers, or a proxy, do not send the snapshot header."""
     dataset = _dataset(remote.open(), mode)
+    strict = _dataset(remote.open(), mode, strict_snapshot=True)
+    confirmed = _dataset(remote.open(), mode, strict_snapshot=True)
+    assert sorted(row["id"] for row in confirmed) == list(range(ROWS))
+
     remote.server.reports_snapshot = False
+    assert sorted(row["id"] for row in dataset) == list(range(ROWS))
     with pytest.raises(SnapshotVerificationError, match="did not say"):
-        list(dataset)
+        list(strict)
+
+
+def test_strict_mode_reaches_worker_processes(remote):
+    datasets = [
+        _dataset(remote.open(), "blocks", strict_snapshot=strict)
+        for strict in (False, True)
+    ]
+    remote.server.reports_snapshot = False
+    assert sorted(_worker_ids(datasets[0])) == list(range(ROWS))
+    with pytest.raises(SnapshotVerificationError, match="did not say"):
+        _worker_ids(datasets[1])
+
+
+@pytest.mark.parametrize("make_plan", [_row_plan, _window_plan])
+def test_strict_permutation(remote, make_plan):
+    plan = make_plan(remote.open(), strict=True)
+    assert _read(remote.open(), plan, strict=True) == list(range(ROWS))
+    default = Permutation.from_tables(remote.open(), plan)
+    strict = Permutation.from_tables(remote.open(), plan, strict_snapshot=True)
+    split = Permutations(remote.open(), plan, strict_snapshot=True)
+    default, strict, split = pickle.loads(pickle.dumps((default, strict, split)))
+
+    remote.server.reports_snapshot = False
+    assert _ids(default) == list(range(ROWS))
+    with pytest.raises(SnapshotVerificationError, match="did not say"):
+        _ids(strict)
+    with pytest.raises(SnapshotVerificationError, match="did not say"):
+        split[0]
+    with pytest.raises(SnapshotVerificationError, match="none was identified"):
+        make_plan(remote.open(), strict=True)
+    unidentified = make_plan(remote.open())
+    assert _read(remote.open(), unidentified) == list(range(ROWS))
+    with pytest.raises(SnapshotVerificationError, match="none was identified"):
+        _read(remote.open(), unidentified, strict=True)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_strict_dataset_needs_a_snapshot(remote, mode):
+    remote.server.reports_snapshot = False
+    in_memory = lancedb.connect("memory://").create_table("t", _rows())
+    for table in (remote.open(), in_memory):
+        with pytest.raises(SnapshotVerificationError, match="none was identified"):
+            _dataset(table, mode, strict_snapshot=True)
+
+
+def test_strict_reads_need_a_permutation_table(source):
+    with pytest.raises(ValueError, match="requires a permutation table"):
+        Permutation.from_tables(source.open(), strict_snapshot=True)
+
+
+def test_permutations_pickled_by_an_earlier_release(source):
+    plan = _row_plan(source.open())
+    permutations = Permutations(source.open(), plan)
+    del permutations.strict_snapshot
+    assert _ids(pickle.loads(pickle.dumps(permutations))[0]) == list(range(ROWS))
+
+    permutation = Permutation.from_tables(source.open(), plan)
+    state = permutation.__getstate__()
+    del state["strict_snapshot"]
+    restored = Permutation.__new__(Permutation)
+    restored.__setstate__(state)
+    assert _ids(restored) == list(range(ROWS))
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -193,6 +267,7 @@ def test_server_that_never_reports_a_snapshot(remote, mode):
 def test_dataset_pickled_by_an_earlier_release(source):
     dataset = _dataset(source.open(), "blocks")
     del dataset._pinned_snapshot
+    del dataset._strict_snapshot
     assert sorted(_worker_ids(dataset)) == list(range(ROWS))
 
 

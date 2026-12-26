@@ -30,27 +30,31 @@ def _query_snapshot_metadata(schema: pa.Schema) -> tuple[int | None, str | None]
     return version if 0 < version < 2**64 else None, identity
 
 
-def _identify_snapshot(table: Table) -> tuple[int, tuple[str, str | None] | None]:
+def _identify_snapshot(
+    table: Table, *, strict: bool = False
+) -> tuple[int, tuple[str, str | None] | None]:
     """The selected version, and what identifies its commit if anything does.
 
     Version numbers start over when a table is dropped and created again, so only
-    the second value tells whether a later read reaches the same rows.
+    the second value tells whether a later read reaches the same rows. If
+    ``strict``, not finding one is an error.
     """
 
     async def identify():
-        return await table._table._inner._identify_snapshot()
+        return await table._table._inner._identify_snapshot(strict)
 
     return LOOP.run(identify())
 
 
 def _require_snapshot(
-    table: Table, version: int, snapshot: tuple[str, str | None]
+    table: Table, version: int, snapshot: tuple[str, str | None], *, strict: bool
 ) -> None:
-    """Make reads of ``table``, checked out to ``version``, fail unless they reach
-    the commit that `_identify_snapshot` found."""
+    """Make reads of ``table``, checked out to ``version``, fail if they reach
+    another commit than `_identify_snapshot` found. If ``strict``, they also fail
+    if the server does not say which one they reached."""
 
     async def require():
-        return await table._table._inner._require_snapshot(version, *snapshot)
+        return await table._table._inner._require_snapshot(version, *snapshot, strict)
 
     table._table._inner = LOOP.run(require())
 

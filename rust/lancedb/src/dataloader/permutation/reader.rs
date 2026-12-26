@@ -21,6 +21,7 @@ use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
+use crate::table::snapshot::unidentified_error;
 use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, SnapshotId, TakeRangesRequest};
 use crate::{Result, Table};
 use arrow::array::AsArray;
@@ -78,12 +79,23 @@ impl PermutationReader {
         permutation_table: Option<Arc<dyn BaseTable>>,
         split: u64,
     ) -> Result<Self> {
+        Self::open(base_table, permutation_table, split, false).await
+    }
+
+    async fn open(
+        base_table: Arc<dyn BaseTable>,
+        permutation_table: Option<Arc<dyn BaseTable>>,
+        split: u64,
+        strict: bool,
+    ) -> Result<Self> {
         let window_length = match &permutation_table {
             Some(permutation_table) => window_length(permutation_table.schema().await?.as_ref())?,
             None => None,
         };
         let (base_table, base_only) = match &permutation_table {
-            Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
+            Some(permutation_table) => {
+                Self::pin_base_table(base_table, permutation_table, strict).await?
+            }
             None => (base_table, false),
         };
         let mut slf = Self {
@@ -112,13 +124,18 @@ impl PermutationReader {
     /// Permutations written before that was recorded carry no key and stay unpinned.
     ///
     /// If the permutation also records the commit, reads fail instead of
-    /// returning rows of a table or branch that was created again since.
+    /// returning rows of a table or branch that was created again since. If
+    /// `strict`, they also fail if that cannot be verified.
     async fn pin_base_table(
         base_table: Arc<dyn BaseTable>,
         permutation_table: &Arc<dyn BaseTable>,
+        strict: bool,
     ) -> Result<(Arc<dyn BaseTable>, bool)> {
         let schema = permutation_table.schema().await?;
         let Some(raw) = schema.metadata.get(BASE_VERSION_CONFIG_KEY) else {
+            if strict {
+                return Err(unidentified_error(base_table.name()));
+            }
             return Ok((base_table, false));
         };
         let version = raw.parse::<u64>().map_err(|e| Error::InvalidInput {
@@ -135,8 +152,11 @@ impl PermutationReader {
             .map(String::as_str)
             .unwrap_or(MAIN_BRANCH);
         let recorded = SnapshotId::from_metadata(&schema.metadata)?;
+        if strict && recorded.is_none() {
+            return Err(unidentified_error(base_table.name()));
+        }
         let require = async |snapshot: Arc<dyn BaseTable>| match &recorded {
-            Some(id) => snapshot.require_snapshot(version, id).await,
+            Some(id) => snapshot.require_snapshot(version, id, strict).await,
             None => Ok(snapshot),
         };
         if let Some(native) = base_table.as_native()
@@ -164,6 +184,21 @@ impl PermutationReader {
         split: u64,
     ) -> Result<Self> {
         Self::inner_new(base_table, Some(permutation_table), split).await
+    }
+
+    /// Like [`Self::try_from_tables`], but every read has to confirm that it
+    /// reached the snapshot the permutation was built for.
+    ///
+    /// Both fail with [`Error::SnapshotVerification`] if the base table turns out
+    /// to have been dropped and created again. This one also fails if a server
+    /// does not say which snapshot it read, or if the permutation does not record
+    /// one, instead of relying on the version number.
+    pub async fn try_from_tables_strict(
+        base_table: Arc<dyn BaseTable>,
+        permutation_table: Arc<dyn BaseTable>,
+        split: u64,
+    ) -> Result<Self> {
+        Self::open(base_table, Some(permutation_table), split, true).await
     }
 
     /// A reader over the base table in storage order, with no permutation.

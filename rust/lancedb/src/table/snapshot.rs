@@ -94,6 +94,18 @@ pub fn replaced_error(table: &str, branch: Option<&str>, version: u64) -> Error 
     }
 }
 
+/// The error for a strict read of a snapshot that nothing identifies.
+pub fn unidentified_error(table: &str) -> Error {
+    Error::SnapshotVerification {
+        message: format!(
+            "a strict read needs to know which snapshot of table '{table}' it was planned for, \
+             but none was identified. In-memory tables cannot be read strictly, a server has to \
+             report the snapshot it reads, and permutations from earlier releases have to be \
+             built again"
+        ),
+    }
+}
+
 /// The error for a response that does not say which snapshot it read.
 #[cfg(feature = "remote")]
 pub fn unverified_error(table: &str, version: u64) -> Error {

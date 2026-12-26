@@ -1588,7 +1588,12 @@ impl BaseTable for NativeTable {
         Ok(SnapshotId::for_dataset(&dataset))
     }
 
-    async fn require_snapshot(&self, version: u64, id: &SnapshotId) -> Result<Arc<dyn BaseTable>> {
+    async fn require_snapshot(
+        &self,
+        version: u64,
+        id: &SnapshotId,
+        _strict: bool,
+    ) -> Result<Arc<dyn BaseTable>> {
         // A pinned handle keeps the manifest it opened, and data files are never
         // rewritten in place, so checking the manifest once covers every read.
         let dataset = self.dataset.get().await?;
