@@ -4368,7 +4368,7 @@ function collectDictionaryData(
     }
   }
   (type.children ?? []).forEach((field: Field, i: number) => {
-    const child = data.children[i];
+    const child = data.children?.[i];
     if (child !== undefined) {
       collectDictionaryData(field.type, child, found, orderedIds);
     }
@@ -4787,6 +4787,9 @@ function withMergedDictionaries(
     );
   }
   const fields: Field[] = type.children ?? [];
+  if (fields.length === 0 || data.children === undefined) {
+    return data;
+  }
   const children = data.children.map((child, i) =>
     fields[i] === undefined
       ? child

@@ -950,4 +950,46 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
       "more than Int8 indices can address",
     );
   });
+
+  it("writes concatenated vector-built tables with an empty batch", async () => {
+    const db = await lancedb.connect(tmpDir.name);
+    const dictType = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32());
+    const structType = new arrow.Struct([
+      new arrow.Field("x", new arrow.Int32(), true),
+    ]);
+    const make = (words: string[]) =>
+      new arrow.Table({
+        word: arrow.vectorFromArray(words, dictType),
+        meta: arrow.vectorFromArray(
+          words.map(() => ({ x: 1 })),
+          structType,
+        ),
+      });
+
+    const table = await db.createTable("t", make(["a"]).concat(make([])));
+    const out = await table.query().toArray();
+    expect(out.map((r) => ({ word: r.word, meta: { x: r.meta?.x } }))).toEqual([
+      { word: "a", meta: { x: 1 } },
+    ]);
+
+    const makeWithId = (words: string[], ids: number[]) =>
+      new arrow.Table({
+        id: arrow.vectorFromArray(ids, new arrow.Int32()),
+        word: arrow.vectorFromArray(words, dictType),
+      });
+
+    const table2 = await db.createTable(
+      "t2",
+      makeWithId(["a"], [1])
+        .concat(makeWithId([], []))
+        .concat(makeWithId(["b"], [2])),
+    );
+    const out2 = (await table2.query().toArray())
+      .map((r) => ({ id: r.id, word: r.word }))
+      .sort((a, b) => a.id - b.id);
+    expect(out2).toEqual([
+      { id: 1, word: "a" },
+      { id: 2, word: "b" },
+    ]);
+  });
 });
