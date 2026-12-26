@@ -3,7 +3,7 @@
 
 use crate::client::{IndexInfo, IndexStats, TableInfo};
 use crate::sql_executor::SqlResult;
-use crate::table_writer::TableWriter;
+use crate::table_writer::{escape_control_chars, TableWriter};
 use anyhow::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowDictionaryKeyType;
@@ -590,7 +590,11 @@ impl ResultFormatter {
             }
             OutputFormat::Table => {
                 // Format as table
-                writeln!(writer, "                    Table \"{}\"", info.name)?;
+                writeln!(
+                    writer,
+                    "                    Table \"{}\"",
+                    escape_control_chars(&info.name)
+                )?;
 
                 let headers = vec![
                     "Column".to_string(),
@@ -629,7 +633,11 @@ impl ResultFormatter {
         match self.output_format {
             OutputFormat::Table => {
                 // Format as table (psql style)
-                writeln!(writer, "                    Table \"{}\"", info.name)?;
+                writeln!(
+                    writer,
+                    "                    Table \"{}\"",
+                    escape_control_chars(&info.name)
+                )?;
 
                 let headers = vec![
                     "Column".to_string(),
@@ -648,11 +656,18 @@ impl ResultFormatter {
                 if !indices.is_empty() {
                     writeln!(writer, "Indexes:")?;
                     for index in indices {
-                        let columns = index.columns.join(", ");
+                        let columns = index
+                            .columns
+                            .iter()
+                            .map(|col| escape_control_chars(col))
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         writeln!(
                             writer,
                             "    \"{}\" {} ({})",
-                            index.name, index.index_type, columns
+                            escape_control_chars(&index.name),
+                            escape_control_chars(&index.index_type),
+                            columns
                         )?;
                     }
                 }
@@ -3785,5 +3800,42 @@ Size: 2.0 MB
             "List/LargeList formatting mismatches:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn test_table_info_escapes_control_characters_in_table_output() {
+        let info = TableInfo {
+            name: "users\n\u{1b}[2J".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new(
+                "col\x07name",
+                DataType::Int32,
+                false,
+            )])),
+            row_count: None,
+            size_bytes: None,
+            num_indices: None,
+            num_fragments: None,
+        };
+        let indices = vec![IndexInfo {
+            name: "idx\t1".to_string(),
+            table_name: info.name.clone(),
+            index_type: "BTREE\r\n".to_string(),
+            columns: vec!["col\u{1b}[31mname".to_string()],
+        }];
+
+        let formatter = ResultFormatter::new(OutputFormat::Table).with_terminal_width(80);
+        let plain = formatter
+            .format(&QueryResult::TableInfo(info.clone()))
+            .unwrap();
+        assert!(plain.contains("Table \"users\\n\\u{1b}[2J\""));
+        assert!(!plain.contains('\u{1b}'));
+
+        let with_indices = formatter
+            .format(&QueryResult::TableInfoWithIndices(info, indices))
+            .unwrap();
+        assert!(with_indices.contains("Table \"users\\n\\u{1b}[2J\""));
+        assert!(with_indices.contains("\"idx\\t1\" BTREE\\r\\n (col\\u{1b}[31mname)"));
+        assert!(!with_indices.contains('\u{1b}'));
+        assert!(!with_indices.contains('\r'));
     }
 }
