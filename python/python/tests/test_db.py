@@ -530,6 +530,24 @@ async def test_local_table_exists_without_listing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("impl", [None, "dir", "lance.namespace.DirectoryNamespace"])
+async def test_table_exists_without_any_namespaces(tmp_path, impl):
+    if impl is None:
+        db = lancedb.connect(tmp_path)
+        adb = await lancedb.connect_async(tmp_path)
+    else:
+        pytest.importorskip("lance.namespace")
+        db = lancedb.connect_namespace(impl, {"root": str(tmp_path)})
+        adb = lancedb.connect_namespace_async(impl, {"root": str(tmp_path)})
+
+    for _ in range(2):
+        assert db.table_exists(["analytics", "events"]) is False
+        assert await adb.table_exists(["analytics", "nested", "events"]) is False
+        db.create_table("events", data=[{"id": 1}], exist_ok=True)
+    assert db.table_exists(["events"]) is True
+
+
+@pytest.mark.asyncio
 async def test_table_names_async(tmp_path):
     db = lancedb.connect(tmp_path)
     data = pd.DataFrame(

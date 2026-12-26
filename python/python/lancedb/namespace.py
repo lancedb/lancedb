@@ -1483,7 +1483,7 @@ class LanceNamespaceDBConnection(DBConnection):
         try:
             self._namespace_client.table_exists(request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     @override
@@ -2277,7 +2277,7 @@ class AsyncLanceNamespaceDBConnection:
         try:
             await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     def list_tables(

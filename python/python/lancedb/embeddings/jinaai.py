@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, ClassVar, List, Union, Optional, Any, Dict
 
 import numpy as np
 import pyarrow as pa
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
     import PIL
 
 API_URL = "https://api.jina.ai/v1/embeddings"
+# In seconds. One request can carry a whole write, images included, and it is sent
+# again after a timeout, so leave room for a slow upload and a slow response.
+REQUEST_TIMEOUT = 300
 _PNG_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"})
 
 
@@ -89,10 +93,16 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     Appending to a table whose vector column is a fixed-size list does not call
     ``ndims()``: generated vectors are checked against the stored width.
+
+    A request to the Jina API times out after 300 seconds without a connection or
+    without new data from the server; there is no limit on the whole call. Timeouts
+    are retried like other transient errors, so with the default ``max_retries`` of
+    7 a service that accepts requests but never replies can hold a query or a write
+    for up to about 43 minutes. Set ``max_retries=0`` to make a single attempt.
     """
 
     name: str = "jina-clip-v1"
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
     treat_urls_as_images: bool = False
 
     # Default output dimensions of the Jina embedding models, from the model
@@ -318,7 +328,9 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             return []
 
         response = self._session.post(
-            API_URL, json={"input": input, "model": self.name}
+            API_URL,
+            json={"input": input, "model": self.name},
+            timeout=REQUEST_TIMEOUT,
         )
         response.raise_for_status()
         try:

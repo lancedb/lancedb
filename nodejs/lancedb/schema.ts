@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDataView, isDate, isMap, isRegExp, isSet } from "node:util/types";
+import {
+  isAnyArrayBuffer,
+  isDataView,
+  isDate,
+  isMap,
+  isRegExp,
+  isSet,
+} from "node:util/types";
 import {
   Binary,
   Bool,
@@ -20,7 +27,7 @@ import {
   Utf8,
   util as arrowUtil,
 } from "apache-arrow";
-import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import { isBytesType, isLargeList, typedArrayToArrowType } from "./arrow_type";
 import { isBlobField } from "./blob";
 import { sanitizeType } from "./sanitize";
 
@@ -67,8 +74,8 @@ class SchemaInferrer {
       )) {
         this.observe(path, value, row);
       }
-      for (const { path, type } of this.structCollections) {
-        assertKnownFields(valueAtPath(record, path), type, path.join("."), row);
+      for (const { path, type, label } of this.structCollections) {
+        assertKnownFields(valueAtPath(record, path), type, label, row);
       }
     }
 
@@ -635,7 +642,8 @@ const isPrimitive = (value: unknown): boolean =>
 
 /**
  * Rejects objects that cannot be converted.  With a schema, `typeOf` looks up
- * the type of the field, which `{}` needs: it is only a value for a struct.
+ * the type of the field, which `{}` and an ArrayBuffer need: they are only
+ * values for a struct and for a binary column.
  */
 function assertSupportedValue(
   value: unknown,
@@ -670,12 +678,21 @@ function assertSupportedValue(
   } else if (
     isEmptyRecord(value)
       ? typeOf !== undefined && !DataType.isStruct(typeOf())
-      : isUnsupportedObject(value)
+      : isUnsupportedObject(value) &&
+        !(isAnyArrayBuffer(value) && takesBytes(typeOf?.()))
   ) {
     throw new Error(
       `Unsupported object value for field ${field} at row ${row}.`,
     );
   }
+}
+
+/** Whether a column of this type stores bytes, as they are or in a dictionary. */
+function takesBytes(type: DataType | undefined): boolean {
+  return (
+    type !== undefined &&
+    isBytesType(DataType.isDictionary(type) ? type.dictionary : type)
+  );
 }
 
 function listItemType(type: DataType | undefined): DataType | undefined {
@@ -730,7 +747,11 @@ function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
 }
 
 /** A list or map column, possibly inside a struct, that contains structs. */
-type StructCollection = { path: string[]; type: DataType };
+type StructCollection = {
+  path: string[];
+  type: DataType;
+  label: string;
+};
 
 /** The item field of a list, or the key and value fields of a map. */
 function collectionFields(type: DataType): Field[] {
@@ -764,7 +785,9 @@ function findStructCollections(
         ? []
         : findStructCollections(field.type.children, path);
     }
-    return containsStruct(field) ? [{ path, type: field.type }] : [];
+    return containsStruct(field)
+      ? [{ path, type: field.type, label: path.join(".") }]
+      : [];
   });
 }
 
