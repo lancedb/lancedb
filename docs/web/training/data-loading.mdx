@@ -288,6 +288,8 @@ ds = StreamingDataset(
 
 A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them.
 
+The bytes come from the same table version as the rows. If you pass a `permutation_table`, it must record that version, as plans built with `permutation_builder` do. Rebuild an older or hand-made plan that doesn't.
+
 For large blobs, lower `io_queue_depth` and `read_batch_size`, which limit only the batches waiting for the transform. Also set `transform_queue_depth`, which has no limit by default, to limit the transformed rows, since those hold the bytes if the transform returns them. Alternatively, open file handles in the transform to read only parts of each file, as in the video example below.
 
 ## Transforming {#transforming}

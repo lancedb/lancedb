@@ -305,6 +305,12 @@ def _plan_blob_read(
                     f"columns maps {name!r} to {columns[name]!r}, but blob_columns "
                     "returns the bytes under that name; rename the output"
                 )
+        # Blobs are fetched by the row id that this column holds.
+        if columns.get("_rowid", "_rowid") != "_rowid":
+            raise ValueError(
+                f"columns maps '_rowid' to {columns['_rowid']!r}, but blob_columns "
+                "needs the real row id under that name; rename the output"
+            )
     read = [name for name in selected if name not in blob_columns]
     for name, byte_range in blob_columns.items():
         for part in byte_range or ():
@@ -1804,8 +1810,14 @@ class StreamingDataset(IterableDataset):
 
         The offset and length columns must be among the columns read, and can be
         expressions when ``columns`` is a dictionary. The blob column itself does
-        not have to be in ``columns``. Null blobs, and rows with a null offset or
-        length, are null.
+        not have to be in ``columns``, and ``columns`` can't use the name
+        ``_rowid`` for another expression. Null blobs, and rows with a null offset
+        or length, are null.
+
+        Bytes come from the same table version as the rows. A
+        ``permutation_table`` must therefore record its base version, as plans
+        built with ``permutation_builder`` do. Rebuild an older or hand-made plan
+        that doesn't.
 
         If a fetch fails, ``on_transform_error`` applies to the rows that can't be
         fetched, as if ``transform`` had raised for them. In every mode but
@@ -2695,6 +2707,14 @@ class StreamingDataset(IterableDataset):
             ):
                 raise ValueError(
                     "blob_columns cannot be combined with a permutation of windows"
+                )
+            if self._perm_table is not None and not base_only:
+                # Rows and blobs would be read from the live table, so a write
+                # between the two reads could pair a row with newer bytes.
+                raise ValueError(
+                    "blob_columns requires a permutation plan that records its "
+                    "base_version, and this plan has none. Rebuild the plan with "
+                    "permutation_builder(table)."
                 )
             self._read_columns, self._batch_columns = _plan_blob_read(
                 provenance_table.schema, self._columns, self._blob_columns

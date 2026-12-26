@@ -536,6 +536,44 @@ def test_invalid_blob_columns(table, kwargs, error, message):
         StreamingDataset(table, **kwargs)
 
 
+@pytest.mark.parametrize("blob_columns", [["image"], RANGE])
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_computed_rowid_is_rejected(table, block_size, blob_columns):
+    columns = {
+        "id": "id",
+        "start": "start",
+        "size": "size",
+        "_rowid": f"cast({NUM_ROWS - 1} - id as bigint)",
+    }
+    with pytest.raises(ValueError, match="needs the real row id"):
+        StreamingDataset(
+            table, block_size=block_size, columns=columns, blob_columns=blob_columns
+        )
+    # The real row id can still be selected.
+    columns["_rowid"] = "_rowid"
+    ds = StreamingDataset(
+        table, block_size=block_size, columns=columns, blob_columns=["image"]
+    )
+    assert {row["id"]: row["image"] for row in ds} == {
+        i: image(i) for i in range(NUM_ROWS)
+    }
+
+
+def test_plans_without_a_base_version_are_rejected(table, tmp_path):
+    row_ids = table.search().with_row_id(True).select(["id"]).to_arrow()["_rowid"]
+    plan = lancedb.connect(tmp_path / "plans").create_table(
+        "plan",
+        pa.table(
+            {"row_id": row_ids, "split_id": pa.array([0] * NUM_ROWS, pa.uint64())}
+        ),
+    )
+    # The same plan is still accepted without blob_columns.
+    ds = StreamingDataset(table, permutation_table=plan, columns=["id"])
+    assert sorted(row["id"] for row in ds) == list(range(NUM_ROWS))
+    with pytest.raises(ValueError, match="records its base_version.*Rebuild the plan"):
+        StreamingDataset(table, permutation_table=plan, blob_columns=["image"])
+
+
 def test_window_plans_are_rejected(table):
     plan = permutation_builder(table).windows(4).split_sequential(fixed=1).execute()
     with pytest.raises(ValueError, match="permutation of windows"):
