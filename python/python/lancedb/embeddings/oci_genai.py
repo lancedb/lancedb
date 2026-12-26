@@ -50,6 +50,10 @@ class OCIGenAIServiceError(ValueError):
         self.status_code = status_code
 
 
+# These read the credentials from local files.
+_LOCAL_AUTH_TYPES = ("API_KEY", "SECURITY_TOKEN")
+
+
 @register("oci-genai")
 class OCIGenAIEmbeddings(TextEmbeddingFunction):
     """
@@ -257,6 +261,25 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self.generate_embeddings(texts, **kwargs)
 
+    # Retry each OCI request rather than the whole call, so a setting that is
+    # missing or wrong is reported at once. Principals fetch credentials over the
+    # network, so their setup stays in the retry loop.
+    def compute_query_embeddings_with_retry(
+        self, query: str, *args, **kwargs
+    ) -> List[Union[List[float], None]]:
+        if self.auth_type not in _LOCAL_AUTH_TYPES or self._overrides(
+            OCIGenAIEmbeddings,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
+        return self._generate_embeddings(
+            self.sanitize_input(query),
+            max_retries=self.max_retries,
+            input_type=self.query_input_type,
+        )
+
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Union[List[float], None]]:
@@ -384,6 +407,10 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         }
         if self.output_dimensions is not None:
             details["output_dimensions"] = self.output_dimensions
+        if self.auth_type in _LOCAL_AUTH_TYPES:
+            # Read the local files before the retry loop: a wrong setting in them
+            # fails the same way each time.
+            _ = self._client
 
         def call_embed_text():
             try:
