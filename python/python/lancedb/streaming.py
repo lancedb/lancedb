@@ -2771,9 +2771,10 @@ class StreamingDataset(IterableDataset):
         else:
             offsets = self._live_offsets[row_start:row_end]
             # pylance's take() returns a path such as "meta.a" as a struct column
-            # instead of a column with that name, so the query builder reads those.
+            # instead of a column with that name, and doesn't find a quoted name
+            # such as "`user name`", so the query builder reads those.
             has_path = isinstance(columns, (list, tuple)) and any(
-                "." in name for name in columns
+                "." in name or "`" in name for name in columns
             )
             lance_ds = None if has_path else self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:

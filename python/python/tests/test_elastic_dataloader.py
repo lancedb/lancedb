@@ -2477,6 +2477,28 @@ def test_columns_selects_nested_fields(tmp_path, block_size, filter):
     ]
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+@pytest.mark.parametrize("block_size", [None, 8])
+def test_columns_selects_quoted_names(tmp_path, block_size, filter):
+    """A quoted name reads the same with and without block_size."""
+    db = lancedb.connect(tmp_path)
+    values = pa.table({"id": range(NUM_ROWS), "user name": range(NUM_ROWS)})
+    table = db.create_table("data", values)
+
+    ds = StreamingDataset(
+        table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        columns=["id", "`user name`"],
+        filter=filter,
+        block_size=block_size,
+    )
+
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        {"id": i, "`user name`": i} for i in range(NUM_ROWS)
+    ]
+
+
 @pytest.mark.parametrize("block_size", [None, 8])
 def test_pack_sequences_reads_nested_tokens(tmp_path, block_size):
     db = lancedb.connect(tmp_path)
