@@ -4293,6 +4293,34 @@ def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path):
     assert len(calls) == 1
 
 
+@pytest.mark.asyncio
+async def test_async_namespace_to_lance_runs_off_event_loop(tmp_path):
+    import threading
+
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}])
+    describe_threads = []
+
+    class RecordingNamespace(DirectoryNamespace):
+        def describe_table(self, request):
+            describe_threads.append(threading.get_ident())
+            return super().describe_table(request)
+
+    ns = RecordingNamespace(root=str(tmp_path), manifest_enabled="false")
+    adb = lancedb.AsyncLanceNamespaceDBConnection(ns)
+    table = await adb.open_table("t")
+    describe_threads.clear()
+
+    loop_thread = threading.get_ident()
+    dataset = await table.to_lance()
+
+    assert dataset.count_rows() == 1
+    assert describe_threads
+    assert loop_thread not in describe_threads
+
+
 class _RecordingDirectoryNamespace(LanceNamespace):
     """DirectoryNamespace delegate recording requests and response sizes."""
 
