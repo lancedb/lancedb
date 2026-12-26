@@ -48,6 +48,7 @@ from utils import (
     MockPermutationServer,
     assert_server_safe_row_id_requests,
     mock_remote_table,
+    parse_in_list,
 )
 
 torch = pytest.importorskip("torch")
@@ -4289,6 +4290,48 @@ def test_streaming_dataset_over_remote_table_in_dataloader_workers(start_method)
     )
 
 
+class _WeightScanServer(MockPermutationServer):
+    """Also answers the scan that evaluates each row's weight, which is its id."""
+
+    def _query(self, request, body):
+        if body.get("columns") != {"sample_weight": "id", "_rowid": "_rowid"}:
+            return super()._query(request, body)
+        self.query_bodies.append(body)
+        row_ids = list(range(self.num_rows))
+        weights = pa.table(
+            {
+                "sample_weight": pa.array(row_ids, pa.int64()),
+                "_rowid": pa.array(row_ids, pa.uint64()),
+            }
+        )
+        return self._arrow(request, weights)
+
+
+def test_weighted_sample_over_remote_table_in_dataloader_workers():
+    """Workers read each occurrence of a repeated row, and ask the server for a
+    row once per fetch."""
+    server = _WeightScanServer()
+
+    def strategy(builder):
+        return builder.weighted_sample(32, "id", fixed=2, seed=SHUFFLE_SEED)
+
+    with mock_remote_table(server) as table:
+        dataset = StreamingDataset(table, split_strategy=strategy, num_splits=2)
+        plan = dataset._perm_table.to_arrow()
+        loader = torch.utils.data.DataLoader(
+            dataset, batch_size=4, num_workers=2, multiprocessing_context="spawn"
+        )
+        ids = [i for batch in loader for i in batch["id"].tolist()]
+
+    assert len(ids) == 32
+    assert 0 not in ids
+    # Each row's id equals its row id.
+    assert sorted(ids) == sorted(plan["row_id"].to_pylist())
+    requested = [parse_in_list(body["filter"]) for body in server.takes]
+    assert requested
+    assert all(len(row_ids) == len(set(row_ids)) for row_ids in requested)
+
+
 class _ReorderingOffsetScanServer(MockPermutationServer):
     """Answers offset/limit pages as if the table's two fragments complete in a
     different order on each request, which remote scans are allowed to do."""
@@ -5347,6 +5390,52 @@ def test_split_strategy_bootstrap_sample(lance_table):
     # 4x oversampling a small table must produce at least one repeat.
     assert len(set(ids)) < len(ids)
     assert set(ids).issubset(set(range(NUM_ROWS)))
+
+
+def _weighted_strategy(builder):
+    """Every id has itself as its weight, so 0 is never drawn."""
+    return builder.weighted_sample(4 * NUM_ROWS, "id", fixed=NUM_SPLITS, seed=7)
+
+
+def test_split_strategy_weighted_sample_in_workers(lance_table):
+    """DataLoader workers together read every occurrence of every sampled row."""
+    make_dataset = functools.partial(
+        StreamingDataset,
+        lance_table,
+        split_strategy=_weighted_strategy,
+        num_splits=NUM_SPLITS,
+    )
+    expected = [row["id"] for row in make_dataset()]
+    assert len(expected) == 4 * NUM_ROWS
+    assert len(set(expected)) < len(expected)
+    assert 0 not in expected
+
+    loader = torch.utils.data.DataLoader(
+        make_dataset(), batch_size=8, num_workers=2, multiprocessing_context="spawn"
+    )
+    ids = [i for batch in loader for i in batch["id"].tolist()]
+    assert sorted(ids) == sorted(expected)
+
+
+def test_split_strategy_weighted_sample_resumes(lance_table):
+    """A checkpoint of a plan with repeated rows continues at the same position."""
+
+    def make_dataset():
+        return StreamingDataset(
+            lance_table, split_strategy=_weighted_strategy, num_splits=NUM_SPLITS
+        )
+
+    dataset = make_dataset()
+    rows = iter(dataset)
+    for _ in range(3 * NUM_SPLITS):
+        next(rows)
+    checkpoint = dataset.state_dict()
+    remaining = [row["id"] for row in rows]
+    assert len(remaining) == 4 * NUM_ROWS - 3 * NUM_SPLITS
+
+    resumed = make_dataset()
+    resumed.load_state_dict(checkpoint)
+    assert [row["id"] for row in resumed] == remaining
 
 
 def test_split_strategy_matches_direct_permutation_builder_use(lance_table):

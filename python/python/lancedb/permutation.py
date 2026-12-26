@@ -277,6 +277,90 @@ class PermutationBuilder:
         )
         return self
 
+    def weighted_sample(
+        self,
+        num_samples: int,
+        weight: str,
+        *,
+        replacement: bool = True,
+        ratios: Optional[list[float]] = None,
+        counts: Optional[list[int]] = None,
+        fixed: Optional[int] = None,
+        seed: Optional[int] = None,
+        split_names: Optional[list[str]] = None,
+    ) -> "PermutationBuilder":
+        """
+        Sample rows in proportion to a weight.
+
+        Use this to show some rows to the model more often than others, for example to
+        balance classes or to favor high-quality samples.  A row with weight 2 is twice
+        as likely to be drawn as a row with weight 1, and a row with weight 0 is never
+        drawn.  The weights do not need to sum to 1.
+
+        The same table version, builder settings and seed always produce the same rows
+        in the same order.
+
+        Parameters
+        ----------
+        num_samples: int
+            The number of rows to draw in total, for all splits.
+        weight: str
+            The name of a numeric column, or a SQL expression that returns a number for
+            each row.  A null, negative, NaN or infinite weight raises an error.  Use
+            `coalesce(weight, 0)` to leave out rows without a weight.  With
+            [windows][lancedb.permutation.PermutationBuilder.windows], the expression
+            can use the window `key` and `window_start`.
+        replacement: bool, default True
+            If True, a row can be drawn many times, and `num_samples` can be larger
+            than the table.  Each split draws its own sample.  If False, a row is drawn
+            at most once across all splits, so there must be enough rows with a weight
+            above 0.
+        ratios: list[float], optional
+            The share of `num_samples` in each split.  Exactly one of `ratios`,
+            `counts` and `fixed` is required.
+        counts: list[int], optional
+            The number of samples in each split.
+        fixed: int, optional
+            The number of equally sized splits.
+        seed: int, optional
+            Makes the sample reproducible.
+        split_names: list[str], optional
+            Names for the splits.  Without names, splits can only be referenced by
+            their index.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.permutation import Permutation, permutation_builder
+        >>> db = lancedb.connect("memory:///")
+        >>> images = db.create_table(
+        ...     "images",
+        ...     [
+        ...         {"label": "cat", "sample_weight": 1.0},
+        ...         {"label": "dog", "sample_weight": 0.0},
+        ...     ],
+        ... )
+        >>> plan = (
+        ...     permutation_builder(images)
+        ...     .weighted_sample(3, "sample_weight", fixed=1, seed=42)
+        ...     .execute()
+        ... )
+        >>> samples = Permutation.from_tables(images, plan).select_columns(["label"])
+        >>> samples.take_offsets([0, 1, 2])
+        [{'label': 'cat'}, {'label': 'cat'}, {'label': 'cat'}]
+        """
+        self._async.weighted_sample(
+            num_samples,
+            weight,
+            replacement=replacement,
+            ratios=ratios,
+            counts=counts,
+            fixed=fixed,
+            seed=seed,
+            split_names=split_names,
+        )
+        return self
+
     def split_calculated(
         self, calculation: str, split_names: Optional[list[str]] = None
     ) -> "PermutationBuilder":

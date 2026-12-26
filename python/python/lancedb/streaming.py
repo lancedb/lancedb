@@ -1619,7 +1619,8 @@ class StreamingDataset(IterableDataset):
         Escape hatch for any ``PermutationBuilder`` split strategy this class
         doesn't otherwise expose a dedicated parameter for -- ``split_hash``,
         ``split_calculated``, ``bootstrap_sample`` (uniform sampling with
-        replacement), or any strategy added later.  A callable that receives a
+        replacement), ``weighted_sample`` (sampling in proportion to a weight), or
+        any strategy added later.  A callable that receives a
         fresh ``PermutationBuilder`` for ``table`` and returns a configured one;
         it is called and ``.execute()``'d directly, taking over permutation
         construction entirely.  When provided, ``shuffle``, ``shuffle_seed``,

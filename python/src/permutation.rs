@@ -82,6 +82,22 @@ pub(crate) fn parse_ranges(ranges: Vec<(u64, u64)>) -> PyResult<Vec<Range<u64>>>
         .collect()
 }
 
+/// Convert the arguments that divide rows across splits. Exactly one must be given.
+fn parse_split_sizes(
+    ratios: Option<Vec<f64>>,
+    counts: Option<Vec<u64>>,
+    fixed: Option<u64>,
+) -> PyResult<SplitSizes> {
+    match (ratios, counts, fixed) {
+        (Some(ratios), None, None) => Ok(SplitSizes::Percentages(ratios)),
+        (None, Some(counts), None) => Ok(SplitSizes::Counts(counts)),
+        (None, None, Some(fixed)) => Ok(SplitSizes::Fixed(fixed)),
+        _ => Err(PyValueError::new_err(
+            "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
+        )),
+    }
+}
+
 struct PyAsyncPermutationBuilderState {
     builder: Option<LancePermutationBuilder>,
 }
@@ -120,27 +136,7 @@ impl PyAsyncPermutationBuilder {
         clump_size: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        // Check that exactly one split type is provided
-        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
-            .iter()
-            .filter(|&&x| x)
-            .count();
-
-        if split_args_count != 1 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
-            ));
-        }
-
-        let sizes = if let Some(ratios) = ratios {
-            SplitSizes::Percentages(ratios)
-        } else if let Some(counts) = counts {
-            SplitSizes::Counts(counts)
-        } else if let Some(fixed) = fixed {
-            SplitSizes::Fixed(fixed)
-        } else {
-            unreachable!("One of the split arguments must be provided");
-        };
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
 
         slf.modify(|builder| {
             builder.with_split_strategy(
@@ -183,27 +179,7 @@ impl PyAsyncPermutationBuilder {
         fixed: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        // Check that exactly one split type is provided
-        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
-            .iter()
-            .filter(|&&x| x)
-            .count();
-
-        if split_args_count != 1 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
-            ));
-        }
-
-        let sizes = if let Some(ratios) = ratios {
-            SplitSizes::Percentages(ratios)
-        } else if let Some(counts) = counts {
-            SplitSizes::Counts(counts)
-        } else if let Some(fixed) = fixed {
-            SplitSizes::Fixed(fixed)
-        } else {
-            unreachable!("One of the split arguments must be provided");
-        };
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
 
         slf.modify(|builder| {
             builder.with_split_strategy(SplitStrategy::Sequential { sizes }, split_names)
@@ -220,32 +196,41 @@ impl PyAsyncPermutationBuilder {
         seed: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        // Check that exactly one split type is provided
-        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
-            .iter()
-            .filter(|&&x| x)
-            .count();
-
-        if split_args_count != 1 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
-            ));
-        }
-
-        let sizes = if let Some(ratios) = ratios {
-            SplitSizes::Percentages(ratios)
-        } else if let Some(counts) = counts {
-            SplitSizes::Counts(counts)
-        } else if let Some(fixed) = fixed {
-            SplitSizes::Fixed(fixed)
-        } else {
-            unreachable!("One of the split arguments must be provided");
-        };
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
 
         slf.modify(|builder| {
             builder.with_split_strategy(
                 SplitStrategy::Bootstrap {
                     num_samples,
+                    sizes,
+                    seed,
+                },
+                split_names,
+            )
+        })
+    }
+
+    #[pyo3(signature = (num_samples, weight, *, replacement=true, ratios=None, counts=None, fixed=None, seed=None, split_names=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn weighted_sample(
+        slf: PyRefMut<'_, Self>,
+        num_samples: u64,
+        weight: String,
+        replacement: bool,
+        ratios: Option<Vec<f64>>,
+        counts: Option<Vec<u64>>,
+        fixed: Option<u64>,
+        seed: Option<u64>,
+        split_names: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
+
+        slf.modify(|builder| {
+            builder.with_split_strategy(
+                SplitStrategy::Weighted {
+                    weight,
+                    num_samples,
+                    replacement,
                     sizes,
                     seed,
                 },
