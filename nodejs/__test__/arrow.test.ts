@@ -2241,6 +2241,114 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("will check object keys for maps with number keys", async function () {
+      const mapOf = (keyType: unknown, valueType: unknown = new Utf8()) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", keyType, false),
+              new Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const list = (type: unknown) => new List(new Field("item", type, true));
+      const convert = (type: unknown, m: unknown) =>
+        makeArrowTable([{ m }], {
+          schema: new Schema([new Field("m", type, true)]),
+        }).toArray()[0].m;
+      const int8 = new arrow.Int8();
+
+      for (const [keyType, object, keys] of [
+        [int8, { 127: "a", "-128": "b" }, [127, -128]],
+        [new Int32(), { 1: "a", 2: "b" }, [1, 2]],
+        [new Int64(), { "9007199254740993": "a" }, [9007199254740993n]],
+        [new Float32(), { "1.5": "a", "-Infinity": "b" }, [1.5, -Infinity]],
+        [new Float64(), { [Number.NaN]: "a" }, [Number.NaN]],
+        [new arrow.TimeMillisecond(), { 5: "a" }, [5]],
+        [new Float64(), { "-0": "a" }, [-0]],
+        [new Int64(), { " 0x20000000000001 ": "a" }, [9007199254740993n]],
+        [new TimestampMillisecond(), { 5: "a" }, [5]],
+        [new arrow.TimestampSecond(), { 5000: "a" }, [5000]],
+        [new arrow.TimestampMicrosecond(), { 5000: "a" }, [5000]],
+        [new arrow.TimestampNanosecond(), { 5000: "a" }, [5000]],
+        [new arrow.DurationSecond(), { 5: "a" }, [5n]],
+        [new Dictionary(new Int32(), new Int32()), { 1: "a" }, [1]],
+        [
+          new Dictionary(new TimestampMillisecond(), new Int32()),
+          { 1: "a", "01": "b" },
+          [1, 1],
+        ],
+        [
+          new Dictionary(new arrow.TimestampSecond(), new Int32()),
+          { 5000: "a" },
+          [5000],
+        ],
+        [new Utf8(), { foo: "a", "": "b" }, ["foo", ""]],
+      ] as const) {
+        const map = convert(list(mapOf(keyType)), [object]).get(0);
+        expect(Array.from(map as Iterable<unknown>)).toEqual(
+          Object.values(object).map((value, i) => [keys[i], value]),
+        );
+      }
+
+      // Arrow would store these as 0, NaN, or a wrapped or cut number.
+      for (const [keyType, name] of [
+        [int8, "foo"],
+        [int8, "300"],
+        [int8, "1.5"],
+        [int8, ""],
+        [new ArrowUint8(), "-1"],
+        [new Int64(), "foo"],
+        [new Int64(), ""],
+        [new Int64(), "9223372036854775808"],
+        [new Float16(), "foo"],
+        [new Float32(), "foo"],
+        [new Float64(), " "],
+        [new arrow.TimeMillisecond(), "foo"],
+        [new Int64(), "1.0000000000000001"],
+        [new Int64(), "1e-400"],
+        [new TimestampMillisecond(), ""],
+        [new TimestampMillisecond(), "9223372036854775808"],
+        [new TimestampMillisecond(), "-9223372036854775809"],
+        [new arrow.TimestampSecond(), "foo"],
+        [new Dictionary(new Int32(), new Int32()), "foo"],
+        [new Dictionary(new TimestampMillisecond(), new Int32()), ""],
+      ] as const) {
+        expect(() => convert(list(mapOf(keyType)), [{ [name]: "a" }])).toThrow(
+          `Cannot use the object key ${JSON.stringify(name)} in a map with`,
+        );
+      }
+
+      const latest = "9223372036854775807";
+      const table = makeArrowTable([{ m: [{ [latest]: "a" }] }], {
+        schema: new Schema([
+          new Field("m", list(mapOf(new TimestampMillisecond())), true),
+        ]),
+      });
+      const maps = table.getChild("m")?.data[0].children[0];
+      expect(maps?.children[0].children[0].values[0]).toBe(BigInt(latest));
+
+      const intMap = mapOf(new Int32());
+      const bad = { foo: "a" };
+      for (const [type, value] of [
+        [new FixedSizeList(1, new Field("item", intMap, true)), [bad]],
+        [list(list(intMap)), [[bad]]],
+        [list(new Struct([new Field("s", intMap, true)])), [{ s: bad }]],
+        [list(mapOf(new Utf8(), intMap)), [{ k: bad }]],
+        [mapOf(new Utf8(), intMap), new Map([["k", bad]])],
+        [
+          list(mapOf(new Int32(), new TimestampMillisecond())),
+          [{ foo: new Date(5) }],
+        ],
+      ]) {
+        expect(() => convert(type, value)).toThrow(
+          'Cannot use the object key "foo" in a map with Int32 keys',
+        );
+      }
+    });
+
     it("will accept plain objects for string-keyed map columns", async function () {
       const mapOf = (keyType: unknown, valueType: unknown) =>
         new Map_(

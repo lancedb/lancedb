@@ -1549,3 +1549,47 @@ describe.each([...LEGACY, ...FIXED_STRIDE])(
     });
   },
 );
+
+it.each(["15", "16", "17", "21"])(
+  "treats decimal timestamp object keys like Arrow %s",
+  (major) => {
+    const { arrow, sdk } = loadRuntime(major);
+    const map = new arrow.Map_(
+      new arrow.Field(
+        "entries",
+        new arrow.Struct<{
+          key: ArrowNs.TimestampMillisecond;
+          value: ArrowNs.Utf8;
+        }>([
+          new arrow.Field("key", new arrow.TimestampMillisecond(), false),
+          new arrow.Field("value", new arrow.Utf8(), true),
+        ]),
+        false,
+      ),
+    );
+    const list = new arrow.List<ArrowNs.DataType>(
+      new arrow.Field("item", map, true),
+    );
+    const schema = new arrow.Schema([new arrow.Field("m", list, true)]);
+    const convert = (item: Record<string, string>) =>
+      sdk
+        .makeArrowTable([{ m: [item] }], { schema })
+        .toArray()[0]
+        .m.get(0);
+
+    const decimals = { "1e3": "a", "1.0": "b" };
+    if (Number(major) < 17) {
+      expect([...convert(decimals)]).toEqual([
+        [1000, "a"],
+        [1, "b"],
+      ]);
+    } else {
+      expect(() => convert(decimals)).toThrow(SyntaxError);
+    }
+    for (const name of ["foo", "1.5", "1e30"]) {
+      expect(() => convert({ [name]: "a" })).toThrow(
+        `Cannot use the object key "${name}"`,
+      );
+    }
+  },
+);
