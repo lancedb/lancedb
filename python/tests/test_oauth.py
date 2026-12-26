@@ -378,3 +378,49 @@ def test_cross_process_session_reuse_without_new_prompt(tmp_path, target):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"issuer_url": ""}, "issuer_url"),
+        ({"issuer_url": "   "}, "issuer_url"),
+        ({"client_id": ""}, "client_id"),
+        ({"client_id": "   "}, "client_id"),
+        ({"scopes": []}, "scopes"),
+        ({"scopes": [""]}, "scopes"),
+        ({"scopes": ["openid", "   "]}, "scopes"),
+        ({"scopes": "openid"}, "scopes"),
+        ({"callback_port": True}, "callback_port"),
+        ({"callback_port": 0}, "callback_port"),
+        ({"callback_port": -1}, "callback_port"),
+        ({"callback_port": 65536}, "callback_port"),
+        ({"refresh_buffer_secs": True}, "refresh_buffer_secs"),
+        ({"refresh_buffer_secs": -1}, "refresh_buffer_secs"),
+    ],
+)
+def test_oauth_config_rejects_invalid_values(kwargs, match):
+    oauth = _load_oauth_module()
+    params = {
+        "issuer_url": "https://issuer.example.com",
+        "client_id": "client-id",
+        "scopes": ["openid"],
+        **kwargs,
+    }
+    with pytest.raises(ValueError, match=match):
+        oauth.OAuthConfig(**params)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"cache_dir": ""}, "cache_dir"),
+        ({"cache_dir": "   "}, "cache_dir"),
+        ({"lock_timeout_secs": True}, "lock_timeout_secs"),
+        ({"lock_timeout_secs": -1}, "lock_timeout_secs"),
+    ],
+)
+def test_token_cache_options_rejects_invalid_values(kwargs, match):
+    oauth = _load_oauth_module()
+    with pytest.raises(ValueError, match=match):
+        oauth.TokenCacheOptions(**kwargs)
