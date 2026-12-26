@@ -13,7 +13,6 @@ use lance::index::DatasetIndexExt;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_table::format::IndexMetadata;
 use lance_table::io::commit::write_manifest_file_to_path;
-use object_store::ObjectStoreExt;
 
 use crate::index::Index;
 use crate::index::vector::IvfFlatIndexBuilder;
@@ -124,12 +123,12 @@ async fn revise_indices(table: &Table, revise: impl FnOnce(&Dataset, &mut Vec<In
     let dataset = table.dataset().unwrap().get().await.unwrap();
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
     revise(&dataset, &mut indices);
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let mut manifest = dataset.manifest().clone();
     manifest.index_section = None;
     manifest.transaction_section = None;
     let path = dataset.manifest_location().path.clone();
-    store.inner.delete(&path).await.unwrap();
+    store.delete(&path).await.unwrap();
     write_manifest_file_to_path(store.as_ref(), &mut manifest, Some(indices), &path, None)
         .await
         .unwrap();

@@ -617,6 +617,94 @@ def test_progress_eta_uses_two_stable_advancing_same_epoch_samples():
         _progress_eta(previous, {**current, "state": "finished", "rows_remaining": 0})
         == 0
     )
+    assert (
+        _progress_eta(
+            {**previous, "rows_skipped": None}, {**current, "rows_skipped": None}
+        )
+        == 3_000
+    )
+    assert (
+        _progress_eta(
+            {**previous, "rows_computed": None, "rows_skipped": None},
+            {**current, "rows_computed": None, "rows_skipped": None},
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("sample", ["previous", "current"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("paused", True),
+        ("phase", "queued"),
+        ("phase", "starting"),
+        ("phase", "initializing"),
+        ("phase", "paused"),
+    ],
+)
+def test_progress_eta_ignores_samples_outside_row_processing(sample, field, value):
+    now = int(time.time() * 1_000)
+    samples = {
+        "previous": {
+            "state": "running",
+            "phase": "running",
+            "paused": False,
+            "execution_epoch": 7,
+            "sample_at_millis": now - 1_000,
+            "rows_planned": 100,
+            "rows_computed": 20,
+            "rows_remaining": 80,
+        },
+        "current": {
+            "state": "running",
+            "phase": "running",
+            "paused": False,
+            "execution_epoch": 7,
+            "sample_at_millis": now,
+            "rows_planned": 100,
+            "rows_computed": 40,
+            "rows_remaining": 60,
+        },
+    }
+    assert _progress_eta(**samples) == 3_000
+    samples[sample][field] = value
+    assert _progress_eta(**samples) is None
+
+
+@pytest.mark.asyncio
+async def test_wait_progress_eta_restarts_after_pause():
+    now = int(time.time() * 1_000)
+
+    class PausedJob:
+        id = "job-paused"
+        job_type = "refresh_column"
+
+        async def wait(self, progress):
+            for age_millis, computed, paused in [
+                (62_000, 20, False),
+                (61_000, 40, True),
+                (1_000, 50, False),
+                (0, 60, False),
+            ]:
+                progress(
+                    {
+                        "state": "running",
+                        "paused": paused,
+                        "execution_epoch": 7,
+                        "sample_at_millis": now - age_millis,
+                        "rows_planned": 100,
+                        "rows_computed": computed,
+                        "rows_remaining": 100 - computed,
+                    }
+                )
+
+    updates = []
+    await AsyncJob(PausedJob()).wait(progress=updates.append)
+
+    # The minute spent paused must not count towards the rate after resuming.
+    estimates = [update.get("estimated_remaining_time_millis") for update in updates]
+    assert estimates == [None, None, None, 4_000]
 
 
 @pytest.mark.asyncio

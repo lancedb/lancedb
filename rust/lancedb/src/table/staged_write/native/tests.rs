@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use arrow_array::{RecordBatch, record_batch};
 use futures::stream::BoxStream;
-use lance::io::WrappingObjectStore;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    list::PaginatedListStore,
+use lance::io::BackendWrapper;
+use lance_io::storage::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, StorageBackend,
 };
 use tokio::sync::Notify;
 
@@ -104,26 +104,18 @@ impl Faults {
 #[derive(Debug)]
 struct FaultWrapper(Arc<Faults>);
 
-impl WrappingObjectStore for FaultWrapper {
-    fn wrap(&self, _prefix: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for FaultWrapper {
+    fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(FaultStore {
             inner,
             faults: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct FaultStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     faults: Arc<Faults>,
 }
 
@@ -133,15 +125,15 @@ impl fmt::Display for FaultStore {
     }
 }
 
-fn io_fault(message: &'static str) -> object_store::Error {
-    object_store::Error::Generic {
+fn io_fault(message: &'static str) -> storage::Error {
+    storage::Error::Generic {
         store: "test",
         source: message.into(),
     }
 }
 
 impl FaultStore {
-    fn finish_manifest_request(&self, path: &Path) -> object_store::Result<()> {
+    fn finish_manifest_request(&self, path: &Path) -> storage::Result<()> {
         if Target::Manifest.matches(path)
             && self
                 .faults
@@ -156,13 +148,13 @@ impl FaultStore {
 }
 
 #[async_trait::async_trait]
-impl ObjectStore for FaultStore {
+impl StorageBackend for FaultStore {
     async fn put_opts(
         &self,
         path: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> storage::Result<PutResult> {
         let fault = {
             let mut next = self.faults.next_put.lock().unwrap();
             match next.as_mut() {
@@ -196,21 +188,32 @@ impl ObjectStore for FaultStore {
         &self,
         path: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
         if self.faults.unreadable_manifest.lock().unwrap().as_ref() == Some(path) {
             return Err(io_fault("injected unavailable manifest readback"));
         }
         self.inner.get_opts(path, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        if self.faults.unreadable_manifest.lock().unwrap().as_ref() == Some(path) {
+            return Err(io_fault("injected unavailable manifest readback"));
+        }
+        self.inner.get_ranges(path, ranges).await
+    }
+
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, storage::Result<Path>>,
+    ) -> BoxStream<'static, storage::Result<Path>> {
         let faults = self.faults.clone();
         self.inner.delete_stream(
             locations
@@ -227,20 +230,31 @@ impl ObjectStore for FaultStore {
         )
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> storage::Result<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -249,7 +263,7 @@ impl ObjectStore for FaultStore {
         from: &Path,
         to: &Path,
         options: RenameOptions,
-    ) -> object_store::Result<()> {
+    ) -> storage::Result<()> {
         self.faults.pause(to).await;
         self.inner.rename_opts(from, to, options).await?;
         self.finish_manifest_request(to)
@@ -262,8 +276,7 @@ fn row(id: i32) -> RecordBatch {
 
 async fn open(dir: &tempfile::TempDir, faults: Option<Arc<Faults>>) -> Table {
     let path = dir.path().join("items.lance");
-    let wrapper =
-        faults.map(|faults| Arc::new(FaultWrapper(faults)) as Arc<dyn WrappingObjectStore>);
+    let wrapper = faults.map(|faults| Arc::new(FaultWrapper(faults)) as Arc<dyn BackendWrapper>);
     let table = NativeTable::open_with_params(
         path.to_str().unwrap(),
         "items",
@@ -299,7 +312,7 @@ async fn metadata(dir: &tempfile::TempDir, id: &str) -> Vec<String> {
     let journal = open_journal(&dataset, &parsed).await.unwrap();
     let mut paths: Vec<_> = journal
         .store
-        .list(Some(&journal.prefix))
+        .list_objects(Some(&journal.prefix))
         .map_ok(|meta| {
             meta.location
                 .as_ref()

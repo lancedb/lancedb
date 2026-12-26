@@ -14,10 +14,11 @@ use crate::arrow::{
 };
 use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
-    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch_async,
-    compute_output_schema,
+    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, cast_provided_embeddings,
+    compute_embeddings_for_batch_async, compute_output_schema, embedding_column_definitions,
+    provided_vector_type,
 };
-use crate::table::{ColumnDefinition, ColumnKind, TableDefinition};
+use crate::table::{ColumnKind, TableDefinition};
 use crate::{Error, Result};
 use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader,
@@ -26,6 +27,7 @@ use arrow_schema::{ArrowError, SchemaRef};
 use async_trait::async_trait;
 use futures::stream::once;
 use futures::{Stream, StreamExt};
+use lance_arrow::deepcopy::deep_copy_batch_payload_size;
 use lance_datafusion::utils::StreamingWriteSource;
 
 pub trait Scannable: Send {
@@ -635,23 +637,14 @@ impl WithEmbeddingsScannable {
     /// Create a new WithEmbeddingsScannable.
     ///
     /// The embeddings are applied to the inner scannable's data as new columns.
+    /// Vectors that the data already has are kept.
     pub fn try_new(
         inner: Box<dyn Scannable>,
         embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     ) -> Result<Self> {
         let output_schema = compute_output_schema(&inner.schema(), &embeddings)?;
 
-        // Build column definitions: Physical for base columns, Embedding for new ones
-        let base_col_count = inner.schema().fields().len();
-        let column_definitions: Vec<ColumnDefinition> = (0..base_col_count)
-            .map(|_| ColumnDefinition {
-                kind: ColumnKind::Physical,
-            })
-            .chain(embeddings.iter().map(|(ed, _)| ColumnDefinition {
-                kind: ColumnKind::Embedding(ed.clone()),
-            }))
-            .collect();
-
+        let column_definitions = embedding_column_definitions(&output_schema, &embeddings);
         let table_definition = TableDefinition::new(output_schema, column_definitions);
         let output_schema = table_definition.into_rich_schema();
 
@@ -695,7 +688,7 @@ impl Scannable for WithEmbeddingsScannable {
             let embeddings = embeddings.clone();
             let output_schema = output_schema.clone();
             async move {
-                let batch = batch_result?;
+                let batch = cast_provided_embeddings(batch_result?, &embeddings, &output_schema)?;
                 let result = compute_embeddings_for_batch_async(batch, embeddings).await?;
                 // Look up columns by name (not position) so the result matches
                 // the output schema even when columns appear in a different
@@ -765,6 +758,17 @@ pub fn scannable_with_embeddings(
     table_definition: &TableDefinition,
     registry: Option<&Arc<dyn EmbeddingRegistry>>,
 ) -> Result<Box<dyn Scannable>> {
+    scannable_with_embeddings_for_write(inner, table_definition, registry, false)
+}
+
+/// [`scannable_with_embeddings`] for an append, or for an overwrite, where the
+/// output schema replaces the table's.
+pub(crate) fn scannable_with_embeddings_for_write(
+    inner: Box<dyn Scannable>,
+    table_definition: &TableDefinition,
+    registry: Option<&Arc<dyn EmbeddingRegistry>>,
+    overwrite: bool,
+) -> Result<Box<dyn Scannable>> {
     if let Some(registry) = registry {
         let mut embeddings = Vec::with_capacity(table_definition.column_definitions.len());
         for cd in table_definition.column_definitions.iter() {
@@ -790,25 +794,22 @@ pub fn scannable_with_embeddings(
             // Preserve the input's physical column definitions so downstream
             // preprocessing (e.g. bad vector dimension handling and casting)
             // observes the original schemas, while using the table's schema
-            // definition for the computed embedding columns.
+            // definition for the computed embedding columns. Appended vectors
+            // that the input already has are preprocessed too, so they keep
+            // their shape.
             let input_schema = inner.schema();
-            let embedding_dests: std::collections::HashSet<String> = embeddings
-                .iter()
-                .map(|(ed, _)| {
-                    ed.dest_column
-                        .clone()
-                        .unwrap_or_else(|| format!("{}_embedding", ed.source_column))
-                })
-                .collect();
+            let embedding_dests: std::collections::HashSet<String> =
+                embeddings.iter().map(|(ed, _)| ed.dest_name()).collect();
             let mut fields = Vec::with_capacity(table_definition.schema.fields().len());
             for field in table_definition.schema.fields() {
-                if !embedding_dests.contains(field.name())
-                    && let Ok(in_field) = input_schema.field_with_name(field.name())
-                {
-                    fields.push(in_field.clone());
-                } else {
-                    fields.push(field.as_ref().clone());
-                }
+                let is_embedding = embedding_dests.contains(field.name());
+                fields.push(match input_schema.field_with_name(field.name()) {
+                    Ok(in_field) if !is_embedding => in_field.clone(),
+                    Ok(in_field) if !overwrite => in_field.clone().with_data_type(
+                        provided_vector_type(in_field.data_type(), field.data_type()),
+                    ),
+                    _ => field.as_ref().clone(),
+                });
             }
             let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
                 fields,
@@ -936,10 +937,21 @@ impl Scannable for PeekedScannable {
     }
 }
 
+/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`]
+/// and write progress.
+///
+/// [`RecordBatch::get_array_memory_size`] counts the whole allocation behind
+/// every buffer. Columns decoded from Arrow IPC share one allocation, and a
+/// slice keeps its parent's, so it can report many times the real size.
+pub(crate) fn sample_batch_bytes(batch: &RecordBatch) -> usize {
+    deep_copy_batch_payload_size(batch).unwrap_or_else(|_| batch.get_array_memory_size())
+}
+
 /// Compute the number of write partitions based on data size estimates.
 ///
 /// `sample_bytes` and `sample_rows` come from a representative batch and are
-/// used to estimate per-row size. `total_rows_hint` is the total row count
+/// used to estimate per-row size. Measure `sample_bytes` with
+/// [`sample_batch_bytes`]. `total_rows_hint` is the total row count
 /// when known; otherwise `sample_rows` row count is used as a lower bound
 /// estimate.
 ///

@@ -106,6 +106,11 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             update=update, deep=deep
         )
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"region", "profile_name", "assumed_role", "role_session_name"}:
+            self.__dict__.pop("client", None)
+
     def _invoke_model(
         self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
     ) -> object:

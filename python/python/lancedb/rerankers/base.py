@@ -142,8 +142,22 @@ class Reranker(ABC):
 
     @staticmethod
     def _take_rows(table: pa.Table, indices) -> pa.Table:
+        # Arrow 26 and 27 can silently convert float16 bit patterns to
+        # numeric values when take() unifies different dictionaries.
+        if any(
+            pa.types.is_dictionary(field.type)
+            and pa.types.is_float16(field.type.value_type)
+            and table.column(i).num_chunks > 1
+            for i, field in enumerate(table.schema)
+        ):
+            return Reranker._take_rows_by_batch(table, indices)
+
         try:
             return table.take(indices)
+        except pa.ArrowNotImplementedError as error:
+            # Arrow cannot unify dictionaries with nested value types.
+            if not str(error).endswith("dictionaries is not implemented"):
+                raise
         except pa.ArrowInvalid as error:
             if not any(
                 reason in str(error)
@@ -154,6 +168,10 @@ class Reranker(ABC):
             ):
                 raise
 
+        return Reranker._take_rows_by_batch(table, indices)
+
+    @staticmethod
+    def _take_rows_by_batch(table: pa.Table, indices) -> pa.Table:
         # Each source batch already fits its own dictionary index type. Take
         # consecutive rows from the same batch together to preserve rank order.
         batches = table.to_batches()
@@ -246,18 +264,73 @@ class Reranker(ABC):
         fts_results : pa.Table
             The results from the FTS search
         """
-        combined = pa.concat_tables(
-            [
-                self._drop_relevance_scores(vector_results),
-                self._drop_relevance_scores(fts_results),
-            ],
-            **self._concat_tables_args,
-        )
+        combined = self._concat_hybrid_results(vector_results, fts_results)
 
         # deduplicate
         combined = self._deduplicate(combined)
 
         return combined
+
+    @staticmethod
+    def _clear_opposite_scores(
+        vector_results: pa.Table, fts_results: pa.Table
+    ) -> tuple[pa.Table, pa.Table]:
+        """Null the score columns that belong to the other search.
+
+        A table can have its own `_score` or `_distance` column of any type. The
+        vector results then carry it as `_score`, and the FTS results as `_distance`.
+        """
+
+        def clear(table: pa.Table, other: pa.Table, name: str) -> pa.Table:
+            if name not in table.column_names or name not in other.column_names:
+                return table
+            nulls = pa.nulls(len(table), type=other.schema.field(name).type)
+            return table.set_column(table.column_names.index(name), name, nulls)
+
+        return (
+            clear(vector_results, fts_results, "_score"),
+            clear(fts_results, vector_results, "_distance"),
+        )
+
+    def _concat_hybrid_results(
+        self, vector_results: pa.Table, fts_results: pa.Table
+    ) -> pa.Table:
+        """Stack the vector results on the FTS results."""
+        combined = pa.concat_tables(
+            [
+                self._drop_relevance_scores(table)
+                for table in self._clear_opposite_scores(vector_results, fts_results)
+            ],
+            **self._concat_tables_args,
+        )
+        if (
+            "_doc_index" in vector_results.column_names
+            or "_rowid" not in vector_results.column_names
+            or not {"_rowid", "_doc_index"}.issubset(fts_results.column_names)
+        ):
+            return combined
+        doc_index = fts_results["_doc_index"]
+        vector_ids, fts_ids = vector_results["_rowid"], fts_results["_rowid"]
+        # Leave columns that a custom reranker replaced as they are.
+        if (
+            not pa.types.is_list(doc_index.type)
+            or doc_index.type.value_type != pa.uint32()
+            or not pa.types.is_integer(fts_ids.type)
+            or vector_ids.type != fts_ids.type
+        ):
+            return combined
+        # A hit of both searches keeps its vector row. Give that row the position
+        # of its best matching list element, which comes first in the FTS results.
+        matches = pc.index_in(vector_ids, fts_ids, skip_nulls=True)
+        column = combined.schema.get_field_index("_doc_index")
+        return combined.set_column(
+            column,
+            combined.schema.field(column).with_nullable(True),
+            pa.chunked_array(
+                [*doc_index.take(matches).chunks, *doc_index.chunks],
+                type=doc_index.type,
+            ),
+        )
 
     def rerank_multivector(
         self,
@@ -387,13 +460,7 @@ class Reranker(ABC):
                 )
             combined = self._merge_and_keep_scores(vector_results, fts_results)
         elif single_take:
-            combined = pa.concat_tables(
-                [
-                    self._drop_relevance_scores(vector_results),
-                    self._drop_relevance_scores(fts_results),
-                ],
-                **self._concat_tables_args,
-            )
+            combined = self._concat_hybrid_results(vector_results, fts_results)
             # Like `_deduplicate`, keep the first occurrence of each row ID.
             first_rows = {}
             for row, row_id in enumerate(combined["_rowid"].to_pylist()):
@@ -459,13 +526,7 @@ class Reranker(ABC):
         With `relevance_scores`, a score per row ID, the result is sorted by it
         and carries it as `_relevance_score`, replacing any earlier one.
         """
-        combined = pa.concat_tables(
-            [
-                self._drop_relevance_scores(vector_results),
-                self._drop_relevance_scores(fts_results),
-            ],
-            **self._concat_tables_args,
-        )
+        combined = self._concat_hybrid_results(vector_results, fts_results)
         if combined.num_rows == 0:
             return combined
 
@@ -475,9 +536,12 @@ class Reranker(ABC):
         vector_indices = {
             row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
         }
-        # Keep the first-seen ID order and the last occurrence within each search.
+        # Keep the first-seen ID order. A row with several matching list elements
+        # occurs more than once in the FTS results: keep the best, which is first.
         # For shared IDs the payload comes from vector search and the score from FTS.
         score_indices = {row_id: i for i, row_id in enumerate(row_ids)}
+        for i in reversed(range(len(vector_results), len(row_ids))):
+            score_indices[row_ids[i]] = i
         rows_by_id = {
             row_id: vector_indices.get(row_id, i) for row_id, i in score_indices.items()
         }

@@ -61,6 +61,9 @@ See [Distributed RTE Read](/enterprise/distributed-real-time-read) for
 what Enterprise adds on top when that fresh tier is served by a separate
 machine from the one answering the rest of the query.
 
+`count_rows` works the same way on Embedded: it counts each live primary key
+once, including the rows that only the fresh tier holds.
+
 Not every query shape runs through the LSM scanner -- a query that asks for
 `with_row_id`, time travel, multiple query vectors, hybrid search, or a
 handful of other combinations is rejected with a clear error asking you to
@@ -72,7 +75,7 @@ returning a result that omits un-compacted rows.
 <Note>
 Support for all table operations on RTE tables is coming soon. Time travel,{/* Draft until branching reaches early access: restore " branching," */}
 `count_rows`, row IDs (`with_row_id`), and `TABLESAMPLE` are not yet
-available.
+available. On Embedded, `count_rows` is available.
 </Note>
 
 ## Next steps {#next-steps}

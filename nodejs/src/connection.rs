@@ -231,9 +231,18 @@ impl Connection {
         self.inner.is_some()
     }
 
+    /// Close this handle. napi-rs refuses the call while an async method of the
+    /// same handle is running, so TypeScript waits for those to settle first.
     #[napi]
     pub fn close(&mut self) {
         self.inner.take();
+    }
+
+    /// A closed handle, used in place of one that is still waiting for its last
+    /// calls.
+    #[napi]
+    pub fn closed_handle(&self) -> Self {
+        Self { inner: None }
     }
 
     /// List all tables in the dataset.
@@ -687,7 +696,15 @@ impl Connection {
     #[napi(catch_unwind)]
     pub async fn open_job(&self, job_id: String) -> napi::Result<crate::job::Job> {
         let job = self.get_inner()?.open_job(&job_id).await.default_error()?;
-        if job.job_type().as_deref() == Some("prewarm_page_cache") {
+        if matches!(
+            job.job_type().as_deref(),
+            Some("function_refresh" | "computed_refresh" | "refresh_column")
+        ) {
+            Ok(crate::job::Job::new_typed(
+                job.into_typed::<lancedb::function::RefreshColumnResult>()
+                    .default_error()?,
+            ))
+        } else if job.job_type().as_deref() == Some("prewarm_page_cache") {
             Ok(crate::job::Job::new_typed(
                 job.into_typed::<lancedb::table::PrewarmDataResult>()
                     .default_error()?,
