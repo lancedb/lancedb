@@ -33,6 +33,10 @@ export type XenovaTransformerOptions = {
    *
    * Texts longer than the tokenizer's maximum length are truncated unless
    * `truncation` is set to `false`.
+   *
+   * `maxLength` and `addSpecialTokens` change the vectors. Queries have to use
+   * the same values as the stored data, including queries whose vectors come
+   * from another client. Embed the stored data again after changing them.
    */
   tokenizerOptions?: {
     textPair?: string | string[];
@@ -178,7 +182,20 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const tokenizer = this.#tokenizer!;
     const model = this.#model!;
 
-    const inputs = await tokenizer(data, this.#tokenizerOptions);
+    const { maxLength, addSpecialTokens, ...options } =
+      this.#tokenizerOptions ?? {};
+    const inputs = await tokenizer(data, {
+      // Without truncation, Transformers.js can't pad a batch that has a text
+      // longer than `max_length`.
+      // biome-ignore lint/style/useNamingConvention: Transformers.js option name
+      max_length:
+        options.truncation === false && options.padding === true
+          ? undefined
+          : maxLength,
+      // biome-ignore lint/style/useNamingConvention: Transformers.js option name
+      add_special_tokens: addSpecialTokens,
+      ...options,
+    });
     const attentionMask = inputs.attention_mask;
     const [batchSize, tokenCount] = attentionMask.dims;
     const mask = attentionMask.data;
