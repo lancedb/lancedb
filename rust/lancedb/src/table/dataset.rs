@@ -248,6 +248,11 @@ impl DatasetConsistencyWrapper {
         }
     }
 
+    /// The dataset this handle holds now, without a check for a newer version.
+    pub(crate) fn cached(&self) -> Result<Arc<Dataset>> {
+        Ok(self.state.lock()?.dataset.clone())
+    }
+
     /// Store a new dataset version after a write operation.
     ///
     /// Only stores the dataset if its version is at least as new as the current one.
