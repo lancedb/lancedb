@@ -15,6 +15,7 @@ import pyarrow.dataset as ds
 from ._lancedb import _validate_arrow_extensions
 from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
+from ._blob_cast import _cast_table_with_blobs
 from .schema import is_blob_like_field
 
 
@@ -698,7 +699,7 @@ def _from_iterable(
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
         if not resolved.equals(first.schema):
-            first = first.cast(resolved)
+            first = _cast_table_with_blobs(first, resolved)
             resolved_nulls = True
     schema = first.schema
 
@@ -721,7 +722,7 @@ def _from_iterable(
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
-                    batch = batch.cast(schema)
+                    batch = _cast_table_with_blobs(batch, schema)
                 except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "

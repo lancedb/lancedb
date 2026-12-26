@@ -8,7 +8,7 @@ import ctypes
 import importlib
 import operator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple, Optional
 
 import numpy as np
 import pyarrow as pa
@@ -364,6 +364,28 @@ def struct_field_names(struct_type: pa.StructType) -> list[str]:
     return [field.name for field in struct_type]
 
 
+def _type_contains_blob_v2(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` is a blob v2 extension type or contains one."""
+    if (
+        isinstance(arrow_type, pa.ExtensionType)
+        and arrow_type.extension_name == _BLOB_EXTENSION_NAME
+    ):
+        return True
+    if pa.types.is_struct(arrow_type):
+        return any(_type_contains_blob_v2(field.type) for field in arrow_type)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return _type_contains_blob_v2(arrow_type.value_type)
+    if pa.types.is_map(arrow_type):
+        return _type_contains_blob_v2(arrow_type.key_type) or _type_contains_blob_v2(
+            arrow_type.item_type
+        )
+    return False
+
+
 def type_contains_map(arrow_type: pa.DataType) -> bool:
     """Whether `arrow_type` is a map or has a map in a struct field or list item."""
     if pa.types.is_map(arrow_type):
@@ -580,14 +602,19 @@ def blob_array(payloads: Iterable[Optional[bytes]]) -> pa.ExtensionArray:
     return pa.ExtensionArray.from_storage(blob_type, storage)
 
 
-def _blob_uint64(value: object, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{what} must be an int, got {type(value).__name__}")
-    if value < 0:
+def _blob_uint64(value: Any, what: str) -> int:
+    type_error = f"{what} must be an int, got {type(value).__name__}"
+    if isinstance(value, (bool, np.bool_, np.timedelta64)):
+        raise TypeError(type_error)
+    try:
+        parsed = operator.index(value)
+    except TypeError:
+        raise TypeError(type_error) from None
+    if parsed < 0:
         raise ValueError(f"{what} must be non-negative")
-    if value > _UINT64_MAX:
+    if parsed > _UINT64_MAX:
         raise OverflowError(f"{what} must fit in a uint64")
-    return value
+    return parsed
 
 
 def blob_uri_array(
