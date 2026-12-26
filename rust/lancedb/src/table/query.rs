@@ -1278,6 +1278,15 @@ async fn configure_scanner(
         }
         if let Some(distance_type) = vq.distance_type {
             scanner.distance_metric(distance_type.into());
+        } else if !vq.use_index
+            && let Some(query_vector) = vq.query_vector.first()
+        {
+            // Lance only looks at the index if it can use it. An exact scan has to rank by
+            // the same metric to be a ground truth for the index.
+            let (column, _, _) = vq.resolve_vector_column(ds_ref.schema(), query_vector.len())?;
+            if let Some(metric) = fast_search::index_metric(ds_ref, &column).await? {
+                scanner.distance_metric(metric.into());
+            }
         }
     }
 

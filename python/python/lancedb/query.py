@@ -5316,7 +5316,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         On an Embedded base-table search, disable ``fast_search`` to scan
         eligible vectors exhaustively. With fast search enabled, bypassing
         the index returns no rows. An exact scan can provide ground truth
-        for measuring index recall.
+        for measuring index recall. If no metric is set, it uses the metric
+        of the index.
 
         Returns
         -------
@@ -9902,7 +9903,8 @@ class AsyncVectorQueryBase:
         On an Embedded base-table search, disable ``fast_search`` to scan
         eligible vectors exhaustively. With fast search enabled, bypassing
         the index returns no rows. An exact scan can provide ground truth
-        for measuring index recall.
+        for measuring index recall. If no metric is set, it uses the metric
+        of the index.
         """
         self._inner.bypass_vector_index()
         return self

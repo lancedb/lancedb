@@ -150,7 +150,7 @@ Cloud (legacy hosted service) and Enterprise deployments configured to use the
 limit.
 
 If you omit the search metric, current SDKs use the index metric when an index is
-available. Some older SDK versions sent `l2` when the metric was omitted; with a
+available, also with `.bypass_vector_index()`. Some older SDK versions sent `l2` when the metric was omitted; with a
 non-`l2` index, explicitly set the matching metric or upgrade the SDK.
 
 <CodeGroup>
