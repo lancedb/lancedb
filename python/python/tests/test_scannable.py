@@ -25,6 +25,27 @@ from lancedb.scannable import (
 from lancedb.table import _prepare_add_data
 
 
+@pytest.mark.parametrize("dtype", ["float16", "float32", "uint8", "int64"])
+def test_masked_vector_rows_preserve_parent_nulls(dtype):
+    cells = np.empty(3, dtype=object)
+    cells[0] = np.ma.array([1, 99], mask=[False, True], dtype=dtype)
+    cells[1] = np.array([7, 8], dtype=dtype)
+    cells[2] = np.array([2, 3, 4], dtype=dtype)
+    column = np.ma.array(cells, mask=[False, True, False])
+    result = to_arrow({"values": column})["values"]
+    assert result.type == pa.list_(pa.from_numpy_dtype(dtype))
+    assert result.to_pylist() == [[1, None], None, [2, 3, 4]]
+
+
+def test_masked_vector_rows_preserve_float16_bits():
+    # Negative zero, a masked coordinate, and the smallest positive subnormal.
+    bits = np.array([0x8000, 0x4200, 0x0001], dtype=np.uint16)
+    vector = np.ma.array(bits.view(np.float16), mask=[False, True, False])
+    values = to_arrow([{"vector": vector}])["vector"].chunk(0).values
+    assert values.type == pa.float16()
+    assert values.view(pa.uint16()).to_pylist() == [0x8000, None, 0x0001]
+
+
 def test_to_arrow_recordbatch_list():
     expected = pa.table({"id": [1, 2]})
     batches = expected.to_batches(max_chunksize=1)
