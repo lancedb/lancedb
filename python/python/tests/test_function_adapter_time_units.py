@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from typing import Optional
 
 import numpy as np
 import pyarrow as pa
@@ -10,6 +11,7 @@ import pytest
 from lancedb import function
 from lancedb._function_adapter import (
     InvalidOutputError,
+    NullOutputError,
     _python_value_to_array,
     _python_values_to_array,
 )
@@ -92,3 +94,65 @@ def test_function_returns_numpy_datetimes():
 
     assert result.values.to_pylist() == [[DAY], None]
     assert result.failed_rows == (1,)
+
+
+@pytest.mark.parametrize(
+    "data_type",
+    [
+        pa.date32(),
+        pa.date64(),
+        TIMESTAMP,
+        pa.timestamp("ns", "UTC"),
+        pa.duration("us"),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize(
+    ("wrap_type", "wrap"),
+    [
+        (lambda child: child, lambda value: value),
+        (pa.list_, lambda value: [value]),
+        (pa.list_, lambda value: np.array([value], dtype=object)),
+        (lambda child: pa.struct([("at", child)]), lambda value: {"at": value}),
+        (lambda child: pa.map_(pa.string(), child), lambda value: {"at": value}),
+    ],
+    ids=["value", "list", "array", "struct", "map"],
+)
+def test_pandas_nat_is_null(data_type, wrap_type, wrap):
+    pd = pytest.importorskip("pandas")
+    field = pa.field("result", wrap_type(data_type))
+    expected = pa.array([wrap(None)], type=field.type)
+
+    batch = _python_values_to_array([wrap(pd.NaT)], field, field.name)
+    row = _python_value_to_array(wrap(pd.NaT), field, field.name)
+
+    assert batch.to_pylist() == expected.to_pylist()
+    assert row.to_pylist() == expected.to_pylist()
+
+
+def test_pandas_nat_is_rejected_for_non_nullable_outputs():
+    pd = pytest.importorskip("pandas")
+    field = pa.field("result", pa.date32(), nullable=False)
+    with pytest.raises(NullOutputError):
+        _python_values_to_array([date(2024, 1, 1), pd.NaT], field, field.name)
+    with pytest.raises(NullOutputError):
+        _python_value_to_array(pd.NaT, field, field.name)
+
+
+def test_function_returns_pandas_nat():
+    pytest.importorskip("pandas")
+
+    @function
+    def parse_day(text: str) -> Optional[date]:
+        import pandas as pd
+
+        return pd.to_datetime(text, errors="coerce")
+
+    batch = pa.record_batch(
+        [pa.array(["2024-01-01", "unknown"])],
+        schema=pa.schema([pa.field("text", pa.string(), nullable=False)]),
+    )
+    result = parse_day.dry_run(batch)
+
+    assert result.batch_error is None
+    assert result.values.to_pylist() == [date(2024, 1, 1), None]
