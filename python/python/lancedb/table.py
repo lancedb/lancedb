@@ -56,6 +56,7 @@ from lancedb.scannable import (
     _schema_without_list_views,
     _table_from_batches,
     _to_scannable_for_append,
+    _widen_reader,
     _without_list_views,
     to_scannable,
 )
@@ -2297,12 +2298,15 @@ def _iterator_to_reader(
             schema, map(_without_list_views, first)
         )
     resolved_nulls = False
+    widened: set[str] = set()
     if target_schema is not None and not defer_nulls:
         resolved = _resolve_null_types(schema, target_schema)
         if not resolved.equals(schema):
             first = _cast_table_with_blobs(first.read_all(), resolved).to_reader()
             schema = resolved
             resolved_nulls = True
+        first, widened = _widen_reader(first, target_schema)
+        schema = first.schema
     buffered_tables: Optional[deque[pa.Table]] = None
     provisional_columns: set[str] = set()
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):
@@ -2343,6 +2347,9 @@ def _iterator_to_reader(
                 )
             ):
                 _check_no_added_children(table.schema, schema)
+            elif widened:
+                fields = [field for field in table.schema if field.name in widened]
+                _check_no_added_children(fields, schema)
             if resolved_nulls or not table.schema.equals(schema):
                 table = _without_list_views(table)
             if overwrite_schema is not None and not table.schema.equals(
