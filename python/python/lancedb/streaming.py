@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import re
+import sys
 import threading
 import time
 import warnings
@@ -1125,6 +1126,36 @@ class _TwoPhaseSplitReader:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+def _default_process_group() -> Optional[tuple[int, int]]:
+    """This process's rank and world size in the default process group, if any."""
+    dist = torch.distributed
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    return dist.get_rank(), dist.get_world_size()
+
+
+def _infer_rank() -> Optional[tuple[int, int]]:
+    """The rank and world size to use when the caller passed neither."""
+    group = _default_process_group()
+    # Accelerator.prepare() shards an iterable dataset itself, so inferring a rank
+    # here would drop rows. Whether the loader will be prepared is not knowable.
+    accelerate_state = sys.modules.get("accelerate.state")
+    if (
+        group is not None
+        and group[1] > 1
+        and accelerate_state is not None
+        and accelerate_state.is_initialized()
+    ):
+        raise ValueError(
+            "StreamingDataset cannot infer rank and world_size while an Accelerate "
+            "Accelerator is active, because Accelerator.prepare() also splits the "
+            "data among ranks. If the DataLoader is prepared (the Hugging Face "
+            "Trainer always prepares it), pass rank=0, world_size=1. Otherwise pass "
+            "rank=accelerator.process_index, world_size=accelerator.num_processes."
+        )
+    return group
+
+
 def _default_worker_start_method() -> str:
     """Return the worker start method used when the caller omits a context."""
     if "forkserver" in get_all_start_methods():
@@ -1561,6 +1592,7 @@ class StreamingDataset(IterableDataset):
         ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
         ``split_strategy``, or ``block_size``; passing any of those alongside
         ``permutation_table`` raises ``ValueError``.
+        With more than one rank, every rank must use the same plan; see ``rank``.
         Enterprise permutation tables are not supported.
 
         ```python
@@ -1616,19 +1648,51 @@ class StreamingDataset(IterableDataset):
         ``split_strategy=lambda b: b.bootstrap_sample(10_000, fixed=num_splits,
         seed=42)`` draws 10,000 samples with replacement, divided evenly across
         ``num_splits`` splits.
+        With more than one rank, the callable must build the same plan on every
+        rank, so pass a fixed ``seed`` to any random strategy; see ``rank``.
         Cannot be combined with ``block_size``.
     shuffle_seed:
         Base seed for the random permutation.  Combined with ``epoch`` so
         each epoch produces a different ordering.  Pass ``None`` to generate
-        a random seed at construction time.
+        a random seed at construction time.  Each rank would generate its own
+        seed, so with more than one rank pass the same integer on every rank;
+        see ``rank``.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
         epoch produces a different sample ordering.  By default the epoch also
         changes which rows each split holds; see ``reshuffle_splits_per_epoch``.
     rank:
-        This process's rank in the distributed training group.
+        This process's data-parallel rank: which share of the splits it reads.
+        Pass ``rank`` and ``world_size`` together, or omit both to use the
+        default ``torch.distributed`` process group.  Passing only a ``rank``
+        above 0 or only a ``world_size`` above 1 raises ``ValueError``, as does
+        passing only one of them when the default group has more than one rank.
+        Without an initialized group, omitting both reads the whole table in one
+        process.  A group initialized after construction is picked up when
+        iteration starts, in which case ``num_splits`` must have been passed.
+
+        Pass both explicitly when the default group is not the data-parallel
+        group.  With tensor or pipeline parallelism, ranks that share a batch
+        must pass the same ``rank``.  Pass ``rank=0, world_size=1`` to read the
+        whole table on every rank or on a single one, such as when only rank 0
+        evaluates.  Pass it too when something else splits the data among
+        ranks, as Accelerate's ``Accelerator.prepare()`` and the Hugging Face
+        ``Trainer`` do.  Omitting both while an ``Accelerator`` is active on
+        more than one rank raises ``ValueError``.
+
+        Ranks only read different rows if they shuffle with the same seed.
+        When shuffling with ``shuffle_seed=None`` on more than one rank, an
+        omitted rank raises ``ValueError`` and an explicit one emits a warning.
+        Accelerate also needs the same integer ``shuffle_seed`` on every rank.
+        With ``split_strategy`` or ``permutation_table``, every rank must use
+        the same plan: pass a fixed seed to each random step that builds it, or
+        share one persisted plan.  Differing plans are not detected.
     world_size:
-        Total number of processes in the distributed training group.
+        Total number of data-parallel ranks.  See ``rank``.
+
+        The dataset has no length, so trainers that derive the number of steps
+        from ``len()`` need it set explicitly, such as ``max_steps`` in the
+        Hugging Face ``TrainingArguments``.
     read_batch_size:
         Number of rows fetched from each split in a single ``take_offsets``
         call.  Larger values amortise per-request overhead (critical on object
@@ -1894,8 +1958,8 @@ class StreamingDataset(IterableDataset):
         ] = None,
         shuffle_seed: Optional[int] = cast(Any, _UNSET),
         epoch: int = cast(Any, _UNSET),
-        rank: int = 0,
-        world_size: int = 1,
+        rank: Optional[int] = None,
+        world_size: Optional[int] = None,
         read_batch_size: int = DEFAULT_READ_BATCH_SIZE,
         io_queue_depth: int = DEFAULT_PREFETCH_BATCHES,
         columns: Optional[list[str] | dict[str, str]] = None,
@@ -1933,6 +1997,29 @@ class StreamingDataset(IterableDataset):
                 "version; use io_queue_depth instead"
             )
             io_queue_depth = prefetch_batches
+
+        self._rank_omitted = rank is None and world_size is None
+        if self._rank_omitted:
+            rank, world_size = _infer_rank() or (0, 1)
+        else:
+            incomplete = rank is None or world_size is None
+            rank = 0 if rank is None else rank
+            world_size = 1 if world_size is None else world_size
+            if incomplete and (
+                rank > 0
+                or world_size > 1
+                or (_default_process_group() or (0, 1))[1] > 1
+            ):
+                raise ValueError(
+                    "rank and world_size must be passed together in a job with more "
+                    "than one rank; omit both to use the default torch.distributed "
+                    "process group"
+                )
+        if not 0 <= rank < world_size:
+            raise ValueError(
+                f"rank ({rank}) must be at least 0 and less than "
+                f"world_size ({world_size})"
+            )
 
         pinned_external_plan: Optional[LanceTable] = None
         plan_version: Optional[int] = None
@@ -2017,8 +2104,9 @@ class StreamingDataset(IterableDataset):
             epoch = 0 if epoch is _UNSET else epoch
             if num_splits is None:
                 num_splits = world_size
-            if shuffle_seed is None:
-                shuffle_seed = random.randrange(2**32)
+        random_seed = shuffle_seed is None
+        if random_seed:
+            shuffle_seed = random.randrange(2**32)
         if num_splits % world_size != 0:
             raise ValueError(
                 f"num_splits ({num_splits}) must be divisible by "
@@ -2162,9 +2250,9 @@ class StreamingDataset(IterableDataset):
         self._num_splits = num_splits
         self._shuffle = shuffle
         self._shuffle_seed = shuffle_seed
+        self._uses_random_seed = random_seed and shuffle and split_strategy is None
         self._epoch = epoch
-        self._rank = rank
-        self._world_size = world_size
+        self._assign_rank(rank, world_size)
         self._read_batch_size = read_batch_size
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
@@ -2555,12 +2643,43 @@ class StreamingDataset(IterableDataset):
         if self._estimates_blocks:
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
 
-        # Contiguous block of global split indices assigned to this rank.
-        splits_per_rank = num_splits // world_size
+    def _assign_rank(self, rank: int, world_size: int) -> None:
+        """Give this rank its contiguous block of global split indices."""
+        if self._uses_random_seed and world_size > 1:
+            message = (
+                "shuffle_seed=None draws a different random seed on every rank, so "
+                "ranks can read the same rows and skip others. Pass the same integer "
+                "shuffle_seed on every rank"
+            )
+            if self._rank_omitted:
+                raise ValueError(message)
+            warnings.warn(message, stacklevel=3)
+        self._rank = rank
+        self._world_size = world_size
+        splits_per_rank = self._num_splits // world_size
         rank_start = rank * splits_per_rank
         self._rank_splits: list[int] = list(
             range(rank_start, rank_start + splits_per_rank)
         )
+
+    def _refresh_rank(self) -> None:
+        """Follow the default process group when the caller omitted the rank.
+
+        The group may be initialized after construction. Without a group, as in a
+        spawned DataLoader worker, keep the assignment made in the parent.
+        """
+        inferred = _infer_rank() if self._rank_omitted else None
+        if inferred is None or inferred == (self._rank, self._world_size):
+            return
+        rank, world_size = inferred
+        if self._num_splits % world_size != 0:
+            raise ValueError(
+                f"num_splits ({self._num_splits}) must be divisible by world_size "
+                f"({world_size}). torch.distributed was initialized after this "
+                "StreamingDataset was created; create the dataset afterwards or "
+                "pass num_splits"
+            )
+        self._assign_rank(rank, world_size)
 
     def _build_plan(self, table, split_strategy=None):
         """Build the 1-phase permutation table over ``table``'s current version."""
@@ -3002,6 +3121,7 @@ class StreamingDataset(IterableDataset):
 
     def _resolve_my_splits(self) -> list[int]:
         """Return the split indices this instance should read in __iter__."""
+        self._refresh_rank()
         torch_worker_info = get_worker_info()
         if self._worker_info_override is not None:
             if torch_worker_info is not None:
@@ -3933,6 +4053,8 @@ class StreamingDataset(IterableDataset):
         plan as Arrow data, unless the base table itself is an in-memory table
         rebuilt from Arrow.
         """
+        # A spawned worker has no process group, so it reads the splits resolved here.
+        self._refresh_rank()
         state = self.__dict__.copy()
         # _table: replace with reconnect info (credentials must not be embedded).
         state["_table_name"] = self._table.name
@@ -4014,6 +4136,8 @@ class StreamingDataset(IterableDataset):
         perm_table_state = state.pop("_perm_table_state", None)
         perm_table_inline = state.pop("_perm_table", None)
         self.__dict__.update(state)
+        self._rank_omitted = getattr(self, "_rank_omitted", False)
+        self._uses_random_seed = getattr(self, "_uses_random_seed", False)
         self._uses_external_plan = getattr(self, "_uses_external_plan", False)
         self._plan_version = getattr(self, "_plan_version", None)
         self._plan_branch = getattr(self, "_plan_branch", None)
@@ -5064,6 +5188,7 @@ class StreamingDataLoader(DataLoader):
         owner_token = None
         try:
             owner_token = dataset._acquire_consumer_iterator()
+            dataset._refresh_rank()
             state = dataset._checkpoint_snapshot()
             packed = dataset._pack_sequences is not None
             if packed:
