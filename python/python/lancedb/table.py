@@ -3017,47 +3017,101 @@ def _replace_views(batch: pa.RecordBatch, target_schema: pa.Schema) -> pa.Record
     for index, (field, target) in enumerate(zip(batch.schema, target_schema)):
         if _contains_view(field.type) and not _contains_view(target.type):
             try:
-                column = _without_views(batch.column(index))
+                column = _map_views(batch.column(index), field.type)
             except (UnicodeDecodeError, pa.ArrowException):
                 return batch
             replaced = replaced.set_column(index, field.with_type(column.type), column)
     return replaced
 
 
-def _contains_view(data_type: pa.DataType) -> bool:
+def _contains_view(data_type: pa.DataType, *, extensions: bool = False) -> bool:
     if pa.types.is_dictionary(data_type):
-        data_type = data_type.value_type
+        return _contains_view(data_type.value_type, extensions=extensions)
+    if extensions and isinstance(data_type, pa.BaseExtensionType):
+        return _contains_view(data_type.storage_type, extensions=True)
     return (
         pa.types.is_string_view(data_type)
         or pa.types.is_binary_view(data_type)
         or any(
-            _contains_view(data_type.field(i).type) for i in range(data_type.num_fields)
+            _contains_view(data_type.field(i).type, extensions=extensions)
+            for i in range(data_type.num_fields)
         )
     )
 
 
-def _without_views(array: pa.Array) -> pa.Array:
-    data_type = array.type
-    if not _contains_view(data_type):
+def _filter_rows(
+    data: Union[pa.Array, pa.RecordBatch], mask: pa.BooleanArray
+) -> Union[pa.Array, pa.RecordBatch]:
+    try:
+        return data.filter(mask)
+    except pa.ArrowNotImplementedError:
+        if isinstance(data, pa.RecordBatch):
+            if not any(_contains_view(f.type, extensions=True) for f in data.schema):
+                raise
+            columns = [_filter_rows(c, mask) for c in data.columns]
+            return pa.RecordBatch.from_arrays(columns, schema=data.schema)
+        if not _contains_view(data.type, extensions=True):
+            raise
+
+    def convert(array: pa.Array, dtype: pa.DataType) -> pa.Array:
+        if pa.types.is_large_binary(array.type):
+            # Arrow's cast to binary_view can produce all-inline views that
+            # fail when the batch crosses the Arrow C data interface.
+            return pa.array(array.to_pylist(), type=pa.binary_view()).view(dtype)
+        array = array.view(pa.binary_view())
+        try:
+            return array.cast(pa.large_binary())
+        except pa.ArrowNotImplementedError:
+            # PyArrow 16 and 17 cannot cast a binary view to large binary.
+            return pa.array(array.to_pylist(), type=pa.large_binary())
+
+    # Filter compact binary arrays so dropped text never needs UTF-8 decoding.
+    binary = _map_views(data, data.type, convert)
+    return _map_views(binary.filter(mask), data.type, convert)
+
+
+def _map_views(
+    array: pa.Array,
+    view_type: pa.DataType,
+    convert: Optional[Callable[[pa.Array, pa.DataType], pa.Array]] = None,
+) -> pa.Array:
+    # The schema cast fallback leaves extension storage alone.
+    if not _contains_view(view_type, extensions=convert is not None):
         return array
-    if pa.types.is_string_view(data_type):
-        return pa.array(array.to_pylist(), pa.large_string())
-    if pa.types.is_binary_view(data_type):
-        return pa.array(array.to_pylist(), pa.large_binary())
-    if pa.types.is_dictionary(data_type):
-        return pa.DictionaryArray.from_arrays(
-            array.indices, _without_views(array.dictionary), ordered=data_type.ordered
+
+    def visit(child: pa.Array, dtype: pa.DataType) -> pa.Array:
+        return _map_views(child, dtype, convert)
+
+    if pa.types.is_string_view(view_type) or pa.types.is_binary_view(view_type):
+        if convert is not None:
+            return convert(array, view_type)
+        target = (
+            pa.large_string()
+            if pa.types.is_string_view(view_type)
+            else pa.large_binary()
         )
-    if pa.types.is_struct(data_type):
-        children = [_without_views(array.field(i)) for i in range(len(data_type))]
-        fields = [f.with_type(c.type) for f, c in zip(data_type, children)]
+        return pa.array(array.to_pylist(), type=target)
+    if isinstance(view_type, pa.BaseExtensionType):
+        if array.type == view_type:
+            return visit(array.storage, view_type.storage_type)
+        storage = visit(array, view_type.storage_type)
+        return pa.ExtensionArray.from_storage(view_type, storage)
+    if pa.types.is_dictionary(view_type):
+        return pa.DictionaryArray.from_arrays(
+            array.indices,
+            visit(array.dictionary, view_type.value_type),
+            ordered=view_type.ordered,
+        )
+    if pa.types.is_struct(view_type):
+        children = [visit(array.field(i), f.type) for i, f in enumerate(view_type)]
+        fields = [f.with_type(c.type) for f, c in zip(view_type, children)]
         # PyArrow 16 rejects map entries with a mask, even if nothing is null.
         mask = array.is_null() if array.null_count else None
         return pa.StructArray.from_arrays(children, fields=fields, mask=mask)
-    if _is_list_like(data_type) or pa.types.is_map(data_type):
+    if _is_list_like(view_type) or pa.types.is_map(view_type):
         # Copy the array first, to leave out the values of rows outside a slice.
         array = pa.concat_arrays([array])
-        return _with_list_values(array, _without_views(array.values))
+        return _with_list_values(array, visit(array.values, view_type.field(0).type))
     return array
 
 
@@ -4212,7 +4266,7 @@ def _append_vector_columns(
                     missing_rows = None
                     if vectors is not None and vectors.null_count < batch.num_rows:
                         missing_rows = pc.is_null(vectors)
-                        source = source.filter(missing_rows)
+                        source = _filter_rows(source, missing_rows)
                     col_data = (
                         func._embed_write_batch(source)
                         if allow_batch_text_reuse
@@ -11456,7 +11510,7 @@ def _handle_bad_list_vector_column(
                 vec_arr,
             )
         elif on_bad_vectors == "drop":
-            data = data.filter(pc.invert(is_bad))
+            data = _filter_rows(data, pc.invert(is_bad))
             vec_arr = data[vector_column_name]
         elif on_bad_vectors == "fill":
             if fill_value is None:
