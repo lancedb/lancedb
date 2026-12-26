@@ -29,7 +29,14 @@ import pyarrow as pa
 import pydantic
 from pydantic_core import CoreSchema, core_schema
 
-from .schema import _validate_nullable, _validate_vector_dimension
+from ._blob import _BLOB_DESCRIPTOR_ERROR, _is_blob_descriptor_dict
+from .schema import (
+    _blob_uint64,
+    _resolve_blob_type,
+    _type_contains_blob_v2,
+    _validate_nullable,
+    _validate_vector_dimension,
+)
 
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
@@ -287,6 +294,165 @@ def _raise_bare_multivector_error(*_args):
 setattr(MultiVector, "__get_pydantic_core_schema__", _raise_bare_multivector_error)
 
 
+def _validate_blob_dict(value: Mapping[str, Any]) -> dict[str, Any]:
+    if _is_blob_descriptor_dict(value):
+        raise ValueError(_BLOB_DESCRIPTOR_ERROR)
+    unknown = value.keys() - {"data", "uri", "position", "size"}
+    if unknown:
+        raise ValueError(f"Unknown blob fields: {sorted(unknown)}")
+
+    data = value.get("data")
+    uri = value.get("uri")
+    position = value.get("position")
+    size = value.get("size")
+
+    if data is not None:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ValueError(
+                f"Blob 'data' must be bytes-like, got {type(data).__name__}"
+            )
+        data = bytes(data)
+    if uri is not None:
+        if not isinstance(uri, str):
+            raise ValueError(f"Blob 'uri' must be a string, got {type(uri).__name__}")
+        if not uri:
+            raise ValueError("Blob uri cannot be empty")
+
+    if (data is None) == (uri is None):
+        raise ValueError("Blob dict must set exactly one of 'data' and 'uri'")
+
+    if data is not None:
+        if position is not None or size is not None:
+            raise ValueError("Blob dict with 'data' cannot set 'position' or 'size'")
+        return {"data": data}
+
+    if (position is None) != (size is None):
+        raise ValueError("Blob dict must set both 'position' and 'size', or neither")
+    if position is not None:
+        try:
+            pos = _blob_uint64(position, "Blob 'position'")
+            sz = _blob_uint64(size, "Blob 'size'")
+        except (TypeError, OverflowError) as err:
+            raise ValueError(str(err)) from None
+        if sz == 0:
+            raise ValueError("Blob range 'size' must be greater than zero")
+        return {"uri": uri, "position": pos, "size": sz}
+    return {"uri": uri}
+
+
+def _validate_blob_value(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        if not value:
+            raise ValueError("Blob uri cannot be empty")
+        return value
+    if isinstance(value, Mapping):
+        return _validate_blob_dict(value)
+
+    try:
+        from lance.blob import Blob as LanceBlob
+    except ModuleNotFoundError as err:
+        if err.name not in ("lance", "lance.blob"):
+            raise
+    else:
+        if isinstance(value, LanceBlob):
+            return _validate_blob_dict(
+                {
+                    "data": value.data,
+                    "uri": value.uri,
+                    "position": value.position,
+                    "size": value.size,
+                }
+            )
+    raise ValueError(
+        "Unsupported blob value: expected bytes, bytearray, memoryview, "
+        f"a non-empty URI string, or a blob input dict, got {type(value).__name__}"
+    )
+
+
+class Blob:
+    """Pydantic field type for a Lance Blob V2 column.
+
+    Annotate a field on a [LanceModel][lancedb.pydantic.LanceModel] (or
+    ``pydantic.BaseModel``) with ``Blob`` to declare a non-nullable Blob V2
+    column matching [lancedb.blob][lancedb.blob], or ``Optional[Blob]`` /
+    ``Blob | None`` for a nullable one. Nested models (Arrow structs) and lists
+    of ``Blob`` are also supported; ``Blob`` fields inside a map
+    (``dict[K, Blob]``) are not supported.
+
+    Validation accepts the same Python inputs as writing to a
+    [lancedb.blob][lancedb.blob] column:
+
+    - Inline payloads: ``bytes``, ``bytearray``, or ``memoryview`` (normalized
+      to ``bytes``).
+    - External references: a non-empty URI ``str`` (subject to the table's
+      registered [BasePath][lancedb.schema.BasePath] prefixes or
+      ``allow_external_blob_outside_bases=True`` at write time).
+    - Input dictionaries with keys from ``{"data", "uri", "position", "size"}``
+      setting exactly one of ``data`` or ``uri`` (and both ``position`` and
+      ``size`` with ``size > 0`` for an external byte range).
+    - ``lance.blob.Blob`` instances when ``pylance`` is installed.
+
+    Query descriptor dictionaries returned by default (``blob_mode="lazy"``) or
+    ``blob_mode="descriptions"`` queries are rejected. When reading results into
+    a model with ``Blob`` fields via ``query.to_pydantic(Model, blob_mode=...)``,
+    pass ``blob_mode="bytes"`` for top-level and struct-nested blob columns.
+    Calling ``to_pydantic`` with ``blob_mode="lazy"`` or
+    ``blob_mode="descriptions"`` raises ``ValueError`` (``ValidationError``)
+    when returned rows contain blob descriptors for a ``Blob`` field on
+    ``model`` (empty results return ``[]``). Blobs inside lists cannot be
+    materialized with ``blob_mode="bytes"``; read them with ``to_arrow()`` or
+    ``to_list()`` instead. ``Blob`` fields cannot be used as an embedding
+    function source field (``fn.SourceField()``) yet; embedding functions
+    receive blob storage dicts instead of raw bytes.
+
+    Examples
+    --------
+
+    >>> import lancedb
+    >>> from lancedb.pydantic import Blob, LanceModel, Vector
+    >>> class Media(LanceModel):
+    ...     id: int
+    ...     embedding: Vector(2)
+    ...     image: Blob
+    ...     thumbnail: Blob | None = None
+    >>> db = lancedb.connect("memory:///")
+    >>> table = db.create_table("media", schema=Media)
+    >>> table.blob_columns()
+    ['image', 'thumbnail']
+    >>> _ = table.add([Media(id=1, embedding=[1.0, 0.0], image=b"png-bytes")])
+    >>> table.search().to_pydantic(Media, blob_mode="bytes")[0].image
+    b'png-bytes'
+    """
+
+    def __new__(cls, *_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError(
+            "Blob is a type annotation and does not take arguments; "
+            "use 'image: Blob' or 'image: Optional[Blob]'."
+        )
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, _source_type: Any, _handler: pydantic.GetCoreSchemaHandler
+    ) -> CoreSchema:
+        return core_schema.no_info_plain_validator_function(_validate_blob_value)
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls,
+        _core_schema: CoreSchema,
+        _handler: pydantic.GetJsonSchemaHandler,
+    ) -> dict[str, Any]:
+        return {
+            "anyOf": [
+                {"type": "string", "format": "binary"},
+                {"type": "string", "minLength": 1},
+                {"type": "object"},
+            ]
+        }
+
+
 def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     """Convert a field with native Python type to Arrow data type.
 
@@ -392,12 +558,13 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         # Map values are always nullable in Arrow, so Optional values unwrap.
         unwrapped = _unwrap_optional_annotation(value_type)
-        return pa.map_(
-            _pydantic_type_to_arrow_type(key_type, field),
-            _pydantic_type_to_arrow_type(
-                value_type if unwrapped is None else unwrapped, field
-            ),
+        key_arrow = _pydantic_type_to_arrow_type(key_type, field)
+        value_arrow = _pydantic_type_to_arrow_type(
+            value_type if unwrapped is None else unwrapped, field
         )
+        if _type_contains_blob_v2(key_arrow) or _type_contains_blob_v2(value_arrow):
+            raise TypeError("Blob fields inside a map are not supported")
+        return pa.map_(key_arrow, value_arrow)
     raise TypeError(
         f"Converting Pydantic type to Arrow Type: unsupported type {py_type}."
     )
@@ -426,6 +593,8 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
             # Struct
             fields = _pydantic_model_to_fields(tp)
             return pa.struct(fields)
+        if _safe_issubclass(tp, Blob):
+            return _resolve_blob_type()()
         if _safe_issubclass(tp, FixedSizeListMixin):
             if getattr(tp, "is_multi_vector", lambda: False)():
                 return pa.list_(pa.list_(tp.value_arrow_type(), tp.dim()))
@@ -488,6 +657,17 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
     if unwrapped is not None:
         return pa.list_(
             pa.field("item", _pydantic_type_to_arrow_type(unwrapped, field), True)
+        )
+    resolved = _resolve_named_type(child)
+    if inspect.isclass(resolved) and issubclass(resolved, FixedSizeListMixin):
+        # A Vector/MultiVector child carries its own nullability, which the
+        # bare pa.list_(type) form would drop (the item defaults to nullable).
+        return pa.list_(
+            pa.field(
+                "item",
+                _pydantic_type_to_arrow_type(child, field),
+                resolved.nullable(),
+            )
         )
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
 
@@ -825,12 +1005,10 @@ def _is_arrow_ready(values: Any) -> bool:
         if cls is dict:
             if _is_arrow_ready(value) and _is_arrow_ready(value.values()):
                 continue
-        elif cls is list:
-            # The conversion keeps a list that starts with a scalar, such as a
-            # vector, without looking at the rest of it.
-            if value and isinstance(value[0], (int, float, str, bytes)):
-                continue
-            if _is_arrow_ready(value):
+        elif cls is list or cls is tuple:
+            if _ARROW_READY_TYPES.issuperset(map(type, value)) or _is_arrow_ready(
+                value
+            ):
                 continue
         return False
     return True
@@ -863,9 +1041,12 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
             for k, v in value.items()
         }
-    if isinstance(value, (list, tuple)) and value:
-        # Skip lists of plain scalars, such as vectors, without walking them.
-        if isinstance(value[0], (int, float, str, bytes)):
+    if isinstance(value, list):
+        if type(value) is list and _ARROW_READY_TYPES.issuperset(map(type, value)):
             return value
         return [_model_value_to_arrow_compatible(v) for v in value]
+    if isinstance(value, tuple):
+        if type(value) is tuple and _ARROW_READY_TYPES.issuperset(map(type, value)):
+            return value
+        return tuple(_model_value_to_arrow_compatible(v) for v in value)
     return value

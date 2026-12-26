@@ -12,7 +12,13 @@ from types import MappingProxyType
 import pyarrow as pa
 import pytest
 
-from lancedb import FunctionDryRunResult, FunctionRetryPolicy, col, function
+from lancedb import (
+    FunctionDryRunResult,
+    FunctionErrorClassification,
+    FunctionRetryPolicy,
+    col,
+    function,
+)
 
 
 @function
@@ -275,6 +281,40 @@ def test_dry_run_vectorized_skip_replays_invalid_output_with_default_policy(
     assert "non-nullable" in result.row_errors[0].message
 
 
+@function(
+    error_classification=FunctionErrorClassification(
+        retryable=[{"message_contains": "busy"}],
+        non_retryable=[{"exception_type": "builtins.ValueError"}],
+    )
+)
+class _RetryingProvider:
+    def __init__(self):
+        self.calls = {}
+
+    def __call__(self, value: int) -> int:
+        self.calls[value] = self.calls.get(value, 0) + 1
+        if value == 1:
+            try:
+                raise ValueError("invalid key")
+            except ValueError as cause:
+                raise RuntimeError("busy") from cause
+        if self.calls[value] == 1:
+            raise RuntimeError("busy")
+        return value
+
+
+def test_dry_run_applies_error_classification_to_wrapped_errors():
+    schema = pa.schema([pa.field("value", pa.int64(), nullable=False)])
+    result = _RetryingProvider.dry_run(
+        pa.record_batch([pa.array([1, 2])], schema=schema), error_policy="skip"
+    )
+    assert result.batch_error is None
+    assert result.values.to_pylist() == [None, 2]
+    assert result.failed_rows == (0,)
+    assert "invalid key" in result.row_errors[0].traceback
+    assert result.row_errors[0].attempts == 1
+
+
 @pytest.mark.parametrize(
     "batch",
     [
@@ -302,6 +342,65 @@ def test_dry_run_validates_full_arrow_output():
     assert result.batch_error.code == "invalid_output"
     assert "UTF8" in result.batch_error.message
     assert result.values is None
+
+
+def test_dry_run_accepts_a_pandas_batch():
+    pd = pytest.importorskip("pandas")
+    batch = pa.RecordBatch.from_pandas(pd.DataFrame({"count": [1, 2]}))
+    assert batch.schema.metadata
+
+    @function
+    def double(count: int | None) -> int:
+        return count * 2
+
+    assert double.dry_run(batch).values.to_pylist() == [2, 4]
+
+
+@pytest.mark.parametrize(
+    ("make_type", "value"),
+    [
+        (lambda item, key: item.type, 1),
+        (lambda item, key: pa.struct([item]), {"item": 1}),
+        (lambda item, key: pa.list_(item), [1]),
+        (lambda item, key: pa.large_list(item), [1]),
+        (lambda item, key: pa.list_(item, 1), [1]),
+        (lambda item, key: pa.map_(key, item), [("a", 1)]),
+        (lambda item, key: pa.list_(pa.struct([item])), [{"item": 1}]),
+    ],
+    ids=["field", "struct", "list", "large-list", "fixed-size", "map", "nested"],
+)
+def test_dry_run_ignores_field_metadata(make_type, value):
+    def schema(metadata):
+        item = pa.field("item", pa.int64(), metadata=metadata)
+        key = pa.field("key", pa.string(), nullable=False, metadata=metadata)
+        return pa.schema(
+            [pa.field("value", make_type(item, key), metadata=metadata)],
+            metadata=metadata,
+        )
+
+    @function(input_schema=schema(None), output_schema=pa.string())
+    def show(value: pa.Array) -> pa.Array:
+        return pa.array([str(item) for item in value.to_pylist()])
+
+    data = schema({"unit": "m"})
+    batch = pa.record_batch([pa.array([value, None], data.field(0).type)], schema=data)
+
+    assert show.dry_run(batch).values.to_pylist() == [str(value), "None"]
+    assert batch.schema.equals(data, check_metadata=True)
+
+
+def test_dry_run_ignores_metadata_of_null_rows_with_required_values():
+    items = pa.list_(pa.field("item", pa.int64(), nullable=False), 1)
+    schema = pa.schema([("value", items)])
+
+    @function(input_schema=schema, output_schema=pa.string())
+    def show(value: pa.Array) -> pa.Array:
+        return pa.array([str(item) for item in value.to_pylist()])
+
+    batch = pa.record_batch([pa.array([None, [1]], items)], schema=schema)
+    result = show.dry_run(batch.replace_schema_metadata({"unit": "m"}))
+
+    assert result.values.to_pylist() == ["None", "[1]"]
 
 
 def test_dry_run_rejects_nested_arrow_extension_metadata():

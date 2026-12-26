@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from packaging.version import Version
 
 import lancedb
 from lancedb.integrations.pyarrow import PyarrowDatasetAdapter, PyarrowScannerAdapter
@@ -111,6 +112,52 @@ def test_dataset_adapter_expression_head_zero_blob_schema(
 
     expected = head(1).schema
     assert head(0).schema == expected
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_dataset_adapter_schema_matches_blob_scan(tmp_path, nested):
+    blob = lancedb.blob("payload")
+    if nested:
+        blob = pa.field("payload", pa.struct([lancedb.blob("image")]))
+    schema = pa.schema([pa.field("id", pa.int64()), blob])
+    table = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    payloads = [{"image": b"hello"} if nested else b"hello", None]
+    table.add(pa.table({"id": [1, 2], "payload": payloads}))
+
+    dataset = PyarrowDatasetAdapter(table)
+    assert dataset.schema == dataset.to_table().schema
+
+    frame = table.to_polars().collect().sort("id")
+    assert frame["id"].to_list() == [1, 2]
+    descriptors = frame["payload"].to_list()
+    first = descriptors[0]["image"] if nested else descriptors[0]
+    assert first["size"] == 5
+
+
+@pytest.mark.parametrize("filt", [None, "id > 0", pc.field("id") > 0])
+@pytest.mark.parametrize(
+    "columns",
+    [["image"], ["_rowid", "image"], ["image", "_rowid", "id"], ["id"], ["_rowid"]],
+)
+def test_dataset_adapter_returns_requested_blob_columns(tmp_path, columns, filt):
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    table.add(pa.table({"id": [1, 2], "image": [b"cat", b"horse"]}))
+    dataset = PyarrowDatasetAdapter(table)
+    expected = dataset.to_table().select(columns)
+
+    options = {"columns": columns, "filter": filt}
+    assert dataset.to_table(**options) == expected
+    assert dataset.head(1, **options) == expected.slice(0, 1)
+    assert dataset.head(0, **options).schema == expected.schema
+    scanner = dataset.scanner(**options)
+    assert scanner.projected_schema == expected.schema
+    with scanner.to_reader() as reader:
+        assert reader.schema == expected.schema
+        assert reader.read_all() == expected
+
+    frame = table.to_polars().select(columns).collect()
+    assert frame.columns == columns
 
 
 @pytest.mark.parametrize("use_scanner", [False, True])
@@ -338,3 +385,49 @@ def test_dataset_adapter_readahead_survives_concurrent_rte_enable(
     )
     out = scanner.to_table()
     assert sorted(out["id"].to_pylist()) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("filt", [None, "a > 0", pc.field("a") > 0])
+def test_dataset_adapter_empty_columns_projection(tmp_path, filt):
+    data = pa.table({"a": [1, 2], "b": ["x", "y"]})
+    table = lancedb.connect(tmp_path).create_table("empty_cols", data)
+    adapter = PyarrowDatasetAdapter(table)
+
+    expected = pa.dataset.dataset(data).to_table(columns=[])
+    result = adapter.to_table(columns=[], filter=filt)
+    assert result.schema == expected.schema
+    assert result.num_columns == 0
+    assert result.num_rows == 2
+
+    scanner = adapter.scanner(columns=[], filter=filt)
+    assert scanner.projected_schema == expected.schema
+    assert scanner.head(0).schema == expected.schema
+    assert adapter.head(0, columns=[], filter=filt).schema == expected.schema
+
+
+def test_dataset_adapter_dataset_schema(tmp_path):
+    data = pa.table({"x": [1, 2], "y": [3, 4]})
+    table = lancedb.connect(tmp_path).create_table("test", data)
+
+    scanner = PyarrowDatasetAdapter(table).scanner(columns=["x"])
+    assert scanner.dataset_schema == data.schema
+    assert scanner.projected_schema == pa.schema([data.schema.field("x")])
+
+
+@pytest.mark.skipif(
+    Version(pa.__version__) < Version("19"),
+    reason="write_dataset doesn't read Arrow streams",
+)
+@pytest.mark.parametrize("filt", [None, "x > 2", pc.field("x") > 2])
+def test_dataset_adapter_write_dataset(tmp_path, filt):
+    data = pa.table({"x": [1, 2, 3, 4], "y": [5, 6, 7, 8]})
+    table = lancedb.connect(tmp_path / "db").create_table("test", data)
+    adapter = PyarrowDatasetAdapter(table)
+
+    pa.dataset.write_dataset(adapter, tmp_path / "all", format="parquet")
+    assert pa.dataset.dataset(tmp_path / "all").to_table() == data
+
+    scanner = adapter.scanner(columns=["y"], filter=filt)
+    pa.dataset.write_dataset(scanner, tmp_path / "some", format="parquet")
+    expected = data.select(["y"]).slice(0 if filt is None else 2)
+    assert pa.dataset.dataset(tmp_path / "some").to_table() == expected

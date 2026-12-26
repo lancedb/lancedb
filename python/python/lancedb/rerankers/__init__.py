@@ -12,6 +12,7 @@ from .openai import OpenaiReranker
 from .jinaai import JinaReranker
 from .rrf import RRFReranker
 from .mrr import MRRReranker
+from .nvidia import NvidiaReranker
 from .answerdotai import AnswerdotaiRerankers
 from .typesafe import TypeSafeReranker
 from .voyageai import VoyageAIReranker
@@ -34,6 +35,7 @@ __all__ = [
     "TypeSafeReranker",
     "VoyageAIReranker",
     "MRRReranker",
+    "NvidiaReranker",
     "WatsonxReranker",
     "AssetFeedReranker",
 ]

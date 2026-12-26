@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDate, isMap, isRegExp, isSet } from "node:util/types";
+import {
+  isAnyArrayBuffer,
+  isDataView,
+  isDate,
+  isMap,
+  isRegExp,
+  isSet,
+} from "node:util/types";
 import {
   Binary,
   Bool,
@@ -14,13 +21,19 @@ import {
   Int32,
   Int64,
   List,
+  type Map_,
   Schema,
   Struct,
   TimestampMillisecond,
   Utf8,
   util as arrowUtil,
 } from "apache-arrow";
-import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import {
+  isBytesType,
+  isLargeList,
+  isStringType,
+  typedArrayToArrowType,
+} from "./arrow_type";
 import { isBlobField } from "./blob";
 import { sanitizeType } from "./sanitize";
 
@@ -36,12 +49,22 @@ type InferenceOptions = {
  * details of combining partial type evidence are encapsulated below so callers
  * only need to provide records, an optional schema, and inference options.
  */
+type PlainMapConversion = {
+  convertedMaps: WeakSet<Map<unknown, unknown>>;
+  convert?: (
+    value: unknown,
+    type: DataType,
+  ) => Map<unknown, unknown> | undefined;
+  rows: Map<number, Record<string, unknown>>;
+};
+
 export function inferSchema(
   data: Array<Record<string, unknown>>,
   schema: Schema | undefined,
   options: InferenceOptions,
+  plainMaps?: PlainMapConversion,
 ): Schema {
-  return new SchemaInferrer(schema, options).infer(data);
+  return new SchemaInferrer(schema, options, plainMaps).infer(data);
 }
 
 class SchemaInferrer {
@@ -51,6 +74,7 @@ class SchemaInferrer {
   constructor(
     private readonly providedSchema: Schema | undefined,
     private readonly options: InferenceOptions,
+    private readonly plainMaps?: PlainMapConversion,
   ) {
     this.structCollections = findStructCollections(
       providedSchema?.fields ?? [],
@@ -59,16 +83,34 @@ class SchemaInferrer {
 
   infer(data: Array<Record<string, unknown>>): Schema {
     for (const [row, record] of data.entries()) {
-      for (const [path, value] of recordPathsAndValues(
-        record,
-        [],
-        this.providedSchema,
-        row,
-      )) {
-        this.observe(path, value, row);
+      let effectiveRecord = record;
+      if (
+        this.providedSchema !== undefined &&
+        this.plainMaps?.convert !== undefined &&
+        isPlainMap(record)
+      ) {
+        effectiveRecord = this.observeContainer(
+          record,
+          [],
+          this.providedSchema,
+          this.plainMaps.convert,
+          row,
+        ) as Record<string, unknown>;
+        if (effectiveRecord !== record) {
+          this.plainMaps.rows.set(row, effectiveRecord);
+        }
+      } else {
+        for (const [path, value] of recordPathsAndValues(
+          record,
+          [],
+          this.providedSchema,
+          row,
+        )) {
+          this.observe(path, value, row);
+        }
       }
-      for (const { path, type } of this.structCollections) {
-        assertKnownFields(valueAtPath(record, path), type, path.join("."), row);
+      for (const { path, type, label } of this.structCollections) {
+        assertKnownFields(valueAtPath(effectiveRecord, path), type, label, row);
       }
     }
 
@@ -77,8 +119,118 @@ class SchemaInferrer {
       : new Schema(matchingFields(this.providedSchema.fields, this.fields));
   }
 
+  private observeContainer(
+    container: Record<string, unknown> | Map<unknown, unknown>,
+    path: string[],
+    schema: Schema,
+    convert: (
+      value: unknown,
+      type: DataType,
+    ) => Map<unknown, unknown> | undefined,
+    row: number,
+  ): Record<string, unknown> | Map<unknown, unknown> {
+    if (isPlainMap(container)) {
+      let changed = false;
+      const resolved: [unknown, unknown][] = [];
+      for (const [rawName, value] of Map.prototype.entries.call(container)) {
+        if (value === undefined) {
+          resolved.push([rawName, undefined]);
+          continue;
+        }
+        if (typeof rawName !== "string") {
+          throw new Error(
+            `Found field not in schema: ${[...path, String(rawName)].join(".")} at row ${row}`,
+          );
+        }
+        const nextPath = [...path, rawName];
+        let nextValue = value;
+        const fieldType = fieldAtPath(schema, nextPath)?.type;
+        if (isStringKeyedMap(fieldType)) {
+          const converted = convert(value, fieldType);
+          if (converted !== undefined) {
+            nextValue = converted;
+            changed = true;
+          }
+          this.observe(nextPath, nextValue, row);
+        } else if (
+          typeof value === "object" &&
+          value !== null &&
+          (isRecord(value) ||
+            (isPlainMap(value) &&
+              value.size > 0 &&
+              isStructAtPath(schema, nextPath)))
+        ) {
+          nextValue = this.observeContainer(
+            value,
+            nextPath,
+            schema,
+            convert,
+            row,
+          );
+          if (nextValue !== value) {
+            changed = true;
+          }
+        } else {
+          this.observe(nextPath, value, row);
+        }
+        resolved.push([rawName, nextValue]);
+      }
+      return changed ? new Map(resolved) : container;
+    }
+
+    let changed = false;
+    const resolved: [string, unknown][] = [];
+    for (const [rawName, value] of Object.entries(container)) {
+      if (value === undefined) {
+        resolved.push([rawName, undefined]);
+        continue;
+      }
+      const nextPath = [...path, rawName];
+      let nextValue = value;
+      const fieldType = fieldAtPath(schema, nextPath)?.type;
+      if (isStringKeyedMap(fieldType)) {
+        const converted = convert(value, fieldType);
+        if (converted !== undefined) {
+          nextValue = converted;
+          changed = true;
+        }
+        this.observe(nextPath, nextValue, row);
+      } else if (
+        typeof value === "object" &&
+        value !== null &&
+        (isRecord(value) ||
+          (isPlainMap(value) &&
+            value.size > 0 &&
+            isStructAtPath(schema, nextPath)))
+      ) {
+        nextValue = this.observeContainer(
+          value,
+          nextPath,
+          schema,
+          convert,
+          row,
+        );
+        if (nextValue !== value) {
+          changed = true;
+        }
+      } else {
+        this.observe(nextPath, value, row);
+      }
+      resolved.push([rawName, nextValue]);
+    }
+    return changed ? createRecordSnapshot(container, resolved) : container;
+  }
+
   private observe(path: string[], value: unknown, row: number): void {
-    assertSupportedValue(value, path.join("."), row);
+    const schema = this.providedSchema;
+    assertSupportedValue(
+      value,
+      path.join("."),
+      row,
+      schema && (() => fieldAtPath(schema, path)?.type),
+      undefined,
+      this.plainMaps?.convertedMaps,
+    );
 
     const current = this.fields.get(path);
     if (current === undefined) {
@@ -110,7 +262,7 @@ class SchemaInferrer {
       path,
       evidence,
       (existing) =>
-        existing instanceof DeferredTypeEvidence && existing.isOnlyNulls(),
+        existing instanceof DeferredTypeEvidence && existing.canBecomeStruct(),
     );
     if (conflict !== undefined) {
       throw branchConflictError(conflict, row, "Struct");
@@ -133,14 +285,26 @@ class SchemaInferrer {
       assertStructValue(path, value, row);
     }
 
-    // Nulls are kept as deferred evidence so that a struct field seen first as
-    // null can be replaced by a record in a later row, just as a record seen
-    // first already ignores later nulls.
+    // Nulls and empty records are kept as deferred evidence so that a struct
+    // field seen first as one of them can be replaced by a record in a later
+    // row, just as a record seen first already ignores them in later rows.
+    // An empty Map given for a struct counts as an empty record.
+    const evidence =
+      isPlainMap(value) &&
+      value.size === 0 &&
+      DataType.isStruct(field.type) &&
+      !isBlobField(field)
+        ? {}
+        : value;
+    const leaf =
+      isEmptyRecord(value) && isStringKeyedMap(field.type)
+        ? field.type
+        : (DeferredTypeEvidence.from(evidence, row) ?? field.type);
     const conflict = this.fields.set(
       path,
-      DeferredTypeEvidence.from(value, row) ?? field.type,
+      leaf,
       (existing) =>
-        existing instanceof DeferredTypeEvidence && existing.isOnlyNulls(),
+        existing instanceof DeferredTypeEvidence && existing.canBecomeStruct(),
     );
     if (conflict !== undefined) {
       throw branchConflictError(conflict, row, "Struct");
@@ -157,7 +321,7 @@ class SchemaInferrer {
     const deferred = DeferredTypeEvidence.from(value, row);
 
     if (current instanceof FieldTree) {
-      if (deferred?.isOnlyNulls()) {
+      if (deferred?.canBecomeStruct()) {
         return;
       }
       throw schemaInferenceError(
@@ -249,7 +413,7 @@ class SchemaInferrer {
     if (value instanceof Buffer) {
       return new Binary();
     }
-    if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    if (ArrayBuffer.isView(value) && !isDataView(value)) {
       const typedArray = typedArrayToArrowType(value);
       return typedArray === undefined
         ? undefined
@@ -263,7 +427,9 @@ class SchemaInferrer {
     }
 
     const configuredVector =
-      path.length === 1 ? this.options.vectorColumns[path[0]] : undefined;
+      path.length === 1 && Object.hasOwn(this.options.vectorColumns, path[0])
+        ? this.options.vectorColumns[path[0]]
+        : undefined;
     const itemType = this.inferArrayItemType(value, path);
     if (
       configuredVector !== undefined &&
@@ -350,11 +516,14 @@ function isShortcutKind(
   );
 }
 
-/** Nulls and empty/all-null lists that do not determine a type by themselves. */
+/**
+ * Nulls, empty records and empty/all-null lists that do not determine a type by
+ * themselves.
+ */
 class DeferredTypeEvidence {
   private constructor(
     private readonly row: number,
-    private readonly lists: unknown[],
+    private readonly values: unknown[],
   ) {}
 
   static from(value: unknown, row: number): DeferredTypeEvidence | undefined {
@@ -364,25 +533,29 @@ class DeferredTypeEvidence {
     return new DeferredTypeEvidence(row, value == null ? [] : [value]);
   }
 
-  isOnlyNulls(): boolean {
-    return this.lists.length === 0;
+  /** True if only nulls and empty records were seen. */
+  canBecomeStruct(): boolean {
+    return this.values.every(isEmptyRecord);
   }
 
   matches(type: DataType): boolean {
-    return this.lists.every((value) => deferredValueMatchesType(value, type));
+    return this.values.every((value) => deferredValueMatchesType(value, type));
   }
 
   /** Appends `other` into this evidence; each instance is owned by one FieldTree slot. */
   merge(other: DeferredTypeEvidence): DeferredTypeEvidence {
-    for (const value of other.lists) {
-      this.lists.push(value);
+    for (const value of other.values) {
+      this.values.push(value);
     }
     return this;
   }
 
   describe(): string {
-    const list = this.lists[0];
-    return list === undefined ? "null" : `List[${(list as unknown[]).length}]`;
+    const value = this.values[0];
+    if (value === undefined) {
+      return "null";
+    }
+    return Array.isArray(value) ? `List[${value.length}]` : "Struct";
   }
 
   firstRow(): number {
@@ -520,6 +693,34 @@ function isStructAtPath(schema: Schema | undefined, path: string[]): boolean {
   );
 }
 
+export function unwrapDictionary(
+  type: DataType | undefined,
+): DataType | undefined {
+  let current = type;
+  while (current !== undefined && DataType.isDictionary(current)) {
+    current = current.dictionary;
+  }
+  return current;
+}
+
+/** Whether a map's keys are strings, directly or in a dictionary. */
+export function isStringKeyedMap(type: DataType | undefined): type is Map_ {
+  if (!DataType.isMap(type)) {
+    return false;
+  }
+  const keyType = unwrapDictionary(type.children[0].type.children[0]?.type);
+  return keyType !== undefined && isStringType(keyType);
+}
+
+function isStringKeyedMapAtPath(
+  schema: Schema | undefined,
+  path: string[],
+): boolean {
+  return (
+    schema !== undefined && isStringKeyedMap(fieldAtPath(schema, path)?.type)
+  );
+}
+
 function* recordPathsAndValues(
   record: Record<string, unknown> | Map<unknown, unknown>,
   path: string[] = [],
@@ -540,8 +741,13 @@ function* recordPathsAndValues(
     }
     const nextPath = [...path, rawName];
     if (
-      isRecord(value) ||
-      (isPlainMap(value) && value.size > 0 && isStructAtPath(schema, nextPath))
+      typeof value === "object" &&
+      value !== null &&
+      !isStringKeyedMapAtPath(schema, nextPath) &&
+      (isRecord(value) ||
+        (isPlainMap(value) &&
+          value.size > 0 &&
+          isStructAtPath(schema, nextPath)))
     ) {
       yield* recordPathsAndValues(value, nextPath, schema, row);
     } else {
@@ -558,7 +764,10 @@ function isPlainObjectPrototype(prototype: unknown): boolean {
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+/** Whether a value is a plain object, with or without fields. */
+export function isPlainRecord(
+  value: unknown,
+): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -567,9 +776,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     isPlainObjectPrototype(prototype) &&
     (prototype === Object.prototype ||
       prototype === null ||
-      Object.prototype.toString.call(value) === "[object Object]") &&
-    Object.keys(value).length > 0
+      Object.prototype.toString.call(value) === "[object Object]")
   );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return isPlainRecord(value) && Object.keys(value).length > 0;
+}
+
+/** Whether a value is `{}`, a struct that sets none of its fields. */
+function isEmptyRecord(value: unknown): boolean {
+  return isPlainRecord(value) && Object.keys(value).length === 0;
 }
 
 function isUnsupportedObject(value: unknown): boolean {
@@ -601,30 +818,342 @@ function isUnsupportedObject(value: unknown): boolean {
 const isPrimitive = (value: unknown): boolean =>
   value === null || (typeof value !== "object" && typeof value !== "function");
 
+/**
+ * Rejects objects that cannot be converted.  With a schema, `typeOf` looks up
+ * the type of the field, which `{}`, plain-object map entries, and ArrayBuffers
+ * need: `{}` is only valid for a struct or string-keyed map, and an ArrayBuffer
+ * is only valid for a binary column.
+ */
 function assertSupportedValue(
   value: unknown,
   field: string,
   row: number,
+  typeOf?: () => DataType | undefined,
+  inMap?: boolean,
+  convertedMaps?: WeakSet<Map<unknown, unknown>>,
 ): void {
+  let resolved: DataType | undefined;
+  let hasType = false;
+  const getType = (): DataType | undefined => {
+    if (!hasType) {
+      resolved = typeOf?.();
+      hasType = true;
+    }
+    return resolved;
+  };
   if (Array.isArray(value)) {
+    if (inMap && DataType.isMap(unwrapDictionary(getType()))) {
+      throw new Error(
+        `Unsupported object value for field ${field} at row ${row}.`,
+      );
+    }
     for (const [index, item] of value.entries()) {
       if (typeof index === "number" && isPrimitive(item)) {
         continue;
       }
-      assertSupportedValue(item, `${field}[${index}]`, row);
+      assertSupportedValue(
+        item,
+        `${field}[${index}]`,
+        row,
+        typeOf && (() => arrayItemType(getType(), index, inMap === true)),
+        inMap ?? false,
+        convertedMaps,
+      );
     }
   } else if (isRecord(value)) {
+    if (inMap) {
+      const type = getType();
+      if (type !== undefined && !acceptsPlainRecord(type)) {
+        throw new Error(
+          `Unsupported object value for field ${field} at row ${row}.`,
+        );
+      }
+    }
     for (const [name, child] of Object.entries(value)) {
       if (isPrimitive(child)) {
         continue;
       }
-      assertSupportedValue(child, `${field}.${name}`, row);
+      assertSupportedValue(
+        child,
+        `${field}.${name}`,
+        row,
+        typeOf && (() => recordChildType(getType(), name)),
+        inMap ??
+          (typeOf !== undefined && isStringKeyedMap(getType())
+            ? true
+            : undefined),
+        convertedMaps,
+      );
     }
-  } else if (isUnsupportedObject(value)) {
+  } else if (isMap(value) && (inMap || convertedMaps?.has(value))) {
+    const type = unwrapDictionary(getType());
+    if (DataType.isStruct(type) && isPlainMap(value)) {
+      for (const [name, child] of value) {
+        if (isPrimitive(child)) {
+          continue;
+        }
+        assertSupportedValue(
+          child,
+          `${field}.${String(name)}`,
+          row,
+          () =>
+            typeof name === "string" ? recordChildType(type, name) : undefined,
+          true,
+          convertedMaps,
+        );
+      }
+    } else if (DataType.isMap(type)) {
+      const fromPlainObject = convertedMaps?.has(value) === true;
+      const [keyField, valueField] = type.children[0].type.children;
+      let index = 0;
+      for (const [key, item] of value) {
+        const name = typeof key === "object" ? index : String(key);
+        const childField = fromPlainObject
+          ? `${field}.${String(key)}`
+          : `${field}[${name}]`;
+        if (!isPrimitive(key)) {
+          assertSupportedValue(
+            key,
+            childField,
+            row,
+            () => keyField?.type,
+            true,
+            convertedMaps,
+          );
+        }
+        if (!isPrimitive(item)) {
+          assertSupportedValue(
+            item,
+            childField,
+            row,
+            () => valueField?.type,
+            true,
+            convertedMaps,
+          );
+        }
+        index += 1;
+      }
+    }
+  } else if (
+    isEmptyRecord(value)
+      ? typeOf !== undefined && !acceptsPlainRecord(getType())
+      : (inMap &&
+          !isPrimitive(value) &&
+          DataType.isMap(unwrapDictionary(getType()))) ||
+        (isUnsupportedObject(value) &&
+          !(isAnyArrayBuffer(value) && takesBytes(getType())))
+  ) {
     throw new Error(
       `Unsupported object value for field ${field} at row ${row}.`,
     );
   }
+}
+
+/** Whether a column of this type stores bytes, as they are or in a dictionary. */
+function takesBytes(type: DataType | undefined): boolean {
+  return (
+    type !== undefined &&
+    isBytesType(DataType.isDictionary(type) ? type.dictionary : type)
+  );
+}
+
+export function arrayItemType(
+  type: DataType | undefined,
+  index: number,
+  inMap = false,
+): DataType | undefined {
+  const inner = inMap ? unwrapDictionary(type) : type;
+  if (inMap && DataType.isStruct(inner)) {
+    return inner.children[index]?.type;
+  }
+  return inner !== undefined && !DataType.isMap(inner)
+    ? collectionFields(inner)[0]?.type
+    : undefined;
+}
+
+export function defineOwnDataProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+const fnToString = Function.prototype.toString;
+const protoAccessorDesc = Object.getOwnPropertyDescriptor(
+  Object.prototype,
+  "__proto__",
+);
+const protoGetterStr =
+  typeof protoAccessorDesc?.get === "function"
+    ? fnToString.call(protoAccessorDesc.get)
+    : undefined;
+const protoSetterStr =
+  typeof protoAccessorDesc?.set === "function"
+    ? fnToString.call(protoAccessorDesc.set)
+    : undefined;
+const objectProtoBuiltinStrings = new Map<string, string>();
+for (const key of Object.getOwnPropertyNames(Object.prototype)) {
+  if (key === "__proto__") {
+    continue;
+  }
+  const desc = Object.getOwnPropertyDescriptor(Object.prototype, key);
+  if (desc !== undefined && typeof desc.value === "function") {
+    objectProtoBuiltinStrings.set(key, fnToString.call(desc.value));
+  }
+}
+
+function isCrossRealmNativeFn(fn: unknown, expectedStr: string): boolean {
+  if (typeof fn !== "function") {
+    return false;
+  }
+  try {
+    return !(fn instanceof Function) && fnToString.call(fn) === expectedStr;
+  } catch {
+    return false;
+  }
+}
+
+export function isUntouchedCrossRealmBuiltin(
+  prototype: object,
+  key: string,
+): boolean {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(prototype, key);
+    if (desc === undefined || desc.enumerable) {
+      return false;
+    }
+    if (key === "__proto__") {
+      return (
+        protoGetterStr !== undefined &&
+        protoSetterStr !== undefined &&
+        isCrossRealmNativeFn(desc.get, protoGetterStr) &&
+        isCrossRealmNativeFn(desc.set, protoSetterStr)
+      );
+    }
+    const expected = objectProtoBuiltinStrings.get(key);
+    return (
+      expected !== undefined &&
+      desc.get === undefined &&
+      isCrossRealmNativeFn(desc.value, expected)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isUntouchedBuiltinValue(
+  record: object,
+  key: string,
+  value: unknown,
+): boolean {
+  if (key === "__proto__") {
+    try {
+      return value === Object.getPrototypeOf(record);
+    } catch {
+      return false;
+    }
+  }
+  const expected = objectProtoBuiltinStrings.get(key);
+  if (expected === undefined) {
+    return false;
+  }
+  return (
+    value === (Object.prototype as Record<string, unknown>)[key] ||
+    isCrossRealmNativeFn(value, expected)
+  );
+}
+
+export function isCrossRealmObjectPrototype(prototype: unknown): boolean {
+  if (typeof prototype !== "object" || prototype === null) {
+    return false;
+  }
+  try {
+    if (Object.getPrototypeOf(prototype) !== null) {
+      return false;
+    }
+    for (const key of objectProtoBuiltinStrings.keys()) {
+      if (isUntouchedCrossRealmBuiltin(prototype, key)) {
+        if (
+          key !== "constructor" ||
+          Object.getOwnPropertyDescriptor(prototype, "constructor")?.value
+            .prototype === prototype
+        ) {
+          return true;
+        }
+      }
+    }
+    return isUntouchedCrossRealmBuiltin(prototype, "__proto__");
+  } catch {
+    return false;
+  }
+}
+
+export function createRecordSnapshot(
+  source: Record<string, unknown>,
+  resolved: [string, unknown][],
+): Record<string, unknown> {
+  const overlay: Record<string, unknown> = Object.create(
+    Object.getPrototypeOf(source),
+  );
+  const resolvedKeys = new Set<string>();
+  for (const [name, plain] of resolved) {
+    defineOwnDataProperty(overlay, name, plain);
+    resolvedKeys.add(name);
+  }
+  return new Proxy(overlay, {
+    get(target, prop) {
+      if (typeof prop === "string" && resolvedKeys.has(prop)) {
+        return target[prop];
+      }
+      return Reflect.get(source, prop, source);
+    },
+    has(_target, prop) {
+      if (typeof prop === "string" && resolvedKeys.has(prop)) {
+        return true;
+      }
+      return Reflect.has(source, prop);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop === "string" && resolvedKeys.has(prop)) {
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      }
+      const desc = Reflect.getOwnPropertyDescriptor(source, prop);
+      if (desc === undefined) {
+        return undefined;
+      }
+      return {
+        get: () => Reflect.get(source, prop, source),
+        enumerable: false,
+        configurable: true,
+      };
+    },
+    ownKeys(target) {
+      return Reflect.ownKeys(target);
+    },
+  });
+}
+
+function acceptsPlainRecord(type: DataType | undefined): boolean {
+  return DataType.isStruct(type) || isStringKeyedMap(type);
+}
+
+export function recordChildType(
+  type: DataType | undefined,
+  name: string,
+): DataType | undefined {
+  if (DataType.isStruct(type)) {
+    return type.children.find((child) => child.name === name)?.type;
+  }
+  if (isStringKeyedMap(type)) {
+    return type.children[0].type.children[1]?.type;
+  }
+  return undefined;
 }
 
 /**
@@ -664,7 +1193,11 @@ function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
 }
 
 /** A list or map column, possibly inside a struct, that contains structs. */
-type StructCollection = { path: string[]; type: DataType };
+type StructCollection = {
+  path: string[];
+  type: DataType;
+  label: string;
+};
 
 /** The item field of a list, or the key and value fields of a map. */
 function collectionFields(type: DataType): Field[] {
@@ -698,7 +1231,9 @@ function findStructCollections(
         ? []
         : findStructCollections(field.type.children, path);
     }
-    return containsStruct(field) ? [{ path, type: field.type }] : [];
+    return containsStruct(field)
+      ? [{ path, type: field.type, label: path.join(".") }]
+      : [];
   });
 }
 
@@ -793,7 +1328,9 @@ function assertKnownFields(
 
 function isDeferredValue(value: unknown): boolean {
   return (
-    value == null || (Array.isArray(value) && value.every(isDeferredValue))
+    value == null ||
+    (Array.isArray(value) && value.every(isDeferredValue)) ||
+    isEmptyRecord(value)
   );
 }
 
@@ -802,7 +1339,7 @@ function deferredValueMatchesType(value: unknown, type: DataType): boolean {
     return true;
   }
   if (!Array.isArray(value)) {
-    return false;
+    return isEmptyRecord(value) && DataType.isStruct(type);
   }
   if (DataType.isList(type)) {
     return value.every((item) =>

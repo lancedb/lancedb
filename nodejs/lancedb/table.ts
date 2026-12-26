@@ -11,6 +11,7 @@ import {
   validateCleanupOptions,
 } from "./cleanup";
 import { CompactionResult, decodeCompactionResult } from "./compaction";
+import { closeHandle, withHandle } from "./handle";
 import {
   PrewarmDataPlan,
   PrewarmDataResult,
@@ -28,6 +29,8 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type TableLike,
+  type Vector,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -35,6 +38,7 @@ import {
   isMultiVector,
   makeEmptyTable,
   tableFromIPC,
+  unpackQueryVectors,
 } from "./arrow";
 
 import {
@@ -45,8 +49,13 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import { getRegistry } from "./embedding/registry";
+import { TableEmbeddingFunctionCache } from "./embedding/cache";
 import {
+  type EmbeddingMetadataEntry,
+  parseEmbeddingMetadata,
+} from "./embedding/registry";
+import {
+  NotSupportedError,
   bindErrorTranslator,
   installLanceErrorTranslation,
   originalNative,
@@ -63,7 +72,7 @@ import {
 import { IndexBuildProgressEvent, IndexOptions } from "./indices";
 import { Job } from "./job";
 import { validateNonNegativeInteger } from "./materialized_view";
-import { MergeInsertBuilder } from "./merge";
+import { MergeInsertBuilder, createMergeInsertBuilder } from "./merge";
 import {
   AddColumnsResult,
   AddColumnsSql,
@@ -228,13 +237,14 @@ import {
   RecordBatchIterator,
   TakeQuery,
   VectorQuery,
+  closeNativeBatches,
   createAutoQuery,
   createEmbeddingQuery,
   instanceOfFullTextQuery,
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, toSQL } from "./util";
+import { IntoSql, containsExtendedDate, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -279,6 +289,8 @@ export interface AddDataOptions {
    * If "append" (the default) then the new data will be added to the table
    *
    * If "overwrite" then the new data will replace the existing data in the table.
+   * Data without rows empties the table: `[]` keeps the table's schema, and an
+   * Arrow table brings its own.
    */
   mode: "append" | "overwrite";
 
@@ -350,7 +362,10 @@ export interface PrewarmDataOptions {
   concurrency?: number;
 }
 
-/** Per-invocation compaction settings. Values must be safe integers. */
+/**
+ * Per-invocation compaction settings. Values must be safe integers.
+ * The TypeScript SDK does not expose Lance's `defer_index_remap` option.
+ */
 export interface CompactionOptions {
   /** Positive target rows per output fragment; also affects candidate selection. */
   targetRowsPerFragment?: number;
@@ -375,6 +390,16 @@ export interface OptimizeOptions {
    * } });
    */
   compactionOptions?: CompactionOptions;
+  /**
+   * Settings for the index step on LanceDB Embedded. Omit to update all
+   * indexes with Lance's default merge policy. Compaction and cleanup still
+   * apply to the whole table.
+   * @example
+   * await tbl.optimize({
+   *   indexOptions: { indexNames: ["vector_idx"], numIndicesToMerge: 0 },
+   * });
+   */
+  indexOptions?: OptimizeIndicesOptions;
   /**
    * If set then all versions older than the given date
    * be removed.  The current version will never be removed.
@@ -405,6 +430,8 @@ export interface OptimizeOptions {
 
 /** Settings for index maintenance on LanceDB Embedded. */
 export interface OptimizeIndicesOptions {
+  /** Positive safe integer limiting parallel workers for index builds. This is not a process-wide thread limit. */
+  numThreads?: number;
   /** Number of recent segments to merge, from 0 to 4294967295. Zero requests a new delta segment. Omit to let Lance select how to merge segments. */
   numIndicesToMerge?: number;
   /** Allow IVF partition rebalancing with an explicit merge count. Defaults to false. */
@@ -515,7 +542,12 @@ export interface RTEWriteSpec {
    * including ones created later. Pass `[]` for none.
    */
   maintainedIndexes?: string[];
-  /** Default `ShardWriter` configuration recorded in the MemWAL index. */
+  /**
+   * Default `ShardWriter` configuration recorded in the MemWAL index.
+   * If the writer rejects `max_wal_flush_interval_ms`, omit the key for the
+   * 100 ms default or set it to an integer string from `"1"` to `"60000"`.
+   * The timer is required even when `durable_write` is false.
+   */
   writerConfigDefaults?: Record<string, string>;
 }
 
@@ -621,7 +653,9 @@ export abstract class Table {
    *
    * It is safe to call this method multiple times.
    *
-   * Any attempt to use the table after it is closed will result in an error.
+   * Calls that are still running finish normally, and the resources are released
+   * after the last of them. Any attempt to use the table after it is closed will
+   * result in an error.
    */
   abstract close(): void;
   /** Return a brief description of the table */
@@ -665,9 +699,10 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint` and
-   * `Float32Array` with finite elements. For example, pass the result of
-   * `toArray()` on an Arrow Float32 vector.
+   * Direct column values also accept 64-bit `bigint`, `Float32Array` with
+   * finite elements, and the Arrow vectors that queries return for vector
+   * and list columns. A vector of dates, times, timestamps, decimals, structs or
+   * maps is rejected.
    *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
@@ -681,8 +716,8 @@ export abstract class Table {
   abstract update(
     opts: {
       values:
-        | Map<string, IntoSql | bigint | Float32Array>
-        | Record<string, IntoSql | bigint | Float32Array>;
+        | Map<string, IntoSql | bigint | Float32Array | Vector>
+        | Record<string, IntoSql | bigint | Float32Array | Vector>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -733,7 +768,22 @@ export abstract class Table {
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
 
-  /** Count the total number of rows in the dataset. */
+  /**
+   * Count the total number of rows in the dataset.
+   *
+   * On a namespace connection with QueryTable pushdown, the count runs
+   * on the namespace server: it uses the scalar `count_table_rows`
+   * operation on the selected snapshot, falling back to a bounded
+   * QueryTable count projecting only the narrowest fixed-width scalar
+   * column (at most 32 bytes) when the server does not implement the
+   * scalar operation, so the fallback response does not scale with
+   * payload width. When the schema has no eligible bounded column
+   * (for example only a binary payload or an embedding vector), the
+   * fallback projects the `_rowid` system column instead, whose
+   * fixed 8-byte width is independent of user column types, so the
+   * count still succeeds without transferring payloads.
+   * Authorization failures never fall back: they propagate.
+   */
   abstract countRows(filter?: string): Promise<number>;
   /**
    * Delete the rows that satisfy the predicate.
@@ -777,7 +827,9 @@ export abstract class Table {
    *
    * @example
    * // If the column has a vector (fixed size list) data type then
-   * // an IvfPq vector index will be created.
+   * // an IvfPq vector index will be created. A multivector column gets one
+   * // with cosine distance, and a binary (uint8) vector column gets an
+   * // IvfFlat index with hamming distance.
    * const table = await conn.openTable("my_table");
    * await table.createIndex("vector");
    * @example
@@ -942,9 +994,10 @@ export abstract class Table {
    * Create a {@link Query} Builder.
    *
    * Queries allow you to search your existing data.  By default the query will
-   * return all the data in the table in no particular order.  The builder
+   * return all the data in the table.  The builder
    * returned by this method can be used to control the query using filtering,
-   * vector similarity, sorting, and more.
+   * vector similarity, sorting, and more. Use {@link Query#scanInOrder} to
+   * require manifest order.
    *
    * Note: By default, all columns are returned.  For best performance, you should
    * only fetch the columns you need.
@@ -982,7 +1035,7 @@ export abstract class Table {
    * @example
    * // Scan the full dataset
    * //
-   * // This query will return everything in the table in no particular order.
+   * // This query will return everything in the table.
    * for await (const batch of table.query()) {
    *   console.log(batch);
    * }
@@ -992,11 +1045,21 @@ export abstract class Table {
 
   /**
    * Create a query that returns a subset of the rows in the table.
+   *
+   * By default, result order is unspecified. Set `preserveOrder: true` to
+   * return found rows in input order, including repeated offsets. Missing
+   * offsets are omitted. Ordered takes buffer the distinct matching rows
+   * before returning results.
+   *
    * @param offsets The offsets of the rows to return.
+   * @param options Set `preserveOrder` to return rows in input order.
    * @returns A builder that can be used to parameterize the query.
    * @throws If an offset is not a non-negative safe integer.
    */
-  abstract takeOffsets(offsets: number[]): TakeQuery;
+  abstract takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery;
 
   /**
    * Create a query that returns a subset of the rows in the table.
@@ -1218,9 +1281,15 @@ export abstract class Table {
   /**
    * Search the table with a given query vector.
    *
-   * This is a convenience method for preparing a vector query and
-   * is the same thing as calling `nearestTo` on the builder returned
-   * by `query`.  @see {@link Query#nearestTo} for more details.
+   * This is a convenience method for preparing a vector query. For a single
+   * vector, it is the same thing as calling `nearestTo` on the builder
+   * returned by `query`.
+   *
+   * The vector can come from a row that a query returned, such as
+   * `row.vector`. A multivector row and an array of row vectors work too.
+   * A multivector row that mixes vectors and nulls is refused.
+   *
+   * @see {@link Query#nearestTo} for more details.
    */
   abstract vectorSearch(vector: IntoVector | MultiVector): VectorQuery;
   /**
@@ -1243,11 +1312,14 @@ export abstract class Table {
    * In LanceDB Enterprise the expression is planned by the
    * server, and the refresh runs as a server job -- see
    * {@link Table#refreshColumnAsync}.
-   * @param {AddColumnsSql[] | Field | Field[] | Schema} newColumnTransforms Either:
+   * @param newColumnTransforms Either:
    *   - An array of objects with column names and SQL expressions to calculate values
    *   - A single Arrow Field defining one column with its data type (column will be initialized with null values)
    *   - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
    *   - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+   *   - An Arrow Table containing only new columns, with one value per live row
+   *     in storage scan order (LanceDB Embedded only). Keep the table unchanged
+   *     between computing the values and adding them.
    *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
    *     with `outputGroup: true` they form one output group, such as the fields of one
    *     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -1256,6 +1328,8 @@ export abstract class Table {
    * containing the new version number of the table after adding the columns.
    * @example
    * ```ts
+   * // Given two live rows, attach their precomputed scores:
+   * await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
    * await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
    * const { rowsFilled } = await table.refreshColumn("doubled");
    * ```
@@ -1266,6 +1340,7 @@ export abstract class Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
@@ -1309,6 +1384,9 @@ export abstract class Table {
    * `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
    * Function refreshes. `retryPolicy` overrides user-code retries only when
    * repeating partial work is safe; set `maxAttempts: 1` to disable retries.
+   * `errorClassification` replaces the version's retry eligibility rules for
+   * this refresh. Use it with platform-managed retries. It is mutually
+   * exclusive with `retryPolicy`.
    * `maxConcurrency` overrides the registered default for this logical
    * execution only and is a positive integer; it is not an account-wide
    * quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
@@ -1666,6 +1744,8 @@ export abstract class Table {
   /**
    * Freeze every table shard's active memtable into a new SSTable.
    *
+   * This operation is available on LanceDB Enterprise tables only.
+   *
    * Returns once the freeze is committed. Freezing an empty memtable is a no-op,
    * so this is safe to call repeatedly.
    * @returns {Promise<void>}
@@ -1673,6 +1753,8 @@ export abstract class Table {
   abstract flushRTE(): Promise<void>;
   /**
    * Trigger a background SSTable compaction pass per table shard.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Returns once the passes are *dispatched*, not once they finish — watch
    * {@link Table#getRTEStats} for progress, or use
@@ -1682,6 +1764,8 @@ export abstract class Table {
   abstract compactRTE(): Promise<void>;
   /**
    * Converge this table's RTE write path into its base table.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Freezes once, then triggers compaction and polls until the SSTables that existed
    * at the start is gone. The target set is fixed at the start, so
@@ -1704,6 +1788,8 @@ export abstract class Table {
   abstract checkpointRTE(): Promise<void>;
   /**
    * Read live per-table-shard RTE state.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Answers "how far behind is my fresh tier", "which table shard is hot", and
    * "why is my fresh-tier vector search brute-force". Mutates no table state.
@@ -1728,6 +1814,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * Any operation that modifies the table fails while the handle is checked
+   * out, including when a concurrent `checkout()` lands before a mutation
+   * captures its snapshot. Call `checkoutLatest()` before retrying on the same
+   * handle, or open a separate table handle with `db.openTable(...)` for time
+   * travel alongside writes.
    *
    * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
    * `checkoutLatest()` returns to this handle's original branch. Restoring a
@@ -1775,6 +1867,11 @@ export abstract class Table {
    *
    * The table will be set back into standard mode, and will track the latest
    * version of the table.
+   *
+   * In LanceDB Embedded, if the table was dropped and created again at the same
+   * path, the handle can move to the new table, whose version can be lower. It
+   * can also miss the new table, because this compares commit times. Open the
+   * table again before writing to it.
    */
   abstract checkoutLatest(): Promise<void>;
 
@@ -1963,11 +2060,15 @@ export abstract class Table {
    *  you have added or modified 100,000 or more records or run more than 20 data
    *  modification operations.
    *
-   * On a LanceDB Enterprise (remote) table, only compaction is currently
-   * supported. Pruning old versions and index optimization are silently
-   * skipped there instead of being attempted, so this call resolves
-   * successfully, with zeroed pruning statistics, once the compaction job
-   * has been submitted; it does not wait for that job to finish.
+   * TypeScript callers cannot enable deferred index remapping. On tables
+   * with stable row IDs, deferring remapping in Lance requires every index
+   * to store row addresses and support fragment reuse. Vector indexes store
+   * stable row IDs by default, and older indexes may also be incompatible.
+   *
+   * LanceDB Enterprise supports only compaction. Supplying `indexOptions`,
+   * `cleanupOlderThan` or `deleteUnverified: true` rejects the call before
+   * submission. Otherwise the call resolves with zeroed pruning statistics
+   * when the compaction job is submitted.
    * `compactionOptions` can tune the four per-job settings documented in
    * {@link CompactionOptions}. Older-server errors are propagated without
    * retrying with the settings removed.
@@ -2110,7 +2211,8 @@ function wrapIndexProgress(
 }
 
 export class LocalTable extends Table {
-  private readonly inner: _NativeTable;
+  private inner: _NativeTable;
+  private readonly embeddingCache = new TableEmbeddingFunctionCache();
 
   constructor(inner: _NativeTable) {
     super();
@@ -2124,7 +2226,8 @@ export class LocalTable extends Table {
   }
 
   close(): void {
-    this.inner.close();
+    this.embeddingCache.clear();
+    this.inner = bindErrorTranslator(closeHandle(this.inner));
   }
 
   display(): string {
@@ -2139,6 +2242,16 @@ export class LocalTable extends Table {
   }
 
   async add(data: Data, options?: Partial<AddDataOptions>): Promise<AddResult> {
+    return await withHandle(this.inner, (inner) =>
+      this.addTo(inner, data, options),
+    );
+  }
+
+  private async addTo(
+    inner: _NativeTable,
+    data: Data,
+    options?: Partial<AddDataOptions>,
+  ): Promise<AddResult> {
     if (
       options?.retries !== undefined &&
       (!Number.isInteger(options.retries) ||
@@ -2148,7 +2261,12 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const buffer = await addDataToBuffer(data, mode, () => this.inner.schema());
+    const buffer = await addDataToBuffer(
+      data,
+      mode,
+      () => inner.schema(),
+      this.embeddingCache,
+    );
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -2168,7 +2286,7 @@ export class LocalTable extends Table {
           }
         }
       : undefined;
-    return await this.inner.add(
+    return await inner.add(
       buffer,
       mode,
       progress,
@@ -2180,11 +2298,17 @@ export class LocalTable extends Table {
   async beginWrite(
     mode: AddDataOptions["mode"] = "append",
   ): Promise<StagedWrite> {
-    return new StagedWrite(await this.inner.beginWrite(mode));
+    return new StagedWrite(
+      await this.inner.beginWrite(mode),
+      this.embeddingCache,
+    );
   }
 
   async openWrite(writeId: string): Promise<StagedWrite> {
-    return new StagedWrite(await this.inner.openWrite(writeId));
+    return new StagedWrite(
+      await this.inner.openWrite(writeId),
+      this.embeddingCache,
+    );
   }
 
   async update(
@@ -2192,12 +2316,22 @@ export class LocalTable extends Table {
       | (Map<string, string> | Record<string, string>)
       | ({
           values:
-            | Map<string, IntoSql | bigint | Float32Array>
-            | Record<string, IntoSql | bigint | Float32Array>;
+            | Map<string, IntoSql | bigint | Float32Array | Vector>
+            | Record<string, IntoSql | bigint | Float32Array | Vector>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
         } & Partial<UpdateOptions>),
+    options?: Partial<UpdateOptions>,
+  ): Promise<UpdateResult> {
+    return await withHandle(this.inner, (inner) =>
+      this.updateIn(inner, optsOrUpdates, options),
+    );
+  }
+
+  private async updateIn(
+    inner: _NativeTable,
+    optsOrUpdates: Parameters<LocalTable["update"]>[0],
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
     const isMapObject = (obj: unknown): obj is Map<string, string> => {
@@ -2234,20 +2368,23 @@ export class LocalTable extends Table {
         columns = Array.from(optsOrUpdates.entries());
         predicate = options?.where;
         break;
-      case isValues && isMapObject(optsOrUpdates.values):
-        columns = Array.from(optsOrUpdates.values.entries()).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
+      case isValues: {
+        const entries = isMapObject(optsOrUpdates.values)
+          ? Array.from(optsOrUpdates.values.entries())
+          : Object.entries(optsOrUpdates.values);
+        const schema = entries.some(([, value]) => containsExtendedDate(value))
+          ? await this.schema()
+          : undefined;
+        columns = entries.map(([name, value]) => {
+          const type =
+            schema !== undefined && containsExtendedDate(value)
+              ? schema.fields.find((field) => field.name === name)?.type
+              : undefined;
+          return [name, toSQL(value, type)];
+        });
         predicate = optsOrUpdates.where;
         break;
-      case isValues && !isMapObject(optsOrUpdates.values):
-        columns = Object.entries(optsOrUpdates.values).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
-        predicate = optsOrUpdates.where;
-        break;
+      }
 
       case isValuesSql && isMapObject(optsOrUpdates.valuesSql):
         columns = Array.from(optsOrUpdates.valuesSql.entries());
@@ -2264,7 +2401,7 @@ export class LocalTable extends Table {
         columns = Object.entries(optsOrUpdates as Record<string, string>);
         predicate = options?.where;
     }
-    return await this.inner.update(predicate, columns);
+    return await inner.update(predicate, columns);
   }
 
   async countRows(filter?: string): Promise<number> {
@@ -2347,8 +2484,8 @@ export class LocalTable extends Table {
     options?: PrewarmDataOptions,
   ): Promise<Job<PrewarmDataResult>> {
     return new Job(
-      await this.inner.prewarmDataAsync(
-        await toNativePrewarmDataOptions(options),
+      await withHandle(this.inner, async (inner) =>
+        inner.prewarmDataAsync(await toNativePrewarmDataOptions(options)),
       ),
       decodePrewarmDataResult,
     );
@@ -2358,8 +2495,8 @@ export class LocalTable extends Table {
     options?: PrewarmDataOptions,
   ): Promise<PrewarmDataPlan> {
     return decodePrewarmDataPlan(
-      await this.inner.explainPrewarmData(
-        await toNativePrewarmDataOptions(options),
+      await withHandle(this.inner, async (inner) =>
+        inner.explainPrewarmData(await toNativePrewarmDataOptions(options)),
       ),
     );
   }
@@ -2372,12 +2509,15 @@ export class LocalTable extends Table {
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
-  takeOffsets(offsets: number[]): TakeQuery {
+  takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery {
     validateOffsets(offsets);
-    return new TakeQuery(this.inner.takeOffsets(offsets), {
-      table: this.inner,
-      withRowId: false,
-    });
+    return new TakeQuery(
+      this.inner.takeOffsets(offsets, options?.preserveOrder),
+      { table: this.inner, withRowId: false },
+    );
   }
 
   takeRowIds(rowIds: readonly (bigint | number)[]): TakeQuery {
@@ -2421,9 +2561,8 @@ export class LocalTable extends Table {
     requests: readonly BlobRangeRequest[],
     options?: BlobReadOptions,
   ): Promise<(Buffer | null)[]> {
-    const rowIds = rowIdsToBigInts(requests.map((request) => request.rowId));
-    const ranges = requests.map((request, i) => ({
-      rowId: rowIds[i],
+    const ranges = requests.map((request) => ({
+      rowId: rowIdToBigInt(request.rowId),
       offset: request.offset,
       length: request.length,
     }));
@@ -2509,19 +2648,28 @@ export class LocalTable extends Table {
       metadata: string,
       emptyError: string,
       checkDeadline?: () => void,
+      targetColumn?: string,
     ) => {
-      const functions = await getRegistry().parseFunctions(
-        new Map([["embedding_functions", metadata]]),
-      );
-      checkDeadline?.();
-      // TODO: Support multiple embedding functions
-      const embeddingFunc = functions.values().next().value;
-      if (!embeddingFunc) {
+      const entries = parseEmbeddingMetadata(metadata);
+      this.embeddingCache.retain(entries.map((entry) => entry.vectorColumn));
+      const entry = selectEmbeddingEntry(entries, targetColumn);
+      if (!entry) {
         throw new Error(emptyError);
       }
+      const resolved = await this.embeddingCache.resolveDeferred(
+        entry,
+        emptyError,
+      );
+      try {
+        checkDeadline?.();
+        resolved.commit();
+      } catch (error) {
+        resolved.discard();
+        throw error;
+      }
       return {
-        column: embeddingFunc.vectorColumn,
-        vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+        column: entry.vectorColumn,
+        vector: await resolved.function.computeQueryEmbeddings(query),
       };
     };
 
@@ -2541,26 +2689,28 @@ export class LocalTable extends Table {
 
     return createEmbeddingQuery(
       this.inner,
-      (metadata, checkDeadline) =>
+      (metadata, checkDeadline, targetColumn) =>
         resolveEmbedding(
           metadata,
           "No embedding functions are defined in the table",
           checkDeadline,
+          targetColumn,
         ),
       queryType === "hybrid" ? { query, columns } : undefined,
     );
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
-    if (isMultiVector(vector)) {
-      let query = this.query().nearestTo(vector[0]);
-      for (const v of vector.slice(1)) {
+    const unpacked = unpackQueryVectors(vector);
+    if (isMultiVector(unpacked)) {
+      let query = this.query().nearestTo(unpacked[0]);
+      for (const v of unpacked.slice(1)) {
         query = query.addQueryVector(v);
       }
       return query;
     }
 
-    return this.query().nearestTo(vector);
+    return this.query().nearestTo(unpacked);
   }
 
   // TODO: Support BatchUDF
@@ -2571,6 +2721,7 @@ export class LocalTable extends Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
@@ -2583,6 +2734,21 @@ export class LocalTable extends Table {
       return await this.inner.addComputedColumns(
         newColumnTransforms.computed,
         newColumnTransforms.outputGroup,
+      );
+    }
+
+    if (
+      typeof newColumnTransforms === "object" &&
+      newColumnTransforms !== null &&
+      isArrowTable(newColumnTransforms)
+    ) {
+      if (!this.inner.isNative()) {
+        throw new NotSupportedError(
+          "Adding columns from an Arrow Table requires LanceDB Embedded",
+        );
+      }
+      return await withHandle(this.inner, async (inner) =>
+        inner.addColumnsFromData(await fromDataToBuffer(newColumnTransforms)),
       );
     }
 
@@ -2610,8 +2776,9 @@ export class LocalTable extends Table {
     if (schema !== undefined) {
       // Convert schema to buffer using Arrow IPC format
       const emptyTable = makeEmptyTable(schema);
-      const schemaBuf = await fromTableToBuffer(emptyTable);
-      return await this.inner.addColumnsWithSchema(schemaBuf);
+      return await withHandle(this.inner, async (inner) =>
+        inner.addColumnsWithSchema(await fromTableToBuffer(emptyTable)),
+      );
     }
 
     // Handle SQL expressions (existing functionality)
@@ -2960,6 +3127,7 @@ export class LocalTable extends Table {
 
   async optimize(options?: Partial<OptimizeOptions>): Promise<OptimizeStats> {
     validateCompactionOptions(options?.compactionOptions);
+    validateIndexOptions(options?.indexOptions);
     const cleanupOlderThan = options?.cleanupOlderThan;
     let cleanupOlderThanMs: number | undefined;
     if (cleanupOlderThan !== undefined) {
@@ -2972,19 +3140,12 @@ export class LocalTable extends Table {
       cleanupOlderThanMs,
       options?.deleteUnverified,
       options?.compactionOptions,
+      options?.indexOptions,
     );
   }
 
   async optimizeIndices(options?: OptimizeIndicesOptions): Promise<void> {
-    await this.inner.optimizeIndices(
-      options?.numIndicesToMerge,
-      options?.enablePartitionRebalancing,
-      options?.indexNames,
-      options?.retrain,
-      options?.maxRowsPerTask,
-      options?.maxRowsPerSegment,
-      options?.maxRowsToConsolidate,
-    );
+    await this.inner.optimizeIndices(options);
   }
 
   async listIndices(): Promise<IndexConfig[]> {
@@ -3032,10 +3193,11 @@ export class LocalTable extends Table {
 
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     on = Array.isArray(on) ? on : [on];
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.inner.mergeInsert(on),
       undefined,
-      this.inner.schema(),
+      undefined,
+      this.embeddingCache,
     );
   }
 
@@ -3220,16 +3382,89 @@ function isSchemaLike(value: unknown): value is SchemaLike {
   );
 }
 
+function unquoteColumnIdentifier(column: string): string | undefined {
+  if (column.length < 2 || !column.startsWith("`") || !column.endsWith("`")) {
+    return undefined;
+  }
+  const inner = column.slice(1, -1);
+  let result = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "`") {
+      if (inner[i + 1] !== "`") {
+        return undefined;
+      }
+      result += "`";
+      i += 1;
+    } else {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function selectEmbeddingEntry(
+  entries: EmbeddingMetadataEntry[],
+  targetColumn?: string,
+): EmbeddingMetadataEntry | undefined {
+  if (targetColumn !== undefined) {
+    // Match Lance field-path parsing: decode a single-segment backtick-quoted
+    // identifier first, without falling back to the raw literal string.
+    const unquoted = unquoteColumnIdentifier(targetColumn);
+    if (unquoted !== undefined) {
+      const quoted = entries.find((entry) => entry.vectorColumn === unquoted);
+      if (quoted !== undefined) {
+        return quoted;
+      }
+    } else if (!/[.`]/.test(targetColumn)) {
+      const literal = entries.find(
+        (entry) => entry.vectorColumn === targetColumn,
+      );
+      if (literal !== undefined) {
+        return literal;
+      }
+    }
+  }
+  return entries[0];
+}
+
+function retainEmbeddingColumns(
+  embeddingCache: TableEmbeddingFunctionCache | undefined,
+  schema: Schema,
+): void {
+  if (embeddingCache === undefined) {
+    return;
+  }
+  const raw = schema.metadata.get("embedding_functions");
+  embeddingCache.retain(
+    raw === undefined
+      ? []
+      : parseEmbeddingMetadata(raw).map((entry) => entry.vectorColumn),
+  );
+}
+
 async function addDataToBuffer(
   data: Data,
   mode: AddDataOptions["mode"],
   inputSchemaBytes: () => Promise<Buffer>,
+  embeddingCache?: TableEmbeddingFunctionCache,
 ): Promise<Buffer> {
   if (mode === "overwrite" && isArrowTable(data)) {
-    return fromDataToBuffer(data, undefined, sanitizeSchema(data.schema));
+    const schema = sanitizeSchema(data.schema);
+    retainEmbeddingColumns(embeddingCache, schema);
+    return fromDataToBuffer(
+      data,
+      undefined,
+      schema,
+      embeddingCache !== undefined ? { embeddingCache } : undefined,
+    );
   }
   const schema = tableFromIPC(await inputSchemaBytes()).schema;
-  return fromDataToBuffer(data, undefined, schema, { schemaTrusted: true });
+  retainEmbeddingColumns(embeddingCache, schema);
+  return fromDataToBuffer(data, undefined, schema, {
+    schemaTrusted: true,
+    embeddingCache,
+  });
 }
 
 /**
@@ -3239,10 +3474,15 @@ async function addDataToBuffer(
  */
 export class StagedWrite {
   readonly #inner: NativeStagedWrite;
+  readonly #embeddingCache?: TableEmbeddingFunctionCache;
 
   /** @hidden */
-  constructor(inner: NativeStagedWrite) {
+  constructor(
+    inner: NativeStagedWrite,
+    embeddingCache?: TableEmbeddingFunctionCache,
+  ) {
     this.#inner = bindErrorTranslator(inner);
+    this.#embeddingCache = embeddingCache;
   }
 
   /** The opaque identifier to pass to {@link Table.openWrite}. */
@@ -3262,8 +3502,11 @@ export class StagedWrite {
    * nested field metadata are supported.
    */
   async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
-    const buffer = await addDataToBuffer(data, this.#inner.mode, () =>
-      this.#inner.inputSchema(),
+    const buffer = await addDataToBuffer(
+      data,
+      this.#inner.mode,
+      () => this.#inner.inputSchema(),
+      this.#embeddingCache,
     );
     await this.#inner.add(buffer, options?.idempotencyKey);
   }
@@ -3328,6 +3571,21 @@ export class TableDelta {
   /** Stream inserted and updated rows in `(beginVersion, endVersion]`. */
   upsertedRows(): TableDeltaReader {
     return tableDeltaReader(() => this.#inner.upsertedRows());
+  }
+
+  /**
+   * Stream checkpoint values of rows present at begin and absent at end.
+   * Values and column names come from the begin snapshot, not the last
+   * version before deletion. Omit columns for all user columns, or use
+   * an empty list for IDs alone. The reader appends `_rowid`.
+   */
+  deletedRows(options?: { columns?: readonly string[] }): TableDeltaReader {
+    const requested = options?.columns;
+    if (requested !== undefined && !Array.isArray(requested)) {
+      throw new TypeError("columns must be an array of column names");
+    }
+    const columns = requested === undefined ? undefined : [...requested];
+    return tableDeltaReader(() => this.#inner.deletedRows(columns));
   }
 
   /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */
@@ -3506,8 +3764,13 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 
   async #release(): Promise<void> {
     const iterator = this.#iterator;
+    const setup = this.#setup;
     this.#iterator = undefined;
     this.#setup = undefined;
+    if (iterator === undefined && setup !== undefined) {
+      // `schema()` opened the stream, but no batch was read.
+      await closeNativeBatches(setup);
+    }
     if (iterator?.return !== undefined) {
       try {
         await iterator.return();
@@ -3719,21 +3982,41 @@ function toBlobFiles(
 }
 
 function rowIdsToBigInts(rowIds: readonly (bigint | number)[]): bigint[] {
-  return rowIds.map((id) => {
-    if (typeof id === "bigint") {
-      return id;
+  return rowIds.map(rowIdToBigInt);
+}
+
+function rowIdToBigInt(id: bigint | number): bigint {
+  if (typeof id === "bigint") {
+    return id;
+  }
+  if (!Number.isInteger(id)) {
+    throw new Error("Row id must be an integer (or bigint)");
+  }
+  if (id < 0) {
+    throw new Error("Row id cannot be negative");
+  }
+  if (!Number.isSafeInteger(id)) {
+    throw new Error("Row id is too large for number; use bigint instead");
+  }
+  return BigInt(id);
+}
+
+function validateIndexOptions(options?: OptimizeIndicesOptions): void {
+  const supported = new Set([
+    "numThreads",
+    "numIndicesToMerge",
+    "enablePartitionRebalancing",
+    "indexNames",
+    "retrain",
+    "maxRowsPerTask",
+    "maxRowsPerSegment",
+    "maxRowsToConsolidate",
+  ]);
+  for (const key of Object.keys(options ?? {})) {
+    if (!supported.has(key)) {
+      throw new Error(`Unsupported index option: ${key}`);
     }
-    if (!Number.isInteger(id)) {
-      throw new Error("Row id must be an integer (or bigint)");
-    }
-    if (id < 0) {
-      throw new Error("Row id cannot be negative");
-    }
-    if (!Number.isSafeInteger(id)) {
-      throw new Error("Row id is too large for number; use bigint instead");
-    }
-    return BigInt(id);
-  });
+  }
 }
 
 function validateCompactionOptions(options?: CompactionOptions): void {

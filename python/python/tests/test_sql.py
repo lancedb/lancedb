@@ -24,14 +24,8 @@ class FakeNativeQuery:
     id = UUID("0198f1b2-c3d4-7e5f-8123-456789abcdef")
     job_id = None
 
-    def __init__(self):
-        self.cancelled = False
-
     async def reader(self):
         return pa.table({"value": [1, 2]})
-
-    async def cancel(self):
-        self.cancelled = True
 
 
 class FakeNativeConnection:
@@ -252,6 +246,44 @@ def test_positional_parameters_keep_their_types():
     assert sent.tobytes() == vector.tobytes()
 
 
+def test_non_native_numpy_parameters():
+    vector = np.ma.array(
+        [1.5, 2.5], mask=[False, True], dtype=np.dtype("f4").newbyteorder("S")
+    )
+    count = np.array(7, dtype=np.dtype("i4").newbyteorder("S"))
+    batch = to_parameter_batch({"v": vector, "k": count})
+
+    assert batch.schema.types == [pa.list_(pa.float32(), 2), pa.int32()]
+    assert batch.to_pylist() == [{"v": [1.5, None], "k": 7}]
+
+
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+def test_numpy_time_unit_multiplier_parameters(kind):
+    values = np.array([2, "NaT"], dtype=f"{kind}[3ms]")
+    batch = to_parameter_batch(
+        [values[0], values[:1].reshape(()), values, [values[0], values[1]]]
+    )
+
+    plain = values.astype(f"{kind}[ms]")
+    expected = pa.array(plain[:1])
+    assert batch.column(0) == expected
+    assert batch.column(1) == expected
+    assert batch.column(2) == pa.FixedSizeListArray.from_arrays(pa.array(plain), 2)
+    assert batch.column(3).to_pylist() == [pa.array(plain).to_pylist()]
+    assert expected[0].value == 6
+
+
+def test_numpy_time_unit_multiplier_parameter_overflow():
+    with pytest.raises(OverflowError, match="out of range"):
+        to_parameter_batch({"t": np.timedelta64(2**62, "3ms")})
+
+    # A masked value is sent as null, however large it is.
+    cells = np.empty(2, dtype=object)
+    cells[:] = [np.timedelta64(2**62, "3ms"), np.timedelta64(2, "3ms")]
+    batch = to_parameter_batch({"t": np.ma.array(cells, mask=[True, False])})
+    assert batch.to_pylist() == [{"t": [None, timedelta(milliseconds=6)]}]
+
+
 def test_named_parameters_and_batches():
     half = pa.array(np.array([1.0, 2.0], dtype=np.float16))
     batch = to_parameter_batch({"vector": half, "k": 3})
@@ -262,6 +294,13 @@ def test_named_parameters_and_batches():
     assert to_parameter_batch(row) is row
     assert to_parameter_batch(pa.table({"id": [1]})).equals(row)
     assert to_parameter_batch(None) is None
+
+    # Rust cannot import a struct that has an offset inside another struct.
+    points = pa.array([{"point": {"x": 1}}, {"point": {"x": 2}}])
+    row = pa.record_batch({"shape": points}).slice(1)
+    batch = to_parameter_batch(row)
+    assert batch.equals(row)
+    assert batch.column("shape").field("point").offset == 0
 
 
 @pytest.mark.parametrize(
@@ -279,6 +318,37 @@ def test_parameters_are_exactly_one_row(parameters):
 def test_parameters_must_be_a_collection(parameters):
     with pytest.raises(TypeError, match="query parameters"):
         to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(np.array([], dtype=np.float32), id="numpy-float32"),
+        pytest.param(np.array([], dtype=np.int64), id="numpy-int64"),
+        pytest.param(pa.array([], type=pa.float32()), id="pyarrow-array"),
+        pytest.param(pa.chunked_array([], type=pa.float32()), id="chunked-empty"),
+        pytest.param(
+            pa.chunked_array([pa.array([], type=pa.float32())]),
+            id="chunked-empty-chunk",
+        ),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_vector_parameter_raises_value_error(value, named):
+    parameters = {"vector": value} if named else [value]
+    with pytest.raises(ValueError, match="vector query parameter must not be empty"):
+        to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_list_scalar_parameter_is_preserved(named):
+    scalar = pa.scalar([], type=pa.list_(pa.float32()))
+    batch = to_parameter_batch({"items": scalar} if named else [scalar])
+    assert batch is not None
+    assert batch.num_rows == 1
+    assert batch.schema.names == ["items" if named else "1"]
+    assert batch.schema.types == [pa.list_(pa.float32())]
+    assert batch.column(0).to_pylist() == [[]]
 
 
 @pytest.mark.asyncio
@@ -642,16 +712,60 @@ def test_sync_sql_execution_controls_are_forwarded(method):
 
 
 @pytest.mark.asyncio
-async def test_async_query_cancellation_reaches_the_native_handle():
-    native = FakeNativeQuery()
-    await AsyncQuery(native).cancel()
-    assert native.cancelled
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_cancel_sql_stream(asynchronous):
+    flight = pytest.importorskip("pyarrow.flight")
+    from lancedb.exceptions import JobCancelledError
 
+    release = threading.Event()
+    batch = pa.record_batch({"value": [42]})
 
-def test_sync_query_cancellation_reaches_the_native_handle():
-    native = FakeNativeQuery()
-    Query(AsyncQuery(native)).cancel()
-    assert native.cancelled
+    class Server(flight.FlightServerBase):
+        def do_get(self, context, ticket):
+            def batches():
+                yield batch
+                release.wait(timeout=10)
+
+            return flight.GeneratorStream(batch.schema, batches())
+
+    with Server("grpc://127.0.0.1:0") as server:
+        options = {
+            "api_key": "test-key",
+            "host_override": "http://localhost:10024",
+            "sql_host_override": f"grpc://127.0.0.1:{server.port}",
+        }
+        try:
+            if asynchronous:
+                db = await lancedb.connect_async("db://analytics", **options)
+                query = await db.execute_query_async("SELECT 42")
+                reader = await query.reader()
+                await query.cancel()
+                with pytest.raises(JobCancelledError):
+                    await anext(reader)
+                assert (await db.describe_query(query.id)).status == "cancelled"
+            else:
+                db = lancedb.connect("db://analytics", **options)
+                query = db.execute_query_async("SELECT 42")
+                reader = query.reader()
+                query.cancel()
+                with pytest.raises(JobCancelledError):
+                    reader.read_next_batch()
+                assert db.describe_query(query.id).status == "cancelled"
+        finally:
+            release.set()
+
+        if asynchronous:
+            query = await db.execute_query_async("SELECT 42")
+            assert [row async for row in await query.reader()] == [batch]
+            await query.cancel()
+            description = await query.describe()
+        else:
+            query = db.execute_query_async("SELECT 42")
+            assert list(query.reader()) == [batch]
+            query.cancel()
+            description = query.describe()
+        assert description.status == "finished"
+        assert "progress=1.0" in repr(description)
 
 
 @pytest.mark.asyncio

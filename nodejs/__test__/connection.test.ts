@@ -6,6 +6,7 @@ import { join } from "path";
 import { Field, Float64, Int32, Schema, Struct, Utf8 } from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Table, connect, connectNamespace } from "../lancedb";
+import { LocalConnection } from "../lancedb/connection";
 import { LocalTable } from "../lancedb/table";
 
 async function collectNames(items: AsyncIterable<string>): Promise<string[]> {
@@ -130,6 +131,27 @@ describe("given a connection", () => {
     await expect(db.openTable("non-existent")).rejects.toThrow("was not found");
   });
 
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32])(
+    "should reject an invalid index cache size (%s) when opening a table",
+    async (indexCacheSize) => {
+      await db.createTable("samples", [{ id: 1 }]);
+      await expect(
+        db.openTable("samples", undefined, { indexCacheSize }),
+      ).rejects.toThrow(/indexCacheSize must be an integer/);
+    },
+  );
+
+  it.each([0, 16])(
+    "should open a table with a valid index cache size (%s)",
+    async (indexCacheSize) => {
+      await db.createTable("samples", [{ id: 1 }]);
+      const table = await db.openTable("samples", undefined, {
+        indexCacheSize,
+      });
+      await expect(table.countRows()).resolves.toBe(1);
+    },
+  );
+
   it("should raise an error if any operation is tried after it is closed", async () => {
     expect(db.isOpen()).toBe(true);
     await db.close();
@@ -139,6 +161,31 @@ describe("given a connection", () => {
     await expect(db.renameTable("a", "b")).rejects.toThrow(
       "Connection is closed",
     );
+  });
+
+  it("should let running calls finish when it is closed", async () => {
+    await db.createTable("a", [{ id: 1 }]);
+    const handle = (db as LocalConnection).inner;
+    const listing = Array.from({ length: 20 }, () => db.tableNames());
+    const missing = expect(db.openTable("missing")).rejects.toThrow("missing");
+    const creating = db.createTable("b", [{ id: 1 }, { id: 2 }]);
+    const creatingEmpty = db.createEmptyTable(
+      "c",
+      new Schema([new Field("id", new Int32())]),
+    );
+
+    db.close();
+    expect(db.isOpen()).toBe(false);
+    expect(() => db.close()).not.toThrow();
+    await expect(db.tableNames()).rejects.toThrow("Connection is closed");
+
+    for (const names of await Promise.all(listing)) {
+      expect(names).toContain("a");
+    }
+    await missing;
+    await expect((await creating).countRows()).resolves.toBe(2);
+    await expect((await creatingEmpty).countRows()).resolves.toBe(0);
+    expect(handle.isOpen()).toBe(false);
   });
 
   it("should report renameTable as unsupported on an OSS connection", async () => {
@@ -796,22 +843,7 @@ describe("clone table functionality", () => {
     }
   });
 
-  it("should fail when attempting deep clone", async () => {
-    // Create source table with some data
-    const data = [
-      { id: 1, text: "hello", vector: [1.0, 2.0] },
-      { id: 2, text: "world", vector: [3.0, 4.0] },
-    ];
-    await db.createTable("source", data);
-
-    // Try to create a deep clone (should fail)
-    const sourceUri = `${tmpDir.name}/source.lance`;
-    await expect(
-      db.cloneTable("cloned", sourceUri, { isShallow: false }),
-    ).rejects.toThrow("Deep clone is not yet implemented");
-  });
-
-  it("should reject invalid sourceVersion values and read sourceVersion once", async () => {
+  it("should reject invalid sourceVersion values and read sourceVersion and existOk once", async () => {
     const source = await db.createTable("source", [{ id: 1 }]);
     await source.add([{ id: 2 }]);
     const sourceUri = `${tmpDir.name}/source.lance`;
@@ -828,16 +860,22 @@ describe("clone table functionality", () => {
       ).rejects.toThrow("sourceVersion must be a non-negative integer");
     }
 
-    // Getter TOCTOU: sourceVersion must only be read once.
-    let reads = 0;
+    // Getter TOCTOU: sourceVersion and existOk must each only be read once.
+    let versionReads = 0;
+    let existOkReads = 0;
     const opts = {
       get sourceVersion() {
-        reads += 1;
-        return reads === 1 ? 1 : -1;
+        versionReads += 1;
+        return versionReads === 1 ? 1 : -1;
+      },
+      get existOk() {
+        existOkReads += 1;
+        return existOkReads === 1;
       },
     };
     const cloned = await db.cloneTable("cloned_once", sourceUri, opts);
-    expect(reads).toBe(1);
+    expect(versionReads).toBe(1);
+    expect(existOkReads).toBe(1);
     expect(await cloned.countRows()).toBe(1);
   });
 });

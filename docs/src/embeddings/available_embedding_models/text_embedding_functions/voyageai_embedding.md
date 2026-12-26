@@ -16,6 +16,7 @@ Supported models are:
 
 **Voyage-3 Series**
 
+- voyage-3-large
 - voyage-3
 - voyage-3-lite
 
@@ -24,6 +25,7 @@ Supported models are:
 - voyage-finance-2
 - voyage-multilingual-2
 - voyage-law-2
+- voyage-code-3
 - voyage-code-2
 
 
@@ -31,32 +33,30 @@ Supported parameters (to be passed in `create` method) are:
 
 | Parameter | Type | Default Value | Description |
 |---|---|--------|---------|
-| `name` | `str` | `None` | The model ID of the model to use. Supported base models for Text Embeddings: voyage-4, voyage-4-lite, voyage-4-large, voyage-3, voyage-3-lite, voyage-finance-2, voyage-multilingual-2, voyage-law-2, voyage-code-2 |
+| `name` | `str` | `None` | The model ID of the model to use. Supported base models for Text Embeddings: voyage-4, voyage-4-lite, voyage-4-large, voyage-3-large, voyage-3, voyage-3-lite, voyage-finance-2, voyage-multilingual-2, voyage-law-2, voyage-code-3, voyage-code-2 |
 | `input_type` | `str` | `None` | Type of the input text. Default to None. Other options: query, document. |
 | `truncation` | `bool` | `True` | Whether to truncate the input texts to fit within the context length. |
 
 
 Usage Example:
-    
+
 ```python
-    import lancedb
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.embeddings import EmbeddingFunctionRegistry
+import lancedb
+from lancedb.pydantic import LanceModel, Vector
+from lancedb.embeddings import get_registry
 
-    voyageai = EmbeddingFunctionRegistry
-        .get_instance()
-        .get("voyageai")
-        .create(name="voyage-3")
+voyageai = get_registry().get("voyageai").create(name="voyage-3")
 
-    class TextModel(LanceModel):
-        text: str = voyageai.SourceField()
-        vector: Vector(voyageai.ndims()) =  voyageai.VectorField()
 
-    data = [ { "text": "hello world" },
-            { "text": "goodbye world" }]
+class TextModel(LanceModel):
+    text: str = voyageai.SourceField()
+    vector: Vector(voyageai.ndims()) = voyageai.VectorField()
 
-    db = lancedb.connect("~/.lancedb")
-    tbl = db.create_table("test", schema=TextModel, mode="overwrite")
 
-    tbl.add(data)
+data = [{"text": "hello world"}, {"text": "goodbye world"}]
+
+db = lancedb.connect("~/.lancedb")
+tbl = db.create_table("test", schema=TextModel, mode="overwrite")
+
+tbl.add(data)
 ```

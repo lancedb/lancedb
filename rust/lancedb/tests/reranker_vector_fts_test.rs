@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow::buffer::OffsetBuffer;
+use arrow::compute::concat_batches;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Int32Array, ListArray, RecordBatch, StringArray,
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use lance::dataset::ROW_ID;
+use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
+use lancedb::arrow::SendableRecordBatchStream;
 use lancedb::index::Index;
 use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select};
-use lancedb::rerankers::{Reranker, rrf::RRFReranker};
+use lancedb::rerankers::{Reranker, cohere::CohereReranker, rrf::RRFReranker};
 use lancedb::{DistanceType, Error, Result, Table, connect};
 use tempfile::TempDir;
 
@@ -332,5 +337,112 @@ async fn vector_rerank_accepts_a_multivector_list_but_rejects_independent_querie
             .values()
             .as_ref(),
         &[1.0 / 61.0]
+    );
+}
+
+/// Answers `count` rerank requests, ranking the second document first.
+fn cohere_server(count: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/rerank", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(count) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                let line = line.to_ascii_lowercase();
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let body = r#"{"results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.4}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn cohere_keeps_a_stored_column_named_like_the_other_search_score() {
+    let stored = Arc::new(Int32Array::from(vec![95, 80])) as ArrayRef;
+    let batch = |name: &str| {
+        search_batch(
+            1,
+            vec!["dog dog", "dog in a garden"],
+            vec![[1.0, 0.0], [2.0, 0.0]],
+        )
+        .try_with_column(Field::new(name, DataType::Int32, false), stored.clone())
+        .unwrap()
+    };
+    let db = connect("memory://").execute().await.unwrap();
+    let vector_table = db
+        .create_table("vector", batch("_score"))
+        .execute()
+        .await
+        .unwrap();
+    let fts_table = db
+        .create_table("fts", batch("_distance"))
+        .execute()
+        .await
+        .unwrap();
+    fts_table
+        .create_index(&["text"], Index::FTS(Default::default()))
+        .execute()
+        .await
+        .unwrap();
+    // Only the two searches with rows reach the server.
+    let reranker = Arc::new(
+        CohereReranker::new()
+            .with_api_key("test-key")
+            .with_base_url(cohere_server(2)),
+    );
+
+    for (filter, expected) in [("id > 0", vec![80, 95]), ("id < 0", vec![])] {
+        let vector = vector_table
+            .vector_search(SEARCH_VECTOR)
+            .unwrap()
+            .only_if(filter)
+            .rerank(reranker.clone());
+        let schema = vector.output_schema().await.unwrap();
+        let results = vector.execute().await.unwrap();
+        check_stored_column(schema, results, "_score", "_distance", &expected).await;
+
+        let fts = fts_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()))
+            .only_if(filter)
+            .rerank(reranker.clone());
+        let schema = fts.output_schema().await.unwrap();
+        let results = fts.execute().await.unwrap();
+        check_stored_column(schema, results, "_distance", "_score", &expected).await;
+    }
+}
+
+async fn check_stored_column(
+    schema: SchemaRef,
+    results: SendableRecordBatchStream,
+    stored: &str,
+    generated: &str,
+    expected: &[i32],
+) {
+    assert_eq!(results.schema(), schema);
+    assert!(schema.column_with_name(generated).is_none());
+    assert!(schema.column_with_name(SCORE).is_some());
+    let batches = results.try_collect::<Vec<_>>().await.unwrap();
+    let batch = concat_batches(&schema, &batches).unwrap();
+    assert_eq!(
+        batch[stored].as_primitive::<Int32Type>().values().as_ref(),
+        expected
     );
 }

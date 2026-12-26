@@ -5,8 +5,10 @@ import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
+  LanceError,
   MetadataCancelledError,
   MetadataPendingError,
+  RecordBatchIterator,
   type Table,
   UnsupportedMetadataError,
   connect,
@@ -18,12 +20,18 @@ import {
   Float32,
   Int32,
   Int64,
+  List,
   Schema,
   Struct,
   Utf8,
   makeArrowTable,
+  tableToIPC,
 } from "../lancedb/arrow";
+import { EmbeddingFunction, getRegistry } from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
+import { RecordBatchIterator as NativeBatchIterator } from "../lancedb/native";
+import type { VectorQuery } from "../lancedb/query";
+import { arrowVersions } from "./arrow_versions";
 
 describe("Query column array snapshots", () => {
   let table: Table;
@@ -325,6 +333,95 @@ describe("Query outputSchema", () => {
   });
 });
 
+describe("nearestTo with a promised vector", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable(
+      "vectors",
+      ["a", "b", "c", "d", "e"].map((label, id) => ({
+        id,
+        label,
+        vector: [id + 1, 0],
+      })),
+    );
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("takes the parent configuration before an already-resolved vector is unwrapped", async () => {
+    const parent = table.query().where("id < 4").select(["label"]).limit(2);
+    const immediate = parent.nearestTo([1, 0]);
+    const promised = parent.nearestTo(Promise.resolve([1, 0]));
+
+    parent.where("id >= 2").select(["id"]).limit(1);
+    const later = parent.nearestTo(Promise.resolve(new Float32Array([1, 0])));
+
+    expect((await immediate.toArray()).map((row) => row.label)).toEqual([
+      "a",
+      "b",
+    ]);
+    expect(
+      (await later.outputSchema()).fields.map((field) => field.name),
+    ).toEqual(["id", "_distance"]);
+    expect((await later.toArray()).map((row) => Number(row.id))).toEqual([2]);
+
+    expect(
+      (await promised.outputSchema()).fields.map((field) => field.name),
+    ).toEqual(["label", "_distance"]);
+    expect((await promised.toArray()).map((row) => row.label)).toEqual([
+      "a",
+      "b",
+    ]);
+  });
+
+  it("keeps a pending vector branch and its sibling independent of parent changes", async () => {
+    let resolveVector!: (vector: Float32Array) => void;
+    const vector = new Promise<Float32Array>((resolve) => {
+      resolveVector = resolve;
+    });
+    const parent = table.query().where("id < 5").select(["label"]).limit(4);
+    const branch = parent
+      .nearestTo(vector)
+      .where("id >= 1")
+      .select(["id", "label"])
+      .limit(2)
+      .offset(1);
+    const sibling = parent.nearestTo(vector).limit(1);
+
+    const rows = branch.toArray();
+    parent.where("id = 3").select(["id"]).limit(1).offset(1);
+    resolveVector(new Float32Array([1, 0]));
+
+    expect((await rows).map((row) => [Number(row.id), row.label])).toEqual([
+      [2, "c"],
+      [3, "d"],
+    ]);
+    expect((await sibling.toArray()).map((row) => row.label)).toEqual(["a"]);
+    expect(await parent.toArray()).toEqual([]);
+  });
+
+  it("retains the inherited cursor page size at the time of branching", async () => {
+    const parent = table.query().select(["label"]).paginate(2);
+    const immediate = parent.nearestTo([1, 0]);
+    const promised = parent.nearestTo(Promise.resolve([1, 0]));
+    parent.paginate(1);
+
+    expect(
+      (await immediate.toPage()).toArray().map((row) => row.label),
+    ).toEqual(["a", "b"]);
+    expect((await parent.toPage()).toArray()).toHaveLength(1);
+    expect((await promised.toPage()).toArray().map((row) => row.label)).toEqual(
+      ["a", "b"],
+    );
+  });
+});
+
 describe("vectorSearch with promised additional vectors", () => {
   let tmpDir: tmp.DirResult;
   let table: Table;
@@ -341,6 +438,25 @@ describe("vectorSearch with promised additional vectors", () => {
   afterEach(() => {
     tmpDir.removeCallback();
   });
+
+  it.each([null, "2", false])(
+    "rejects non-numeric query vector components (%p)",
+    async (component) => {
+      const invalidVector = [1, component] as unknown as number[];
+      const error = /Query vector component at index 1 must be a number/;
+      const search = async () => table.vectorSearch(invalidVector).toArray();
+      const addVector = async () =>
+        table.query().nearestTo([1, 2]).addQueryVector(invalidVector).toArray();
+      const addPromisedVector = async () =>
+        table.vectorSearch([[1, 2], Promise.resolve(invalidVector)]).toArray();
+
+      await expect(search()).rejects.toThrow(error);
+      await expect(addVector()).rejects.toThrow(error);
+      await expect(addPromisedVector()).rejects.toThrow(error);
+      const [hit] = await table.vectorSearch([1, 2]).limit(1).toArray();
+      expect(hit.label).toBe("first");
+    },
+  );
 
   it("rejects with the original error when the promised vector fails", async () => {
     const failure = new Error("additional vector rejected");
@@ -418,6 +534,224 @@ describe("vectorSearch with promised additional vectors", () => {
 
     await new Promise<void>((resolve) => setImmediate(resolve));
     await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it.each([
+    ["number[]", [3, 4]],
+    ["Float32Array", new Float32Array([3, 4])],
+    ["Float64Array", new Float64Array([3, 4])],
+  ])(
+    "ignores edits to a promised %s after it resolves",
+    async (_type, vector) => {
+      const promise = Promise.resolve(vector);
+      const single = table.vectorSearch(promise).limit(1);
+      const batch = table.vectorSearch([[1, 2], promise]).limit(1);
+      await promise;
+      vector[0] = 1;
+      vector[1] = 2;
+
+      const [hit] = await single.toArray();
+      expect(hit.label).toBe("second");
+      const hits = await batch.toArray();
+      expect(hits.find((r) => r.query_index === 1).label).toBe("second");
+    },
+  );
+
+  it("ignores edits to a vector added to a text search", async () => {
+    class FirstRowEmbedding extends EmbeddingFunction<string> {
+      ndims = () => 2;
+      embeddingDataType = () => new Float32();
+      computeSourceEmbeddings = async (data: string[]) =>
+        data.map(() => [1, 2]);
+    }
+    getRegistry().register("first-row", { safeToRestore: true })(
+      FirstRowEmbedding,
+    );
+    try {
+      const db = await connect("memory://");
+      const embedded = await db.createTable(
+        "embedded",
+        [
+          { id: 1, text: "a", vector: [1, 2] },
+          { id: 2, text: "b", vector: [3, 4] },
+        ],
+        {
+          embeddingFunction: {
+            sourceColumn: "text",
+            function: new FirstRowEmbedding(),
+          },
+        },
+      );
+      const vector = new Float32Array([3, 4]);
+      const query = (embedded.search("a", "vector") as VectorQuery)
+        .addQueryVector(vector)
+        .limit(1);
+      vector.set([1, 2]);
+
+      const hits = await query.toArray();
+      expect(hits.find((r) => r.query_index === 1).id).toBe(2);
+    } finally {
+      getRegistry().reset();
+    }
+  });
+});
+
+describe("vectorSearch with vectors read back from a query", () => {
+  const vectorType = new FixedSizeList(
+    2,
+    new Field("item", new Float32(), true),
+  );
+  let single: Table;
+  let multi: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    single = await db.createTable("single", [
+      { id: 1, vector: [1, 0] },
+      { id: 2, vector: [0, 1] },
+    ]);
+    const rows = [
+      {
+        id: 1,
+        vector: [
+          [1, 0],
+          [0, 1],
+        ],
+      },
+      {
+        id: 2,
+        vector: [
+          [0, 1],
+          [1, 1],
+        ],
+      },
+    ];
+    multi = await db.createTable("multi", rows, {
+      schema: new Schema([
+        new Field("id", new Int32()),
+        new Field("vector", new List(new Field("item", vectorType, true))),
+      ]),
+    });
+  });
+
+  // biome-ignore lint/suspicious/noExplicitAny: rows of `toArray` are untyped
+  const readVectors = async (table: Table): Promise<any[]> => {
+    const rows = await table.query().toArray();
+    return rows.sort((a, b) => a.id - b.id).map((row) => row.vector);
+  };
+
+  // biome-ignore lint/suspicious/noExplicitAny: rows of `toArray` are untyped
+  const hits = async (table: Table, vector: any, method = "vectorSearch") => {
+    const query =
+      method === "search"
+        ? (table.search(vector) as VectorQuery)
+        : table.vectorSearch(vector);
+    const rows = await query.distanceType("cosine").toArray();
+    return rows.map((row) => [row.query_index, row.id, row._distance]);
+  };
+
+  it.each(["vectorSearch", "search"])(
+    "%s accepts a multivector row",
+    async (method) => {
+      const [, vector] = await readVectors(multi);
+      const expected = await hits(multi, [
+        [0, 1],
+        [1, 1],
+      ]);
+      expect(expected.map(([, id]) => id)).toEqual([2, 1]);
+
+      expect(await hits(multi, vector, method)).toEqual(expected);
+      expect(await hits(multi, [...vector], method)).toEqual(expected);
+    },
+  );
+
+  it.each(["vectorSearch", "search"])(
+    "%s accepts a batch of row vectors",
+    async (method) => {
+      const [first, second] = await readVectors(single);
+      const expected = await hits(single, [
+        [1, 0],
+        [0, 1],
+      ]);
+      expect(expected).toHaveLength(4);
+
+      for (const batch of [
+        [first, second],
+        [first, [0, 1]],
+        [[1, 0], second],
+        [first, new Float32Array([0, 1])],
+        [first, Promise.resolve([0, 1])],
+      ]) {
+        expect(await hits(single, batch, method)).toEqual(expected);
+      }
+      expect(await hits(single, second, method)).toEqual(
+        await hits(single, [0, 1]),
+      );
+    },
+  );
+
+  it.each(arrowVersions.map((arrow, i) => ({ major: 15 + i, arrow })))(
+    "accepts vectors built with Arrow $major",
+    // biome-ignore lint/suspicious/noExplicitAny: each Arrow version has its own types
+    async ({ arrow }: { arrow: any }) => {
+      const float = new arrow.Field("item", new arrow.Float32(), true);
+      const vectors = [
+        [0, 1],
+        [1, 1],
+      ];
+      const multivector = arrow.vectorFromArray(
+        vectors,
+        new arrow.FixedSizeList(2, float),
+      );
+      const batch = vectors.map((vector) =>
+        arrow.vectorFromArray(vector, new arrow.Float32()),
+      );
+
+      expect(await hits(multi, multivector)).toEqual(
+        await hits(multi, vectors),
+      );
+      expect(await hits(single, batch)).toEqual(await hits(single, vectors));
+    },
+  );
+
+  const readNullRows = async () => {
+    const db = await connect("memory://");
+    const rows = [
+      { id: 1, vector: [[1, null]] },
+      { id: 2, vector: [null, [0, 1]] },
+      { id: 3, vector: [null, null] },
+    ];
+    const table = await db.createTable("nulls", rows, {
+      schema: await multi.schema(),
+    });
+    return readVectors(table);
+  };
+
+  it("rejects nulls in a multivector row or a batch", async () => {
+    const [nullComponent, nullVector] = await readNullRows();
+    const [first] = await readVectors(single);
+
+    await expect(hits(multi, nullComponent)).rejects.toThrow(
+      "Query vector component at index 1 must be a number",
+    );
+    await expect(hits(multi, nullVector)).rejects.toThrow(
+      "Query vector component at index 0 must be a number",
+    );
+    await expect(hits(single, [first, nullComponent.get(0)])).rejects.toThrow(
+      "Query vector component at index 1 must be a number",
+    );
+  });
+
+  it("still reads a multivector row with only nulls as zeros", async () => {
+    const [, , onlyNulls] = await readNullRows();
+    const search = async (vector: number[]) =>
+      (await multi.vectorSearch(vector).distanceType("l2").toArray()).map(
+        (row) => [row.id, row._distance],
+      );
+
+    const rows = await search(onlyNulls);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(await search([0, 0]));
   });
 });
 
@@ -1174,5 +1508,177 @@ describe("Query parseJson with wide schemas", () => {
       );
       expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
     }
+  });
+});
+
+describe("a query result that is not read to the end", () => {
+  it("closes its native stream once", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("partial", [{ id: 1 }], {
+      storageOptions: { newTableEnableStableRowIds: "true" },
+    });
+    await table.add([{ id: 2 }]);
+    const close = jest.spyOn(NativeBatchIterator.prototype, "close");
+    const closes = async (read: () => Promise<unknown>) => {
+      close.mockClear();
+      await read();
+      return close.mock.calls.length;
+    };
+    const error = new Error("stop");
+    try {
+      const stops: [string, () => Promise<unknown>][] = [
+        [
+          "break",
+          async () => {
+            for await (const batch of table.query()) {
+              expect(batch.numRows).toBe(1);
+              break;
+            }
+          },
+        ],
+        [
+          "throw",
+          () =>
+            expect(async () => {
+              for await (const _batch of table.query()) {
+                throw error;
+              }
+            }).rejects.toBe(error),
+        ],
+        [
+          "return before the first batch",
+          async () => table.query()[Symbol.asyncIterator]().return?.(),
+        ],
+        [
+          "throw before the first batch",
+          () =>
+            expect(
+              table.query()[Symbol.asyncIterator]().throw?.(error),
+            ).rejects.toBe(error),
+        ],
+        [
+          "delta reader with only its schema read",
+          async () => {
+            const reader = (await table.delta(1)).insertedRows();
+            await reader.schema();
+            await reader.return?.();
+          },
+        ],
+      ];
+      for (const [name, read] of stops) {
+        expect([name, await closes(read)]).toEqual([name, 1]);
+      }
+      // The end of the stream already releases it.
+      expect(await closes(() => table.query().toArray())).toBe(0);
+    } finally {
+      close.mockRestore();
+      table.close();
+      db.close();
+    }
+  });
+
+  it("reads nothing more after close", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("closed", [{ id: 1 }]);
+    // A second fragment, so that a batch is left when the stream is closed.
+    await table.add([{ id: 2 }]);
+    const next = jest.spyOn(NativeBatchIterator.prototype, "next");
+    try {
+      const batches = table.query()[Symbol.asyncIterator]();
+      await batches.next();
+      const native = next.mock.contexts[0] as NativeBatchIterator;
+      await native.close();
+      await native.close();
+      expect(await native.next()).toBeNull();
+      expect(native.schema().length).toBeGreaterThan(0);
+    } finally {
+      next.mockRestore();
+      table.close();
+      db.close();
+    }
+  });
+
+  it("stops for good when it is returned before the first batch", async () => {
+    let finishClose: () => void = () => undefined;
+    const closing = new Promise<void>((resolve) => {
+      finishClose = resolve;
+    });
+    const native = { next: jest.fn(), close: jest.fn(() => closing) };
+    const batches = RecordBatchIterator(
+      Promise.resolve(native as unknown as NativeBatchIterator),
+    );
+    let returned = 0;
+    const returns = [1, 2].map(async () => {
+      await batches.return(undefined);
+      returned += 1;
+    });
+    expect(await batches.next()).toEqual({ done: true, value: undefined });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(returned).toBe(0);
+    finishClose();
+    await Promise.all(returns);
+    expect(native.next).not.toHaveBeenCalled();
+    expect(native.close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("close failed");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("close failed"))],
+    ["is missing", undefined],
+  ])("keeps the caller's error if close %s", async (_name, close) => {
+    const batch = tableToIPC(makeArrowTable([{ id: 1 }]), "file");
+    const native = { next: async () => batch, close };
+    const error = new Error("stop");
+    await expect(async () => {
+      for await (const _batch of RecordBatchIterator(
+        Promise.resolve(native as unknown as NativeBatchIterator),
+      )) {
+        throw error;
+      }
+    }).rejects.toBe(error);
+  });
+});
+
+describe("RecordBatchIterator structured errors", () => {
+  it("preserves LanceError subclass and code across toArray, toArrow, and async iteration", async () => {
+    const db = await connect("memory://");
+    const tbl = await db.createTable("stream_err", [
+      { id: 1, text: "not_int" },
+    ]);
+
+    const capture = async (fn: () => Promise<unknown>): Promise<unknown> => {
+      try {
+        await fn();
+        throw new Error("expected query to fail");
+      } catch (err) {
+        return err;
+      }
+    };
+
+    const arrayErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArray(),
+    );
+    const arrowErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArrow(),
+    );
+    const iterErr = await capture(async () => {
+      for await (const _ of tbl.query().select({ bad: "CAST(text AS INT)" })) {
+        // drain
+      }
+    });
+
+    for (const err of [arrayErr, arrowErr, iterErr]) {
+      expect(err).toBeInstanceOf(LanceError);
+      expect((err as LanceError).code).toBe("Lance");
+      expect((err as Error).cause).toBeInstanceOf(Error);
+    }
+
+    tbl.close();
+    db.close();
   });
 });

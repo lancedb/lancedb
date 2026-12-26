@@ -3,7 +3,7 @@
 
 import { Connection, LocalConnection } from "./connection";
 import { bindErrorTranslator, materializeLanceError } from "./errors";
-import { HeaderProvider } from "./header";
+import { type HeaderProvider, resolveHeaders } from "./header";
 import {
   JsHeaderProvider,
   Catalog as NativeCatalog,
@@ -157,7 +157,7 @@ export async function connectCatalog(
     ? new JsHeaderProvider(async () =>
         typeof headerProvider === "function"
           ? headerProvider()
-          : headerProvider.getHeaders(),
+          : resolveHeaders(headerProvider),
       )
     : undefined;
   // Keep the await in a direct try/catch rather than a closure so V8 does not

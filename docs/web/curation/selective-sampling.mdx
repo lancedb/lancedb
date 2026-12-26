@@ -9,7 +9,7 @@ availability:
   enterprise: available
 ---
 
-import { PyGroupedTrainingTakes } from '/snippets/curation_sampling.mdx';
+import { PyGroupedTrainingTakes, PyReadWindow, PyReadWindowUsage } from '/snippets/curation_sampling.mdx';
 
 Selective sampling fetches specific, already-known rows -- by row ID, row
 address or offset -- rather than drawing a random fraction of the table.
@@ -48,6 +48,11 @@ const rowsById = await tbl.takeRowIds([1001n, 1002n, 1005n]).toArray();
 
 // By offset -- the full range is always [0, tbl.countRows())
 const rowsByOffset = await tbl.takeOffsets([0, 1, 2]).toArray();
+
+// By offset in input order; missing offsets are omitted
+const rowsInOrder = await tbl
+  .takeOffsets([2, 0, 2], { preserveOrder: true })
+  .toArray();
 ```
 
 ```rust
@@ -94,11 +99,11 @@ apply after restoring repeated rows.
 
 `take_offsets` preserves repeated offsets. By default, it does not guarantee
 input order and returns found rows as they arrive. Python sync and async
-builders accept `preserve_order=True`, and Rust accepts `.preserve_order()`,
-to return found rows in input order, including repeated offsets. Missing
-non-negative offsets are omitted; negative offsets are rejected and are not
-Python-style relative indices. The default unordered path remains the
-existing incremental behavior.
+builders accept `preserve_order=True`, TypeScript accepts
+`{ preserveOrder: true }`, and Rust accepts `.preserve_order()` to return found
+rows in input order, including repeated offsets. Missing non-negative offsets
+are omitted; negative offsets are rejected and are not Python-style relative
+indices. The default unordered path remains the existing incremental behavior.
 
 The method tracks `_rowoffset` internally to restore repeated rows and drops
 that column from the output unless you explicitly `select` it. Add
@@ -106,11 +111,10 @@ that column from the output unless you explicitly `select` it. Add
 with the input offsets.
 
 <Note>
-Ordered takes by row ID and ordered offset takes with `preserve_order=True`
-buffer the distinct matching rows and the positions needed to restore input
-order and duplicates. A positive batch limit, such as
-`to_batches(max_batch_length=1)`, limits how many rows are gathered into each
-batch, including repeated rows. It does not cap total working memory. For
+Ordered takes by row ID and ordered offset takes buffer the distinct matching
+rows and the positions needed to restore input order and duplicates. A positive
+batch limit, such as `to_batches(max_batch_length=1)`, limits how many rows are
+gathered into each batch, including repeated rows. It does not cap total working memory. For
 large requests or rows with large column values, split the input IDs or
 offsets into smaller requests and use `.select(...)` to fetch only the columns
 you need.
@@ -146,6 +150,62 @@ Arrow table per original training batch, with repeats at their original
 positions. A missing offset shortens the result and raises `ValueError` before
 the function yields any batch from that group. Apply the same length check
 when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
+
+### Read a contiguous window {#contiguous-windows}
+
+To read thousands of consecutive rows, such as 4,096 or 16,384 frames of one
+recording, scan the window in order instead of listing every offset. The scan
+reads about the same number of bytes as `take_offsets`, and spends less time
+assembling the result.
+
+The `read_window` function below works on LanceDB Embedded tables only. For any
+other table, use `take_offsets` as described at the end of this section. Do the
+same for a table in the legacy storage format (0.1). There the scan also reads
+the rows before the window, which can be many times more data.
+
+An offset is only a position in one version of the table, and a scan doesn't
+know where one recording ends and the next begins. Keep a segment table with the
+`segment_id`, `first_row`, `length` and `split` of each recording, and compute it
+from the version you read. `first_row` is an offset, so it counts only the rows
+that remain after deletions.
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyReadWindow}
+</CodeBlock>
+
+Check out the version that the segments describe, then read by position within
+a segment:
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyReadWindowUsage}
+</CodeBlock>
+
+The function returns exactly the rows you asked for, in stored order, or raises:
+
+- **Segment check**: a window can't run into the next recording, or from the
+  training split into the test split. The check also rejects an empty window and
+  negative values. A negative offset means "from the first row", and a negative
+  limit means "no limit".
+- **Row count check**: a scan that reaches the end of the table returns fewer
+  rows without an error. This can happen when the segments describe another
+  version.
+- **Pinned version**: deletions, updates and compaction can move rows to other
+  offsets. A checked-out version doesn't change.
+- **`use_rte(False)`**: on RTE tables, the scan reads only the base table, which
+  is what the offsets count.
+
+If the table isn't a LanceDB Embedded table, uses the legacy storage format, or
+the window starts above 4,294,967,295, where `offset` raises `OverflowError`,
+call
+`table.take_offsets(list(range(start, start + length)), preserve_order=True)`.
+Keep both the segment check and the row count check: `take_offsets` leaves out
+missing rows without an error, and returns rows in no particular order unless you
+set `preserve_order=True`. On an RTE table, append `.use_rte(False)` so that the
+take reads the base table, which is what the offsets count.
+
+To train on many shuffled windows of the same length, use
+[windows in a permutation](/training/permutation#windows). It finds the windows
+inside each recording, pins the version and splits the data for you.
 
 ## From SQL {#sql}
 

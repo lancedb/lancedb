@@ -13,10 +13,23 @@
  */
 package com.lancedb;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.lance.Dataset;
+import org.lance.WriteParams;
+import org.lance.namespace.DynamicContextProvider;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.RestNamespace;
 import org.lance.namespace.errors.InternalException;
@@ -28,15 +41,20 @@ import org.lance.namespace.model.InsertIntoTableRequest;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.InetSocketAddress;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -59,6 +77,8 @@ public class RetryingRestNamespaceTest {
   private HttpServer server;
   private final AtomicInteger calls = new AtomicInteger();
   private final Deque<Reply> replies = new ArrayDeque<Reply>();
+  private final List<String> requestPaths = Collections.synchronizedList(new ArrayList<String>());
+  private final List<String> dynamicTokens = Collections.synchronizedList(new ArrayList<String>());
   private ThrottleRetry.Sleeper originalSleeper;
 
   @BeforeEach
@@ -70,6 +90,8 @@ public class RetryingRestNamespaceTest {
         "/",
         exchange -> {
           calls.incrementAndGet();
+          requestPaths.add(exchange.getRequestURI().getPath());
+          dynamicTokens.add(exchange.getRequestHeaders().getFirst("x-dynamic-token"));
           drain(exchange.getRequestBody());
           Reply reply = replies.removeFirst();
           byte[] body = reply.body.getBytes(StandardCharsets.UTF_8);
@@ -224,29 +246,196 @@ public class RetryingRestNamespaceTest {
   }
 
   @Test
-  public void getNativeHandleReturnsTheDelegateHandle() throws Exception {
+  public void datasetOpenSucceedsThroughNamespaceClient(@TempDir Path tempDir) throws Exception {
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    String tableUri = tempDir.resolve("events").toUri().toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset created =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tableUri)
+                .schema(schema)
+                .mode(WriteParams.WriteMode.CREATE)
+                .execute()) {
+      assertEquals(0L, created.countRows());
+    }
+
+    enqueueTableLocation(tableUri);
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        RestNamespace namespace = (RestNamespace) namespace();
+        Dataset dataset =
+            Dataset.open()
+                .allocator(allocator)
+                .namespaceClient(namespace)
+                .tableId(Collections.singletonList("events"))
+                .build()) {
+      assertEquals(0L, dataset.countRows());
+      assertTrue(calls.get() >= 1, "Expected describe_table request to reach mock server");
+      assertTrue(
+          requestPaths.get(0).contains("describe"),
+          "Expected describe_table request, got: " + requestPaths);
+    }
+  }
+
+  @Test
+  public void datasetWriteSucceedsThroughNamespaceClient(@TempDir Path tempDir) throws Exception {
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    String tableUri = tempDir.resolve("written").toUri().toString();
+    enqueueTableLocation(tableUri);
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        RestNamespace namespace = (RestNamespace) namespace()) {
+      byte[] ipc = oneRowIpc(allocator, schema, 42);
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator);
+          Dataset dataset =
+              Dataset.write()
+                  .allocator(allocator)
+                  .namespaceClient(namespace)
+                  .tableId(Collections.singletonList("written"))
+                  .reader(reader)
+                  .mode(WriteParams.WriteMode.CREATE)
+                  .execute()) {
+        assertEquals(1L, dataset.countRows());
+        assertTrue(calls.get() >= 1, "Expected declare_table request to reach mock server");
+      }
+    }
+  }
+
+  private static byte[] oneRowIpc(RootAllocator allocator, Schema schema, int value)
+      throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+        ArrowStreamWriter writer = new ArrowStreamWriter(root, null, Channels.newChannel(out))) {
+      root.allocateNew();
+      ((IntVector) root.getVector("id")).setSafe(0, value);
+      root.setRowCount(1);
+      writer.start();
+      writer.writeBatch();
+      writer.end();
+    }
+    return out.toByteArray();
+  }
+
+  @Test
+  public void datasetOpenAfterCloseThrowsIllegalStateException() {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      RestNamespace namespace = (RestNamespace) namespace();
+      namespace.close();
+      IllegalStateException error =
+          assertThrows(
+              IllegalStateException.class,
+              () -> {
+                try (Dataset dataset =
+                    Dataset.open()
+                        .allocator(allocator)
+                        .namespaceClient(namespace)
+                        .tableId(Collections.singletonList("events"))
+                        .build()) {
+                  fail("Expected IllegalStateException, got dataset: " + dataset);
+                }
+              });
+      assertTrue(
+          String.valueOf(error.getMessage()).contains("not initialized"),
+          "Unexpected message: " + error.getMessage());
+      assertEquals(0, calls.get());
+    }
+  }
+
+  private void enqueueTableLocation(String tableUri) throws Exception {
+    Map<String, Object> body = new LinkedHashMap<String, Object>();
+    body.put("location", tableUri);
+    body.put("managed_versioning", Boolean.FALSE);
+    body.put("storage_options", Collections.emptyMap());
+    enqueue(200, new ObjectMapper().writeValueAsString(body));
+  }
+
+  @Test
+  public void endpointTrailingSlashesAreIgnored() {
+    String origin = "http://127.0.0.1:" + server.getAddress().getPort();
+    for (String suffix : new String[] {"", "/", "//", "/prefix", "/prefix/"}) {
+      enqueue(200, "{\"tables\":[\"events\"]}");
+      try (RestNamespace namespace =
+          (RestNamespace)
+              LanceDbNamespaceClientBuilder.newBuilder()
+                  .apiKey("test-key")
+                  .database("test-db")
+                  .endpoint(origin + suffix)
+                  .build()) {
+        namespace.listTables(listTables());
+      }
+    }
+
+    assertEquals(
+        Arrays.asList(
+            "/v1/namespace/test/table/list",
+            "/v1/namespace/test/table/list",
+            "/v1/namespace/test/table/list",
+            "/prefix/v1/namespace/test/table/list",
+            "/prefix/v1/namespace/test/table/list"),
+        requestPaths);
+  }
+
+  @Test
+  public void dynamicContextProviderHeaderIsSent() {
+    enqueue(200, "{\"tables\":[\"events\"]}");
+    try (RestNamespace namespace =
+        (RestNamespace)
+            LanceDbNamespaceClientBuilder.newBuilder()
+                .apiKey("test-key")
+                .database("test-db")
+                .endpoint("http://127.0.0.1:" + server.getAddress().getPort())
+                .config("dynamic_context_provider.impl", HeaderContextProvider.class.getName())
+                .config("dynamic_context_provider.token", "dynamic-secret")
+                .build()) {
+      ListTablesResponse response = namespace.listTables(listTables());
+      assertTrue(response.getTables().contains("events"));
+      assertEquals(Collections.singletonList("dynamic-secret"), dynamicTokens);
+    }
+  }
+
+  @Test
+  public void invalidDynamicContextProviderWrapsInitExceptionAsIllegalArgumentException() {
+    LanceDbNamespaceClientBuilder builder =
+        LanceDbNamespaceClientBuilder.newBuilder()
+            .apiKey("test-key")
+            .database("test-db")
+            .endpoint("http://127.0.0.1:" + server.getAddress().getPort())
+            .config("dynamic_context_provider.impl", "com.lancedb.NoSuchContextProvider");
+    IllegalArgumentException exception =
+        assertThrows(IllegalArgumentException.class, builder::build);
+    assertTrue(
+        exception
+            .getMessage()
+            .startsWith("Failed to construct namespace impl org.lance.namespace.RestNamespace: "));
+    assertNotNull(exception.getCause());
+  }
+
+  @Test
+  public void getNativeHandleReturnsInitializedHandle() {
     Map<String, String> config = new HashMap<String, String>();
     config.put("uri", "http://127.0.0.1:" + server.getAddress().getPort());
     config.put("header.x-api-key", "test-key");
     config.put("header.x-lancedb-database", "test-db");
-    RestNamespace delegate = (RestNamespace) LanceNamespace.connect("rest", config, null);
-    RetryingRestNamespace wrapped = new RetryingRestNamespace(delegate);
+    RetryingRestNamespace namespace = new RetryingRestNamespace();
+    namespace.initialize(config, null);
     try {
-      assertNotEquals(0L, delegate.getNativeHandle());
-      assertEquals(delegate.getNativeHandle(), wrapped.getNativeHandle());
+      assertNotEquals(0L, namespace.getNativeHandle());
     } finally {
-      wrapped.close();
+      namespace.close();
     }
+    assertThrows(IllegalStateException.class, namespace::getNativeHandle);
   }
 
   /**
-   * The wrapper is not initialized, so any {@link RestNamespace} method it does not override throws
-   * "not initialized" instead of calling the delegate. Interface defaults that {@code
-   * RestNamespace} itself leaves unimplemented do not touch the native handle.
+   * Every {@link RestNamespace} method must be overridden so future RPC methods added in Lance
+   * cannot silently bypass retry coverage. Interface defaults that {@code RestNamespace} itself
+   * leaves unimplemented are excluded.
    */
   @Test
   public void overridesEveryImplementedRestNamespaceMethod() {
-    // Object methods never read the native handle. Do not add a RestNamespace method here.
+    // Object methods never perform namespace RPCs. Do not add a RestNamespace method here.
     List<String> allowlist = Collections.emptyList();
     List<String> missing = new ArrayList<String>();
     for (Method method : nativeClientMethods()) {
@@ -260,7 +449,7 @@ public class RetryingRestNamespaceTest {
     }
     assertTrue(
         missing.isEmpty(),
-        "RetryingRestNamespace must override these or they throw 'not initialized': " + missing);
+        "RetryingRestNamespace must override these to preserve retry coverage: " + missing);
     assertFalse(nativeClientMethods().isEmpty());
   }
 
@@ -350,6 +539,19 @@ public class RetryingRestNamespaceTest {
     byte[] buf = new byte[4096];
     while (in.read(buf) != -1) {
       // Consume the request body so the client can finish the exchange.
+    }
+  }
+
+  public static final class HeaderContextProvider implements DynamicContextProvider {
+    private final String token;
+
+    public HeaderContextProvider(Map<String, String> properties) {
+      this.token = properties.get("token");
+    }
+
+    @Override
+    public Map<String, String> provideContext(String operation, String objectId) {
+      return Collections.singletonMap("headers.x-dynamic-token", token);
     }
   }
 

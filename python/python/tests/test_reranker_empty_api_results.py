@@ -12,10 +12,15 @@ from lancedb.index import FTS
 from lancedb.rerankers import (
     AnswerdotaiRerankers,
     AssetFeedReranker,
-    CrossEncoderReranker,
-    TypeSafeReranker,
+    BedrockReranker,
     CohereReranker,
+    CrossEncoderReranker,
     JinaReranker,
+    MRRReranker,
+    NvidiaReranker,
+    OpenaiReranker,
+    RRFReranker,
+    TypeSafeReranker,
     VoyageAIReranker,
     WatsonxReranker,
 )
@@ -80,6 +85,38 @@ def _with_previous_scores(candidates, count):
             "_relevance_score", pa.array([0.5] * len(candidates), pa.float64())
         )
     return candidates
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("previous_scores", [1, 2])
+def test_rerank_vector_replaces_previous_scores(
+    provider, return_score, previous_scores
+):
+    candidates = _with_previous_scores(_vector_candidates(), previous_scores)
+    reranker = _make_reranker(provider, return_score)
+    hits = [
+        {"index": 0, "relevance_score": 0.1},
+        {"index": 1, "relevance_score": 0.9},
+    ]
+    if provider in ("cohere", "voyageai"):
+        reranker._client.rerank.return_value = SimpleNamespace(
+            results=[SimpleNamespace(**hit) for hit in hits]
+        )
+    elif provider == "jina":
+        reranker._client.post.return_value.json.return_value = {"results": hits}
+    else:
+        reranker._client.generate.return_value = {
+            "results": [
+                {"index": hit["index"], "score": hit["relevance_score"]} for hit in hits
+            ]
+        }
+
+    result = reranker.rerank_vector("query", candidates)
+    assert result["_rowid"].to_pylist() == [11, 10]
+    assert result.column_names.count("_relevance_score") == 1
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    assert ("_distance" in result.column_names) == (return_score == "all")
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -262,16 +299,36 @@ def test_projected_candidates_without_search_scores(provider, method, monkeypatc
     assert result.equals(scored)
 
 
-@pytest.mark.parametrize(
-    "provider",
-    [AnswerdotaiRerankers, AssetFeedReranker, CrossEncoderReranker, TypeSafeReranker],
-)
-@pytest.mark.parametrize(
-    ("method", "generated_col", "preserved_col"),
-    [
+_SCORE_COLUMN_CASES = [
+    (p, m, gen, kept)
+    for p in (
+        AnswerdotaiRerankers,
+        AssetFeedReranker,
+        BedrockReranker,
+        CohereReranker,
+        CrossEncoderReranker,
+        JinaReranker,
+        NvidiaReranker,
+        OpenaiReranker,
+        RRFReranker,
+        TypeSafeReranker,
+        VoyageAIReranker,
+        WatsonxReranker,
+    )
+    for m, gen, kept in (
         ("rerank_vector", "_distance", "_score"),
         ("rerank_fts", "_score", "_distance"),
-    ],
+        ("rerank_multivector", "_distance", "_score"),
+    )
+] + [(MRRReranker, "rerank_multivector", "_distance", "_score")]
+_REQUIRED_MODELS = {
+    VoyageAIReranker: "rerank-2.5",
+    BedrockReranker: "bedrock/arn:aws:bedrock:us-west-2::foundation-model/a",
+}
+
+
+@pytest.mark.parametrize(
+    ("provider", "method", "generated_col", "preserved_col"), _SCORE_COLUMN_CASES
 )
 def test_projected_rerank_preserves_other_score_column(
     provider, method, generated_col, preserved_col, monkeypatch
@@ -282,7 +339,10 @@ def test_projected_rerank_preserves_other_score_column(
     monkeypatch.setattr(
         "lancedb.rerankers.cross_encoder.attempt_import_or_raise", lambda *args: Mock()
     )
-    reranker = provider(return_score="relevance")
+    model = _REQUIRED_MODELS.get(provider)
+    reranker = provider(
+        return_score="relevance", **({"model_name": model} if model else {})
+    )
     candidates = pa.table(
         {
             "_rowid": pa.array([10, 11], type=pa.uint64()),
@@ -294,9 +354,77 @@ def test_projected_rerank_preserves_other_score_column(
     scored = candidates.append_column(
         "_relevance_score", pa.array([0.9, 0.1], type=pa.float32())
     )
-    monkeypatch.setattr(reranker, "_rerank", lambda rows, query: scored)
-    result = getattr(reranker, method)("query", candidates)
+    if hasattr(reranker, "_rerank"):
+        monkeypatch.setattr(reranker, "_rerank", lambda rows, query: scored)
+    result = (
+        reranker.rerank_multivector([candidates], "query")
+        if method == "rerank_multivector"
+        else getattr(reranker, method)("query", candidates)
+    )
     assert generated_col not in result.column_names
     assert preserved_col in result.column_names
     assert result[preserved_col].to_pylist() == pytest.approx([10.0, 20.0])
-    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    if hasattr(reranker, "_rerank"):
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    else:
+        assert "_relevance_score" in result.column_names
+
+
+@pytest.mark.asyncio
+async def test_rrf_table_search_preserves_user_score_columns(tmp_path):
+    db, adb = lancedb.connect(tmp_path), await lancedb.connect_async(tmp_path)
+    rrf, v1, v2 = RRFReranker(), [1.0, 0.0], [0.0, 1.0]
+    t_vec = db.create_table(
+        "t_vec",
+        [
+            {"id": 1, "text": "hello world", "_score": 95, "vector": v1},
+            {"id": 2, "text": "hello moon", "_score": 80, "vector": v2},
+        ],
+    )
+    at_vec = await adb.open_table("t_vec")
+    for out in (
+        t_vec.search(v1).rerank(rrf, query_string="hello").to_arrow(),
+        await at_vec.query().nearest_to(v1).rerank(rrf, "hello").to_arrow(),
+    ):
+        assert "_distance" not in out.column_names
+        assert out["_score"].to_pylist() == [95, 80]
+    v_empty = (
+        t_vec.search(v1)
+        .where("id = 999", prefilter=True)
+        .rerank(rrf, "hello")
+        .to_arrow()
+    )
+    assert len(v_empty) == 0 and "_score" in v_empty.column_names
+    assert "_distance" not in v_empty.column_names
+    v_all = t_vec.search(v1).rerank(RRFReranker(return_score="all"), "hello").to_arrow()
+    assert {"_distance", "_score", "_relevance_score"}.issubset(v_all.column_names)
+    qs = [t_vec.search(v1).with_row_id(True), t_vec.search(v2).with_row_id(True)]
+    for mv in (rrf.rerank_multivector(qs), MRRReranker().rerank_multivector(qs)):
+        assert "_distance" not in mv.column_names
+        assert sorted(mv["_score"].to_pylist()) == [80, 95]
+
+    t_fts = db.create_table(
+        "t_fts",
+        [
+            {"id": 1, "text": "hello world", "_distance": "near", "vector": v1},
+            {"id": 2, "text": "hello moon", "_distance": "far", "vector": v2},
+        ],
+    )
+    t_fts.create_index("text", config=FTS())
+    at_fts = await adb.open_table("t_fts")
+    for out in (
+        t_fts.search("hello", query_type="fts").rerank(rrf).to_arrow(),
+        await at_fts.query().nearest_to_text("hello").rerank(rrf).to_arrow(),
+    ):
+        assert "_score" not in out.column_names
+        assert set(out["_distance"].to_pylist()) == {"near", "far"}
+    f_empty = t_fts.search("missing", query_type="fts").rerank(rrf).to_arrow()
+    assert len(f_empty) == 0 and "_distance" in f_empty.column_names
+    assert "_score" not in f_empty.column_names
+    d = pa.array([0.1, 0.2], pa.float32())
+    dup = pa.Table.from_arrays(
+        [pa.array([10, 11], pa.uint64()), d, d, pa.array([95, 80]), pa.array([1, 2])],
+        names=["_rowid", "_distance", "_distance", "_score", "_score"],
+    )
+    want = ["_rowid", "_score", "_score", "_relevance_score"]
+    assert rrf.rerank_vector("q", dup).column_names == want

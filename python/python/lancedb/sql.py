@@ -12,7 +12,8 @@ import pyarrow as pa
 from lancedb.background_loop import LOOP
 
 from . import _lancedb
-from .arrow import AsyncRecordBatchReader
+from ._struct_offsets import remove_struct_offsets
+from .arrow import AsyncRecordBatchReader, _value_without_unit_multiplier
 
 QueryDescription = _lancedb.QueryDescription
 
@@ -49,8 +50,11 @@ def _validate_scalar_parameter_type(data_type: pa.DataType) -> None:
         )
 
 
-def _parameter_array(value: Any) -> pa.Array:
+def _parameter_array(value: Any, name: str) -> pa.Array:
     """One parameter as a one-element array of its own type."""
+    # Arrow has no unit such as datetime64[3ms] and would read each count of
+    # three milliseconds as one millisecond, so convert to the plain unit.
+    value = _value_without_unit_multiplier(value, name)
     if isinstance(value, pa.Scalar):
         _validate_scalar_parameter_type(value.type)
         # Both repeat calls need the generic Scalar overload missing from the stubs.
@@ -70,6 +74,9 @@ def _parameter_array(value: Any) -> pa.Array:
     if isinstance(value, pa.ChunkedArray):
         value = value.combine_chunks()
     if isinstance(value, np.ndarray):
+        # Arrow only accepts native byte order for both scalars and vectors.
+        if value.ndim <= 1 and not value.dtype.isnative:
+            value = value.astype(value.dtype.newbyteorder("="))
         if value.ndim == 0:
             return pa.array(value.reshape(1))
         if value.ndim != 1:
@@ -79,6 +86,11 @@ def _parameter_array(value: Any) -> pa.Array:
             )
         value = pa.array(value)
     if isinstance(value, pa.Array):
+        if len(value) == 0:
+            raise ValueError(
+                "a vector query parameter must not be empty; "
+                "use a pyarrow.Scalar for an empty list parameter"
+            )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
     return pa.array([value])
 
@@ -107,14 +119,17 @@ def to_parameter_batch(
         )
     elif isinstance(parameters, Mapping):
         batch = pa.RecordBatch.from_arrays(
-            [_parameter_array(value) for value in parameters.values()],
+            [_parameter_array(value, str(name)) for name, value in parameters.items()],
             names=[str(name) for name in parameters.keys()],
         )
     elif isinstance(parameters, Sequence) and not isinstance(
         parameters, (str, bytes, bytearray, memoryview)
     ):
         batch = pa.RecordBatch.from_arrays(
-            [_parameter_array(value) for value in parameters],
+            [
+                _parameter_array(value, str(position + 1))
+                for position, value in enumerate(parameters)
+            ],
             names=[str(position + 1) for position in range(len(parameters))],
         )
     else:
@@ -126,7 +141,7 @@ def to_parameter_batch(
         raise ValueError(
             f"query parameters must be exactly one row, got {batch.num_rows}"
         )
-    return batch
+    return remove_struct_offsets(batch)
 
 
 class AsyncQuery:
@@ -164,6 +179,9 @@ class AsyncQuery:
 
     async def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``
@@ -219,6 +237,9 @@ class Query:
 
     def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``

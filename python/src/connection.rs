@@ -1052,27 +1052,7 @@ impl Connection {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         future_into_py(self_.py(), async move {
-            let request = lance_namespace::models::DescribeNamespaceRequest {
-                id: Some(namespace_id),
-                ..Default::default()
-            };
-            match inner.describe_namespace(request).await {
-                Ok(_) => Ok(true),
-                Err(lancedb::Error::Http {
-                    status_code: Some(status),
-                    ..
-                }) if status.as_u16() == 404 => Ok(false),
-                Err(lancedb::Error::Lance {
-                    source: lance_core::Error::Namespace { ref source, .. },
-                }) if matches!(
-                    source.downcast_ref::<lance_namespace::NamespaceError>(),
-                    Some(lance_namespace::NamespaceError::NamespaceNotFound { .. })
-                ) =>
-                {
-                    Ok(false)
-                }
-                Err(err) => Err(err).infer_error(),
-            }
+            namespace_exists(&inner, namespace_id).await.infer_error()
         })
     }
 
@@ -1085,9 +1065,18 @@ impl Connection {
             .pop()
             .ok_or_else(|| PyValueError::new_err("table_id must include a table name"))?;
         future_into_py(self_.py(), async move {
-            match inner.open_table(name).namespace(table_id).execute().await {
+            let table = inner.open_table(name).namespace(table_id.clone());
+            match table.execute().await {
                 Ok(_) => Ok(true),
                 Err(lancedb::Error::TableNotFound { .. }) => Ok(false),
+                // Opening a table in a missing namespace can fail with an error
+                // that doesn't say so.
+                Err(err @ lancedb::Error::Runtime { .. }) if !table_id.is_empty() => {
+                    match namespace_exists(&inner, table_id).await {
+                        Ok(false) => Ok(false),
+                        _ => Err(err).infer_error(),
+                    }
+                }
                 Err(err) => Err(err).infer_error(),
             }
         })
@@ -1154,31 +1143,41 @@ impl Connection {
         })
     }
 
-    #[pyo3(signature = (request_json, namespace_path=None, *, exist_ok=false))]
+    #[pyo3(signature = (request_json, namespace_path=None, *, exist_ok=false, checkout_project=None, git_commit=None))]
     pub fn create_function_async(
         self_: PyRef<'_, Self>,
         request_json: String,
         namespace_path: Option<Vec<String>>,
         exist_ok: bool,
+        checkout_project: Option<(String, String)>,
+        git_commit: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
-        let (mut request, result_stability) =
-            lancedb::function::FunctionRegistrationRequest::from_json_with_result_stability(
-                &request_json,
-            )
-            .infer_error()?;
+        let (mut request, mut options) =
+            lancedb::function::FunctionRegistrationRequest::from_json_with_options(&request_json)
+                .infer_error()?;
+        options.git_commit = git_commit.or(options.git_commit);
         request.exist_ok = exist_ok;
         let namespace_path = namespace_path.unwrap_or_default();
         future_into_py(self_.py(), async move {
-            inner
-                .create_function_async_with_result_stability(
-                    request,
-                    &namespace_path,
-                    result_stability,
-                )
-                .await
-                .infer_error()
-                .map(crate::job::Job::new_typed)
+            let job = if let Some((pyproject_toml, uv_lock)) = checkout_project {
+                inner
+                    .create_checkout_function_async(
+                        request,
+                        &namespace_path,
+                        options,
+                        lancedb::function::FunctionCheckoutLock {
+                            pyproject_toml,
+                            uv_lock,
+                        },
+                    )
+                    .await
+            } else {
+                inner
+                    .create_function_async_with_options(request, &namespace_path, options)
+                    .await
+            };
+            job.infer_error().map(crate::job::Job::new_typed)
         })
     }
 
@@ -1781,6 +1780,8 @@ pub fn connect_namespace_client(
             session,
             namespace_client_pushdown_operations,
         )
+        .with_new_table_options()
+        .infer_error()?
     };
 
     Ok(Connection::new(LanceConnection::new(
@@ -1827,6 +1828,33 @@ pub fn connect_namespace(
     Ok(Connection::new(
         crate::runtime::block_on(builder.execute()).infer_error()?,
     ))
+}
+
+async fn namespace_exists(
+    connection: &LanceConnection,
+    namespace_id: Vec<String>,
+) -> lancedb::Result<bool> {
+    let request = lance_namespace::models::DescribeNamespaceRequest {
+        id: Some(namespace_id),
+        ..Default::default()
+    };
+    match connection.describe_namespace(request).await {
+        Ok(_) => Ok(true),
+        Err(lancedb::Error::Http {
+            status_code: Some(status),
+            ..
+        }) if status.as_u16() == 404 => Ok(false),
+        Err(lancedb::Error::Lance {
+            source: lance_core::Error::Namespace { ref source, .. },
+        }) if matches!(
+            source.downcast_ref::<lance_namespace::NamespaceError>(),
+            Some(lance_namespace::NamespaceError::NamespaceNotFound { .. })
+        ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether to build the namespace natively (from impl + properties) instead of

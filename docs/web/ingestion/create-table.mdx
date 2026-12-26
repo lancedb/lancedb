@@ -166,6 +166,11 @@ different number of bytes. If you want to shorten or pad a value, do it before w
 switch to an embedding model with another dimension, write its vectors to a new column or table, because
 they cannot be compared with the existing ones.
 
+Rust table creation rejects vectors that contain NaN values or null elements by default. A
+nullable vector column can still contain a null vector. Use `on_bad_vector_values` with
+`BadVectorValueHandling::Drop`, `Null`, or `Fill` to handle invalid vectors during creation.
+Call `keep_bad_vector_values()` on the create-table builder to store those elements as supplied.
+
 ### From an Arrow Table {#from-an-arrow-table}
 You can also create LanceDB tables directly from Arrow tables.
 Rust uses an Arrow `RecordBatchReader` for the same Arrow-native ingest flow.

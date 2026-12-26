@@ -41,6 +41,7 @@ from lancedb.query import (
     Occur,
     LanceFtsQueryBuilder,
 )
+from lancedb.rerankers import LinearCombinationReranker, MRRReranker, RRFReranker
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -370,6 +371,58 @@ def test_list_element_document_granularity(tmp_path):
     assert FTS().document_granularity is DocumentGranularity.ROW
 
 
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize(
+    "reranker", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score):
+    granularity = DocumentGranularity.LIST_ELEMENT
+    table = ldb.connect(tmp_path).create_table(
+        "docs",
+        [
+            {"id": 0, "vector": [0.0, 0.0], "docs": ["alpha", "alpha beta gamma"]},
+            {"id": 1, "vector": [1.0, 0.0], "docs": ["alpha beta gamma", "alpha"]},
+            {"id": 2, "vector": [2.0, 0.0], "docs": ["beta"]},
+            {"id": 3, "vector": [9.0, 0.0], "docs": ["alpha beta gamma", "alpha"]},
+        ],
+    )
+    table.create_index("docs", config=FTS(document_granularity=granularity))
+
+    result = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text(MatchQuery("alpha", "docs", document_granularity=granularity))
+        .distance_range(upper_bound=5.0)
+        .rerank(reranker(return_score=return_score))
+        .limit(10)
+        .to_arrow()
+    )
+
+    # The shorter of two matching elements has the best score. Only the text search
+    # finds row 3, and only the vector search finds row 2.
+    positions = dict(zip(result["id"].to_pylist(), result["_doc_index"].to_pylist()))
+    assert positions == {0: [0], 1: [1], 2: None, 3: [1]}
+    assert result.schema.field("_doc_index").nullable
+
+    # The columns don't depend on whether both searches match a row.
+    def search(word):
+        return (
+            table.search(query_type="hybrid")
+            .vector([0.0, 0.0])
+            .text(MatchQuery(word, "docs", document_granularity=granularity))
+            .rerank(reranker(return_score=return_score))
+        )
+
+    no_text_match = search("missing").to_arrow()
+    no_vector_match = search("alpha").distance_range(lower_bound=100.0).to_arrow()
+    assert no_text_match["_doc_index"].to_pylist() == [None] * 4
+    assert no_vector_match["_doc_index"].null_count == 0
+    for one_sided in (no_text_match, no_vector_match):
+        assert len(one_sided) > 0
+        assert set(one_sided.schema.names) == set(result.schema.names)
+        assert one_sided.schema.field("_doc_index") == result.schema.field("_doc_index")
+
+
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):
         table.create_index(
@@ -530,6 +583,50 @@ async def test_fts_select_async(async_table):
     )
     assert len(results) == 5
     assert len(results[0]) == 3  # id, text, _score
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["auto", "hybrid", "vector"])
+async def test_async_search_full_text_query_coerces_query_type(tmp_path, query_type):
+    data = [
+        {"id": 1, "text": "a puppy runs fast", "text2": "yard", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "a puppy sleeps", "text2": "house", "vector": [0.0, 1.0]},
+        {"id": 3, "text": "a cat runs fast", "text2": "puppy", "vector": [0.5, 0.5]},
+    ]
+    sync_db = ldb.connect(tmp_path)
+    sync_tbl = sync_db.create_table("items", data)
+    sync_tbl.create_index("text", config=FTS())
+    sync_tbl.create_index("text2", config=FTS())
+
+    async_db = await ldb.connect_async(tmp_path)
+    async_tbl = await async_db.open_table("items")
+
+    queries = [
+        MatchQuery("puppy", "text"),
+        MatchQuery("puppy", "text") & MatchQuery("runs", "text"),
+        MultiMatchQuery("puppy", ["text", "text2"]),
+    ]
+    for query in queries:
+        expected = [
+            row["id"]
+            for row in sync_tbl.search(query, query_type=query_type)
+            .select(["id"])
+            .to_list()
+        ]
+        fts_ids = [
+            row["id"]
+            for row in await (await async_tbl.search(query, query_type="fts"))
+            .select(["id"])
+            .to_list()
+        ]
+        actual = [
+            row["id"]
+            for row in await (await async_tbl.search(query, query_type=query_type))
+            .select(["id"])
+            .to_list()
+        ]
+        assert actual == expected
+        assert actual == fts_ids
 
 
 def test_search_fts_phrase_query(table):
@@ -1259,6 +1356,40 @@ def test_fts_on_list(mem_db: DBConnection):
     assert len(res) == 2
 
 
+@pytest.mark.parametrize(
+    "list_type,value_type",
+    [(pa.list_, pa.string()), (pa.large_list, pa.large_string())],
+)
+@pytest.mark.parametrize("keywords", [["needle", "synonym"], ["synonym", "needle"]])
+def test_fts_prefilter_on_list_with_bitmap_filter(
+    mem_db: DBConnection, list_type, value_type, keywords
+):
+    # Regression test for https://github.com/lancedb/lancedb/issues/3352:
+    # prefiltered FTS on a list column dropped matches when the token was not
+    # at the last list position.
+    n = 100
+    section_types = ["uses" if i == 0 else "other" for i in range(n)]
+    kw = [keywords if i == 0 else ["filler", "words"] for i in range(n)]
+    data = pa.table(
+        {
+            "id": list(range(n)),
+            "section_type": section_types,
+            "keywords": pa.array(kw, type=list_type(value_type)),
+        }
+    )
+    table = mem_db.create_table("test", data=data)
+    table.create_scalar_index("section_type", index_type="BITMAP")
+    table.create_fts_index("keywords", with_position=True)
+
+    where = "section_type IN ('uses', 'dosage_admin')"
+    prefiltered = table.search("needle").where(where).limit(10).to_list()
+    postfiltered = (
+        table.search("needle").where(where, prefilter=False).limit(10).to_list()
+    )
+    assert [r["id"] for r in prefiltered] == [0]
+    assert [r["id"] for r in postfiltered] == [0]
+
+
 def test_fts_ngram(mem_db: DBConnection):
     data = pa.table({"text": ["hello world", "lance database", "lance is cool"]})
     table = mem_db.create_table("test", data=data)
@@ -1740,7 +1871,7 @@ def test_fts_phrase_query_is_preserved_in_query_object():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
 
 
 def test_fts_phrase_query_execution_preserves_user_text():
@@ -1775,7 +1906,7 @@ def test_fts_phrase_query_execution_preserves_user_text():
         backend_query.full_text_query.query,
         reranker.queries,
         query._query,
-    ) == ('"puppy runs"', ["puppy runs"], "puppy runs")
+    ) == (PhraseQuery("puppy runs"), ["puppy runs"], "puppy runs")
 
 
 def test_fts_phrase_query_false_preserves_string():
@@ -1791,7 +1922,15 @@ def test_fts_phrase_query_preserves_fully_quoted_string():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
+
+
+def test_fts_phrase_query_preserves_internal_quotes_as_structured_phrase():
+    query = LanceFtsQueryBuilder(mock.Mock(), '"puppy" "runs"').phrase_query()
+
+    query_object = query.to_query_object()
+
+    assert query_object.full_text_query.query == PhraseQuery('"puppy" "runs"')
 
 
 def test_fts_phrase_query_preserves_structured_phrase_query():

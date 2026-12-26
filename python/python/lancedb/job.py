@@ -135,6 +135,7 @@ def _normalize_job_progress(progress, *, query=False):
 
 
 _ETA_MAX_SAMPLE_INTERVAL_MILLIS = 10 * 60 * 1_000
+_ETA_EXCLUDED_PHASES = ("queued", "starting", "initializing", "paused")
 _QUERY_PROGRESS_INTERVAL_SECONDS = 1.0
 
 
@@ -145,10 +146,11 @@ def _progress_eta(previous, current):
     remaining = current.get("rows_remaining")
     if current.get("state") == "finished":
         return 0 if remaining == 0 else None
-    if current.get("paused") or current.get("phase") in (
-        "queued",
-        "starting",
-        "paused",
+    # An interval that starts or ends in one of these phases includes idle time,
+    # so it does not measure the row processing rate.
+    if any(
+        sample.get("paused") or sample.get("phase") in _ETA_EXCLUDED_PHASES
+        for sample in (previous, current)
     ):
         return None
     epoch = current.get("execution_epoch")
@@ -172,10 +174,26 @@ def _progress_eta(previous, current):
         return None
     if current.get("fragments_planned") != previous.get("fragments_planned"):
         return None
-    accounted = current.get("rows_computed", 0) + current.get("rows_skipped", 0)
-    previous_accounted = previous.get("rows_computed", 0) + previous.get(
-        "rows_skipped", 0
-    )
+
+    def _row_count(sample: dict, key: str) -> Optional[int]:
+        value = sample.get(key)
+        if value is None:
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    current_computed = _row_count(current, "rows_computed")
+    current_skipped = _row_count(current, "rows_skipped")
+    previous_computed = _row_count(previous, "rows_computed")
+    previous_skipped = _row_count(previous, "rows_skipped")
+    if (
+        current_computed is None
+        or current_skipped is None
+        or previous_computed is None
+        or previous_skipped is None
+    ):
+        return None
+    accounted = current_computed + current_skipped
+    previous_accounted = previous_computed + previous_skipped
     advanced = accounted - previous_accounted
     previous_remaining = previous.get("rows_remaining")
     if advanced <= 0 or not isinstance(previous_remaining, int):

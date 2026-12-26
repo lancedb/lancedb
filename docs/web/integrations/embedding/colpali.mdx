@@ -1,6 +1,7 @@
 ---
 title: ColPali
 sidebarTitle: ColPali
+description: "Use ColPali to encode document pages as sets of vectors in LanceDB and retrieve relevant page images with a text query."
 ---
 
 import {
@@ -51,7 +52,9 @@ allows local paths, image bytes, and PIL images. Applications must still validat
 untrusted image references, including hosts and redirect destinations.
 */}
 
-This embedding function supports ingesting images as both bytes and URLs. You can query them using text.
+You can also change these parameters on an existing function, for example `func.device = "cpu"`. Assignment validates field types and limits, so `func.pool_factor = 0` raises an error. Changes to `model_name`, `device`, `dtype`, `pooling_strategy` or `quantization_config` load on the next embedding or `ndims()` call, so changing several of them reloads the model once. `batch_size` and `pool_factor` take effect on the next embedding call without a reload.
+
+ColPali accepts image bytes, URLs and local paths. You can pass a `pathlib.Path` directly to `compute_source_embeddings`. Use text for queries.
 
 <CodeGroup>
   <CodeBlock filename="Python" language="Python" icon="python">

@@ -164,6 +164,9 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Table>()?;
     m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;
+    m.add_class::<table::CompactionStats>()?;
+    m.add_class::<table::RemovalStats>()?;
+    m.add_class::<table::OptimizeStats>()?;
     m.add_class::<crate::oauth::PyOAuthSession>()?;
     m.add_class::<crate::oauth::PySessionStatus>()?;
     m.add_class::<crate::oauth::PySessionLogout>()?;
@@ -178,6 +181,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
     m.add_function(wrap_pyfunction!(arrow::_validate_arrow_extensions, m)?)?;
     m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(query::_pin_hybrid_snapshot, m)?)?;
     m.add_class::<Query>()?;
     m.add_class::<query_result::NativeQueryResult>()?;
     m.add_class::<FTSQuery>()?;
@@ -224,6 +228,10 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(util::validate_table_name, m)?)?;
     m.add_function(wrap_pyfunction!(util::validate_conda_requirement, m)?)?;
     m.add_function(wrap_pyfunction!(util::validate_function_retry_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        util::validate_function_error_classification,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(util::parse_field_path, m)?)?;
     m.add_function(wrap_pyfunction!(query::fts_query_to_json, m)?)?;
     m.add_function(wrap_pyfunction!(expr_col, m)?)?;

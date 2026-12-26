@@ -644,6 +644,35 @@ Row Functions isolate failures per row. Infrastructure recovery, framework
 deadlines and cancellation remain separate from this user-error policy.
 See [Function failure handling](/management/function#failures) for the
 retry and replay boundaries.
+
+On a supporting Enterprise server and Function image, pass
+`error_classification` to replace the registered retry settings for this
+refresh. For example, select a temporary rate-limit message and veto retries
+for an invalid provider key:
+
+```python
+from lancedb.functions import FunctionErrorClassification, FunctionErrorRule
+
+job = table.refresh_column_async(
+    "embedding",
+    error_classification=FunctionErrorClassification(
+        retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
+        non_retryable=[FunctionErrorRule(exception_type="provider.errors.InvalidKey")],
+    ),
+    error_policy="skip",
+)
+job.wait()
+```
+
+A non-retryable match wins across the exception chain. An empty
+`FunctionErrorClassification()` replaces the version's settings with the
+platform transient preset and no custom rules. Omit both options to inherit
+the version default. Supply only one of `error_classification` and
+`retry_policy` per refresh.
+
+Under `skip`, a terminal exception raised by a vectorized call records a
+failure for each row in the call. Returning an exception marker for an
+individual row keeps the other results.
 */}
 
 For a column filled by a registered Function, the Python and Rust job APIs can

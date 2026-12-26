@@ -3,10 +3,11 @@
 
 """
 Restoring an embedding function from table metadata must not let the table grant
-itself trust: remote model code and custom endpoints need approval from the
-process that opens the table.
+itself trust: remote model code, custom endpoints, and downloading URLs found in
+input strings need approval from the process that opens the table.
 """
 
+import copy
 import enum
 import json
 import warnings
@@ -22,6 +23,7 @@ from pydantic import (
     AliasPath,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -29,6 +31,7 @@ from lancedb.embeddings import (
     ColPaliEmbeddings,
     EmbeddingFunctionConfig,
     EmbeddingFunctionRegistry,
+    JinaEmbeddings,
     OCIGenAIEmbeddings,
     OllamaEmbeddings,
     OpenAIEmbeddings,
@@ -50,6 +53,7 @@ def fresh_trust(monkeypatch):
     monkeypatch.setattr(registry, "_allowed_endpoints", set())
     monkeypatch.setattr(registry, "_allowed_functions", set())
     monkeypatch.setattr(registry, "_trusted_configs", set())
+    monkeypatch.setattr(registry, "_input_urls_allowed", False)
 
 
 @contextmanager
@@ -702,6 +706,54 @@ def test_secret_variable_resolves_in_nested_credential(fresh_variables):
     assert func.safe_model_dump() == {"default_headers": headers}
 
 
+@pytest.mark.parametrize(
+    "name,settings",
+    [
+        ("openai", {"api_key": "$var:cred"}),
+        ("openai", {"default_headers": {"Authorization": "$var:cred"}}),
+        ("jina", {"api_key": "$var:cred"}),
+        ("watsonx", {"api_key": "$var:cred"}),
+        ("ollama", {"ollama_client_kwargs": {"headers": {"X-Api-Key": "$var:cred"}}}),
+    ],
+)
+def test_resolved_credential_is_not_printed(fresh_variables, name, settings):
+    fresh_variables.set_var("cred", "SECRET123")
+    func = get_registry().get(name).create(**settings)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+
+    for printed in (repr(func), str(func), repr(config), repr(func.SourceField())):
+        assert "SECRET123" not in printed
+
+    assert "SECRET123" in str(func.model_dump())
+    assert func.safe_model_dump() == settings
+
+
+def test_built_in_functions_do_not_print_their_sensitive_keys():
+    for name, cls in get_registry()._functions.items():
+        if cls.__module__.startswith("lancedb.embeddings."):
+            printed = [k for k in cls.sensitive_keys() if cls.model_fields[k].repr]
+            assert printed == [], name
+
+
+@pytest.mark.parametrize(
+    "name,settings",
+    [
+        # Rejected by a validator of the whole configuration.
+        ("cohere", {"api_key": "$var:cred"}),
+        ("nvidia", {"api_key": "$var:cred", "name": "self-hosted-model"}),
+        # Rejected because the function has no such setting.
+        ("gemini-multimodal", {"api_key": "SECRET123"}),
+    ],
+)
+def test_credential_is_not_shown_in_validation_error(fresh_variables, name, settings):
+    fresh_variables.set_var("cred", "SECRET123")
+    with pytest.raises(ValidationError) as exc_info:
+        get_registry().get(name).create(**settings)
+    assert "SECRET123" not in str(exc_info.value)
+
+
 def test_nested_credential_not_resolved_for_unapproved_config(fresh_variables):
     fresh_variables.set_var("gateway_token", "Bearer SECRET123")
     func = restore(
@@ -1194,3 +1246,154 @@ def test_reset_clears_function_approvals(unmarked_function):
     func = registry.parse_functions(metadata_for("unmarked", {"name": "anything"}))
     assert isinstance(func["vector"].function, UntrustedEmbeddingFunction)
     assert not registry._secret_variables
+
+
+@pytest.mark.parametrize("write", ["add", "merge_insert"])
+def test_registry_reset_revokes_trust_for_a_warm_table_cache(
+    monkeypatch, tmp_path, write
+):
+    registry = get_registry()
+    # reset() rebinds these, so monkeypatch restores the originals afterwards.
+    for attr in (
+        "_functions",
+        "_safe_to_restore",
+        "_variables",
+        "_variable_versions",
+        "_secret_variables",
+        "_allowed_remote_code",
+        "_allowed_endpoints",
+        "_allowed_functions",
+        "_trusted_configs",
+        "_reset_generation",
+    ):
+        monkeypatch.setattr(registry, attr, copy.copy(getattr(registry, attr)))
+
+    calls = []
+
+    class NoVariables(TextEmbeddingFunction):
+        name: str = "default"
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            calls.append(list(texts))
+            return [[1.0, 2.0] for _ in texts]
+
+    registry.register("no-variables")(NoVariables)
+    func = registry.get("no-variables").create(name="custom")
+    db = lancedb.connect(tmp_path)
+    db.create_table(
+        "t",
+        data=[{"id": 1, "text": "hello"}],
+        embedding_functions=[
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=func
+            )
+        ],
+    )
+    table = db.open_table("t")
+
+    def run(text):
+        row = [{"id": 2, "text": text}]
+        if write == "add":
+            table.add(row)
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(row)
+
+    run("warm")  # restores the function and fills the table's cache
+    assert calls[-1] == ["warm"]
+
+    registry.reset()
+    registry.register("no-variables")(NoVariables)  # no allow_function again
+    calls.clear()
+
+    with pytest.raises(RuntimeError, match="not approved"):
+        run("after reset")
+    assert calls == []
+
+
+def test_reset_during_restore_invalidates_cached_function(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from lancedb.embeddings.registry import EmbeddingFunctionRegistry
+    from lancedb.table import _EmbeddingFunctionCache
+
+    registry = EmbeddingFunctionRegistry()
+    monkeypatch.setattr("lancedb.embeddings.registry.__REGISTRY__", registry)
+    entered, release = Event(), Event()
+
+    class SlowFunction(TextEmbeddingFunction):
+        url: str
+
+        def __init__(self, **data):
+            super().__init__(**data)
+            entered.set()
+            assert release.wait(10)
+
+        def endpoints(self):
+            return [self.url]
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[1.0, 2.0] for _ in texts]
+
+    registry.register("slow-function")(SlowFunction)
+    registry.allow_function("slow-function")
+    registry.allow_endpoint("https://revoked.example.test")
+    args = {"url": "https://revoked.example.test"}
+    cache = _EmbeddingFunctionCache()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cache.resolve, "vector", "slow-function", args)
+        try:
+            assert entered.wait(10)
+            registry.reset()
+            registry.register("slow-function")(SlowFunction)
+        finally:
+            release.set()
+        future.result(timeout=10)
+
+    assert not registry._allowed_functions
+    assert not registry._allowed_endpoints
+    assert isinstance(
+        registry._restore("slow-function", args), UntrustedEmbeddingFunction
+    )
+    later = cache.resolve("vector", "slow-function", args)
+    assert isinstance(later, UntrustedEmbeddingFunction)
+
+
+def test_restored_input_url_downloads_require_approval():
+    func = restore("jina", {"treat_urls_as_images": True})
+
+    with pytest.raises(UntrustedEmbeddingConfigError, match="allow_input_urls"):
+        func.compute_query_embeddings("http://127.0.0.1/image.png")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {},
+        {"treat_urls_as_images": False},
+        {"treat_urls_as_images": True, "allow_image_downloads": False},
+    ],
+)
+def test_restored_jina_without_url_downloads_needs_no_approval(model):
+    assert isinstance(restore("jina", model), JinaEmbeddings)
+
+
+def test_approved_input_urls_restore():
+    get_registry().allow_input_urls()
+    func = restore("jina", {"treat_urls_as_images": True})
+    assert isinstance(func, JinaEmbeddings)
+    assert func.treat_urls_as_images is True
+
+
+def test_create_trusts_its_own_input_urls():
+    JinaEmbeddings.create(treat_urls_as_images=True)
+    func = restore("jina", {"treat_urls_as_images": True})
+    assert isinstance(func, JinaEmbeddings)
+    assert func.treat_urls_as_images is True

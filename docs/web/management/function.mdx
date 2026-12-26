@@ -811,6 +811,36 @@ budgets. A row Function handles each row separately. Error records expose
 
 Worker recovery uses a separate retry budget. Framework deadlines and
 cancellation stop execution without consuming further user-error retries.
+
+### Classify errors for platform-managed retries
+
+On a supporting Enterprise server and Function image, use
+`error_classification` to select which errors can be retried. LanceDB manages
+the attempt limit and backoff. For example, register a Function that treats an
+invalid identifier as terminal:
+
+```python
+from lancedb.functions import FunctionErrorClassification, FunctionErrorRule, function
+
+@function(
+    error_classification=FunctionErrorClassification(
+        non_retryable=[FunctionErrorRule(exception_type="builtins.ValueError")],
+    ),
+)
+def normalize_identifier(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError("identifier is empty")
+    return value.lower()
+```
+
+Rules follow the raised exception and its cause or unsuppressed context chain.
+An exception group can match by its own class or message. Group members
+are inspected separately for control failures such as cancellation.
+If a rule in `non_retryable` matches anywhere on the chain, it wins over
+`retryable` and the platform transient preset. Use an empty
+`FunctionErrorClassification()` for the preset without custom rules.
+Supply only one of `error_classification` and `retry_policy` per registration.
 */}
 
 ## What gets packaged {#packaging}

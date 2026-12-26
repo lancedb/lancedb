@@ -133,6 +133,61 @@ fn unknown_config_keys_warn_on_stderr_without_the_home_directory() {
     );
 }
 
+/// Changing a profile keeps the settings that this version doesn't know, such as
+/// those of a newer version, but not the ones of a deleted profile.
+#[test]
+fn profile_changes_keep_unknown_config_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".lancedb");
+    let path = config_dir.join("config.toml");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(
+        &path,
+        concat!(
+            "default_profile = \"dev\"\n",
+            "color = \"never\"\n",
+            "[profiles.dev]\n",
+            "api_key = \"dev-key\"\n",
+            "database = \"analytics\"\n",
+            "region = \"us-east-1\"\n",
+            "[profiles.old]\n",
+            "database = \"old\"\n",
+            "region = \"us-west-2\"\n",
+            "[shell]\n",
+            "pager = \"less\"\n",
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["profile", "edit", "dev", "--database", "sales"][..],
+        &["profile", "delete", "old"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+            .args(args)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let expected: toml::Table = toml::from_str(concat!(
+        "default_profile = \"dev\"\n",
+        "color = \"never\"\n",
+        "[profiles.dev]\n",
+        "api_key = \"dev-key\"\n",
+        "database = \"sales\"\n",
+        "region = \"us-east-1\"\n",
+        "[shell]\n",
+        "pager = \"less\"\n",
+    ))
+    .unwrap();
+    assert_eq!(saved, expected);
+}
+
 /// Piped SQL that cannot run fails rather than printing usage and exiting 0.
 #[test]
 fn piped_sql_without_an_endpoint_fails() {
@@ -202,6 +257,49 @@ fn an_unknown_profile_is_reported_as_unknown() {
         "{stderr}"
     );
     assert!(!home.path().join(".lancedb").exists());
+}
+
+#[test]
+fn profile_show_rejects_nonexistent_profile() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Nonexistent profile must fail instead of printing fabricated <not set> fields.
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["profile", "show", "missing"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit, stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Profile 'missing' does not exist"),
+        "{stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // Built-in "local" profile (explicit and default) must still succeed.
+    for args in [vec!["profile", "show", "local"], vec!["profile", "show"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+            .args(&args)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Profile: local [built-in]"), "{stdout}");
+    }
 }
 
 #[test]
