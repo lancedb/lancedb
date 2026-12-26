@@ -13,6 +13,7 @@ import {
   makeEmptyTable,
 } from "./arrow";
 import { NapiScannable } from "./native.js";
+import { isPlainRecord } from "./schema";
 
 export interface ScannableOptions {
   /** Non-negative safe integer row count hint. Not checked against the stream. */
@@ -86,11 +87,7 @@ export class Scannable {
       | Iterator<RecordBatch>,
     opts: ScannableOptions = {},
   ): Promise<Scannable> {
-    const numRows = opts.numRows ?? null;
-    if (numRows != null && (!Number.isSafeInteger(numRows) || numRows < 0)) {
-      throw new TypeError("numRows must be a non-negative safe integer");
-    }
-    const rescannable = opts.rescannable ?? true;
+    const { numRows, rescannable } = normalizeScannableOptions(opts, true);
 
     let iter: AsyncIterator<RecordBatch> | Iterator<RecordBatch> | null = null;
     const getNextBatch = async (isStart: boolean): Promise<Buffer | null> => {
@@ -144,13 +141,14 @@ export class Scannable {
     table: ArrowTable,
     opts: ScannableOptions = {},
   ): Promise<Scannable> {
-    if (opts.numRows != null && opts.numRows !== table.numRows) {
+    const { numRows, rescannable } = normalizeScannableOptions(opts, true);
+    if (numRows !== null && numRows !== table.numRows) {
       throw new TypeError(
-        `opts.numRows (${opts.numRows}) does not match table.numRows (${table.numRows}). ` +
+        `opts.numRows (${numRows}) does not match table.numRows (${table.numRows}). ` +
           `The table's row count is authoritative; omit numRows or pass the matching value.`,
       );
     }
-    if (opts.rescannable === false) {
+    if (!rescannable) {
       throw new TypeError(
         `fromTable does not accept rescannable: false. ` +
           `In-memory Arrow Tables are always rescannable; omit the option or pass true.`,
@@ -183,7 +181,8 @@ export class Scannable {
     iter: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
     opts: ScannableOptions = {},
   ): Promise<Scannable> {
-    if (opts.rescannable === true && (await isOneShotIterable(iter))) {
+    const { numRows, rescannable } = normalizeScannableOptions(opts, false);
+    if (rescannable && (await isOneShotIterable(iter))) {
       throw new TypeError(
         `fromIterable: rescannable: true is not honest for one-shot iterables ` +
           `(generators, async generators, or iterators where [Symbol.iterator]() ` +
@@ -193,8 +192,8 @@ export class Scannable {
       );
     }
     return Scannable.fromFactory(schema, () => iter, {
-      numRows: opts.numRows,
-      rescannable: opts.rescannable ?? false,
+      numRows: numRows ?? undefined,
+      rescannable,
     });
   }
 
@@ -217,7 +216,8 @@ export class Scannable {
     reader: RecordBatchReader,
     opts: ScannableOptions = {},
   ): Promise<Scannable> {
-    if (opts.rescannable === true) {
+    const { numRows, rescannable } = normalizeScannableOptions(opts, false);
+    if (rescannable) {
       throw new TypeError(
         `fromRecordBatchReader does not accept rescannable: true. ` +
           `RecordBatchReader is a self-iterator (its [Symbol.iterator]() ` +
@@ -227,10 +227,28 @@ export class Scannable {
       );
     }
     return Scannable.fromFactory(reader.schema, () => reader, {
-      numRows: opts.numRows,
+      numRows: numRows ?? undefined,
       rescannable: false,
     });
   }
+}
+
+function normalizeScannableOptions(
+  opts: ScannableOptions = {},
+  defaultRescannable: boolean,
+): { numRows: number | null; rescannable: boolean } {
+  if (!isPlainRecord(opts)) {
+    throw new TypeError("Scannable options must be a plain object");
+  }
+  const numRows = opts.numRows ?? null;
+  if (numRows !== null && (!Number.isSafeInteger(numRows) || numRows < 0)) {
+    throw new TypeError("numRows must be a non-negative safe integer");
+  }
+  const rescannable = opts.rescannable;
+  if (rescannable !== undefined && typeof rescannable !== "boolean") {
+    throw new TypeError("rescannable must be a boolean");
+  }
+  return { numRows, rescannable: rescannable ?? defaultRescannable };
 }
 
 function normalizeIterator<T>(
