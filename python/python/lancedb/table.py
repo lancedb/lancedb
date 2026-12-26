@@ -6340,6 +6340,9 @@ class Table(ABC):
         The generator matches whole terms, so a row found by a prefix or fuzzy
         match can have no excerpt. Phrase mode ignores ``slop``. For a phrase
         query with ``slop``, keep ``phrase=False`` to highlight its terms.
+        Older unpartitioned indexes can also split words differently around
+        combining marks. When ``snippet`` returns ``None``, show the original
+        text and escape it first, for example with ``html.escape``.
 
         Embedded and Enterprise tables must supply index details for a simple,
         whitespace, raw or ICU text tokenizer. Recreate the generator after
@@ -15051,6 +15054,9 @@ class AsyncTable:
         The generator matches whole terms, so a row found by a prefix or fuzzy
         match can have no excerpt. Phrase mode ignores ``slop``. For a phrase
         query with ``slop``, keep ``phrase=False`` to highlight its terms.
+        Older unpartitioned indexes can also split words differently around
+        combining marks. When ``snippet`` returns ``None``, show the original
+        text and escape it first, for example with ``html.escape``.
 
         Embedded and Enterprise tables must supply index details for a simple,
         whitespace, raw or ICU text tokenizer. Recreate the generator after

@@ -97,9 +97,11 @@ impl SnippetGenerator {
     /// Input text is limited to 1 MiB. Excerpts may start or end within a
     /// word. Phrase positions are computed from the supplied text even if
     /// the index does not store positions.
-    /// Returns `None` when no complete match fits. In term mode the excerpt
-    /// favors the most distinct query terms. In phrase mode it shows the first
-    /// complete occurrence. See [`crate::Table::snippet_generator`] for an example.
+    /// Returns `None` when no complete match fits. A row that matched the search
+    /// can still return `None`, so show the original text in that case and escape
+    /// it first. In term mode the excerpt favors the most distinct query terms.
+    /// In phrase mode it shows the first complete occurrence. See
+    /// [`crate::Table::snippet_generator`] for an example.
     pub fn snippet(&self, text: &str) -> Result<Option<String>> {
         if self.query.is_empty() || self.max_chars == 0 {
             return Ok(None);

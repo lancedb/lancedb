@@ -1456,6 +1456,8 @@ pub struct SnippetGenerator(lancedb::SnippetGenerator);
 #[pymethods]
 impl SnippetGenerator {
     /// Highlight matching terms with `<mark>` tags, or return None if no match fits.
+    /// A row that matched the search can still return None. Show the original text
+    /// in that case and escape it first.
     /// Raises ValueError if the text is over 1 MiB of UTF-8, and TypeError if it
     /// is not a string.
     fn snippet(&self, py: Python<'_>, text: &str) -> PyResult<Option<String>> {

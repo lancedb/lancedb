@@ -70,7 +70,9 @@ export class SnippetGenerator {
 
   /**
    * Build an escaped HTML excerpt with matching tokens wrapped in `<mark>`
-   * tags, or `null` when no complete match fits within `maxChars`.
+   * tags, or `null` when no complete match fits within `maxChars`. A row that
+   * matched the search can still return `null`. Show the original text in that
+   * case and escape it first.
    *
    * Source text is HTML-escaped (`&`, `<`, `>`, `"`, `'`) after selecting the
    * window so `<mark>` tags are the only HTML markup added. The generator can

@@ -2029,7 +2029,9 @@ budget of `maxChars` Unicode scalar values (default `200`) measured before
 HTML escaping and `<mark>` tags are added.
 
 Rows found by a prefix or fuzzy match, or by a phrase query with `slop`,
-can have no excerpt.
+can have no excerpt. Older unpartitioned indexes can also split words
+differently around combining marks. When `snippet` returns `null`, show the
+original text and escape it first.
 
 #### Parameters
 

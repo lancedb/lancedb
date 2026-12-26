@@ -184,7 +184,10 @@ impl Table {
     /// text analyzers. Supply plain text (up to 128 analyzed terms), without
     /// query syntax. Use [`super::SnippetGenerator::phrase`] for ordered matches.
     /// Rows found by a fuzzy match, by `last_as_prefix` or by a phrase query with
-    /// `slop` can have no excerpt.
+    /// `slop` can have no excerpt. Older unpartitioned indexes can also split words
+    /// differently around combining marks. When
+    /// [`snippet`](super::SnippetGenerator::snippet) returns `None`, show the
+    /// original text and escape it first.
     ///
     /// ```
     /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
