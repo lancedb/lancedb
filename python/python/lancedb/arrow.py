@@ -4,7 +4,7 @@
 import datetime
 from collections.abc import Mapping
 from functools import singledispatch
-from typing import Any, AsyncIterator, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
@@ -148,15 +148,28 @@ def _arrow_from_list(data: list) -> pa.Table:
         schema = data[0].__class__.to_arrow_schema()
         # Arrow matches keys to the field names used by _pydantic_model_to_fields.
         dicts = [model_to_dict(d, by_alias=False) for d in data]
-        return pa.Table.from_pylist(dicts, schema=schema)
+        rows = _rows_without_unit_multipliers(dicts, schema)
+        return pa.Table.from_pylist(rows, schema=schema)
 
     if isinstance(data[0], pa.RecordBatch):
         return pa.Table.from_batches(data)
 
-    table = pa.Table.from_pylist(data)
-    # The inferred types tell which columns may hold NumPy times.
-    rows = _rows_without_unit_multipliers(data, table.schema)
-    return table if rows is data else pa.Table.from_pylist(rows)
+    return _convert_rows(data, pa.Table.from_pylist)
+
+
+def _convert_rows(data: Any, convert: Callable[[Any], pa.Table]) -> pa.Table:
+    """Convert rows or a DataFrame, and again if they hold times that Arrow misreads."""
+    try:
+        table = convert(data)
+    except (TypeError, ValueError):
+        # Arrow cannot infer the type of a column with pandas NaT.
+        rows = _rows_without_unit_multipliers(data, None)
+        if rows is data:
+            raise
+    else:
+        # The converted types tell which columns may hold such times.
+        rows = _rows_without_unit_multipliers(data, table.schema)
+    return table if rows is data else convert(rows)
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:
@@ -242,6 +255,10 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
             return value
         # Arrow reads any of these as a list, so a plain one keeps the meaning.
         return tuple(items) if isinstance(value, tuple) else items
+    if isinstance(value, datetime.datetime) and value != value:
+        # pandas NaT, which Arrow only reads as null in a DataFrame. In rows, it
+        # raises an error, or reads NaT as the year 1 among dates.
+        return None
     return value
 
 
@@ -273,17 +290,32 @@ def _has_temporal(data_type: pa.DataType) -> bool:
     return value_type is not None and _has_temporal(value_type)
 
 
-def _rows_without_unit_multipliers(data: Any, schema: pa.Schema) -> Any:
+def _infers_temporal(values: list) -> bool:
+    try:
+        return _has_temporal(pa.array(values).type)
+    except (ValueError, TypeError, OverflowError, pa.ArrowNotImplementedError):
+        return True
+
+
+def _rows_without_unit_multipliers(data: Any, schema: Optional[pa.Schema]) -> Any:
     """`data` with NumPy temporal values of a multiplied unit, such as
-    datetime64[3ms], converted to the plain unit, as columnar data is.
+    datetime64[3ms], converted to the plain unit, as columnar data is, and with
+    None for pandas NaT.
 
     Only the columns that `schema` gives a temporal type are visited, so rows
-    and DataFrames are returned without a copy when nothing changes.
+    and DataFrames are returned without a copy when nothing changes. Without a
+    schema, these are the columns of the rows that may have such a type.
     """
-    names = {field.name for field in schema if _has_temporal(field.type)}
+    is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    if schema is not None:
+        names = {field.name for field in schema if _has_temporal(field.type)}
+    elif is_rows and all(isinstance(row, dict) for row in data):
+        names = {n for n in data[0] if _infers_temporal([row.get(n) for row in data])}
+    else:
+        names = set()
     if not names:
         return data
-    if isinstance(data, list) and data and isinstance(data[0], dict):
+    if is_rows:
         names = {
             name
             for name in names
