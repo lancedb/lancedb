@@ -11465,6 +11465,46 @@ async def test_add_columns_embedding_function_concurrent_registration(
     assert all(row["vb"] is not None for row in rows)
 
 
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {},
+        [
+            {
+                "name": "doc-query-test",
+                "sourceColumn": "text",
+                "vectorColumn": "v0",
+                "model": {"max_retries": 1},
+            }
+        ],
+    ],
+    ids=["legacy-empty", "node"],
+)
+def test_add_columns_embedding_function_metadata(tmp_db, stored):
+    data = pa.table(
+        {"text": ["hi"], "v0": pa.array([[1, 2]], pa.list_(pa.float32(), 2))}
+    )
+    key = b"embedding_functions"
+    table = tmp_db.create_table(
+        "t", data.replace_schema_metadata({key: json.dumps(stored)})
+    )
+    table.add_columns(
+        EmbeddingFunctionConfig(
+            source_column="text",
+            vector_column="vector",
+            function=DocQueryEmbeddings.create(),
+        )
+    )
+
+    reopened = tmp_db.open_table("t")
+    entries = json.loads(reopened.schema.metadata[key])
+    assert entries[:-1] == list(stored)
+    assert entries[-1]["vector_column"] == "vector"
+    assert set(reopened.embedding_functions) == (
+        {"v0", "vector"} if stored else {"vector"}
+    )
+
+
 def test_add_columns_embedding_function_failure(tmp_db: DBConnection):
     class EmbeddingError(Exception):
         pass

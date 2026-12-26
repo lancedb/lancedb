@@ -14419,8 +14419,16 @@ class AsyncTable:
             entries = json.loads(
                 (schema.metadata or {}).get(b"embedding_functions", b"[]")
             )
+            if entries == {}:  # Legacy metadata for an empty registry.
+                entries = []
+            if not isinstance(entries, list):
+                raise ValueError(
+                    "Invalid embedding_functions metadata: expected a list"
+                )
+            # Keep Node.js registrations in their original format on disk.
             if config.vector_column in schema.names or any(
-                entry["vector_column"] == config.vector_column for entry in entries
+                _with_column_names(entry)["vector_column"] == config.vector_column
+                for entry in entries
             ):
                 raise ValueError(
                     f"Column '{config.vector_column}' already exists "
