@@ -2507,6 +2507,15 @@ class _EmbeddingFunctionCache:
             for column in [c for c in self._entries if c not in keep]:
                 del self._entries[column]
 
+    def is_empty_if_unlocked(self) -> bool:
+        """Return True only when the lock is free and no entries are cached."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._entries
+        finally:
+            self._lock.release()
+
 
 async def _prepare_add_data(
     data: DATA,
@@ -12291,7 +12300,7 @@ class AsyncTable:
             or empty dict if not configured.
         """
         schema = await self.schema()
-        if not schema.metadata:
+        if not _parse_embedding_function_metadata(schema.metadata):
             return {}
         registry = EmbeddingFunctionRegistry.get_instance()
         return await asyncio.get_running_loop().run_in_executor(
@@ -13466,12 +13475,20 @@ class AsyncTable:
                     function=function,
                 )
 
-            loop = asyncio.get_running_loop()
-            # Restoring embedding functions (and pruning the shared cache) can
-            # wait on the cache lock while another search or write loads
-            # weights, so run both on the dedicated embedding executor instead
-            # of blocking the event loop.
-            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
+            if (
+                matched is None
+                and self._embedding_function_cache.is_empty_if_unlocked()
+            ):
+                func = None
+            else:
+                loop = asyncio.get_running_loop()
+                # Restoring embedding functions (and pruning the shared cache) can
+                # wait on the cache lock while another search or write loads
+                # weights, so run both on the dedicated embedding executor instead
+                # of blocking the event loop.
+                func = await loop.run_in_executor(
+                    embedding_executor(), resolve_embedding
+                )
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "

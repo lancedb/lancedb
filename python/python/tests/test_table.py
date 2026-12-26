@@ -12383,6 +12383,122 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert init_threads[0][1].startswith("lancedb-embedding")
 
 
+@pytest.mark.asyncio
+async def test_async_search_and_embedding_functions_skip_executor_without_embeddings(
+    tmp_path,
+):
+    from lancedb import background_loop
+
+    db = None
+    try:
+        background_loop.reset_background_loop()
+        db = await lancedb.connect_async(tmp_path)
+        tbl = await db.create_table(
+            "no_emb",
+            pa.table(
+                {
+                    "id": [1],
+                    "text": ["hello"],
+                    "vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+                },
+                schema=pa.schema(
+                    [
+                        pa.field("id", pa.int64()),
+                        pa.field("text", pa.string()),
+                        pa.field("vector", pa.list_(pa.float32(), 2)),
+                    ],
+                    metadata={b"custom_meta": b"yes"},
+                ),
+            ),
+        )
+        empty_emb_tbl = await db.create_table(
+            "empty_emb",
+            pa.table(
+                {"id": [1]},
+                schema=pa.schema(
+                    [pa.field("id", pa.int64())],
+                    metadata={b"embedding_functions": b"[]"},
+                ),
+            ),
+        )
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        await tbl.search("hello", query_type="auto", vector_column_name="vector")
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        with pytest.raises(ValueError, match="no registered embedding function"):
+            await tbl.search("hello", query_type="vector", vector_column_name="vector")
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        assert await tbl.embedding_functions() == {}
+        assert background_loop._EMBEDDING_EXECUTOR is None
+
+        assert await empty_emb_tbl.embedding_functions() == {}
+        assert background_loop._EMBEDDING_EXECUTOR is None
+    finally:
+        if db is not None:
+            db.close()
+        background_loop.reset_background_loop()
+
+
+@pytest.mark.asyncio
+async def test_async_search_prunes_embedding_cache_when_lock_busy(tmp_path):
+    import threading
+    from lancedb import background_loop
+
+    db = None
+    locked = threading.Event()
+    release = threading.Event()
+    holder = None
+    try:
+        background_loop.reset_background_loop()
+        db = await lancedb.connect_async(tmp_path)
+        tbl = await db.create_table(
+            "stale_cache",
+            pa.table(
+                {
+                    "id": [1],
+                    "text": ["hello"],
+                    "vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+                }
+            ),
+        )
+        cache = tbl._embedding_function_cache
+
+        def hold_lock():
+            with cache._lock:
+                cache._entries["vector"] = object()
+                locked.set()
+                release.wait(timeout=5.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        assert locked.wait(timeout=5.0)
+
+        search_task = asyncio.create_task(
+            tbl.search("hello", query_type="auto", vector_column_name="vector")
+        )
+        for _ in range(200):
+            if background_loop._EMBEDDING_EXECUTOR is not None:
+                break
+            await asyncio.sleep(0.005)
+        assert background_loop._EMBEDDING_EXECUTOR is not None
+
+        release.set()
+        holder.join(timeout=5.0)
+        assert not holder.is_alive()
+
+        await search_task
+        assert "vector" not in cache._entries
+    finally:
+        release.set()
+        if holder is not None:
+            holder.join(timeout=5.0)
+        if db is not None:
+            db.close()
+        background_loop.reset_background_loop()
+
+
 @pytest.mark.experimental_functions
 @pytest.mark.parametrize("batch_size", [None, 8])
 def test_computed_column_declare_and_refresh(tmp_path, batch_size):
