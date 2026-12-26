@@ -276,7 +276,16 @@ class Expr:
         return Expr(self._inner.contains(_coerce(substr)._inner))
 
     def isin(self, values: "Iterable[ExprLike]") -> "Expr":
-        """Return True where the value is one of *values* (SQL ``IN``)."""
+        """Return True where the value is one of *values* (SQL ``IN``).
+
+        *values* must be a collection, not a single ``str`` or ``bytes``;
+        use ``isin(["a"])`` for one value.
+        """
+        if isinstance(values, (str, bytes, bytearray, memoryview)):
+            raise TypeError(
+                "isin() expects a collection of values, not a single "
+                f"{type(values).__name__}; wrap it in a list, e.g. isin([value])"
+            )
         inner = [_coerce(v)._inner for v in values]
         return Expr(self._inner.isin(inner))
 
