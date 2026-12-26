@@ -1553,6 +1553,43 @@ describe.each([...LEGACY, ...FIXED_STRIDE])(
 describe.each(["15", "16", "17", "18", "19", "20", "21"])(
   "fractional timestamp writes with Arrow %s",
   (major) => {
+    it("keeps exact timestamps next to values Arrow coerces", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      const schema = new arrow.Schema([
+        new arrow.Field("millis", new arrow.TimestampMillisecond(), true),
+        new arrow.Field("nanos", new arrow.TimestampNanosecond(), true),
+      ]);
+      const table = sdk.makeArrowTable(
+        [
+          { millis: new Date(-1), nanos: 1_700_000_001_234.5 },
+          { millis: "0", nanos: "0" },
+          { millis: null, nanos: null },
+        ],
+        { schema },
+      );
+      for (const [name, ticks] of [
+        ["millis", -1n],
+        ["nanos", 1_700_000_001_234_500_000n],
+      ] as const) {
+        const column = table.getChild(name)!;
+        const { buffer, byteOffset } = column.data[0].values;
+        const data = new DataView(buffer, byteOffset);
+        expect([data.getBigInt64(0, true), data.getBigInt64(8, true)]).toEqual([
+          ticks,
+          0n,
+        ]);
+        expect(column.get(2)).toBeNull();
+      }
+      if (Number(major) >= 17) {
+        expect(() =>
+          sdk.makeArrowTable([{ millis: "bad", nanos: 0 }], { schema }),
+        ).toThrow(SyntaxError);
+        expect(() =>
+          sdk.makeArrowTable([{ millis: 0, nanos: NaN }], { schema }),
+        ).toThrow(RangeError);
+      }
+    });
+
     it("preserves signed fractional timestamps and Arrow validation", () => {
       const { arrow, sdk } = loadRuntime(major);
       const type = new arrow.TimestampMicrosecond();
