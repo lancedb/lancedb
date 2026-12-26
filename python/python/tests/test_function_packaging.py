@@ -3920,6 +3920,70 @@ def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
     assert result.stdout.strip() == expected
 
 
+@pytest.mark.parametrize(
+    ("statement", "adapter"),
+    [
+        ("from pydantic import TypeAdapter as Adapter", "Adapter"),
+        ("import pydantic", "pydantic.TypeAdapter"),
+    ],
+)
+def test_main_type_adapters_keep_the_names_field_types_need(
+    tmp_path, statement, adapter
+):
+    script = tmp_path / "adapters.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import base64
+            from dataclasses import dataclass
+            from decimal import Decimal
+            from typing import Optional
+            from uuid import UUID
+
+            from lancedb import function
+            {statement}
+
+
+            @dataclass
+            class Price:
+                amount: Decimal
+
+
+            @dataclass
+            class Item:
+                price: Price
+                id: Optional[UUID] = None
+
+
+            @function
+            def parsed(value: str) -> str:
+                items = {adapter}(list[Item]).validate_json(value)
+                return str(items)
+
+
+            print(parsed('[{{"price": {{"amount": "1.5"}}}}]'))
+            content = parsed.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "Decimal('1.5')" in expected
+
+    probe = tmp_path / "probe.py"
+    call = """print(parsed('[{"price": {"amount": "1.5"}}]'))"""
+    probe.write_text(f"{source}\n{call}\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_models_keep_pydantic_types(tmp_path):
     """Types such as PositiveInt don't know their own name."""
     script = tmp_path / "constrained.py"
