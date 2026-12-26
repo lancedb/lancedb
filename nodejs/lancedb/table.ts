@@ -1860,6 +1860,11 @@ export abstract class Table {
    *
    * The table will be set back into standard mode, and will track the latest
    * version of the table.
+   *
+   * In LanceDB Embedded, if the table was dropped and created again at the same
+   * path, the handle can move to the new table, whose version can be lower. It
+   * can also miss the new table, because this compares commit times. Open the
+   * table again before writing to it.
    */
   abstract checkoutLatest(): Promise<void>;
 

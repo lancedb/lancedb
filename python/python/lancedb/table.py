@@ -7788,6 +7788,11 @@ class Table(ABC):
         This can be used to manually update a table when the read_consistency_interval
         is None
         It can also be used to undo a `[Self::checkout]` operation
+
+        In LanceDB Embedded, if the table was dropped and created again at the same
+        path, the handle can move to the new table, whose version can be lower. It
+        can also miss the new table, because this compares commit times. Open the
+        table again before writing to it.
         """
 
     @abstractmethod
@@ -8807,6 +8812,11 @@ class LanceTable(Table):
 
         The table will be set back into standard mode, and will track the latest
         version of the table.
+
+        In LanceDB Embedded, if the table was dropped and created again at the same
+        path, the handle can move to the new table, whose version can be lower. It
+        can also miss the new table, because this compares commit times. Open the
+        table again before writing to it.
         """
         try:
             LOOP.run(self._table.checkout_latest())
@@ -15126,6 +15136,11 @@ class AsyncTable:
         This can be used to manually update a table when the read_consistency_interval
         is None
         It can also be used to undo a `[Self::checkout]` operation
+
+        In LanceDB Embedded, if the table was dropped and created again at the same
+        path, the handle can move to the new table, whose version can be lower. It
+        can also miss the new table, because this compares commit times. Open the
+        table again before writing to it.
         """
         try:
             await self._inner.checkout_latest()

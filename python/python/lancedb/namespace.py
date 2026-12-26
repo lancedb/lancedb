@@ -2479,6 +2479,13 @@ def connect_namespace(
         change the result. For example, ``when_not_matched_by_source_delete`` can
         delete a row whose match appears in another call.
 
+        A write can be committed even though it raises, for example when the
+        reply is lost. After such an error the table handle tries for up to 10
+        seconds to move to the latest version, so its version, schema, indexes
+        and reads can show the write. The refresh can fail too, and it does not
+        show whose write was committed. Call ``checkout_latest()`` and check
+        the affected rows or indexes before writing again.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -2625,6 +2632,14 @@ def connect_namespace_async(
         fails. Each merge treats its input as the entire source. Splitting it can
         change the result. For example, ``when_not_matched_by_source_delete`` can
         delete a row whose match appears in another call.
+
+        A write can be committed even though it raises, for example when the
+        reply is lost. After such an error the table handle tries for up to 10
+        seconds to move to the latest version, so its version, schema, indexes
+        and reads can show the write. The refresh can fail too, and it does not
+        show whose write was committed. Cancelling a write skips the refresh.
+        Call ``await table.checkout_latest()`` and check the affected rows or
+        indexes before writing again.
 
         Default is None (no pushdown, all operations run locally).
 

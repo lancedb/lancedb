@@ -15,7 +15,7 @@ import {
   PyPlatformsPolarsVectorSearch,
 } from '/snippets/integrations.mdx';
 
-LanceDB supports [Polars](https://github.com/pola-rs/polars), a blazingly fast DataFrame library for Python written in Rust. Under the hood, both Lance and Polars speak Arrow, so passing data back and forth stays zero-copy and ergonomic.
+LanceDB supports [Polars](https://github.com/pola-rs/polars), a blazingly fast DataFrame library for Python written in Rust. Under the hood, both Lance and Polars speak Arrow, so most data passes back and forth without a copy. LanceDB copies a column when Polars cannot use its Arrow data directly, for example a type that Polars does not have, or a vector column cut from a larger result.
 
 ## Create and Query a Table {#create-and-query-a-table}
 

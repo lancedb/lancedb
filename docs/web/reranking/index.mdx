@@ -533,7 +533,9 @@ TypeScript, single-mode callbacks receive Arrow record batches and return a
 batch in relevance order. By default the output schema keeps the
 input fields and adds a non-nullable Float32 `_relevance_score`. If your callback
 changes the output fields, declare its schema with `output_schema()` in Rust or
-`outputSchema()` in TypeScript.
+`outputSchema()` in TypeScript. If the vector and full-text callbacks return
+different fields in Rust, override `vector_output_schema()` or
+`fts_output_schema()` instead.
 */}
 
 ### Interface {#custom-interface}
