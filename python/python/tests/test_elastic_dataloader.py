@@ -7177,6 +7177,80 @@ def test_unfiltered_block_reads_of_blob_table_use_query_builder(tmp_path, monkey
     assert [row["id"] for row in ds] == list(range(10))
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0", "id % 2 = 0"])
+@pytest.mark.parametrize("native_take_available", [True, False])
+@pytest.mark.parametrize(
+    "columns",
+    [None, ["id", "image"], {"id": "id", "photo": "image"}],
+    ids=["all", "list", "alias"],
+)
+def test_block_reads_preserve_lazy_blob_descriptors(
+    tmp_path, monkeypatch, filter, columns, native_take_available
+):
+    if native_take_available:
+        pytest.importorskip("lance")
+    else:
+
+        def no_pylance(*_args, **_kwargs):
+            raise ImportError("simulated missing optional pylance")
+
+        monkeypatch.setattr(lancedb.table.LanceTable, "to_lance", no_pylance)
+
+    def payload(i):
+        return None if i == 4 else b"" if i == 6 else bytes([i])
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = db.create_table("blobs", schema=schema)
+    for start in (0, 6):
+        table.add([{"id": i, "image": payload(i)} for i in range(start, start + 6)])
+    table.delete("id IN (1, 8)")
+    expected = [
+        (i, payload(i))
+        for i in range(12)
+        if i not in (1, 8) and (filter != "id % 2 = 0" or i % 2 == 0)
+    ]
+
+    def transform(batch):
+        hits = pa.Table.from_batches([batch])
+        assert "_rowid" not in hits.column_names
+        blobs = table.fetch_blobs("image", hits).to_pylist()
+        return list(zip(hits["id"].to_pylist(), blobs))
+
+    ds = StreamingDataset(
+        table,
+        num_splits=1,
+        shuffle=False,
+        block_size=3,
+        columns=columns,
+        filter=filter,
+        transform=transform,
+    )
+    assert list(ds) == expected
+
+
+def test_filtered_metadata_only_block_reads_keep_native_take(tmp_path, monkeypatch):
+    pytest.importorskip("lance")
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = db.create_table("blobs", schema=schema)
+    table.add([{"id": i, "image": bytes([i])} for i in range(10)])
+    ds = StreamingDataset(
+        table,
+        num_splits=1,
+        shuffle=False,
+        block_size=3,
+        filter="id % 2 = 0",
+        columns=["id"],
+    )
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("metadata-only projections should keep native take")
+
+    monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", must_not_run)
+    assert [row["id"] for row in ds] == [0, 2, 4, 6, 8]
+
+
 def test_unfiltered_block_reads_beyond_u32_offset_read_ranges(tmp_path, monkeypatch):
     """Blocks starting past the query builder's u32 offset bound are range reads;
     earlier blocks still use the ordered scan."""

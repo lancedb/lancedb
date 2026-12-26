@@ -56,6 +56,7 @@ from .permutation import (
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from ._blob import v2_projection_needs_row_id
 from .arrow import AsyncRecordBatchReader
 from .background_loop import LOOP
 from .query import _U32_MAX
@@ -2673,7 +2674,8 @@ class StreamingDataset(IterableDataset):
 
         Only filtered block reads use it, for pylance's ordered ``take()``;
         unfiltered blocks of an Embedded table read through the table's own
-        ordered scan instead (see ``_read_block``).
+        ordered scan instead (see ``_read_block``). Filtered blob projections
+        also use the query builder to preserve lazy descriptor row IDs.
 
         ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable`` and
         ``ImportError`` when the optional pylance package is not installed;
@@ -2694,8 +2696,15 @@ class StreamingDataset(IterableDataset):
         """
         if not hasattr(self, "_pinned_lance_ds_cache"):
             conn_uri = getattr(getattr(pinned_table, "_conn", None), "uri", "")
-            if conn_uri.startswith("memory://") or _uses_session_store_provider(
-                pinned_table
+            # Native take() returns bare blob descriptors. The query builder
+            # adds the row IDs required for lazy blob fetching. Projections
+            # without blobs can keep using the faster native take path.
+            if (
+                conn_uri.startswith("memory://")
+                or _uses_session_store_provider(pinned_table)
+                or v2_projection_needs_row_id(
+                    pinned_table.schema, self._columns, with_row_id=False
+                )
             ):
                 self._pinned_lance_ds_cache = None
             else:
