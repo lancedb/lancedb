@@ -24,7 +24,6 @@ def test_tinyfish_search_and_fetch() -> None:
 
     from tinyfish import TinyFish
 
-    os.environ.setdefault("TF_CLIENT_NAME", "lancedb-docs")
     client = TinyFish(api_key=os.environ["TINYFISH_API_KEY"])
 
     search = client.search.query(
@@ -39,10 +38,12 @@ def test_tinyfish_search_and_fetch() -> None:
     assert urls
 
     # --8<-- [start:tinyfish_fetch]
-    fetched = client.fetch.get_contents(urls=urls, format="markdown")
-    pages = [page for page in fetched.results if page.text]
-    for error in fetched.errors:
-        print("Skipped", error.url, error.error)
+    pages = []
+    if urls:
+        fetched = client.fetch.get_contents(urls=urls, format="markdown")
+        pages = [page for page in fetched.results if page.text]
+        for error in fetched.errors:
+            print("Skipped", error.url, error.error)
     print(f"Fetched {len(pages)} pages")
     # --8<-- [end:tinyfish_fetch]
 
@@ -114,26 +115,31 @@ def test_tinyfish_search_and_fetch() -> None:
     # --8<-- [start:tinyfish_add_news]
     news = client.search.query("LanceDB release", domain_type="news")
     news_urls = [result.url for result in news.results[:5]]
-    fetched_news = client.fetch.get_contents(urls=news_urls, format="markdown")
-    table.add(
-        [
-            {
-                "text": chunk,
-                "source_url": page.final_url or page.url,
-                "title": page.title or "",
-            }
-            for page in fetched_news.results
-            if page.text
-            for chunk in chunk_markdown(page.text)
-        ]
-    )
+    if news_urls:
+        fetched_news = client.fetch.get_contents(urls=news_urls, format="markdown")
+        for error in fetched_news.errors:
+            print("Skipped", error.url, error.error)
+        table.add(
+            [
+                {
+                    "text": chunk,
+                    "source_url": page.final_url or page.url,
+                    "title": page.title or "",
+                }
+                for page in fetched_news.results
+                if page.text
+                for chunk in chunk_markdown(page.text)
+            ]
+        )
     print(f"Table now holds {table.count_rows()} chunks")
     # --8<-- [end:tinyfish_add_news]
 
     assert table.count_rows() >= len(rows)
 
 
-def test_tinyfish_examples_on_canned_responses(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tinyfish_examples_on_canned_responses(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Run the examples on canned responses, including a page that could not be fetched."""
     tinyfish = pytest.importorskip("tinyfish")
     pytest.importorskip("sentence_transformers")
@@ -207,14 +213,16 @@ def test_tinyfish_examples_on_canned_responses(monkeypatch: pytest.MonkeyPatch) 
         return connections[-1]
 
     monkeypatch.setenv("TINYFISH_API_KEY", "tf-test")
-    monkeypatch.delenv("TF_CLIENT_NAME", raising=False)
     monkeypatch.setattr(tinyfish, "TinyFish", FakeTinyFish)
     monkeypatch.setattr(lancedb, "connect", recording_connect)
 
     test_tinyfish_search_and_fetch()
 
-    assert asked[0] == {"include_domains": "docs.lancedb.com"}
-    assert os.environ["TF_CLIENT_NAME"] == "lancedb-docs"
+    assert asked == [{"include_domains": "docs.lancedb.com"}, {"domain_type": "news"}]
+    assert (
+        "Skipped https://docs.lancedb.com/missing page_not_found"
+        in capsys.readouterr().out
+    )
     source_urls = (
         connections[0].open_table("tinyfish_pages").to_pandas()["source_url"].tolist()
     )

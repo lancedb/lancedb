@@ -24,7 +24,7 @@ stores, and searches them.
 This page builds a small retrieval pipeline in Python. It searches the LanceDB documentation,
 fetches the result pages, splits each page into chunks, stores the chunks with their source URL
 in a LanceDB table that embeds them with a local Sentence Transformers model, and then searches
-the table. A last step adds recent news results to the same table.
+the table. A last step adds news results to the same table.
 
 ## Install {#install}
 
@@ -55,7 +55,8 @@ site, here the LanceDB documentation; leave it out to search the whole web. The
 
 `fetch.get_contents` reads the URLs and returns each page's text as Markdown, with its `title`
 and the `final_url` after any redirects. A page that can't be read comes back in `errors` with
-a reason such as `page_not_found`, and the other pages still arrive:
+a reason such as `page_not_found`, and the other pages still arrive. The fetch only runs when
+the search found something:
 
 <CodeBlock filename="Python" language="Python" icon="python">
   {PyTinyfishFetch}
@@ -96,7 +97,7 @@ the rows:
 ## Add news results {#add-news-results}
 
 `domain_type="news"` searches news articles instead of the general web. Fetch those results
-the same way and add their chunks to the same table:
+the same way and add their chunks to the same table. A query with no results skips the fetch:
 
 <CodeBlock filename="Python" language="Python" icon="python">
   {PyTinyfishAddNews}
