@@ -258,7 +258,7 @@ pub use materialized_view::{
 /// a built-in pull-based adapter.
 #[cfg(feature = "metrics")]
 pub use metrics;
-pub use table::{FtsToken, StagedAddBuilder, StagedWrite, Table};
+pub use table::{FtsToken, SnippetGenerator, StagedAddBuilder, StagedWrite, Table};
 
 /// Gate local execution without hiding client types or metadata protections.
 pub(crate) fn require_experimental_functions() -> Result<()> {

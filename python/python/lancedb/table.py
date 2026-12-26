@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import logging
+import operator
 import threading
 import deprecation
 import warnings
@@ -802,6 +803,7 @@ if TYPE_CHECKING:
         DeleteResult,
         DropColumnsResult,
         FtsToken,
+        SnippetGenerator,
         RTEWriteSpec,
         MergeResult,
         UpdateResult,
@@ -6914,6 +6916,53 @@ class Table(ABC):
         index is ready.
         """
 
+    def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a client-side snippet generator from a named FTS index.
+
+        Use plain text with up to 128 analyzed terms. The generator matches
+        normalized terms or, with ``phrase=True``, their order and position
+        gaps. It does not interpret query syntax. The excerpt spans up to
+        ``max_chars`` Unicode code points before HTML escaping and highlighting.
+
+        The generator matches whole terms, so a row found by a prefix or fuzzy
+        match can have no excerpt. Phrase mode ignores ``slop``. For a phrase
+        query with ``slop``, keep ``phrase=False`` to highlight its terms.
+        Older unpartitioned indexes can also split words differently around
+        combining marks. When ``snippet`` returns ``None``, show the original
+        text and escape it first, for example with ``html.escape``.
+
+        Embedded and Enterprise tables must supply index details for a simple,
+        whitespace, raw or ICU text tokenizer. Recreate the generator after
+        changing the index.
+
+        Raises
+        ------
+        ValueError
+            If ``max_chars`` is not an integer between 0 and 4294967295, no
+            full-text index has this name, the index uses another tokenizer
+            (such as ngram, code, jieba or lindera) or covers a JSON column,
+            the query has more than 128 analyzed terms, or an older Enterprise
+            server does not return the index details. The generator's
+            ``snippet`` method raises it for text over 1 MiB of UTF-8.
+        TypeError
+            If ``phrase`` is not a boolean. The generator's ``snippet`` method
+            raises it for text that is not a string, including ``None``.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.index import FTS
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("docs", [{"text": "blue sky"}])
+        >>> _ = table.create_index("text", config=FTS())
+        >>> generator = table.snippet_generator("text_idx", "blue")
+        >>> generator.snippet("blue sky")
+        '<mark>blue</mark> sky'
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def tokenize(
         self,
@@ -10632,6 +10681,16 @@ class LanceTable(Table):
         List all indices that have been created with Self::create_index
         """
         return LOOP.run(self._table.list_indices())
+
+    def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a snippet generator using the named FTS index."""
+        return LOOP.run(
+            self._table.snippet_generator(
+                index_name, query, phrase=phrase, max_chars=max_chars
+            )
+        )
 
     def tokenize(
         self,
@@ -15678,6 +15737,67 @@ class AsyncTable:
         an index is ready.
         """
         return await self._inner.list_indices()
+
+    async def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a client-side snippet generator from a named FTS index.
+
+        Use plain text with up to 128 analyzed terms. The generator matches
+        normalized terms or, with ``phrase=True``, their order and position
+        gaps. It does not interpret query syntax. The excerpt spans up to
+        ``max_chars`` Unicode code points before HTML escaping and highlighting.
+
+        The generator matches whole terms, so a row found by a prefix or fuzzy
+        match can have no excerpt. Phrase mode ignores ``slop``. For a phrase
+        query with ``slop``, keep ``phrase=False`` to highlight its terms.
+        Older unpartitioned indexes can also split words differently around
+        combining marks. When ``snippet`` returns ``None``, show the original
+        text and escape it first, for example with ``html.escape``.
+
+        Embedded and Enterprise tables must supply index details for a simple,
+        whitespace, raw or ICU text tokenizer. Recreate the generator after
+        changing the index.
+
+        Raises
+        ------
+        ValueError
+            If ``max_chars`` is not an integer between 0 and 4294967295, no
+            full-text index has this name, the index uses another tokenizer
+            (such as ngram, code, jieba or lindera) or covers a JSON column,
+            the query has more than 128 analyzed terms, or an older Enterprise
+            server does not return the index details. The generator's
+            ``snippet`` method raises it for text over 1 MiB of UTF-8.
+        TypeError
+            If ``phrase`` is not a boolean. The generator's ``snippet`` method
+            raises it for text that is not a string, including ``None``.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import lancedb
+        >>> from lancedb.index import FTS
+        >>> async def highlight():
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table("docs", [{"text": "blue sky"}])
+        ...     await table.create_index("text", config=FTS())
+        ...     generator = await table.snippet_generator("text_idx", "blue")
+        ...     return generator.snippet("blue sky")
+        >>> asyncio.run(highlight())
+        '<mark>blue</mark> sky'
+        """
+        try:
+            if isinstance(max_chars, (bool, np.bool_)):
+                raise TypeError
+            # `__index__` accepts NumPy integers and rejects floats and strings.
+            max_chars = operator.index(max_chars)
+            if not 0 <= max_chars <= 0xFFFFFFFF:
+                raise TypeError
+        except TypeError:
+            raise ValueError(
+                "max_chars must be an integer between 0 and 4294967295"
+            ) from None
+        return await self._inner.snippet_generator(index_name, query, phrase, max_chars)
 
     async def tokenize(
         self,

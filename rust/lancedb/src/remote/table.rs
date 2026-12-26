@@ -14186,6 +14186,18 @@ mod tests {
             .await
             .unwrap();
 
+        let snippets = table
+            .snippet_generator("text_idx", "hello 世界")
+            .await
+            .unwrap();
+        assert_eq!(
+            snippets
+                .snippet("Hello, こんにちは世界!")
+                .unwrap()
+                .as_deref(),
+            Some("Hello, こんにちは<mark>世界</mark>!")
+        );
+
         // Positions are relative to the first retained token, so dropping the
         // leading "hello" stop word does not shift the remaining tokens.
         assert_eq!(
@@ -14386,6 +14398,10 @@ mod tests {
             }
         });
 
+        assert!(matches!(
+            table.snippet_generator("text_idx", "hello").await,
+            Err(Error::InvalidInput { message }) if message.contains("does not include tokenizer details")
+        ));
         let err = table
             .tokenize_with_column("hello", "text")
             .await

@@ -3125,6 +3125,26 @@ mod tests {
             vec!["dog"]
         );
 
+        let snippets = table
+            .snippet_generator("text_idx", "cat dog")
+            .await
+            .unwrap();
+        assert_eq!(snippets.snippet("cat dogs").unwrap(), None);
+        assert_eq!(
+            snippets.snippet("🐕 <dog> & cat").unwrap().as_deref(),
+            Some("🐕 &lt;<mark>dog</mark>&gt; &amp; cat")
+        );
+        let phrase = table
+            .snippet_generator("text_idx", "dog cat fish")
+            .await
+            .unwrap()
+            .phrase(true);
+        assert_eq!(phrase.snippet("dog fish").unwrap(), None);
+        assert_eq!(
+            phrase.snippet("dog cat fish").unwrap().as_deref(),
+            Some("<mark>dog</mark> cat <mark>fish</mark>")
+        );
+
         let batches = table
             .query()
             .full_text_search(FullTextSearchQuery::new("cat dog".to_string()))

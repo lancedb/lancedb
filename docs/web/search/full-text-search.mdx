@@ -283,6 +283,48 @@ Use a metadata predicate to restrict qualifying records. See
 [filtering options](#filtering-options) for prefiltering and postfiltering.
 Enterprise SQL provides [`fts()`](/sql/dql/fts) for scored text retrieval.
 
+{/*
+Draft for the full-text snippet generator release.
+
+## Highlight terms in a search result
+
+Create a generator once for the query and reuse it for each result's text.
+With the `text_idx` index above, the example returns
+`Frodo was a happy <mark>puppy</mark>`. The generator escapes the source
+text before adding the HTML tags.
+
+<CodeGroup>
+```python Python icon="python"
+generator = table.snippet_generator("text_idx", "puppy")
+excerpt = generator.snippet("Frodo was a happy puppy")
+```
+
+```typescript TypeScript icon="square-js"
+const generator = await tbl.snippetGenerator("text_idx", "puppy");
+const excerpt = await generator.snippet("Frodo was a happy puppy");
+```
+
+```rust Rust icon="rust"
+let generator = tbl.snippet_generator("text_idx", "puppy").await?;
+let excerpt = generator.snippet("Frodo was a happy puppy")?;
+```
+</CodeGroup>
+
+Use plain text with up to 128 analyzed terms and up to 1 MiB of source
+text per call. The default excerpt spans up to 200 Unicode code points.
+The generator supports simple, whitespace, raw and ICU text tokenizers.
+Recreate it after changing the index.
+
+A result can have no excerpt. The generator matches analyzed terms or an
+explicit phrase. It does not evaluate fuzzy or Boolean query syntax.
+It matches whole terms, so a prefix match can have no excerpt.
+Phrase mode ignores `slop`. For a phrase query with `slop`, leave phrase
+mode off to highlight its terms.
+Older unpartitioned indexes can also split words differently around
+combining marks.
+When there is no excerpt, show the original text and escape it first.
+*/}
+
 ## Configure tokenization and matching {#advanced-usage}
 
 ### Tokenize Table Data {#tokenize-table-data}

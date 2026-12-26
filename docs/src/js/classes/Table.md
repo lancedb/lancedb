@@ -2029,6 +2029,60 @@ and the key cannot be changed once set.
 
 ***
 
+### snippetGenerator()
+
+```ts
+snippetGenerator(
+   indexName,
+   query,
+   options?): Promise<SnippetGenerator>
+```
+
+Create a reusable [SnippetGenerator](SnippetGenerator.md) from an FTS index snapshot.
+
+Supported on both LanceDB Embedded and LanceDB Enterprise tables. The
+returned generator snapshots the index configuration when created and runs
+on the client. Recreate it after changing the index.
+
+Supports simple, whitespace, raw and ICU text tokenizers.
+Matches exact normalized terms by default (`phrase: false`) or an ordered
+phrase preserving token position gaps (`phrase: true`), within a source
+budget of `maxChars` Unicode scalar values (default `200`) measured before
+HTML escaping and `<mark>` tags are added.
+
+Rows found by a prefix or fuzzy match, or by a phrase query with `slop`,
+can have no excerpt. Older unpartitioned indexes can also split words
+differently around combining marks. When `snippet` returns `null`, show the
+original text and escape it first.
+
+#### Parameters
+
+* **indexName**: `string`
+    Name of the FTS index whose tokenizer settings to snapshot.
+
+* **query**: `string`
+    Plain text with up to 128 analyzed terms. Query syntax is not interpreted.
+
+* **options?**: [`SnippetGeneratorOptions`](../interfaces/SnippetGeneratorOptions.md)
+    Optional phrase-matching and character-budget settings.
+
+#### Returns
+
+`Promise`&lt;[`SnippetGenerator`](SnippetGenerator.md)&gt;
+
+A reusable [SnippetGenerator](SnippetGenerator.md).
+
+#### Example
+
+```ts
+const generator = await table.snippetGenerator("doc_idx", "running cafes", {
+  maxChars: 120,
+});
+const excerpt = await generator.snippet("Running in cafés is fun.");
+```
+
+***
+
 ### stats()
 
 ```ts

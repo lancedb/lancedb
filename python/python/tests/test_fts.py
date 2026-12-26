@@ -73,6 +73,8 @@ def test_json_fts(tmp_path, block_size):
     table.create_index("doc", config=FTS(block_size=block_size), name="doc_fts")
     table = db.open_table("json_fts")
     index = table.list_indices()[0]
+    with pytest.raises(ValueError, match="Snippets require a text index"):
+        table.snippet_generator("doc_fts", "brown")
     assert index.name == "doc_fts"
     assert index.index_type == "FTS"
     assert index.columns == ["doc"]
@@ -1162,6 +1164,52 @@ def test_create_fts_index_preserves_with_position_with_tokenizer_name(tmp_path):
     remote._table.create_index.assert_awaited_once()
     config = remote._table.create_index.call_args.kwargs["config"]
     assert config.with_position is True
+
+
+def test_snippet_generator(mem_db: DBConnection):
+    table = mem_db.create_table("docs", data=pa.table({"text": ["Running in cafés"]}))
+    table.create_index("text", config=FTS(base_tokenizer="simple", with_position=True))
+    text = table.search("run", query_type="fts").to_arrow()["text"][0].as_py()
+    generator = table.snippet_generator("text_idx", "run cafe", phrase=True)
+    assert generator.snippet(text) is None
+    assert generator.snippet("Running cafés & tea") == (
+        "<mark>Running</mark> <mark>cafés</mark> &amp; tea"
+    )
+    assert table.snippet_generator("text_idx", "run", max_chars=7).snippet(text) == (
+        "<mark>Running</mark>"
+    )
+
+
+@pytest.mark.parametrize(
+    "max_chars, valid",
+    [
+        (7, True),
+        (np.int32(7), True),
+        (np.uint32(7), True),
+        (np.int64(7), True),
+        (True, False),
+        (np.bool_(True), False),
+        (7.0, False),
+        (np.float64(7), False),
+        ("7", False),
+        (None, False),
+        (-1, False),
+        (np.int64(-1), False),
+        (2**32, False),
+        (np.uint64(2**32), False),
+    ],
+)
+def test_snippet_generator_max_chars(mem_db: DBConnection, max_chars, valid):
+    table = mem_db.create_table("docs", data=pa.table({"text": ["Running in cafés"]}))
+    table.create_index("text", config=FTS(base_tokenizer="simple"))
+    if valid:
+        generator = table.snippet_generator("text_idx", "run", max_chars=max_chars)
+        assert generator.snippet("Running in cafés") == "<mark>Running</mark>"
+    else:
+        with pytest.raises(
+            ValueError, match="max_chars must be an integer between 0 and 4294967295"
+        ):
+            table.snippet_generator("text_idx", "run", max_chars=max_chars)
 
 
 def test_tokenize_uses_simple_index_tokenizer(mem_db: DBConnection):

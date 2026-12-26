@@ -146,6 +146,78 @@ impl Table {
     /// server's dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use preinstalled
     /// model files and disable downloads.
     pub async fn tokenize(&self, query: &str, index_name: &str) -> Result<Vec<FtsToken>> {
+        let (params, _) = self.fts_params(index_name).await?;
+        let selector_description = format!("index name '{}'", index_name);
+        let tokenizer = lance_index::pbold::InvertedIndexDetails::try_from(&params)?
+            .base_tokenizer
+            .unwrap_or_default();
+        if let Some(model) = crate::index::tokenizer_model::Model::for_name(&tokenizer) {
+            model.ensure_async().await?;
+        }
+        tokenize_with_params(query, &params).map_err(|err| match err {
+            Error::InvalidInput { message } => {
+                let mut message = format!(
+                    "{} for full text search index '{}' for {}",
+                    message, index_name, selector_description
+                );
+                if tokenizer == "jieba"
+                    || tokenizer.starts_with("jieba/")
+                    || tokenizer.starts_with("lindera/")
+                {
+                    message.push_str(&format!(
+                        ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
+                         in this process from the index metadata, so its model files must \
+                         be available under LANCE_LANGUAGE_MODEL_HOME and, for Enterprise \
+                         tables, match the files the server uses",
+                        tokenizer
+                    ));
+                }
+                Error::InvalidInput { message }
+            }
+            err => err,
+        })
+    }
+
+    /// Create a reusable snippet generator for a named full-text index.
+    ///
+    /// The client reads the index settings once. Embedded and Enterprise tables
+    /// must provide tokenizer details. Supports simple, whitespace, raw and ICU
+    /// text analyzers. Supply plain text (up to 128 analyzed terms), without
+    /// query syntax. Use [`super::SnippetGenerator::phrase`] for ordered matches.
+    /// Rows found by a fuzzy match, by `last_as_prefix` or by a phrase query with
+    /// `slop` can have no excerpt. Older unpartitioned indexes can also split words
+    /// differently around combining marks. When
+    /// [`snippet`](super::SnippetGenerator::snippet) returns `None`, show the
+    /// original text and escape it first.
+    ///
+    /// ```
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let generator = table.snippet_generator("text_idx", "blue").await?;
+    /// let html = generator.snippet("blue sky")?;
+    /// assert_eq!(html.as_deref(), Some("<mark>blue</mark> sky"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn snippet_generator(
+        &self,
+        index_name: &str,
+        query: &str,
+    ) -> Result<super::SnippetGenerator> {
+        let (params, columns) = self.fts_params(index_name).await?;
+        // Index details alone may omit the JSON document tokenizer.
+        let schema = self.inner.schema().await?;
+        for column in columns {
+            let (_, field) = resolve_arrow_fts_field_path(&schema, &column)?;
+            if lance_arrow::json::is_json_field(&field) {
+                return Err(Error::InvalidInput {
+                    message: "Snippets require a text index".into(),
+                });
+            }
+        }
+        super::SnippetGenerator::new(&params, query)
+    }
+
+    async fn fts_params(&self, index_name: &str) -> Result<(InvertedIndexParams, Vec<String>)> {
         let indices = self.inner.list_indices().await?;
         let matches = indices
             .iter()
@@ -169,7 +241,25 @@ impl Table {
                 message: format!("Index '{}' is not a full text search index", index_name),
             });
         }
-        self.tokenize_with_index(query, index, index_name).await
+        let selector_description = format!("index name '{}'", index_name);
+        let details = index
+            .index_details
+            .as_deref()
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "Full text search index '{}' for {} does not include tokenizer details",
+                    index.name, selector_description
+                ),
+            })?;
+        let params = serde_json::from_str::<InvertedIndexParams>(details).map_err(|err| {
+            Error::InvalidInput {
+                message: format!(
+                    "Failed to parse tokenizer details for full text search index '{}' for {}: {}",
+                    index.name, selector_description, err
+                ),
+            }
+        })?;
+        Ok((params, index.columns.clone()))
     }
 
     /// Tokenize a full-text search query using the tokenizer configured on the
@@ -206,60 +296,6 @@ impl Table {
             }
         };
         self.tokenize(query, &index.name).await
-    }
-
-    async fn tokenize_with_index(
-        &self,
-        query: &str,
-        index: &IndexConfig,
-        index_name: &str,
-    ) -> Result<Vec<FtsToken>> {
-        let selector_description = format!("index name '{}'", index_name);
-        let details = index
-            .index_details
-            .as_deref()
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "Full text search index '{}' for {} does not include tokenizer details",
-                    index.name, selector_description
-                ),
-            })?;
-        let params = serde_json::from_str::<InvertedIndexParams>(details).map_err(|err| {
-            Error::InvalidInput {
-                message: format!(
-                    "Failed to parse tokenizer details for full text search index '{}' for {}: {}",
-                    index.name, selector_description, err
-                ),
-            }
-        })?;
-        let tokenizer = lance_index::pbold::InvertedIndexDetails::try_from(&params)?
-            .base_tokenizer
-            .unwrap_or_default();
-        if let Some(model) = crate::index::tokenizer_model::Model::for_name(&tokenizer) {
-            model.ensure_async().await?;
-        }
-        tokenize_with_params(query, &params).map_err(|err| match err {
-            Error::InvalidInput { message } => {
-                let mut message = format!(
-                    "{} for full text search index '{}' for {}",
-                    message, index.name, selector_description
-                );
-                if tokenizer == "jieba"
-                    || tokenizer.starts_with("jieba/")
-                    || tokenizer.starts_with("lindera/")
-                {
-                    message.push_str(&format!(
-                        ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
-                         in this process from the index metadata, so its model files must \
-                         be available under LANCE_LANGUAGE_MODEL_HOME and, for Enterprise \
-                         tables, match the files the server uses",
-                        tokenizer
-                    ));
-                }
-                Error::InvalidInput { message }
-            }
-            err => err,
-        })
     }
 
     /// Get statistics about an index.

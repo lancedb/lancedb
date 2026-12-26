@@ -23,7 +23,7 @@ from ._lancedb import __version__ as _native_version
 __version__ = str(_Version(_native_version))
 
 from ._lancedb import connect as lancedb_connect
-from ._lancedb import FtsToken
+from ._lancedb import FtsToken, SnippetGenerator
 from ._lancedb import (
     FunctionColumnAutoRefreshStatus as FunctionColumnAutoRefreshStatus,
 )
@@ -756,6 +756,7 @@ __all__ = [
     "StagedWrite",
     "CompactionOptions",
     "FtsToken",
+    "SnippetGenerator",
     "FunctionColumnAutoRefreshStatus",
     "FunctionColumnLastRefreshJob",
     "FunctionColumnStatus",

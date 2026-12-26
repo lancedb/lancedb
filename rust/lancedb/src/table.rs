@@ -68,6 +68,7 @@ pub mod refresh;
 mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
+mod snippet;
 mod tags;
 pub(crate) mod take_ranges;
 mod tokenize;
@@ -119,6 +120,7 @@ pub use schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
+pub use snippet::SnippetGenerator;
 #[doc(hidden)]
 pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};

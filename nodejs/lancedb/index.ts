@@ -271,6 +271,7 @@ export {
   type PermutationReaderOptions,
 } from "./permutation_reader";
 export { Scannable, ScannableOptions } from "./scannable";
+export { SnippetGenerator, type SnippetGeneratorOptions } from "./snippet";
 export * as rerankers from "./rerankers";
 export {
   SchemaLike,
