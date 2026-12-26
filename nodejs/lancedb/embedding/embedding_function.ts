@@ -303,21 +303,24 @@ export class UntrustedEmbeddingFunction extends EmbeddingFunction {
   }
 
   computeSourceEmbeddings(): Promise<number[][]> {
-    return Promise.reject(this.#error());
+    return Promise.reject(untrustedEmbeddingConfigError(this));
   }
 
   override computeQueryEmbeddings(): Promise<Awaited<IntoVector>> {
-    return Promise.reject(this.#error());
+    return Promise.reject(untrustedEmbeddingConfigError(this));
   }
+}
 
-  #error(): UntrustedEmbeddingConfigError {
-    const reasons = this.reasons.map((reason) => `\n  - ${reason}`).join("");
-    return new UntrustedEmbeddingConfigError(
-      `Embedding function "${this.functionName}" was restored from table ` +
-        `metadata, which anyone who can write the table controls. It won't ` +
-        `compute embeddings until you approve its options. It${reasons}`,
-    );
-  }
+/** @internal */
+export function untrustedEmbeddingConfigError(
+  fn: UntrustedEmbeddingFunction,
+): UntrustedEmbeddingConfigError {
+  const reasons = fn.reasons.map((reason) => `\n  - ${reason}`).join("");
+  return new UntrustedEmbeddingConfigError(
+    `Embedding function "${fn.functionName}" was restored from table ` +
+      `metadata, which anyone who can write the table controls. It won't ` +
+      `compute embeddings until you approve its options. It${reasons}`,
+  );
 }
 
 /**

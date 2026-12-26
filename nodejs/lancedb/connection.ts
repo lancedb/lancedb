@@ -3,11 +3,14 @@
 
 import {
   Data,
+  Field,
+  Schema,
   SchemaLike,
   TableLike,
   ensureNestedFieldsExist,
-  fromTableToStreamBuffer,
+  firstListLength,
   isArrowTable,
+  isFixedSizeList,
   makeArrowTable,
   resolveBlobInputs,
 } from "./arrow";
@@ -17,7 +20,16 @@ import {
   makeEmptyTable,
 } from "./arrow";
 import type { LanceReadParams, LanceWriteParams } from "./connection_params";
-import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { TableEmbeddingFunctionCache } from "./embedding/cache";
+import {
+  UntrustedEmbeddingFunction,
+  untrustedEmbeddingConfigError,
+} from "./embedding/embedding_function";
+import {
+  EmbeddingFunctionConfig,
+  getRegistry,
+  parseEmbeddingMetadata,
+} from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import { closeHandle, withHandle } from "./handle";
 import { Job } from "./job";
@@ -1235,7 +1247,6 @@ function camelToSnakeCase(camel: string): string {
 async function parseTableData(
   data: Record<string, unknown>[] | TableLike,
   options?: Partial<CreateTableOptions>,
-  streaming = false,
 ) {
   let mode: string = options?.mode ?? "create";
   const existOk = options?.existOk ?? false;
@@ -1244,10 +1255,50 @@ async function parseTableData(
     mode = "exist_ok";
   }
 
-  const schema = options?.schema ? sanitizeSchema(options.schema) : undefined;
+  let schema = options?.schema ? sanitizeSchema(options.schema) : undefined;
+  const arrow = isArrowTable(data) ? sanitizeTable(data) : undefined;
+  let records = arrow === undefined ? (data as Record<string, unknown>[]) : [];
+  const metadata = schema?.metadata.get("embedding_functions");
+  let embeddingCache: TableEmbeddingFunctionCache | undefined;
+  if (
+    schema &&
+    metadata !== undefined &&
+    (arrow?.numRows ?? records.length) > 0
+  ) {
+    const fields = [...schema.fields];
+    for (const entry of parseEmbeddingMetadata(metadata)) {
+      const { vectorColumn } = entry;
+      if (fields.some((field) => field.name === vectorColumn)) {
+        continue;
+      }
+      embeddingCache ??= new TableEmbeddingFunctionCache();
+      const fn = await embeddingCache.resolve(entry);
+      if (fn instanceof UntrustedEmbeddingFunction) {
+        throw untrustedEmbeddingConfigError(fn);
+      }
+      const supplied = arrow?.getChild(vectorColumn);
+      const dims =
+        fn.ndims() ??
+        (isFixedSizeList(supplied?.type)
+          ? supplied.type.listSize
+          : firstListLength(
+              supplied ?? records.map((row) => row[vectorColumn]),
+            ));
+      if (dims === undefined) {
+        throw new TypeError(
+          `Cannot infer the dimensions of embedding column '${vectorColumn}'. Declare it with vectorField({ dims }) in LanceSchema.`,
+        );
+      }
+      const [type] = fn.vectorField({ dims });
+      fields.push(new Field(vectorColumn, type, true));
+    }
+    if (embeddingCache) {
+      schema = new Schema(fields, schema.metadata);
+    }
+  }
   let table: ArrowTable;
-  if (isArrowTable(data)) {
-    table = sanitizeTable(data);
+  if (arrow !== undefined) {
+    table = arrow;
     if (schema?.metadata?.has("embedding_functions")) {
       const names = new Set(schema.fields.map((field) => field.name));
       const unknown = table.schema.fields.find(({ name }) => !names.has(name));
@@ -1256,26 +1307,17 @@ async function parseTableData(
       }
     }
   } else {
-    let records = data as Record<string, unknown>[];
     if (schema !== undefined) {
       records = ensureNestedFieldsExist(records, schema);
     }
     records = await resolveBlobInputs(records, schema);
-    table = makeArrowTable(records, options);
+    table = makeArrowTable(records, { ...options, schema });
   }
-  if (streaming) {
-    const buf = await fromTableToStreamBuffer(
-      table,
-      options?.embeddingFunction,
-      schema,
-    );
-    return { buf, mode };
-  } else {
-    const buf = await fromTableToBuffer(
-      table,
-      options?.embeddingFunction,
-      schema,
-    );
-    return { buf, mode };
-  }
+  const buf = await fromTableToBuffer(
+    table,
+    options?.embeddingFunction,
+    schema,
+    embeddingCache,
+  );
+  return { buf, mode };
 }
