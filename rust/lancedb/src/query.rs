@@ -876,7 +876,8 @@ pub struct QueryExecutionOptions {
     ///
     /// The default value is 1024. Zero leaves the batch size to the engine.
     pub max_batch_length: u32,
-    /// Max duration to wait for the query to execute before timing out.
+    /// Max duration to wait for the query to execute before timing out with
+    /// [`Error::Timeout`].
     ///
     /// The timeout also covers reading the results, so a caller that consumes
     /// the stream slowly can exceed it. For a remote table it counts from when

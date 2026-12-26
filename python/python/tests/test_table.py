@@ -10418,6 +10418,14 @@ def test_wait_for_index_accepts_string(tmp_path):
     table.wait_for_index("id_idx", timeout=timedelta(seconds=1))
 
 
+def test_wait_for_index_timeout(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("wait_for_index_timeout", data=[{"id": 1}])
+
+    with pytest.raises(TimeoutError, match="timed out waiting for indices"):
+        table.wait_for_index("missing_idx", timeout=timedelta(milliseconds=1))
+
+
 def test_wait_for_index_consumes_generator_on_caller_thread(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table("wait_for_index_generator", data=[{"id": 1}])

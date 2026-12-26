@@ -5067,7 +5067,8 @@ class Table(ABC):
             Takes precedence over replace and keeps its definition and build.
         wait_timeout : timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
-            If not set, the call returns once the build is scheduled.
+            ``TimeoutError`` is raised if the build takes longer. If not set, the
+            call returns once the build is scheduled.
         name : str, optional
             Custom name for the index.
         train : bool, default True
@@ -5318,7 +5319,7 @@ class Table(ABC):
         """
         Wait for indexing to complete for the given index names.
         This will poll the table until all the indices are fully indexed,
-        or raise a timeout exception if the timeout is reached.
+        or raise ``TimeoutError`` if the timeout is reached.
 
         Parameters
         ----------
@@ -7596,7 +7597,8 @@ class Table(ABC):
         keep this method waiting. The method never submits or cancels work.
         Transport errors and unrecoverable status-evidence errors propagate.
         A typed finalization-pending response is retried; arbitrary failure
-        responses are not.
+        responses are not. ``TimeoutError`` is raised if ``timeout`` elapses
+        first.
         """
 
     @abstractmethod
@@ -12644,7 +12646,8 @@ class AsyncTable:
             for binary vectors, and BTree for scalar columns.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
-            If not set, the call returns once the build is scheduled.
+            ``TimeoutError`` is raised if the build takes longer. If not set, the
+            call returns once the build is scheduled.
         name: str, optional
             The name of the index. If not provided, a default name will be generated.
         exist_ok: bool, default False
@@ -12993,7 +12996,7 @@ class AsyncTable:
         """
         Wait for indexing to complete for the given index names.
         This will poll the table until all the indices are fully indexed,
-        or raise a timeout exception if the timeout is reached.
+        or raise ``TimeoutError`` if the timeout is reached.
 
         Parameters
         ----------
@@ -14694,6 +14697,7 @@ class AsyncTable:
         Failed rows do not block completion. Server and transport errors are
         not retried. Only the typed finalization-pending response is retried
         with bounded backoff; arbitrary 500 responses surface immediately.
+        ``TimeoutError`` is raised if ``timeout`` elapses first.
         """
         return await self._inner.wait_column_fresh(column, timeout)
 

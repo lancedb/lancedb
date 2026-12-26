@@ -3167,7 +3167,8 @@ class LanceQueryBuilder(ABC):
             If unspecified, do not flatten the nested columns.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned. Local blob v2 queries support
             ``"bytes"`` and ``"descriptions"`` without pylance. Eligible local
@@ -3357,7 +3358,8 @@ class LanceQueryBuilder(ABC):
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
@@ -3395,7 +3397,8 @@ class LanceQueryBuilder(ABC):
             The maximum number of selected records in a RecordBatch object.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
             The timeout also covers reading the batches, so consuming them
             slowly can exceed it.
         blob_mode: str, default "lazy"
@@ -3430,7 +3433,8 @@ class LanceQueryBuilder(ABC):
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
         parse_json: bool
@@ -3548,7 +3552,8 @@ class LanceQueryBuilder(ABC):
             The pydantic model to use.
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         blob_mode: str, default "lazy"
             Controls how blob columns are read before building models. Pass
             ``"bytes"`` to materialize top-level and struct-nested blob columns
@@ -3587,7 +3592,8 @@ class LanceQueryBuilder(ABC):
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         """
         return arrow_to_polars(self.to_arrow(timeout=timeout))
 
@@ -4984,7 +4990,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
@@ -5207,7 +5214,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             The maximum number of selected records in a RecordBatch object.
         timeout: timedelta, default None
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
             The timeout also covers reading the batches, so consuming them
             slowly can exceed it.
         blob_mode: str, default "lazy"
@@ -7962,7 +7970,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
             The timeout also covers reading the batches, so consuming them
             slowly can exceed it.
         blob_mode: str, default "lazy"
@@ -8356,7 +8364,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
@@ -8389,7 +8397,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
         parse_json: bool
@@ -8457,7 +8465,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned. Local blob v2 queries support
             ``"bytes"`` and ``"descriptions"`` without pylance. Eligible local
@@ -8667,7 +8675,7 @@ class AsyncQueryBase(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
 
         Examples
         --------
@@ -8721,7 +8729,8 @@ class AsyncQueryBase(object):
             The pydantic model to use.
         timeout : timedelta, optional
             The maximum time to wait for the query to complete.
-            If None, wait indefinitely.
+            If None, wait indefinitely. ``TimeoutError`` is raised if the
+            query takes longer.
         blob_mode : str, default "lazy"
             Controls how blob columns are read before building models. Pass
             ``"bytes"`` to materialize top-level and struct-nested blob columns
@@ -10992,7 +11001,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
             The timeout also covers reading the batches, so consuming them
             slowly can exceed it.
         blob_mode: str, default "lazy"
@@ -11032,7 +11041,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             ``"lazy"`` returns blob v2 descriptors that carry the row id
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
@@ -11059,7 +11068,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`to_arrow`.
         parse_json: bool
@@ -11130,7 +11139,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             Passed through to :meth:`AsyncQueryBase.to_pandas`.
         **kwargs
@@ -11164,7 +11173,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
 
         Examples
         --------
@@ -11201,7 +11210,7 @@ class BaseQueryBuilder(object):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
-            complete within the specified time, an error will be raised.
+            complete within the specified time, ``TimeoutError`` is raised.
         blob_mode: str, default "lazy"
             Controls how blob columns are read before building models. Pass
             ``"bytes"`` to materialize top-level and struct-nested blob columns

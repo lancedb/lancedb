@@ -4441,7 +4441,7 @@ def test_table_wait_for_index_timeout(index_names):
         if index_names is None:
             index_names = list_index_names()
         with pytest.raises(
-            RuntimeError,
+            TimeoutError,
             match=re.escape(
                 'Timeout error: timed out waiting for indices: ["id_idx"] after 1s'
             ),
