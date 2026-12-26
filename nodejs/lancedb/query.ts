@@ -2210,7 +2210,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * On an Embedded base-table search, disable `fastSearch` to scan eligible
    * vectors exhaustively. With fast search enabled, bypassing the index
    * returns no rows. An exact scan can provide ground truth for measuring
-   * index recall.
+   * index recall. If no metric is set, it uses the metric of the index.
    */
   bypassVectorIndex(): VectorQuery {
     this.doVectorCall((inner) => inner.bypassVectorIndex());
