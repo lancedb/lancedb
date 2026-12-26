@@ -2753,7 +2753,7 @@ function checkedTimestampTicks(
  *    second.  Here it is rounded down, like in `Table.update`.
  * The bytes written here are the same in every supported Arrow version.
  *
- * Fractional milliseconds use Arrow's conversion for that element only.
+ * Fractional milliseconds use Arrow's validation for that element only.
  * Other unsupported inputs still defer to Arrow's builder.
  */
 export function makeSignedTimestampVector(
@@ -2795,7 +2795,30 @@ export function makeSignedTimestampVector(
     }),
   );
   if (fractionalRows !== undefined) {
-    for (const i of fractionalRows) vector.set(i, values[i] as number);
+    for (const i of fractionalRows) {
+      const value = values[i] as number;
+      vector.set(i, value);
+      const unit = type.unit;
+      let scaled = value;
+      if (unit === TimeUnit.SECOND) scaled /= 1_000;
+      if (unit === TimeUnit.MICROSECOND) scaled *= 1_000;
+      if (unit === TimeUnit.NANOSECOND) scaled *= 1_000_000;
+
+      if (
+        unit === TimeUnit.NANOSECOND &&
+        Math.abs(scaled) > Number.MAX_SAFE_INTEGER
+      ) {
+        // Scale the fraction alone so the whole milliseconds cannot round it away.
+        const whole = Math.trunc(value);
+        data[i] =
+          BigInt(whole) * 1_000_000n +
+          BigInt(Math.round((value - whole) * 1_000_000));
+      } else if (scaled < 0 && scaled >= Number.MIN_SAFE_INTEGER) {
+        // Keep Arrow's scaling and correct the high word only when it wrapped.
+        const ticks = BigInt(Math.trunc(scaled));
+        if (data[i] === ticks + (1n << 32n)) data[i] = ticks;
+      }
+    }
   }
   return vector;
 }
