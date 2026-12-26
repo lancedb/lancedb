@@ -27,7 +27,17 @@ import lancedb
 from lancedb import query as query_module
 from lancedb import table as table_module
 from lancedb.dependencies import _PANDAS_AVAILABLE
-from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq, IvfSq
+from lancedb.index import (
+    BTree,
+    FTS,
+    HnswFlat,
+    HnswPq,
+    HnswSq,
+    IvfFlat,
+    IvfPq,
+    IvfRq,
+    IvfSq,
+)
 import numpy as np
 import polars as pl
 import pyarrow as pa
@@ -4370,6 +4380,37 @@ def test_create_ivfrq_index_accelerator(mock_to_lance, mem_db: DBConnection, rq_
         assert kwargs["num_bits"] == rq_kwargs["num_bits"]
 
 
+@pytest.mark.parametrize(
+    "legacy_kwargs",
+    [
+        {"index_type": "IVF_RQ"},
+        {"index_type": "IVF_RQ", "num_bits": None},
+        {"index_type": "IVF_RQ", "num_bits": 8},
+        {"index_type": "IVF_PQ"},
+        {"index_type": "IVF_PQ", "num_bits": 8},
+        {"index_type": "IVF_HNSW_PQ", "num_bits": 4},
+    ],
+)
+@patch("lancedb.table.LanceTable.to_lance")
+def test_create_index_legacy_accelerator_num_bits(
+    mock_to_lance, mem_db: DBConnection, legacy_kwargs
+):
+    table = mem_db.create_table("test", [{"vector": [1.0] * 8}])
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = True
+    with patch.dict(sys.modules, {"torch": torch}):
+        with pytest.warns(DeprecationWarning, match="create_index"):
+            table.create_index("l2", accelerator="cuda", **legacy_kwargs)
+
+    kwargs = mock_to_lance.return_value.create_index.call_args.kwargs
+    assert kwargs["index_type"] == legacy_kwargs["index_type"]
+    # Lance picks the default when num_bits is unset.
+    if legacy_kwargs.get("num_bits") is None:
+        assert "num_bits" not in kwargs
+    else:
+        assert kwargs["num_bits"] == legacy_kwargs["num_bits"]
+
+
 @patch("lancedb.table.LanceTable.to_lance")
 def test_accelerated_index_rejected_on_checked_out_version(
     mock_to_lance, mem_db: DBConnection
@@ -5272,6 +5313,12 @@ def test_create_index_legacy_emits_deprecation_warning(
             IvfPq(distance_type="l2", target_partition_size=8192),
         ),
         ({"num_partitions": 8}, IvfPq(distance_type="l2", num_partitions=8)),
+        # An unset num_bits keeps the default of each index config.
+        ({"index_type": "IVF_RQ"}, IvfRq()),
+        ({"index_type": "IVF_RQ", "num_bits": None}, IvfRq()),
+        ({"index_type": "IVF_RQ", "num_bits": 8}, IvfRq(num_bits=8)),
+        ({"index_type": "IVF_HNSW_PQ"}, HnswPq()),
+        ({"num_partitions": 8, "num_bits": None}, IvfPq(num_partitions=8)),
     ],
 )
 @patch("lancedb.table.AsyncTable.create_index")
