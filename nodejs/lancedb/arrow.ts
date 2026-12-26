@@ -3023,7 +3023,12 @@ function isNumberMapKey(name: string, type: DataType): boolean {
     // Arrow reads names of 64-bit keys with BigInt and others with Number.
     integer = BigInt(bitWidth === 64 ? name : number);
   } catch {
-    return false;
+    if (!DataType.isTimestamp(type) || !Number.isInteger(number)) {
+      return false;
+    }
+    // Before version 17, Arrow reads names of timestamps with Number, also
+    // "1e3" and "1.0".  Later versions throw their own error for those.
+    integer = BigInt(number);
   }
   const wrap =
     DataType.isInt(type) && !type.isSigned ? BigInt.asUintN : BigInt.asIntN;

@@ -2310,6 +2310,8 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         [new Int64(), "1.0000000000000001"],
         [new Int64(), "1e-400"],
         [new TimestampMillisecond(), ""],
+        [new TimestampMillisecond(), "9223372036854775808"],
+        [new TimestampMillisecond(), "-9223372036854775809"],
         [new arrow.TimestampSecond(), "foo"],
         [new Dictionary(new Int32(), new Int32()), "foo"],
         [new Dictionary(new TimestampMillisecond(), new Int32()), ""],
@@ -2318,6 +2320,15 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
           `Cannot use the object key ${JSON.stringify(name)} in a map with`,
         );
       }
+
+      const latest = "9223372036854775807";
+      const table = makeArrowTable([{ m: [{ [latest]: "a" }] }], {
+        schema: new Schema([
+          new Field("m", list(mapOf(new TimestampMillisecond())), true),
+        ]),
+      });
+      const maps = table.getChild("m")?.data[0].children[0];
+      expect(maps?.children[0].children[0].values[0]).toBe(BigInt(latest));
 
       const intMap = mapOf(new Int32());
       const bad = { foo: "a" };
