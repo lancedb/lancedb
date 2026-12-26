@@ -4445,6 +4445,9 @@ def test_ensure_vector_query_normalizes_ints_and_numpy_and_rejects_invalid():
         np.array([], dtype=np.float32),
         np.array([[[1.0]]], dtype=np.float32),
         np.array(["a", "b"]),
+        np.ma.array([1, 2], mask=[False, True]),
+        [np.timedelta64(3, "ns")],
+        [np.timedelta64(3, "D")],
     ):
         with pytest.raises(ValueError):
             ensure_vector_query(invalid)

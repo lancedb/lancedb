@@ -1813,7 +1813,7 @@ async def _finish_plain_scan_pandas_async(
 
 def _is_real_number(val: Any) -> bool:
     return isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(
-        val, (bool, np.bool_)
+        val, (bool, np.bool_, np.timedelta64)
     )
 
 
@@ -1830,6 +1830,8 @@ def ensure_vector_query(
             raise ValueError(
                 "Vector query numpy array must be a 1D or 2D numeric array"
             )
+        if np.ma.is_masked(val):
+            raise ValueError("Vector query numpy array must not contain masked values")
         return val.astype(float).tolist()
     if isinstance(val, list):
         if len(val) == 0:
