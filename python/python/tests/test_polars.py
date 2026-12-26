@@ -195,6 +195,53 @@ def test_dictionaries_keep_their_values_and_nulls(value_type):
     assert empty.schema == to_polars_arrow(data).schema
 
 
+@pytest.mark.parametrize("index_type", [pa.int8(), pa.int32()], ids=str)
+@pytest.mark.asyncio
+async def test_dictionaries_of_several_fragments(tmp_path, index_type):
+    """Every fragment has its own dictionary, also inside of lists and structs."""
+    dictionary = pa.dictionary(index_type, pa.string())
+    item = pa.struct([("x", dictionary)])
+    schema = pa.schema(
+        [
+            ("v", dictionary),
+            ("list", pa.list_(dictionary)),
+            ("struct", item),
+            ("structs", pa.list_(item)),
+            ("map", pa.map_(pa.string(), dictionary)),
+            # Older versions of Polars lose "v" if this column has several chunks.
+            ("point", pa.struct([("y", pa.int64())])),
+        ]
+    )
+    # Together, the fragments have more values than an int8 index can count.
+    names = [[f"{i}-{j}" for j in range(100)] for i in range(2)]
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", schema=schema)
+    for values in names:
+        columns = {
+            "v": values,
+            "list": [[v, None] for v in values],
+            "struct": [{"x": v} for v in values],
+            "structs": [[{"x": v}] for v in values],
+            "map": [[("k", v)] for v in values],
+            "point": [{"y": i} for i in range(len(values))],
+        }
+        table.add(pa.table(columns, schema=schema))
+
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    values = sum(names, [])
+    for frame in [
+        table.search().to_polars(),
+        await async_table.query().to_polars(),
+        table.to_polars().collect(),
+    ]:
+        assert frame["v"].to_list() == values
+        assert frame["list"].to_list() == [[v, None] for v in values]
+        assert frame["struct"].to_list() == [{"x": v} for v in values]
+        assert frame["structs"].to_list() == [[{"x": v}] for v in values]
+        assert [row[0]["value"] for row in frame["map"].to_list()] == values
+        assert frame["point"].to_list() == [{"y": i % 100} for i in range(200)]
+
+
 @pytest.mark.parametrize("nulls", [False, True])
 def test_sliced_fixed_size_lists_keep_their_values(nulls):
     """Polars gets only the list values that belong to the rows of a slice."""
