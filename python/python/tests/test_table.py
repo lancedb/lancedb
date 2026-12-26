@@ -9939,6 +9939,25 @@ async def test_add_all_null_json_batch(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("operation", ["create", "add", "bad_vectors", "merge"])
+def test_iterator_with_null_json_in_first_batch(mem_db, operation, nested):
+    def value(json_value):
+        return {"value": json_value} if nested else json_value
+
+    json_type = pa.struct([("value", pa.json_())]) if nested else pa.json_()
+    schema = pa.schema([("id", pa.int64()), ("data", json_type)])
+    batches = [[{"id": i, "data": value(v)}] for i, v in enumerate([None, {"a": 1}])]
+
+    table = _write_rows(mem_db, operation, schema, iter(batches))
+
+    assert table.to_arrow().sort_by("id")["data"].to_pylist() == [
+        value(None),
+        value('{"a":1}'),
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 def test_add_all_null_json_batch_sync(mem_db: DBConnection):
     schema = pa.schema([pa.field("id", pa.string()), pa.field("j", pa.json_())])
     table = mem_db.create_table("json_nulls_sync", schema=schema)
