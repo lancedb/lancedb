@@ -1192,9 +1192,11 @@ def _polars_field(field: pa.Field) -> pa.Field:
         # Polars only has categories of strings.
         value_type = _without_view(data_type.value_type)
         if pa.types.is_string(value_type) or pa.types.is_large_string(value_type):
-            data_type = pa.dictionary(
-                data_type.index_type, value_type, data_type.ordered
-            )
+            index_type = data_type.index_type
+            if index_type.bit_width < 32:
+                # Chunks can have more values together than each of them has.
+                index_type = pa.int32()
+            data_type = pa.dictionary(index_type, value_type, data_type.ordered)
         else:
             data_type = _polars_field(pa.field(field.name, value_type)).type
     elif pa.types.is_float16(data_type):
@@ -1384,6 +1386,21 @@ def _without_spare_values(
     return data
 
 
+def _with_joined_dictionaries(data: pa.Table) -> pa.Table:
+    """Join the chunks of the columns that Polars misreads in a table with dictionaries.
+
+    Polars can read the nested dictionaries of every chunk with the values of the
+    first one, and older versions lose the dictionary columns of a table if a struct
+    column has several chunks.
+    """
+    for i, field in enumerate(data.schema):
+        if pa.types.is_dictionary(field.type) or data.column(i).num_chunks < 2:
+            continue
+        if pa.types.is_struct(field.type) or _contains_dictionary(field.type):
+            data = data.set_column(i, field, data.column(i).combine_chunks())
+    return data
+
+
 def polars_schema(schema: pa.Schema) -> pa.Schema:
     """Replace the types in a schema that Polars does not have."""
     return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
@@ -1393,7 +1410,8 @@ def to_polars_arrow(data: Any) -> Any:
     """Convert the columns of a table or batch whose types Polars does not have."""
     if not isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
-    if any(_contains_dictionary(field.type) for field in data.schema):
+    has_dictionary = any(_contains_dictionary(field.type) for field in data.schema)
+    if has_dictionary:
         columns = [
             pa.chunked_array(
                 [_plain_dictionaries(chunk) for chunk in column.chunks]
@@ -1408,16 +1426,18 @@ def to_polars_arrow(data: Any) -> Any:
             columns, schema=pa.schema(fields, metadata=data.schema.metadata)
         )
     schema = polars_schema(data.schema)
-    if schema.equals(data.schema, check_metadata=True):
-        return _without_spare_values(data)
-    columns = [
-        # Nested extension types can be declared by field metadata alone.
-        column
-        if column.type.equals(field.type, check_metadata=True)
-        else column.cast(field.type)
-        for column, field in zip(data.columns, schema)
-    ]
-    return _without_spare_values(type(data).from_arrays(columns, schema=schema))
+    if not schema.equals(data.schema, check_metadata=True):
+        columns = [
+            # Nested extension types can be declared by field metadata alone.
+            column
+            if column.type.equals(field.type, check_metadata=True)
+            else column.cast(field.type)
+            for column, field in zip(data.columns, schema)
+        ]
+        data = type(data).from_arrays(columns, schema=schema)
+    if has_dictionary and isinstance(data, pa.Table):
+        data = _with_joined_dictionaries(data)
+    return _without_spare_values(data)
 
 
 def arrow_to_polars(data: Any) -> "pl.DataFrame":
