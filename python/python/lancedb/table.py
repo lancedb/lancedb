@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import threading
 import deprecation
 import warnings
@@ -16,6 +17,7 @@ from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import cached_property, lru_cache
 from itertools import chain
 from os import PathLike
@@ -3690,13 +3692,26 @@ def _json_serialization_plans(
     return plans
 
 
+def _json_text(value: Any) -> Any:
+    """JSON text for a Python or NumPy value, or `value` itself if it has none."""
+    if isinstance(value, np.floating):
+        value = float(str(value))  # np.float32(0.1) is 0.1, not 0.10000000149
+    elif isinstance(value, (np.bool_, np.integer)):
+        value = value.item()
+    if isinstance(value, (float, Decimal)) and math.isinf(value):
+        return value  # it would be read back as null
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (bool, int, float, dict, list)):
+        return json.dumps(value)
+    return value
+
+
 def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
     if value is None or isinstance(value, str):
         return value
     if _is_json_field(plan.arrow_field):
-        if isinstance(value, (dict, list)):
-            return json.dumps(value)
-        return value
+        return _json_text(value)
 
     if plan.children is not None and isinstance(value, dict):
         serialized = None
@@ -3784,18 +3799,29 @@ def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any
 def _serialize_json_frame(
     frame: "pd.DataFrame", plans: Dict[str, _JsonSerializationPlan]
 ) -> "pd.DataFrame":
-    """Serialize dict and list values in the JSON columns of a DataFrame.
+    """Serialize Python values in the JSON columns of a DataFrame.
 
-    Arrow would otherwise infer a struct or list type for a column of Python
-    objects, which cannot be written to a JSON column.
+    Arrow would otherwise infer a struct, list or number type for the column,
+    which cannot be written to a JSON column.
     """
     serialized = None
     for field_name, plan in plans.items():
-        if field_name not in frame.columns or frame[field_name].dtype != object:
+        if field_name not in frame.columns:
             continue
         column = frame[field_name]
-        values = [_serialize_json_value(value, plan) for value in column]
-        if all(new is old for new, old in zip(values, column)):
+        if column.dtype == object:
+            # NaN is a missing value in pandas, so leave it for Arrow to turn to null.
+            values = [
+                value
+                if isinstance(value, float) and np.isnan(value)
+                else _serialize_json_value(value, plan)
+                for value in column
+            ]
+            if all(new is old for new, old in zip(values, column)):
+                continue
+        elif _is_json_field(plan.arrow_field) and pd.api.types.is_numeric_dtype(column):
+            values = pa.array(column, from_pandas=True).cast(pa.string()).to_pylist()
+        else:
             continue
         if serialized is None:
             serialized = frame.copy(deep=False)
