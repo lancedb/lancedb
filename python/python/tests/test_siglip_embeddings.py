@@ -706,3 +706,56 @@ def test_clip_rejects_out_of_float32_range_and_accepts_float16(provider):
     ok_unmasked = np.ma.array([[1.0, 2.0]], mask=[[False, False]])
     out_unmasked = func._feature_vector(_FakeArrayFeatures(ok_unmasked))
     np.testing.assert_array_equal(out_unmasked, [1.0, 2.0])
+
+
+@pytest.mark.parametrize("update", [None, {"max_retries": 0}])
+def test_siglip_shallow_copy_uses_one_backend_revision(monkeypatch, update):
+    from lancedb.embeddings.base import ImageEmbeddingFunction
+
+    provider = SigLipEmbeddings.model_construct(model_name="A")
+    provider._original_args = {"model_name": "A"}
+    provider.__dict__.update(_model="A", _processor="A", _torch="torch", _loaded_gen=0)
+    original = ImageEmbeddingFunction.model_copy
+
+    def switch_before_copy(source, **kwargs):
+        # A concurrent reload between reading the backend and copying the fields.
+        provider.model_name = "B"
+        provider.__dict__.update(
+            _model="B", _processor="B", _torch="torch", _loaded_gen=1
+        )
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(ImageEmbeddingFunction, "model_copy", switch_before_copy)
+    clone = provider.model_copy(update=update)
+    assert clone._model == clone._processor == clone.model_name
+    assert clone.safe_model_dump()["model_name"] == clone.model_name
+    assert clone.__dict__["_loaded_gen"] == clone.__dict__.get("_backend_gen", 0)
+
+
+def test_siglip_copy_during_metadata_preparation(monkeypatch):
+    import copy
+    import pickle
+
+    from lancedb.embeddings import siglip
+
+    provider = SigLipEmbeddings.model_construct(model_name="A")
+    provider._original_args = {"model_name": "A"}
+    original = siglip._strip_hardcoded_credentials
+    clones = []
+
+    def capture(name, value):
+        clones.extend(
+            [
+                copy.deepcopy(provider),
+                pickle.loads(pickle.dumps(provider)),
+                provider.model_copy(deep=True),
+            ]
+        )
+        return original(name, value)
+
+    monkeypatch.setattr(siglip, "_strip_hardcoded_credentials", capture)
+    provider.model_name = "B"
+    assert len(clones) == 3
+    for clone in clones:
+        assert clone.model_name == clone.safe_model_dump()["model_name"]
+    assert provider.model_name == provider.safe_model_dump()["model_name"] == "B"

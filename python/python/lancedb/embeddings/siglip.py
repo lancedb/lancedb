@@ -63,65 +63,88 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
 
     @cached_property
     def _cache_lock(self):
-        return self.__dict__.setdefault("_cache_lock", threading.Lock())
+        return self.__dict__.setdefault("_cache_lock", threading.RLock())
 
     def __setattr__(self, name, value):
-        trusted_update = (
-            name in type(self).model_fields
-            and hasattr(self, "_original_args")
-            and not isinstance(self, UntrustedEmbeddingFunction)
-        )
+        if name not in type(self).model_fields:
+            return super().__setattr__(name, value)
+
         runtime_value = value
-        if trusted_update:
-            sensitive = set(self.sensitive_keys())
+        publish_metadata = False
+        sanitized = _STRIPPED
+        if hasattr(self, "_original_args") and not isinstance(
+            self, UntrustedEmbeddingFunction
+        ):
+            sensitive = name in self.sensitive_keys()
             if not (
-                name in sensitive
-                and isinstance(value, str)
-                and not value.startswith("$var:")
+                sensitive and isinstance(value, str) and not value.startswith("$var:")
             ):
                 runtime_value = (
                     type(self)._resolve_variables({name: value}).get(name, value)
                 )
-        if name in type(self).model_fields:
+            if not sensitive:
+                publish_metadata = True
+                sanitized = _strip_hardcoded_credentials(name, value)
+                if sanitized is not _STRIPPED:
+                    sanitized = copy.deepcopy(sanitized)
+
+        # Publish the field, its serialized value and cache invalidation together.
+        with self._cache_lock:
             type(self).__pydantic_validator__.validate_assignment(
                 self, name, runtime_value
             )
-        else:
-            super().__setattr__(name, runtime_value)
-        if trusted_update and name not in set(self.sensitive_keys()):
-            sanitized = _strip_hardcoded_credentials(name, value)
-            args = copy.deepcopy(self._original_args)
-            if sanitized is _STRIPPED:
-                args.pop(name, None)
-            else:
-                args[name] = copy.deepcopy(sanitized)
-            super().__setattr__("_original_args", args)
-            from .registry import EmbeddingFunctionRegistry
-
-            EmbeddingFunctionRegistry.get_instance()._trust(self)
-        if name in _BACKEND_CONFIG_FIELDS:
-            with self._cache_lock:
+            if publish_metadata:
+                args = self._original_args.copy()
+                if sanitized is _STRIPPED:
+                    args.pop(name, None)
+                else:
+                    args[name] = sanitized
+                super().__setattr__("_original_args", args)
+            if name in _BACKEND_CONFIG_FIELDS:
                 self.__dict__["_backend_gen"] = self.__dict__.get("_backend_gen", 0) + 1
                 for attr in _BACKEND_CACHE_ATTRS:
                     self.__dict__.pop(attr, None)
                 self._ndims = None
+            if publish_metadata:
+                from .registry import EmbeddingFunctionRegistry
+
+                EmbeddingFunctionRegistry.get_instance()._trust(self)
+
+    def __copy__(self):
+        with self._cache_lock:
+            snapshot = super().__copy__()
+        snapshot.__dict__.pop("_load_lock", None)
+        snapshot.__dict__.pop("_cache_lock", None)
+        return snapshot
+
+    def __getstate__(self):
+        with self._cache_lock:
+            return super().__getstate__()
+
+    def __deepcopy__(self, memo=None):
+        with self._cache_lock:
+            return super().__deepcopy__(memo)
 
     def model_copy(self, *, update=None, deep=False):
+        # Take one snapshot before copying metadata or loading another model.
+        source = self.__copy__()
         backend_changed = bool(
             update and not set(update).isdisjoint(_BACKEND_CONFIG_FIELDS)
         )
         if not deep and not backend_changed:
             cached = {
-                attr: self.__dict__[attr]
+                attr: source.__dict__[attr]
                 for attr in _BACKEND_CACHE_ATTRS
-                if attr in self.__dict__
+                if attr in source.__dict__
             }
-            copied = super().model_copy(update=update, deep=False)
+            copied = super(SigLipEmbeddings, source).model_copy(
+                update=update, deep=False
+            )
             copied.__dict__.update(cached)
             return copied
-        copied = super().model_copy(update=update, deep=deep)
+        copied = super(SigLipEmbeddings, source).model_copy(update=update, deep=deep)
         if backend_changed and any(
-            getattr(copied, name) != getattr(self, name)
+            getattr(copied, name) != getattr(source, name)
             for name in _BACKEND_CONFIG_FIELDS
         ):
             copied._load_backend()
