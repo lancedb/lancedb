@@ -3335,7 +3335,11 @@ struct SingleSearchRerank<'a> {
 
 impl SingleSearchRerank<'_> {
     async fn output_schema(&self, input: &SchemaRef) -> Result<SchemaRef> {
-        let mut output = match self.reranker.output_schema(input).await? {
+        let declared = match self.search {
+            SingleSearch::Vector => self.reranker.vector_output_schema(input).await?,
+            SingleSearch::FullText(_) => self.reranker.fts_output_schema(input).await?,
+        };
+        let mut output = match declared {
             Some(schema) => schema,
             None => Arc::new(input.try_with_column(relevance_score_field())?),
         };
