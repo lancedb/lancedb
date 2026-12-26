@@ -38,9 +38,9 @@ new TextEmbeddingFunction<M>(): TextEmbeddingFunction<M>
 
 ```ts
 computeQueryEmbeddings(data): Promise<
+  | Uint8Array
   | Float32Array
   | Float64Array
-  | Uint8Array
   | number[]
   | ArrayBufferView & ArrayLike<number> & object
   | ArrayBufferView & ArrayLike<number> & object>
@@ -55,9 +55,9 @@ Compute the embeddings for a single query
 #### Returns
 
 `Promise`&lt;
+  \| `Uint8Array`
   \| `Float32Array`
   \| `Float64Array`
-  \| `Uint8Array`
   \| `number`[]
   \| `ArrayBufferView` & `ArrayLike`&lt;`number`&gt; & `object`
   \| `ArrayBufferView` & `ArrayLike`&lt;`number`&gt; & `object`&gt;

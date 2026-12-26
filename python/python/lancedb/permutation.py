@@ -11,7 +11,11 @@ import numpy as np
 import pyarrow as pa
 
 from ._lancedb import Connection as NativeConnection
-from ._lancedb import async_permutation_builder, PermutationReader
+from ._lancedb import (
+    _parse_field_path,
+    async_permutation_builder,
+    PermutationReader,
+)
 from .table import LanceTable, Table
 from .background_loop import LOOP
 from .util import (
@@ -606,6 +610,40 @@ class Permutations:
         except TypeError:
             raise TypeError(f"Invalid split name or index: {name}") from None
         return self.get_by_index(index)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        base_state = _table_to_pickle_state(
+            self.base_table,
+            permutation_table=self.permutation_table,
+            preserve_memory_row_ids=True,
+        )
+        if base_state["kind"] == "memory":
+            # A table in memory is rebuilt from its rows, so carry the rows the plan
+            # was made for, with their row ids.
+            del state["base_table"], state["permutation_table"]
+            state["base_table_state"] = base_state
+            state["permutation_data"] = self.permutation_table.to_arrow()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        from . import connect
+
+        state = dict(state)
+        if "base_table_state" in state:
+            base_table = _table_from_pickle_state(state.pop("base_table_state"))
+            plan = _rebase_plan(state.pop("permutation_data"), base_table)
+            state["base_table"] = base_table
+            state["permutation_table"] = connect("memory://").create_table(
+                "permutation", plan
+            )
+        self.__dict__.update(state)
+
+    def __copy__(self) -> "Permutations":
+        """Return a shallow copy without going through the pickle path."""
+        new = type(self).__new__(type(self))
+        new.__dict__.update(self.__dict__)
+        return new
 
 
 _UNSET = object()
@@ -1483,8 +1521,11 @@ class Permutation:
         if isinstance(columns, (str, bytes, bytearray)):
             raise TypeError("columns must be a sequence of column names")
 
+        removed_names = set(columns)
         new_selection = {
-            name: value for name, value in self.selection.items() if name not in columns
+            name: value
+            for name, value in self.selection.items()
+            if name not in removed_names
         }
 
         if len(new_selection) == 0:
@@ -1578,9 +1619,12 @@ class Permutation:
         Select the given columns from the permutation
 
         A list selects names from the current output, including renamed or
-        computed columns. A dictionary replaces the projection and maps output
-        names to SQL expressions over the base table. The reader evaluates the
-        expressions before applying the Python transform or output format.
+        computed columns. A path such as ``meta.a`` selects a field inside a
+        struct column and keeps the path as its name. After that,
+        ``meta.a.b`` selects a field inside ``meta.a``. A dictionary replaces the
+        projection and maps output names to SQL expressions over the base table.
+        The reader evaluates the expressions before applying the Python transform
+        or output format.
 
         For example, ``perm.select_columns({"total": "price * quantity"})``
         reads the calculated sales total.
@@ -1594,6 +1638,7 @@ class Permutation:
             return self._with_selection(columns.copy())
 
         new_selection = {}
+        schema = None
         for name in columns:
             value = self.selection.get(name, None)
             if value is None:
@@ -1602,11 +1647,84 @@ class Permutation:
                     # but can be explicitly selected
                     value = "_rowid"
                 else:
+                    if schema is None:
+                        schema = self.schema
+                        stored_names = self._stored_names()
+                    value = self._field_path_sql(name, schema, stored_names)
+                if value is None:
                     raise ValueError(
                         f"Cannot select column `{name}` because it does not exist"
                     )
             new_selection[name] = value
         return self._with_selection(new_selection)
+
+    def _stored_names(self) -> list[str]:
+        """The column names of the base table"""
+
+        async def do_output_schema():
+            return await self.reader.output_schema(None)
+
+        return LOOP.run(do_output_schema()).names
+
+    def _field_path_sql(
+        self, path: str, schema: pa.Schema, stored_names: list[str]
+    ) -> Optional[str]:
+        """
+        SQL that reads a field path such as ``meta.a`` from the current output, whose
+        schema is `schema`, or None if the output has no such field
+        """
+        try:
+            parts = _parse_field_path(path)
+        except ValueError:
+            return None
+        windowed = self.permutation_table is not None and _is_window_plan(
+            self.permutation_table.schema
+        )
+
+        def has_fields(column: str, fields: list[str]) -> bool:
+            data_type = schema.field(column).type
+            if windowed:
+                # A window holds a list of rows, but the SQL runs on each row
+                data_type = data_type.value_type
+            for field in fields:
+                if not pa.types.is_struct(data_type):
+                    return False
+                index = data_type.get_field_index(field)
+                if index < 0:
+                    return False
+                data_type = data_type.field(index).type
+            return True
+
+        def path_length(name: str) -> int:
+            """The number of parts of `path` that the output column `name` covers,
+            if its name is a path too, such as `meta.a`"""
+            if not path.startswith(f"{name}."):
+                return 0
+            try:
+                head = _parse_field_path(name)
+            except ValueError:
+                return 0
+            return len(head) if len(head) > 1 and parts[: len(head)] == head else 0
+
+        column, fields = parts[0], parts[1:]
+        if column not in self.selection or not has_fields(column, fields):
+            column = max(self.selection, key=path_length, default="")
+            covered = path_length(column)
+            fields = parts[covered:]
+            if not covered or not has_fields(column, fields):
+                return None
+
+        def quote(name: str) -> str:
+            return "`" + name.replace("`", "``") + "`"
+
+        source = self.selection[column]
+        # The reader takes the literal name of a stored column before trying SQL, so
+        # `meta-data` is that column here too and not a subtraction
+        if source.lower() in (name.lower() for name in stored_names):
+            source = quote(source)
+        else:
+            source = f"({source})"
+        return ".".join([source, *map(quote, fields)])
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """

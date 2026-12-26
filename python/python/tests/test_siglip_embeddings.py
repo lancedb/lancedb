@@ -546,3 +546,163 @@ def test_siglip_copy_pickle_and_in_place_mutation(monkeypatch):
     assert provider.ndims() == 4
     assert load_calls[-1] == "second-model"
     assert provider.safe_model_dump()["model_name"] == "second-model"
+
+
+def test_siglip_does_not_mix_checkpoint_components_or_stale_ndims(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import MagicMock
+    from PIL import Image
+    from lancedb.embeddings import siglip
+
+    entered = threading.Event()
+    proceed = threading.Event()
+    pixels = {key: MagicMock() for key in ("A", "B")}
+    for tensor in pixels.values():
+        tensor.to.return_value = tensor
+
+    def load_model(name):
+        model = MagicMock()
+
+        def get_image_features(tensor):
+            result = MagicMock()
+            result.pooler_output = result
+            value = 1.0 if tensor is pixels[name] else -1.0
+            result.cpu.return_value.detach.return_value.numpy.return_value = np.full(
+                (1, 2), value
+            )
+            return result
+
+        model.get_image_features.side_effect = get_image_features
+
+        def get_text_features(**_kwargs):
+            if name == "probe-A":
+                entered.set()
+                assert proceed.wait(5)
+            result = MagicMock()
+            result.pooler_output = result
+            result.cpu.return_value.detach.return_value.numpy.return_value = np.ones(
+                (1, 2 if name == "probe-A" else 3)
+            )
+            return result
+
+        model.get_text_features.side_effect = get_text_features
+        return model
+
+    def load_processor(name):
+        def call(*, images=None, text=None, **_kwargs):
+            if images is not None:
+                if name == "A" and not entered.is_set():
+                    entered.set()
+                    assert proceed.wait(5)
+                return {"pixel_values": pixels[name]}
+            encoding = MagicMock()
+            encoding.to.return_value = {"input_ids": "tokens"}
+            return encoding
+
+        return call
+
+    modules = {
+        "transformers": SimpleNamespace(
+            AutoProcessor=SimpleNamespace(from_pretrained=load_processor),
+            SiglipModel=SimpleNamespace(from_pretrained=load_model),
+        ),
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "PIL.Image": Image,
+    }
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    with pytest.warns(DeprecationWarning):
+        provider = siglip.SigLipEmbeddings(
+            model_name="A", device="cpu", normalize=False
+        )
+    image = Image.new("RGB", (2, 2))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(provider.compute_query_embeddings, image)
+        assert entered.wait(5)
+        try:
+            provider.model_name = "B"
+            np.testing.assert_array_equal(
+                provider.compute_query_embeddings(image)[0], [1.0, 1.0]
+            )
+        finally:
+            proceed.set()
+        np.testing.assert_array_equal(first.result(5)[0], [1.0, 1.0])
+
+    entered.clear()
+    proceed.clear()
+    with pytest.warns(DeprecationWarning):
+        probe_provider = siglip.SigLipEmbeddings(
+            model_name="probe-A", device="cpu", normalize=False
+        )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old_probe = pool.submit(probe_provider.ndims)
+        assert entered.wait(5)
+        try:
+            probe_provider.model_name = "probe-B"
+            assert probe_provider.ndims() == 3
+        finally:
+            proceed.set()
+        old_probe.result(5)
+    assert probe_provider.ndims() == 3
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_clip_rejects_masked_and_bool_features(provider, normalize):
+    from lancedb.embeddings import get_registry
+
+    class _FakeArrayFeatures:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def cpu(self):
+            return self
+
+        def detach(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    func = get_registry().get(provider).model_construct(normalize=normalize)
+    for bad in (
+        np.ma.array([[np.nan, 1.0]], mask=[[True, False]]),
+        np.array([[True, False]], dtype=bool),
+    ):
+        with pytest.raises(ValueError, match="non-numeric or masked"):
+            func._feature_vector(_FakeArrayFeatures(bad))
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_clip_rejects_out_of_float32_range_and_accepts_float16(provider):
+    from lancedb.embeddings import get_registry
+
+    class _FakeArrayFeatures:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def cpu(self):
+            return self
+
+        def detach(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    func = get_registry().get(provider).model_construct(normalize=False)
+    for bad_val in (1e39, -1e39):
+        arr = np.array([[bad_val, 1.0]], dtype=np.float64)
+        with pytest.raises(ValueError, match="float32 range"):
+            func._feature_vector(_FakeArrayFeatures(arr))
+
+    ok_f16 = np.array([[1.0, 2.0]], dtype=np.float16)
+    out = func._feature_vector(_FakeArrayFeatures(ok_f16))
+    np.testing.assert_array_equal(out, np.array([1.0, 2.0], dtype=np.float16))
+
+    ok_unmasked = np.ma.array([[1.0, 2.0]], mask=[[False, False]])
+    out_unmasked = func._feature_vector(_FakeArrayFeatures(ok_unmasked))
+    np.testing.assert_array_equal(out_unmasked, [1.0, 2.0])

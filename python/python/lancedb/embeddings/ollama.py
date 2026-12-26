@@ -5,6 +5,7 @@ import copy
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 import numpy as np
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -45,7 +46,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     host: Optional[str] = None
     options: Optional[dict] = None  # type = ollama.Options
     keep_alive: Optional[Union[float, str]] = None
-    ollama_client_kwargs: Optional[dict] = {}
+    ollama_client_kwargs: Optional[dict] = Field(default={}, repr=False)
 
     def endpoints(self) -> List[str]:
         urls = []

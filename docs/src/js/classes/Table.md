@@ -254,6 +254,12 @@ the `restore` function.
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
 
+Any operation that modifies the table fails while the handle is checked
+out, including when a concurrent `checkout()` lands before a mutation
+captures its snapshot. Call `checkoutLatest()` before retrying on the same
+handle, or open a separate table handle with `db.openTable(...)` for time
+travel alongside writes.
+
 In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
 `checkoutLatest()` returns to this handle's original branch. Restoring a
 snapshot from another branch is rejected before writing. Use
@@ -568,7 +574,9 @@ use [Table.waitForIndex](Table.md#waitforindex) for that build.
 
 ```ts
 // If the column has a vector (fixed size list) data type then
-// an IvfPq vector index will be created.
+// an IvfPq vector index will be created. A multivector column gets one
+// with cosine distance, and a binary (uint8) vector column gets an
+// IvfFlat index with hamming distance.
 const table = await conn.openTable("my_table");
 await table.createIndex("vector");
 ```
@@ -1486,11 +1494,10 @@ with stable row IDs, deferring remapping in Lance requires every index
 to store row addresses and support fragment reuse. Vector indexes store
 stable row IDs by default, and older indexes may also be incompatible.
 
-On a LanceDB Enterprise (remote) table, only compaction is currently
-supported. Pruning old versions and index optimization are silently
-skipped there instead of being attempted, so this call resolves
-successfully, with zeroed pruning statistics, once the compaction job
-has been submitted; it does not wait for that job to finish.
+LanceDB Enterprise supports only compaction. Supplying `indexOptions`,
+`cleanupOlderThan` or `deleteUnverified: true` rejects the call before
+submission. Otherwise the call resolves with zeroed pruning statistics
+when the compaction job is submitted.
 `compactionOptions` can tune the four per-job settings documented in
 [CompactionOptions](../interfaces/CompactionOptions.md). Older-server errors are propagated without
 retrying with the settings removed.
@@ -1961,7 +1968,7 @@ Get the schema of the table.
 abstract search(
    query,
    queryType?,
-   ftsColumns?): Query | VectorQuery | AutoQuery
+   ftsColumns?): VectorQuery | Query | AutoQuery
 ```
 
 Create a search query to find the nearest neighbors
@@ -1988,7 +1995,7 @@ of the given query
 
 #### Returns
 
-[`Query`](Query.md) \| [`VectorQuery`](VectorQuery.md) \| [`AutoQuery`](AutoQuery.md)
+[`VectorQuery`](VectorQuery.md) \| [`Query`](Query.md) \| [`AutoQuery`](AutoQuery.md)
 
 ***
 
@@ -2231,8 +2238,8 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint`, `Float32Array`
-with finite elements, and the Arrow vectors that queries return for vector
+Direct column values also accept 64-bit `bigint`, `Float32Array` with
+finite elements, and the Arrow vectors that queries return for vector
 and list columns. A vector of dates, times, timestamps, decimals, structs or
 maps is rejected.
 

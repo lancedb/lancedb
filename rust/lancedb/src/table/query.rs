@@ -194,6 +194,50 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
         && !requires_local_namespace_execution(query)
 }
 
+/// The snapshot to analyze a hybrid query on, if the table pushes queries to a
+/// namespace.
+///
+/// The namespace QueryTable protocol has no plan analysis, so both searches run
+/// in Embedded. For a branch or a pinned version, that would read the selected
+/// snapshot without server authorization or auditing, so it returns an error.
+/// Live handles on main keep the Embedded behavior. This matches
+/// `_check_analyze_plan_allowed` in Python.
+///
+/// Run both searches on the returned snapshot: a concurrent checkout can change
+/// what the caller's handle selects after this check.
+pub(crate) async fn hybrid_analysis_snapshot(
+    table: &NativeTable,
+) -> Result<Option<Arc<dyn super::BaseTable>>> {
+    if table.namespace_client.is_none()
+        || !table
+            .pushdown_operations
+            .contains(&NamespaceClientPushdownOperation::QueryTable)
+    {
+        return Ok(None);
+    }
+    // Keeps an explicit pin of the handle, and reports none for a live one.
+    let snapshot = table.dataset.new_query_snapshot().await?;
+    let selector = match snapshot.snapshot_selectors() {
+        (Some(branch), _) => format!("branch '{branch}'"),
+        (None, Some(version)) => format!("version {version}"),
+        (None, None) => {
+            let mut snapshot = table.with_dataset(snapshot);
+            snapshot
+                .pushdown_operations
+                .remove(&NamespaceClientPushdownOperation::QueryTable);
+            return Ok(Some(Arc::new(snapshot)));
+        }
+    };
+    Err(Error::NotSupported {
+        message: format!(
+            "cannot analyze a hybrid query on {selector} with QueryTable pushdown configured: \
+             the namespace QueryTable protocol has no plan analysis, so the query would run in \
+             Embedded without server authorization or auditing. Use explain_plan to inspect the \
+             plans without executing the query"
+        ),
+    })
+}
+
 /// A sibling table handle pinned to `version` on the handle's current
 /// branch, so namespace requests built from it carry that version
 /// selector and read one snapshot server-side.

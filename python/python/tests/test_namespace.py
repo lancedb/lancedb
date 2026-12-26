@@ -465,6 +465,34 @@ class TestNamespaceCreateTableOptions:
         }
         assert any("enable_v2_manifest_paths" in str(w.message) for w in caught)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("impl", ["dir", "lance.namespace.DirectoryNamespace"])
+    async def test_connection_options(self, tmp_path, impl):
+        pytest.importorskip("lance.namespace")
+        options = {
+            "new_table_enable_stable_row_ids": "true",
+            "new_table_data_storage_version": "2.1",
+        }
+        root = {"root": str(tmp_path)}
+        db = lancedb.connect_namespace(impl, root, storage_options=options)
+        adb = lancedb.connect_namespace_async(impl, root, storage_options=options)
+        db.create_table("sync", [{"id": 1}])
+        await adb.create_table("async", [{"id": 1}])
+        db.create_table(
+            "override",
+            [{"id": 1}],
+            storage_options={"new_table_enable_stable_row_ids": "false"},
+        )
+
+        for name, stable in [("sync", True), ("async", True), ("override", False)]:
+            dataset = db.open_table(name).to_lance()
+            assert dataset.has_stable_row_ids is stable
+            assert dataset.data_storage_version == "2.1"
+
+        invalid = {"new_table_enable_stable_row_ids": "maybe"}
+        with pytest.raises(ValueError, match="enable_stable_row_ids"):
+            lancedb.connect_namespace(impl, root, storage_options=invalid)
+
 
 def _ipc_file(table: pa.Table = PUSHDOWN_DATA) -> bytes:
     sink = pa.BufferOutputStream()
@@ -3004,6 +3032,33 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
     assert len(namespace.requests) == 2
 
 
+def test_namespace_pushdown_filters_before_the_search_by_default(tmp_path):
+    """`where` documents prefilter=True as the default, which the directory
+    namespace only applies if the request says so."""
+    pytest.importorskip("lance.namespace")
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"id": i, "text": "dog " * (20 - i), "vector": [float(i), 0.0]}
+            for i in range(20)
+        ],
+    )
+    embedded.create_index("text", config=FTS())
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def ids(table, query, **kwargs):
+        rows = table.search(query).where("id > 5", **kwargs).limit(5).to_list()
+        return [row["id"] for row in rows]
+
+    for query in ([1.0, 0.0], "dog"):
+        assert ids(pushed, query) == ids(embedded, query) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=True) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=False) == []
+
+
 @pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
 def test_sync_fts_batches_preserve_namespace_pushdown(
     tmp_path, batch_size, expected_sizes
@@ -3033,6 +3088,41 @@ def test_sync_fts_batches_preserve_namespace_pushdown(
     assert requests[0].full_text_query is not None
     assert [batch.num_rows for batch in batches] == expected_sizes
     assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+
+
+@pytest.mark.parametrize("vector", [None, [1.0, 1.0]])
+def test_batch_size_applies_to_namespace_pushdown(tmp_path, vector):
+    data = [{"id": i, "vector": [float(i), 1.0]} for i in range(5)]
+    lancedb.connect(tmp_path).create_table("t", data=data)
+    expected = pa.table({"id": [5, 2, 3, 1, 4]})
+    requests = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"batches:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    query = table.search(vector).select(["id"]).limit(5)
+    for batch_size, sizes in ((None, [5]), (0, [5]), (2, [2, 2, 1]), (9, [5])):
+        reader = query.to_batches(batch_size)
+        batches = list(reader)
+        assert [batch.num_rows for batch in batches] == sizes
+        assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+    assert len(requests) == 4
+
+    # Local queries reject these too.
+    with pytest.raises(OverflowError):
+        query.to_batches(-1)
+    assert len(requests) == 4
 
 
 def test_python_namespace_attribute_access(tmp_path):

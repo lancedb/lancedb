@@ -53,6 +53,21 @@ def _windows(frames, plan, split=0) -> Permutation:
     return Permutation.from_tables(frames, plan, split).with_format("arrow")
 
 
+def test_nested_column_of_a_window(tmp_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "frames", pa.table({"obs": [{"x": i, "y": -i} for i in range(6)]})
+    )
+    plan = permutation_builder(table).windows(3).execute()
+    windows = Permutation.from_tables(table, plan)
+
+    assert windows.select_columns(["obs.x"]).__getitems__([0, 1]) == [
+        {"obs.x": [0, 1, 2]},
+        {"obs.x": [3, 4, 5]},
+    ]
+    with pytest.raises(ValueError, match="does not exist"):
+        windows.select_columns(["obs.z"])
+
+
 @pytest.mark.parametrize("length,stride", [(4, 4), (4, 1), (3, 5)])
 def test_exact_rows_per_window(frames, length, stride):
     """Every window is `length` consecutive frames of one episode, overlapping

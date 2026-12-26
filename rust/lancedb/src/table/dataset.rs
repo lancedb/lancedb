@@ -151,17 +151,25 @@ impl DatasetConsistencyWrapper {
     /// while retaining this wrapper's live RTE read context.
     pub async fn new_query_snapshot(&self) -> Result<Self> {
         // Apply the configured consistency policy before taking the snapshot.
-        // The returned dataset is intentionally discarded: a checkout may race
-        // after this await, so the dataset and its pin provenance must instead
-        // be cloned together from one authoritative state sample below.
-        self.get().await?;
+        let before = self.state.lock()?.dataset.clone();
+        let refreshed = self.get().await?;
 
         let (dataset, tracking_branch, tracking_branch_identifier, query_snapshot) = {
             let state = self.state.lock()?;
+            // A strong refresh returns the lower version of a recreated table
+            // but does not store it. Use it only if nothing replaced the stored
+            // dataset meanwhile: every checkout does, and its pin must match.
+            let use_refreshed = matches!(self.consistency, ConsistencyMode::Strong)
+                && state.pinned_version.is_none()
+                && Arc::ptr_eq(&state.dataset, &before);
             // Preserve user time travel so the RTE safety guard still sees
             // it. Latest and already-internal snapshots remain internal pins.
             (
-                state.dataset.clone(),
+                if use_refreshed {
+                    refreshed
+                } else {
+                    state.dataset.clone()
+                },
                 state.tracking_branch.clone(),
                 state.tracking_branch_identifier.clone(),
                 state.query_snapshot || state.pinned_version.is_none(),
@@ -180,6 +188,21 @@ impl DatasetConsistencyWrapper {
             shard_writer: self.shard_writer.clone(),
             freshness: self.freshness.clone(),
         })
+    }
+
+    /// Whether every [`get()`](Self::get) checks storage for a new version.
+    ///
+    /// A read with several steps should then run them all on one
+    /// [`new_query_snapshot()`](Self::new_query_snapshot). This does no I/O.
+    #[doc(hidden)]
+    pub fn checks_version_on_read(&self) -> bool {
+        matches!(self.consistency, ConsistencyMode::Strong)
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pinned_version
+                .is_none()
     }
 
     /// The RTE `ShardWriter` cache co-located with this dataset.
@@ -325,17 +348,62 @@ impl DatasetConsistencyWrapper {
         }
     }
 
+    /// Check that the dataset is mutable and still tracks `expected_branch`.
+    pub fn ensure_mutable_on_branch(&self, expected_branch: Option<&str>) -> Result<()> {
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if state.tracking_branch.as_deref() != expected_branch {
+            return Err(branch_switched_error(
+                expected_branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Capture a writable dataset and its branch together, after applying the
     /// normal consistency policy. A checkout after this sample cannot retarget it.
     #[doc(hidden)]
     pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
         self.ensure_mutable()?;
-        self.get().await?;
+        let refreshed = self.get().await?;
         let state = self.state.lock()?;
         if state.pinned_version.is_some() {
             return Err(read_only_error());
         }
-        Ok(state.dataset.clone())
+        if refreshed.manifest().branch == state.tracking_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
+    }
+
+    /// Capture a writable dataset and fail if the handle switched branches
+    /// since `expected_branch` was sampled.
+    #[doc(hidden)]
+    pub async fn writable_dataset_on_branch(
+        &self,
+        expected_branch: Option<&str>,
+    ) -> Result<Arc<Dataset>> {
+        self.ensure_mutable_on_branch(expected_branch)?;
+        let refreshed = self.get().await?;
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if state.tracking_branch.as_deref() != expected_branch {
+            return Err(branch_switched_error(
+                expected_branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        if refreshed.manifest().branch.as_deref() == expected_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
     }
 
     /// The branch of the visible snapshot, or `None` for `main`.
@@ -866,6 +934,17 @@ fn read_only_error() -> Error {
     }
 }
 
+fn branch_switched_error(expected: Option<&str>, actual: Option<&str>) -> Error {
+    Error::InvalidInput {
+        message: format!(
+            "table handle switched from branch '{}' to '{}' while mutation was in progress; \
+             retry on a dedicated handle",
+            expected.unwrap_or("main"),
+            actual.unwrap_or("main"),
+        ),
+    }
+}
+
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {
     let dataset = { state.lock()?.dataset.clone() };
 
@@ -1099,6 +1178,57 @@ mod tests {
             stale_time_travel_dataset.version().version
         );
         assert_eq!(snapshot.time_travel_version(), None);
+    }
+
+    #[tokio::test]
+    async fn test_query_snapshot_reads_table_recreated_at_lower_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        create_test_dataset(uri).await;
+        let ds = append_to_dataset(uri).await;
+        assert_eq!(ds.version().version, 2);
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, Some(Duration::ZERO));
+
+        std::fs::remove_dir_all(uri).unwrap();
+        create_test_dataset(uri).await;
+
+        let snapshot = wrapper.new_query_snapshot().await.unwrap();
+        let dataset = snapshot.get().await.unwrap();
+        assert_eq!(dataset.version().version, 1);
+        let rows = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(rows.num_rows(), 3);
+    }
+
+    #[test]
+    fn test_query_snapshot_uses_dataset_stored_during_refresh() {
+        // The refresh reads files on the only blocking thread, so it cannot
+        // finish while the test holds that thread.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            create_test_dataset(uri).await;
+            let ds = append_to_dataset(uri).await;
+            let wrapper = DatasetConsistencyWrapper::new_latest(ds.clone(), Some(Duration::ZERO));
+            std::fs::remove_dir_all(uri).unwrap();
+            create_test_dataset(uri).await;
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let mut snapshot = std::pin::pin!(wrapper.new_query_snapshot());
+            assert!(futures::poll!(&mut snapshot).is_pending());
+            // Replace the stored dataset, as a checkout does.
+            wrapper.update(ds);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+
+            let snapshot = snapshot.await.unwrap();
+            assert_eq!(snapshot.get().await.unwrap().version().version, 2);
+        });
     }
 
     #[tokio::test]
@@ -1463,6 +1593,44 @@ mod tests {
         main.create_branch("exp", v1, None).await.unwrap();
         assert!(snapshot.as_latest().await.is_err());
         assert!(wrapper.as_latest().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_writable_dataset_on_branch_rejects_branch_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        let mut ds = create_test_dataset(uri).await;
+        let v1 = ds.version().version;
+        ds.create_branch("exp", v1, None).await.unwrap();
+
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        assert_eq!(
+            wrapper
+                .writable_dataset_on_branch(None)
+                .await
+                .unwrap()
+                .manifest()
+                .branch,
+            None
+        );
+
+        wrapper.as_branch("exp").await.unwrap();
+        let err = wrapper.writable_dataset_on_branch(None).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        assert_eq!(
+            wrapper
+                .writable_dataset_on_branch(Some("exp"))
+                .await
+                .unwrap()
+                .manifest()
+                .branch
+                .as_deref(),
+            Some("exp")
+        );
     }
 
     /// The selectors and guard of one capture always describe the same

@@ -22,7 +22,7 @@ from .base import (
     _strip_hardcoded_credentials,
 )
 from .registry import register
-from .utils import IMAGES, _file_uri_to_path
+from .utils import IMAGES, _file_uri_to_path, _outside_float32_range
 
 if TYPE_CHECKING:
     import PIL
@@ -129,7 +129,9 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             copied._ndims = None
         return copied
 
-    def _ensure_backend(self) -> Tuple[object, object, object]:
+    def _ensure_backend_snapshot(
+        self,
+    ) -> Tuple[object, object, object, str, bool]:
         with self._cache_lock:
             gen = self.__dict__.get("_backend_gen", 0)
             model = self.__dict__.get("_model")
@@ -141,8 +143,12 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 and torch is not None
                 and self.__dict__.get("_loaded_gen") == gen
             ):
-                return model, processor, torch
-        return self._load_backend()
+                return model, processor, torch, self.device, self.normalize
+        return self._load_backend_snapshot()
+
+    def _ensure_backend(self) -> Tuple[object, object, object]:
+        model, processor, torch, _, _ = self._ensure_backend_snapshot()
+        return model, processor, torch
 
     @property
     def _model(self):
@@ -169,6 +175,12 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         self.__dict__["_torch"] = value
 
     def _load_backend(self) -> Tuple[object, object, object]:
+        model, processor, torch, _, _ = self._load_backend_snapshot()
+        return model, processor, torch
+
+    def _load_backend_snapshot(
+        self,
+    ) -> Tuple[object, object, object, str, bool]:
         transformers = attempt_import_or_raise("transformers")
         torch = attempt_import_or_raise("torch")
         with self._load_lock:
@@ -184,7 +196,13 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                         and cached_torch is not None
                         and self.__dict__.get("_loaded_gen") == gen
                     ):
-                        return model, processor, cached_torch
+                        return (
+                            model,
+                            processor,
+                            cached_torch,
+                            self.device,
+                            self.normalize,
+                        )
                     model_name = self.model_name
                     device = self.device
                     self._ndims = None
@@ -201,18 +219,29 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                     self.__dict__["_processor"] = processor
                     self.__dict__["_model"] = model
                     self.__dict__["_loaded_gen"] = gen
-                    return model, processor, torch
+                    return model, processor, torch, device, self.normalize
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         return [] if self._uses_default("model_name") else [(self.model_name, None)]
 
     def ndims(self):
-        if self._ndims is None:
+        while True:
+            with self._cache_lock:
+                cached = getattr(self, "_ndims", None)
+                if cached is not None:
+                    return cached
+                probe_gen = self.__dict__.get("_backend_gen", 0)
             vector = self.generate_text_embeddings("foo")
             if vector.ndim != 1 or not vector.size:
                 raise ValueError(f"SigLIP returned invalid probe shape {vector.shape}")
-            self._ndims = vector.shape[0]
-        return self._ndims
+            dim = vector.shape[0]
+            with self._cache_lock:
+                cached = getattr(self, "_ndims", None)
+                if cached is not None:
+                    return cached
+                if self.__dict__.get("_backend_gen", 0) == probe_gen:
+                    self._ndims = dim
+                    return dim
 
     def compute_query_embeddings(
         self, query: Union[str, "PIL.Image.Image"], *args, **kwargs
@@ -227,17 +256,22 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 raise TypeError("SigLIP supports str or PIL Image as query")
 
     def generate_text_embeddings(self, text: str) -> np.ndarray:
-        model, processor, torch = self._ensure_backend()
+        model, processor, torch, device, normalize = self._ensure_backend_snapshot()
         text_inputs = processor(
             text=text,
             return_tensors="pt",
             padding="max_length",
             truncation=True,
             max_length=64,
-        ).to(self.device)
+        ).to(device)
 
         with torch.no_grad():
-            return self._feature_vector(model.get_text_features(**text_inputs))
+            features = model.get_text_features(**text_inputs)
+            if not getattr(
+                self._feature_vector, "_is_default_siglip_feature_vector", False
+            ):
+                return self._feature_vector(features)
+            return self._extract_feature_vector(features, normalize=normalize)
 
     def sanitize_input(
         self, images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"]
@@ -285,10 +319,20 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def generate_image_embedding(
         self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]
     ) -> np.ndarray:
-        _, processor, _ = self._ensure_backend()
+        model, processor, torch, device, normalize = self._ensure_backend_snapshot()
         image = self._to_pil(image)
         image = processor(images=image, return_tensors="pt")["pixel_values"]
-        return self._encode_and_normalize_image(image)
+        if not getattr(
+            self._encode_and_normalize_image, "_is_default_siglip_encode", False
+        ):
+            return self._encode_and_normalize_image(image)
+        with torch.no_grad():
+            features = model.get_image_features(image.to(device))
+            if not getattr(
+                self._feature_vector, "_is_default_siglip_feature_vector", False
+            ):
+                return self._feature_vector(features)
+            return self._extract_feature_vector(features, normalize=normalize)
 
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor") -> np.ndarray:
         torch = self._torch
@@ -297,7 +341,14 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 self._model.get_image_features(image_tensor.to(self.device))
             )
 
+    _encode_and_normalize_image._is_default_siglip_encode = True
+
     def _feature_vector(self, features) -> np.ndarray:
+        return self._extract_feature_vector(features, normalize=self.normalize)
+
+    _feature_vector._is_default_siglip_feature_vector = True
+
+    def _extract_feature_vector(self, features, *, normalize: bool) -> np.ndarray:
         # Transformers 4 returns a tensor. Transformers 5 returns a model
         # output or a tuple of (last_hidden_state, pooler_output, ...).
         if isinstance(features, tuple):
@@ -305,12 +356,18 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         else:
             features = getattr(features, "pooler_output", features)
         vector = features.cpu().detach().numpy()
-        if self.normalize:
+        if np.ma.is_masked(vector) or vector.dtype.kind not in "iuf":
+            raise ValueError("SigLIP returned a non-numeric or masked feature vector")
+        if normalize:
             vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]
         if not np.isfinite(vector).all():
             raise ValueError("SigLIP returned a non-finite feature vector")
+        if _outside_float32_range(vector):
+            raise ValueError(
+                "SigLIP returned a feature vector outside the float32 range"
+            )
         return vector
 
     def _to_pil(self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]):

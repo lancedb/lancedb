@@ -207,6 +207,13 @@ impl PermutationReader {
         }
     }
 
+    /// The permutation reads the base table only, so rows that are still in the
+    /// RTE do not count.
+    async fn count_base_rows(&self) -> Result<u64> {
+        let table = Table::from(self.base_table.clone());
+        Ok(table.count_base_rows(None, None).await? as u64)
+    }
+
     async fn verify_limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> Result<u64> {
         let available_rows = if let Some(permutation_table) = &self.permutation_table {
             permutation_table
@@ -216,7 +223,7 @@ impl PermutationReader {
                 ))))
                 .await? as u64
         } else {
-            self.base_table.count_rows(None).await? as u64
+            self.count_base_rows().await?
         };
         Self::validate_limit_offset(limit, offset, available_rows)
     }
@@ -289,7 +296,7 @@ impl PermutationReader {
         let avail_rows = if let Some(permutation_table) = &self.permutation_table {
             permutation_table.count_rows(None).await? as u64
         } else {
-            self.base_table.count_rows(None).await? as u64
+            self.count_base_rows().await?
         };
         Self::validate_limit_offset(self.limit, self.offset, avail_rows)?;
         Ok(())

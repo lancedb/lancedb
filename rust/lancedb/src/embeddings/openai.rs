@@ -234,23 +234,17 @@ impl OpenAIEmbeddingFunction {
             creds = creds.with_org_id(org_id.clone());
         }
 
-        let texts = match source.data_type() {
+        let texts: Vec<&str> = match source.data_type() {
             DataType::Utf8 => source
                 .as_string::<i32>()
                 .into_iter()
-                .map(|s| {
-                    s.expect("we already asserted that the array is non-nullable")
-                        .to_string()
-                })
-                .collect::<Vec<String>>(),
+                .map(|s| s.expect("we already asserted that the array is non-nullable"))
+                .collect(),
             DataType::LargeUtf8 => source
                 .as_string::<i64>()
                 .into_iter()
-                .map(|s| {
-                    s.expect("we already asserted that the array is non-nullable")
-                        .to_string()
-                })
-                .collect::<Vec<String>>(),
+                .map(|s| s.expect("we already asserted that the array is non-nullable"))
+                .collect(),
             _ => unreachable!("This should not happen. We already checked the data type."),
         };
 
@@ -258,7 +252,7 @@ impl OpenAIEmbeddingFunction {
         let model = self.model.to_string();
         let client = Client::with_config(creds);
         let embed = client.embeddings();
-        let sizes = request_sizes(texts.iter().map(String::len));
+        let sizes = request_sizes(texts.iter().map(|text| text.len()));
 
         // TODO: retry logic
         task::block_in_place(move || {
@@ -268,7 +262,9 @@ impl OpenAIEmbeddingFunction {
                 for size in sizes {
                     let req = CreateEmbeddingRequest {
                         model: model.clone(),
-                        input: EmbeddingInput::StringArray(texts.by_ref().take(size).collect()),
+                        input: EmbeddingInput::StringArray(
+                            texts.by_ref().take(size).map(str::to_owned).collect(),
+                        ),
                         encoding_format: Some(EncodingFormat::Float),
                         user: None,
                         dimensions: None,

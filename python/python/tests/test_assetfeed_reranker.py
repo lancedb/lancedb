@@ -35,7 +35,7 @@ def api(monkeypatch):
     class Session:
         headers = {}
 
-        def post(self, url, json):
+        def post(self, url, json, timeout):
             calls.append((url, json))
             return FakeResponse(reply)
 
@@ -150,7 +150,7 @@ def test_http_error_raises(monkeypatch):
     monkeypatch.setenv("ASSETFEED_API_KEY", "test-assetfeed-key")
 
     class Session:
-        def post(self, url, json):
+        def post(self, url, json, timeout):
             return FakeResponse({"error": "no credits"}, status=402)
 
     monkeypatch.setattr(AssetFeedReranker, "_client", Session(), raising=False)
