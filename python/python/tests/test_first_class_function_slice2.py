@@ -1365,14 +1365,19 @@ def test_function_that_names_itself_can_be_defined_again(run_cell):
     module = run_cell(f"fact = 5\n@function\n{_FACT}@function\n{_FACT}")
     assert _run_packaged(module.fact, 5) == 120
 
-    for scale in (2, 3):
-        module = run_cell("@function\n" + _SCORE.format(scale=scale))
-        source = base64.b64decode(
-            module.Score.registration_request.artifact.content.data
-        )
-        worker = types.ModuleType("rerun_worker")
-        exec(source, worker.__dict__)
-        assert worker.Score()(7) == 7 * scale
+
+def test_class_that_reads_its_earlier_version_is_rejected(run_cell):
+    body = _SCORE.format(scale="Score.scale")
+    default = _SCORE.format(scale=3).replace(
+        "    def __call__",
+        "    def __init__(self, scale: int = Score.scale):\n"
+        "        self.scale = scale\n\n"
+        "    def __call__",
+    )
+    run_cell(_SCORE.format(scale=2))
+    for source in (body, default):
+        with pytest.raises(ValueError, match="binds that name to another value"):
+            run_cell(f"@function\n{source}")
 
 
 @pytest.mark.parametrize("cells", ["one", "several"])
