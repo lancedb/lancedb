@@ -5397,6 +5397,17 @@ def test_split_strategy_is_reproducible_across_instances(lance_table):
     assert [row["id"] for row in ds1] == [row["id"] for row in ds2]
 
 
+def test_split_strategy_keeps_the_filter_of_the_dataset(lance_table):
+    """A filter in the strategy narrows the dataset's filter down."""
+    ds = StreamingDataset(
+        lance_table,
+        filter="id % 2 = 0",
+        split_strategy=lambda b: b.filter("id < 8").split_sequential(fixed=1),
+    )
+
+    assert [row["id"] for row in ds] == [0, 2, 4, 6]
+
+
 def test_split_strategy_num_splits_mismatch_raises(lance_table):
     """StreamingDataset(split_strategy=...) must reject a strategy whose split
     count doesn't match num_splits. `_rank_splits` assumes split ids are exactly

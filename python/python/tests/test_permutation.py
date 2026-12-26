@@ -1193,6 +1193,22 @@ def test_filter_with_splits(mem_db):
     assert all(cat in ("A", "B") for cat in categories)
 
 
+def test_repeated_filters_are_combined(mem_db):
+    """A row has to match every filter, like with repeated ``where`` calls."""
+    tbl = mem_db.create_table("test_table", pa.table({"id": range(10)}))
+
+    plan = (
+        permutation_builder(tbl)
+        .filter("id < 3 OR id > 6")
+        .filter("id = 5 OR id % 2 = 0")
+        .execute()
+    )
+
+    rows = Permutation.from_tables(tbl, plan).__getitems__([0, 1, 2])
+    assert plan.count_rows() == 3
+    assert [row["id"] for row in rows] == [0, 2, 8]
+
+
 def test_filter_with_shuffle(mem_db):
     """Test filtering combined with shuffling."""
     tbl = mem_db.create_table(
