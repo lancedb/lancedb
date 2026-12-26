@@ -218,6 +218,36 @@ export function isIntoVector(value: unknown): value is IntoVector {
 }
 
 /**
+ * Turn a multivector row, or a batch that starts with an Arrow vector, into
+ * arrays of numbers. Queries return both as Arrow vectors. Other values are
+ * returned as they are, including a multivector row with only nulls.
+ */
+export function unpackQueryVectors(
+  value: IntoVector | MultiVector,
+): IntoVector | MultiVector {
+  const isBatch = Array.isArray(value) && isArrowVector(value[0]);
+  if (!isBatch && !isMultivectorRow(value)) {
+    return value;
+  }
+  // Iterate instead of reading the buffers, so that nulls stay null.
+  return Array.from(value as Iterable<IntoVector>, (item) =>
+    isArrowVector(item) ? (Array.from(item) as number[]) : item,
+  );
+}
+
+/** Whether the first item that is not null is a vector. */
+function isMultivectorRow(value: unknown): boolean {
+  if (isArrowVector(value)) {
+    for (const item of value) {
+      if (item !== null) {
+        return isArrowVector(item);
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Extract the underlying byte buffer and data type from a typed array
  * for passing to the Rust NAPI layer without precision loss.
  */
