@@ -3139,6 +3139,63 @@ def _field_type_references(
     }
 
 
+def _is_type(value: Any) -> bool:
+    """Whether `value` can be part of a type annotation without being data."""
+    return (
+        inspect.isclass(value)
+        or isinstance(value, types.ModuleType)
+        or type(value).__module__ in ("typing", "typing_extensions")
+        or value is dataclasses.KW_ONLY
+        or _is_type_alias(value)
+        or _is_type_statement(value)
+        or _pydantic_type_name(value) is not None
+    )
+
+
+def _nested_class_types(
+    definition: Union[ast.FunctionDef, ast.ClassDef], namespace: Mapping[str, Any]
+) -> set[str]:
+    """Global types in the field annotations of the classes inside `definition`.
+
+    The artifact postpones annotations, but dataclasses and Pydantic read them when
+    the function creates the class. Skip globals that are not types: an annotation
+    can name one that holds a credential."""
+    local: set[str] = set()
+    tables = [symtable.symtable(ast.unparse(definition), "<function>", "exec")]
+    while tables:
+        table = tables.pop()
+        tables.extend(table.get_children())
+        if table.get_type() == "function":
+            local.update(table.get_locals())
+    found: set[str] = set()
+    for node in ast.walk(definition):
+        if (
+            node is definition
+            or not isinstance(node, ast.ClassDef)
+            or not (node.bases or node.decorator_list)
+        ):
+            continue
+        for statement in node.body:
+            if not isinstance(statement, ast.AnnAssign):
+                continue
+            annotation: ast.AST = statement.annotation
+            if isinstance(annotation, ast.Constant) and isinstance(
+                annotation.value, str
+            ):
+                try:
+                    annotation = ast.parse(annotation.value.strip(), mode="eval")
+                except (SyntaxError, ValueError):
+                    continue
+            found.update(
+                name.id for name in ast.walk(annotation) if isinstance(name, ast.Name)
+            )
+    return {
+        name
+        for name in found - local
+        if name in namespace and _is_type(namespace[name])
+    }
+
+
 def _class_attribute(name: str, definition: ast.ClassDef) -> str:
     """The attribute that `name` is in the class. Python renames private ones."""
     owner = definition.name.lstrip("_")
@@ -3942,6 +3999,9 @@ class _SourcePackager:
             field_types = _field_type_references(target, definition, namespace)
             for name in sorted(field_types - references - {target.__name__}):
                 self._bind_field_type(name, namespace[name], definition)
+        nested_types = _nested_class_types(definition, namespace)
+        for name in sorted(nested_types - references - {target.__name__}):
+            self._bind_field_type(name, namespace[name], definition)
         unresolved = []
         for name in sorted(references):
             if name == target.__name__:
@@ -3961,7 +4021,7 @@ class _SourcePackager:
                 f"@function source contains unresolved global names: {unresolved!r}"
             )
         # Code that uses a type alias as a value mostly gives it to Pydantic.
-        nested = references & self._alias_names.keys()
+        nested = nested_types | (references & self._alias_names.keys())
         if _uses_type_adapter(definition, namespace):
             nested |= references
         if hasattr(target, "__pydantic_validator__"):

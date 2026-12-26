@@ -4522,6 +4522,64 @@ def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
     assert result.stdout.strip() == str(expected)
 
 
+def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
+    script = tmp_path / "nested.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import asdict, dataclass
+            from typing import Annotated, ClassVar, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+
+            token = "client-only-secret"
+
+
+            class Settings:
+                class Limits(BaseModel):
+                    low: Optional[int] = 1
+
+
+            @function
+            def built(value: int) -> str:
+                @dataclass
+                class Point:
+                    x: int
+                    scale: ClassVar[int] = 3
+                    note: Annotated[int, token] = 0
+
+                class Item(BaseModel):
+                    size: int
+                    tag: "Optional[str]" = None
+
+                item = Item(size=value)
+                return f"{asdict(Point(value))} {item} {Settings.Limits()}"
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = json.loads(result.stdout)
+    assert expected == "{'x': 7, 'note': 0} size=7 tag=None low=1"
+    assert "client-only-secret" not in source
+
+    (tmp_path / "user_function.py").write_text(source)
+    probe = "from user_function import built; print(built(7))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
 def test_udf_alias_warns_and_packages_like_function(helper_package):
     def source(decorator: str) -> str:
         return f"""
