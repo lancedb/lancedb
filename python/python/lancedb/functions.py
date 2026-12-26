@@ -67,6 +67,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     conint,
     field_validator,
     model_validator,
@@ -2938,6 +2939,22 @@ def _module_references(module_source: str) -> set[str]:
 _PLAIN_DATA = (str, bytes, int, float, tuple, list, dict, set, frozenset)
 
 
+def _uses_type_adapter(
+    definition: Union[ast.FunctionDef, ast.ClassDef], namespace: Mapping[str, Any]
+) -> bool:
+    """Whether the code names Pydantic's `TypeAdapter`, which reads the fields of
+    dataclasses and typed dicts, also those that are in no model."""
+    for node in ast.walk(definition):
+        if isinstance(node, ast.Name):
+            if namespace.get(node.id) is TypeAdapter:
+                return True
+        elif isinstance(node, (ast.Attribute, ast.alias)):
+            name = node.attr if isinstance(node, ast.Attribute) else node.name
+            if name == "TypeAdapter":
+                return True
+    return False
+
+
 def _strings_are_types(generic: Any) -> bool:
     """Whether Python reads a string in ``generic[...]`` as a quoted type.
 
@@ -3908,6 +3925,8 @@ class _SourcePackager:
             )
         # Code that uses a type alias as a value mostly gives it to Pydantic.
         nested = references & self._alias_names.keys()
+        if _uses_type_adapter(definition, namespace):
+            nested |= references
         if hasattr(target, "__pydantic_validator__"):
             nested |= field_types
         self._bind_nested_field_types(nested, definition, namespace)
