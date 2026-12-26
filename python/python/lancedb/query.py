@@ -6684,6 +6684,23 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         return results.set_column(results.column_names.index(column), column, ranked)
 
     @staticmethod
+    def _bound_infinite_scores(scores: pa.Array) -> pa.Array:
+        """Scale scores between 0 and 1 when their range is not finite.
+
+        Distances between large vectors can overflow to infinity. Those scores are
+        placed just outside the range of the finite ones, so they keep their order.
+        """
+        values = pc.cast(scores, pa.float64())
+        finite = pc.filter(values, pc.is_finite(values))
+        low, high = (v.as_py() or 0.0 for v in pc.min_max(finite).values())
+        step = (high - low) or max(abs(high), 1.0)
+        low, high = low - step, high + step
+        values = pc.if_else(pc.equal(values, float("inf")), high, values)
+        values = pc.if_else(pc.equal(values, float("-inf")), low, values)
+        scaled = pc.divide(pc.subtract(values, low), high - low)
+        return pc.cast(scaled, scores.type, safe=False)
+
+    @staticmethod
     def _normalize_scores(
         scores: pa.Array, invert=False, tie_value: float = 0.0
     ) -> pa.Array:
@@ -6692,6 +6709,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # normalize the scores by subtracting the min and dividing by the max
         min, max = pc.min_max(scores).values()
         rng = pc.subtract(max, min)
+        if rng.is_valid and not math.isfinite(rng.as_py()):
+            scores = LanceHybridQueryBuilder._bound_infinite_scores(scores)
+            min, max = pc.min_max(scores).values()
+            rng = pc.subtract(max, min)
 
         if not pc.equal(rng, pa.scalar(0.0)).as_py():
             scores = pc.divide(pc.subtract(scores, min), rng)
