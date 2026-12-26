@@ -898,3 +898,52 @@ def test_streaming_shared_rows_do_not_skip_a_wrong_return_type(frames):
     )
     with pytest.raises(TypeError, match="one dict per row"):
         list(dataset)
+
+
+def test_streaming_shared_rows_allow_other_keys_in_other_windows(frames):
+    """Only frames of episode 12 have a label, and no window spans two episodes."""
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    calls = []
+
+    def transform(rows):
+        calls.append(rows["id"].to_pylist())
+        return [
+            {"id": row["id"], **({"label": 1} if row["episode"] == 12 else {})}
+            for row in rows.to_pylist()
+        ]
+
+    samples = list(_streaming(frames, plan, transform=transform, shared_rows=True))
+    assert samples == [
+        {"id": [s, s + 1, s + 2], **({"label": [1, 1, 1]} if 12 <= s < 24 else {})}
+        for s in _expected_starts(3, 1)
+    ]
+    # One fetch holds frames of both episode 11 and episode 12.
+    assert any(11 in ids and 12 in ids for ids in calls)
+
+
+@pytest.mark.parametrize("kind", ["numpy", "torch"])
+def test_shared_rows_stack_only_windows_without_missing_values(tmp_path, kind):
+    """Row 2 has no image. It is last, in the middle and first in windows 0 to 2."""
+    if kind == "torch":
+        full = pytest.importorskip("torch").full
+    else:
+        full = np.full
+    data = pa.table({"id": range(6)})
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(3, stride=1).execute()
+    windows = Permutation.from_tables(frames, plan).with_shared_rows()
+    batch = windows.map(
+        lambda row: {"pixels": None if row["id"] == 2 else full((2,), row["id"])}
+    ).take_offsets([0, 1, 2, 3])
+    *with_missing, complete = [window["pixels"] for window in batch.assemble()]
+    assert [
+        [None if value is None else value.tolist() for value in pixels]
+        for pixels in with_missing
+    ] == [
+        [[0, 0], [1, 1], None],
+        [[1, 1], None, [3, 3]],
+        [None, [3, 3], [4, 4]],
+    ]
+    assert all(isinstance(pixels, list) for pixels in with_missing)
+    assert complete.shape == (3, 2)
+    assert complete.tolist() == [[3, 3], [4, 4], [5, 5]]

@@ -1826,9 +1826,10 @@ class StreamingDataset(IterableDataset):
         each window it is in.  With ``True``, each fetch of ``read_batch_size``
         windows reads their distinct rows once and passes them to ``transform``
         as an ordinary batch of rows.  It must return one dict per row.  The
-        dataset then builds each window from those dicts, stacking tensors and
-        NumPy arrays and collecting other values in lists, so the samples are the
-        ones that an equivalent transform of whole windows returns.  Tensors and
+        dataset then builds each window from those dicts.  It stacks a column if
+        its values in the window are all tensors or all NumPy arrays, and collects
+        them in a list otherwise, so the samples are the ones that an equivalent
+        transform of whole windows returns.  Tensors and
         arrays are copied.  Other Python objects are not, so windows that share a
         row share its objects.  A window fails if the transform of any of its rows
         fails, or if its rows cannot be combined, such as arrays of different

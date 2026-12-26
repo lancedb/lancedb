@@ -942,7 +942,7 @@ class WindowBatch:
         Tensors and arrays are copied.  Other Python objects are not, so windows that
         share a row share its objects.
 
-        Raises a ValueError if `rows` is a list of dicts with different keys.
+        Raises a ValueError if the rows of one window are dicts with different keys.
         """
         rows = self.rows
         if isinstance(rows, pa.RecordBatch):
@@ -957,20 +957,23 @@ class WindowBatch:
                 for name, values in rows.items()
             }
         if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
-            names = rows[0].keys() if rows else ()
-            if any(row.keys() != names for row in rows):
-                raise ValueError(
-                    "Cannot assemble windows because the transform did not return "
-                    "the same keys for every row"
+            positions = {name: idx.tolist() for name, idx in self.indices.items()}
+            windows = []
+            for window in range(len(self)):
+                used = dict.fromkeys(i for p in positions.values() for i in p[window])
+                names = rows[next(iter(used))].keys()
+                if any(rows[i].keys() != names for i in used):
+                    raise ValueError(
+                        "Cannot assemble a window because the transform did not "
+                        "return the same keys for each of its rows"
+                    )
+                windows.append(
+                    {
+                        name: _stack([rows[i][name] for i in positions[name][window]])
+                        for name in names
+                    }
                 )
-            positions = {name: self.indices[name].tolist() for name in names}
-            return [
-                {
-                    name: _stack([rows[i][name] for i in positions[name][window]])
-                    for name in names
-                }
-                for window in range(len(self))
-            ]
+            return windows
         raise TypeError(
             "Can only assemble windows from a RecordBatch, a dict of columns, or a "
             f"list with one dict per row, not {type(rows).__name__}; "
@@ -998,10 +1001,10 @@ def _gather(values: Any, positions: np.ndarray) -> Any:
 
 def _stack(values: list[Any]) -> Any:
     """One window of a column, given its value in each row."""
-    if isinstance(values[0], np.ndarray):
+    if all(isinstance(value, np.ndarray) for value in values):
         return np.stack(values)
     torch = sys.modules.get("torch")
-    if torch is not None and isinstance(values[0], torch.Tensor):
+    if torch is not None and all(isinstance(value, torch.Tensor) for value in values):
         return torch.stack(values)
     return values
 
