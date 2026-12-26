@@ -294,8 +294,8 @@ impl PermutationBuilder {
     ///
     /// The default batches are so short that handling them dominates a scan of nothing but row
     /// ids. Longer ones are used only when no other column is read, because a long batch of
-    /// text or vectors could take a lot of memory. Tables that are not Embedded choose their own
-    /// batch length.
+    /// text or vectors could take a lot of memory. Remote tables keep the server's batch
+    /// sizes.
     fn scan_execution_options(&self) -> QueryExecutionOptions {
         // What `ExecutableQuery::execute` uses
         let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
@@ -304,7 +304,7 @@ impl PermutationBuilder {
                 self.config.split_strategy,
                 SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. }
             );
-        if self.base_table.as_native().is_some() && reads_only_row_ids {
+        if reads_only_row_ids {
             options.max_batch_length = ROW_ID_SCAN_BATCH_ROWS;
         }
         options
