@@ -9145,7 +9145,7 @@ def test_create_table_missing_nested_primary_key_components(mem_db: DBConnection
             mem_db.create_table(
                 missing_name, [{"id": 1, "s": {"other": 99}}], schema=mixed_schema
             )
-        assert missing_name not in mem_db.table_names()
+        assert missing_name not in mem_db.list_tables().tables
 
         complete_table = mem_db.create_table(
             f"complete_top_pos_{label}",
@@ -9162,6 +9162,38 @@ def test_create_table_missing_nested_primary_key_components(mem_db: DBConnection
         assert complete_table.to_arrow().to_pylist() == [
             {"id": 1, "s": {"y": 2, "other": 99}}
         ]
+
+    for label, leaf_pos in (("plain", b"1"), ("plus", b"+1")):
+        struct_marker_schema = pa.schema(
+            [
+                pa.field(
+                    "a",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "x",
+                                pa.int64(),
+                                nullable=False,
+                                metadata={pos: leaf_pos},
+                            ),
+                            pa.field(
+                                "t",
+                                pa.struct([pa.field("other", pa.int64())]),
+                                nullable=False,
+                                metadata={pos: b"2"},
+                            ),
+                        ]
+                    ),
+                    nullable=False,
+                )
+            ]
+        )
+        missing_struct = f"partial_struct_marker_{label}"
+        with pytest.raises(RuntimeError, match="must not be nullable"):
+            mem_db.create_table(
+                missing_struct, [{"a": {"x": 1}}], schema=struct_marker_schema
+            )
+        assert missing_struct not in mem_db.list_tables().tables
 
     single_pk_schema = pa.schema(
         [

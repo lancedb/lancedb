@@ -3242,9 +3242,11 @@ def _is_primary_key(field: pa.Field) -> bool:
 
 
 def _contains_primary_key(field: pa.Field) -> bool:
+    if _is_primary_key(field):
+        return True
     if pa.types.is_struct(field.type):
         return any(_contains_primary_key(child) for child in field.type)
-    return _is_primary_key(field)
+    return False
 
 
 def _require_primary_key_field(
