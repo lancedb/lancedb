@@ -572,6 +572,14 @@ class Reranker(ABC):
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
 
+    def _drop_search_score(self, results: pa.Table, column: str) -> pa.Table:
+        """Drop one search mode's score column when returning relevance only."""
+        if self.score != "relevance" or column not in results.column_names:
+            return results
+        return results.select(
+            [i for i, name in enumerate(results.column_names) if name != column]
+        )
+
     @staticmethod
     def _drop_relevance_scores(table: pa.Table) -> pa.Table:
         """Drop all previous `_relevance_score` columns before merging tables."""
