@@ -101,9 +101,11 @@ export interface CreateTableOptions {
    *
    * If the data is an Arrow table, its columns keep the types they have there,
    * also if this schema declares others.  Build the Arrow columns with the types
-   * you want to store.  Arrays of records are converted to this schema: a
-   * field that no record sets is null, and a struct that a record leaves out
-   * gets null children, or is null itself if it has a required field.
+   * you want to store.  The exception is a vector column whose missing vectors an
+   * embedding function fills in: it can be converted to a `FixedSizeList`.  Arrays
+   * of records are converted to this schema: a field that no record sets is null,
+   * and a struct that a record leaves out gets null children, or is null itself if
+   * it has a required field.
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
@@ -666,6 +668,23 @@ export abstract class Connection {
    * The returned {@link Job} answers for its own state, specification,
    * result, failure and event history, so there is no separate
    * connection-level call for any of them.
+   *
+   * For a column refresh, including one started through SQL, `wait()` resolves
+   * to a {@link RefreshColumnJobResult}. Pass that type explicitly: the default
+   * `void` hides the row counts.
+   *
+   * `wait()` rejects if a finished refresh has a missing or malformed result.
+   * Callers that only need completion can catch the rejection and check that
+   * {@link Job.status} returns `"finished"`.
+   *
+   * @example
+   * ```ts
+   * const job = await db.openJob<RefreshColumnJobResult>(jobId);
+   * const result = await job.wait();
+   * if (result.rowsFailed > 0n) {
+   *   console.log(`${result.rowsFailed} rows failed to refresh`);
+   * }
+   * ```
    */
   abstract openJob<T = void>(jobId: string): Promise<Job<T>>;
 

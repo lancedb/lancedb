@@ -740,6 +740,14 @@ The returned [Job](Job.md) answers for its own state, specification,
 result, failure and event history, so there is no separate
 connection-level call for any of them.
 
+For a column refresh, including one started through SQL, `wait()` resolves
+to a [RefreshColumnJobResult](../interfaces/RefreshColumnJobResult.md). Pass that type explicitly: the default
+`void` hides the row counts.
+
+`wait()` rejects if a finished refresh has a missing or malformed result.
+Callers that only need completion can catch the rejection and check that
+[Job.status](Job.md#status) returns `"finished"`.
+
 #### Type Parameters
 
 • **T** = `void`
@@ -751,6 +759,16 @@ connection-level call for any of them.
 #### Returns
 
 `Promise`&lt;[`Job`](Job.md)&lt;`T`&gt;&gt;
+
+#### Example
+
+```ts
+const job = await db.openJob<RefreshColumnJobResult>(jobId);
+const result = await job.wait();
+if (result.rowsFailed > 0n) {
+  console.log(`${result.rowsFailed} rows failed to refresh`);
+}
+```
 
 ***
 

@@ -21,7 +21,10 @@ use datafusion_physical_plan::{
 use futures::TryStreamExt;
 
 use crate::table::write_progress::WriteProgressTracker;
-use crate::{arrow::SendableRecordBatchStreamExt, data::scannable::Scannable};
+use crate::{
+    arrow::SendableRecordBatchStreamExt,
+    data::scannable::{Scannable, sample_batch_bytes},
+};
 
 pub(crate) struct ScannableExec {
     // We don't require Scannable to be Sync, so we wrap it in a Mutex to allow safe concurrent access.
@@ -213,7 +216,7 @@ impl ExecutionPlan for ScannableExec {
         let tracker = self.tracker.clone();
         let stream = stream.into_df_stream().map_ok(move |batch| {
             if let Some(ref t) = tracker {
-                t.record_batch(batch.num_rows(), batch.get_array_memory_size());
+                t.record_batch(batch.num_rows(), sample_batch_bytes(&batch));
             }
             batch
         });

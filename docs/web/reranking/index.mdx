@@ -105,6 +105,10 @@ original vector distance or FTS score columns for debugging. Model-based reranke
 `column="text"` by default, so either return that column in the search results or pass a different
 column.
 
+With the default `return_score="relevance"`, reranking a vector-only search removes only
+`_distance`, and reranking a text-only search removes only `_score`. If your table has its own
+column with the other name, the results keep it.
+
 `refine_factor` expands the vector index's internal candidate pool and rescores
 those candidates using full vectors before keeping the requested limit. It
 can improve the candidates available for reranking, but it does not multiply
@@ -652,6 +656,13 @@ typical scores all stay close to 1.0. Distances follow the same rule, with the
 best one at 0.0. Python stretches any unequal scores over the whole range from
 0 to 1. In every SDK, a low `_score` marks the worst text match in the list,
 not a missing one, so avoid fixed cutoffs in a custom reranker.
+
+Distances between vectors with very large values can overflow to infinity. In
+every SDK, score normalization keeps the order of such scores. In a list that
+also has finite scores, positive infinity becomes 1.0, negative infinity becomes
+0.0, and the finite scores stay in order within that range. A `NaN` score stays
+`NaN`. A custom hybrid reranker never receives infinite normalized scores, but it
+must handle `NaN` if your scores can contain it.
 
 Normalization matters for algorithms that use raw scores, such as linear
 combination. RRF uses rank positions instead. Compare normalization settings

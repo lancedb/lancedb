@@ -2693,6 +2693,34 @@ def test_inf_vector_column_query_ignores_large_list_in_mixed_schema():
     assert inf_vector_column_query(schema) == "vector"
 
 
+def test_inf_vector_column_query_int8():
+    int8_vector = pa.list_(pa.int8(), 3)
+
+    schema = pa.schema({"id": pa.int64(), "vector": int8_vector})
+    assert inf_vector_column_query(schema) == "vector"
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+    assert inf_vector_column_query(schema, dim=5) == "vector"
+
+    nested = pa.schema({"doc": pa.struct({"vector": int8_vector})})
+    assert inf_vector_column_query(nested, dim=3) == "doc.vector"
+
+    with pytest.raises(ValueError, match="more than one vector column"):
+        inf_vector_column_query(pa.schema({"a": int8_vector, "b": int8_vector}))
+
+
+@pytest.mark.parametrize("value_type", [pa.float32(), pa.uint8()], ids=str)
+def test_inf_vector_column_query_prefers_other_types_to_int8(value_type):
+    int8_vector = pa.list_(pa.int8(), 3)
+
+    schema = pa.schema({"small": int8_vector, "vector": pa.list_(value_type, 3)})
+    for dim in (None, 3, 5):
+        assert inf_vector_column_query(schema, dim=dim) == "vector"
+
+    # The int8 column is the only one with the dimension of the query.
+    schema = pa.schema({"small": int8_vector, "vector": pa.list_(value_type, 4)})
+    assert inf_vector_column_query(schema, dim=3) == "small"
+
+
 def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
     data = pa.table(
         {
@@ -2770,6 +2798,19 @@ def test_auto_string_query_ignores_stale_embedding_metadata(column):
         metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
     )
     assert infer_vector_column_name(schema, "auto", "fox", None) is None
+
+
+def test_auto_string_query_finds_int8_embedding_column():
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=MockTextEmbeddingFunction.create(),
+    )
+    schema = pa.schema(
+        [pa.field("text", pa.string()), pa.field("vector", pa.list_(pa.int8(), 2))],
+        metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
+    )
+    assert infer_vector_column_name(schema, "auto", "fox", None) == "vector"
 
 
 @pytest.mark.asyncio

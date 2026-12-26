@@ -3021,6 +3021,25 @@ def test_lance_table_pickle_memory_uses_arrow_snapshot(mem_db: DBConnection):
     assert restored.to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_lance_table_pickle_memory_with_blobs(mem_db: DBConnection, nested):
+    if nested and pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot write nested extension types")
+    column = lancedb.blob("image")
+    values = [b"abc", None, b""]
+    if nested:
+        column = pa.field("parts", pa.struct([column]))
+        values = [{"image": b"abc"}, {"image": None}, None]
+    schema = pa.schema([pa.field("id", pa.int64()), column])
+    rows = [{"id": i, column.name: value} for i, value in enumerate(values)]
+    table = mem_db.create_table("pickle_memory", rows, schema=schema)
+
+    restored = pickle.loads(pickle.dumps(pickle.loads(pickle.dumps(table))))
+
+    assert restored.schema.equals(table.schema, check_metadata=True)
+    assert restored.to_arrow(blob_mode="bytes").to_pylist() == rows
+
+
 def test_memory_connection_pickle_requires_a_table_snapshot(mem_db: DBConnection):
     with pytest.raises(TypeError, match="in-memory LanceDBConnection"):
         pickle.dumps(mem_db)
@@ -7404,6 +7423,117 @@ def test_write_integers_to_decimal_columns(mem_db: DBConnection, write):
     assert table.to_arrow().sort_by("id").to_pylist() == rows
 
 
+@pytest.mark.parametrize(
+    "write", [_write_with_create_table, _write_with_merge_insert, _write_with_add_drop]
+)
+def test_write_integers_to_decimal_maps(mem_db: DBConnection, write):
+    price = pa.decimal128(10, 2)
+    prices = pa.map_(pa.string(), pa.field("value", price, nullable=False))
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "prices": prices,
+            "names": pa.map_(price, pa.string()),
+            "history": pa.list_(prices),
+            "items": pa.map_(pa.string(), pa.struct({"price": price})),
+        }
+    )
+    rows = [
+        {
+            "id": 1,
+            "prices": [("a", 5), ("b", -7)],
+            "names": [(3, "c"), (4, None)],
+            "history": [[("a", 1)], [], None],
+            "items": [("a", {"price": 2}), ("b", {"price": None}), ("c", None)],
+        },
+        {"id": 2, "prices": [], "names": None, "history": [], "items": None},
+        {"id": 3, "prices": None, "names": [], "history": None, "items": []},
+    ]
+
+    table = write(mem_db, schema, rows)
+
+    assert table.schema == schema
+    # Decimal("5.00") == 5
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+
+def test_create_table_integer_map_too_large_for_decimal(mem_db: DBConnection):
+    schema = pa.schema({"prices": pa.map_(pa.string(), pa.decimal128(5, 2))})
+    integers = pa.map_(pa.string(), pa.int64())
+    data = pa.table({"prices": pa.array([[("a", 1000)], [("b", 999)]], integers)})
+
+    with pytest.raises(Exception, match="does not fit in precision"):
+        mem_db.create_table("too_large", data, schema=schema)
+
+    names = pa.schema({"names": pa.map_(pa.decimal128(5, 2), pa.string())})
+    with pytest.raises(Exception, match="does not fit in precision"):
+        mem_db.create_table("too_large", [{"names": {1000: "a"}}], schema=names)
+
+    # The slice leaves out the value that does not fit.
+    table = mem_db.create_table("decimals", data.slice(1), schema=schema)
+    assert table.to_arrow()["prices"].to_pylist() == [[("b", 999)]]
+
+
+def test_create_table_casts_map_keys():
+    # PyArrow 16 aborts the process if it casts keys as part of a map, also when
+    # that map is itself in a key.
+    code = """
+import lancedb
+import pyarrow as pa
+
+prices = pa.map_(pa.int32(), pa.int64())
+data = pa.table(
+    {
+        "prices": pa.array([[(1, 5), (2, None)], None, []], prices),
+        "history": pa.array([[[(3, 6)], None], [], None], pa.list_(prices)),
+        "names": pa.array([[(4, "a")], [], None], pa.map_(pa.int32(), pa.string())),
+        "map_keys": pa.array(
+            [[([(1, 2), (3, None)], 5), ([], 6)], None, []],
+            pa.map_(prices, pa.int64()),
+        ),
+        "list_keys": pa.array(
+            [[([[(1, 2)], None, []], 5)], None, []],
+            pa.map_(pa.list_(prices), pa.int64()),
+        ),
+    }
+)
+price = pa.decimal128(10, 2)
+prices = pa.map_(pa.int64(), price)
+key = pa.map_(pa.int64(), pa.int64())
+schema = pa.schema(
+    {
+        "prices": prices,
+        "history": pa.list_(prices),
+        "names": pa.map_(pa.int64(), pa.string()),
+        "map_keys": pa.map_(key, price),
+        "list_keys": pa.map_(pa.list_(key), price),
+    }
+)
+table = lancedb.connect("memory://").create_table("prices", data, schema=schema)
+assert table.schema == schema
+# Decimal("5.00") == 5
+assert table.to_arrow().to_pylist() == data.to_pylist()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("names", [["b", "a"], ["a", "b", "c"]])
+def test_create_table_struct_map_keys(mem_db: DBConnection, names):
+    """Struct keys may have their fields in another order, or lack some."""
+    key = pa.struct({"a": pa.int64(), "b": pa.int64()})
+    points = pa.array([[({"a": 1, "b": 2}, 5)], [], None], pa.map_(key, pa.int64()))
+    key = pa.struct({name: pa.int64() for name in names})
+    schema = pa.schema({"points": pa.map_(key, pa.decimal128(10, 2))})
+
+    table = mem_db.create_table("t", pa.table({"points": points}), schema=schema)
+
+    # Decimal("5.00") == 5
+    assert table.to_arrow()["points"].to_pylist() == points.to_pylist()
+
+
 @pytest.mark.parametrize("integer_type", [pa.int8(), pa.int32(), pa.uint64()])
 def test_create_table_arrow_integers_to_decimal(mem_db: DBConnection, integer_type):
     data = pa.table({"price": pa.array([0, 99, None], type=integer_type)})
@@ -11779,6 +11909,24 @@ def test_add_empty_list_uses_table_schema(mem_db: DBConnection):
     assert table.schema == schema
 
 
+@pytest.mark.parametrize(
+    "make_data",
+    [tuple, lambda: iter([]), lambda: (row for row in []), lambda: iter([[], []])],
+    ids=["tuple", "iterator", "generator", "empty-batches"],
+)
+def test_overwrite_with_empty_iterable_uses_table_schema(mem_db, make_data):
+    schema = pa.schema(
+        [pa.field("vector", pa.list_(pa.float32(), 2)), pa.field("id", pa.int64())]
+    )
+    table = mem_db.create_table("test_overwrite_empty", schema=schema)
+    table.add([{"vector": [1.0, 2.0], "id": 1}])
+
+    table.add(make_data(), mode="overwrite")
+
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
 @pytest.mark.asyncio
 async def test_add_empty_list_async(mem_db_async: AsyncConnection):
     schema = pa.schema([pa.field("id", pa.int64())])
@@ -12307,6 +12455,23 @@ def test_add_columns_stores_list_views_as_lists(mem_db):
     assert table.schema.field("empty").type == pa.list_(pa.int64())
 
 
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_map_of_list_views_in_small_batches(mem_db, view):
+    maps = pa.array(
+        [[("a", [1]), ("b", None)], [], None, [("c", [])]],
+        type=pa.map_(pa.string(), view(pa.int64())),
+    )
+    data = pa.table({"labels": maps})
+
+    # The second batch has no keys, but starts after those of the first.
+    table = mem_db.create_table("maps", data.to_reader(max_chunksize=1))
+    assert table.to_arrow()["labels"].to_pylist() == maps.to_pylist()
+
+    table = mem_db.create_table("columns", pa.table({"id": [0, 1, 2, 3]}))
+    table.add_columns(data.to_reader(max_chunksize=1))
+    assert table.to_arrow()["labels"].to_pylist() == maps.to_pylist()
+
+
 def test_add_columns_dataframe_computed_conflict(mem_db):
     table = mem_db.create_table("column_conflict", pa.table({"id": [0, 1, 2]}))
     before, version = table.to_arrow(), table.version
@@ -12780,3 +12945,24 @@ def test_create_table_from_lancemodel_instances_computes_embeddings(tmp_path):
     rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
     assert rows[1]["vector"] == list(func.compute_source_embeddings(["hello"])[0])
     assert rows[2]["vector"] == list(func.compute_source_embeddings(["world"])[0])
+
+
+def test_align_field_types_matches_by_name():
+    from lancedb.table import _align_field_types
+
+    target = [
+        pa.field("a", pa.float32()),
+        pa.field("b", pa.struct([("x", pa.int8()), ("y", pa.int16())])),
+        pa.field("a", pa.string()),
+    ]
+    fields = [
+        pa.field("b", pa.struct([("y", pa.int64()), ("x", pa.int64())])),
+        pa.field("a", pa.float64()),
+    ]
+    # The source order stays, and the first of two target fields with a name wins.
+    assert _align_field_types(fields, target) == [
+        pa.field("b", pa.struct([("y", pa.int16()), ("x", pa.int8())])),
+        pa.field("a", pa.float32()),
+    ]
+    with pytest.raises(ValueError, match="Field 'c' not found in target schema"):
+        _align_field_types([pa.field("c", pa.int64())], target)

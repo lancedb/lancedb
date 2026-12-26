@@ -2477,6 +2477,28 @@ def test_columns_selects_nested_fields(tmp_path, block_size, filter):
     ]
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+@pytest.mark.parametrize("block_size", [None, 8])
+def test_columns_selects_quoted_names(tmp_path, block_size, filter):
+    """A quoted name reads the same with and without block_size."""
+    db = lancedb.connect(tmp_path)
+    values = pa.table({"id": range(NUM_ROWS), "user name": range(NUM_ROWS)})
+    table = db.create_table("data", values)
+
+    ds = StreamingDataset(
+        table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        columns=["id", "`user name`"],
+        filter=filter,
+        block_size=block_size,
+    )
+
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        {"id": i, "`user name`": i} for i in range(NUM_ROWS)
+    ]
+
+
 @pytest.mark.parametrize("block_size", [None, 8])
 def test_pack_sequences_reads_nested_tokens(tmp_path, block_size):
     db = lancedb.connect(tmp_path)
@@ -2560,6 +2582,12 @@ def _fill_workers_transform(batch: pa.RecordBatch) -> list[dict]:
     if 0 in ids or 60 in ids:
         raise BadRowError("bad row")
     return [{"id": row_id} for row_id in ids]
+
+
+def _skip_one_row_per_split_transform(batch: pa.RecordBatch) -> list[dict]:
+    if any(row_id % 10 == 5 for row_id in batch.column("id").to_pylist()):
+        raise BadRowError("bad row")
+    return batch.to_pylist()
 
 
 def _sequential_split_members(table) -> list[list[int]]:
@@ -2699,6 +2727,42 @@ def test_on_transform_error_fill_counts_across_workers(lance_table):
     assert len(ids) == NUM_ROWS
     assert ids.count(-1) == 2
     assert ds.rows_filled == 2
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_statistics_count_every_thread_worker_and_iteration(lance_table, num_workers):
+    baseline = StreamingDataset(
+        lance_table, num_splits=1, read_batch_size=2, io_queue_depth=1, shuffle=False
+    )
+    list(baseline)
+
+    ds = StreamingDataset(
+        lance_table,
+        num_splits=NUM_SPLITS,
+        read_batch_size=2,
+        shuffle=False,
+        transform=_skip_one_row_per_split_transform,
+        on_transform_error="skip",
+    )
+    start = ds.state_dict()
+    loader = StreamingDataLoader(
+        ds,
+        batch_size=6,
+        num_workers=num_workers,
+        multiprocessing_context="spawn" if num_workers else None,
+    )
+    fetch_time = transform_time = 0
+    for iteration in (1, 2):
+        ds.load_state_dict(start)
+        rows = sum(len(batch["id"]) for batch in loader)
+        assert rows == NUM_ROWS - NUM_SPLITS
+        # Only consumed_rows starts again with each iteration.
+        assert ds.consumed_rows == rows
+        assert ds.rows_skipped == NUM_SPLITS * iteration
+        assert ds.bytes_loaded == baseline.bytes_loaded * iteration
+        assert ds.fetch_time > fetch_time
+        assert ds.transform_time > transform_time
+        fetch_time, transform_time = ds.fetch_time, ds.transform_time
 
 
 def test_on_transform_error_skip_drops_bad_rows(lance_table):
@@ -3209,6 +3273,43 @@ def _packed_dataset(table, pack_sequences, *, blocks_per_epoch, pad_id=0, **kwar
         blocks_per_epoch=blocks_per_epoch,
         **kwargs,
     )
+
+
+# One row per split, or one block with every row: the sample covers every row.
+@pytest.mark.parametrize("num_splits, block_size", [(4, None), (1, 4)])
+@pytest.mark.parametrize(
+    "on_error, extra, blocks",
+    [
+        ("skip", {}, 12),
+        ("warn", {}, 12),
+        (lambda exc: True, {}, 12),
+        ("fill", {"fill_value": [5, 5, 5]}, 16),
+    ],
+)
+def test_pack_auto_blocks_with_null_token_lists(
+    tmp_path, on_error, extra, blocks, num_splits, block_size
+):
+    docs = [None, [1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    options = dict(
+        blocks_per_epoch="auto", num_splits=num_splits, block_size=block_size
+    )
+    table = _create_token_table(tmp_path / "some", docs)
+    with (
+        pytest.warns(UserWarning, match="approximate"),
+        pytest.raises(ValueError, match="null token lists"),
+    ):
+        _packed_dataset(table, 1, **options)
+
+    options.update(on_transform_error=on_error, **extra)
+    with pytest.warns(UserWarning, match="approximate"):
+        dataset = _packed_dataset(table, 1, **options)
+    assert dataset.state_dict()["blocks_per_epoch"] == blocks
+    assert len(list(dataset)) == blocks
+
+    all_null = _create_token_table(tmp_path / "all", [None] * 4)
+    with pytest.warns(UserWarning, match="approximate"):
+        dataset = _packed_dataset(all_null, 1, **options)
+    assert dataset.state_dict()["blocks_per_epoch"] == num_splits
 
 
 @pytest.mark.parametrize("list_kind", ["list", "large_list", "fixed_size_list"])
