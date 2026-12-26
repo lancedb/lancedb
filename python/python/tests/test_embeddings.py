@@ -2378,17 +2378,14 @@ def test_openai_keeps_embedding_indices_aligned_with_input_rows(mock_openai_clie
     )
 
 
-def test_openai_preserves_a_missing_embedding_at_its_original_row(mock_openai_client):
+def test_openai_rejects_a_missing_embedding_in_response(mock_openai_client):
     model = get_registry().get("openai").create()
     mock_openai_client.embeddings.create.return_value.data = [
         SimpleNamespace(index=1, embedding=[0.0, 1.0]),
     ]
 
-    assert model.compute_source_embeddings(["alpha", None, "beta"]) == [
-        None,
-        None,
-        [0.0, 1.0],
-    ]
+    with pytest.raises(ValueError, match="OpenAI returned 1 embeddings for 2 texts"):
+        model.compute_source_embeddings(["alpha", None, "beta"])
 
 
 @pytest.mark.parametrize("indices", [[0, 0], [0, 2], [0, -1]])
