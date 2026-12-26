@@ -7422,6 +7422,29 @@ def test_filter_decimal_in_lists_and_structs(mem_db: DBConnection):
     ]
 
 
+@pytest.mark.parametrize(
+    "list_type, value",
+    [
+        (
+            pa.list_(pa.decimal256(76, 38)),
+            [Decimal("1"), Decimal("1E-38")],
+        ),
+        (
+            pa.list_(pa.decimal256(76, 38), 2),
+            [Decimal("1"), Decimal("1E-38")],
+        ),
+        (
+            pa.list_(pa.list_(pa.decimal256(76, 38))),
+            [[Decimal("1")], [Decimal("1E-38")]],
+        ),
+    ],
+)
+def test_update_decimal_lists_of_mixed_scales(mem_db: DBConnection, list_type, value):
+    table = mem_db.create_table("t", pa.table({"v": pa.array([None], list_type)}))
+    table.update(values={"v": value})
+    assert table.to_arrow()["v"].to_pylist() == [value]
+
+
 def _write_with_create_table(db: DBConnection, schema: pa.Schema, data):
     return db.create_table("decimals", data, schema=schema)
 

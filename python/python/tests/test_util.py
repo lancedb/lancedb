@@ -236,6 +236,28 @@ def test_value_to_sql_decimal(value, expected):
         assert value_to_sql(Decimal(value)) == expected
 
 
+def test_value_to_sql_decimals_in_lists_and_structs_stay_text():
+    import enum
+
+    class Price(Decimal, enum.Enum):
+        LOW = "0.5"
+
+    small = pa.scalar(Decimal("1E-38"), pa.decimal128(38, 38))
+    encoded = pa.array([Decimal("2.5")], pa.decimal128(3, 1)).dictionary_encode()[0]
+    elements = [Decimal("1"), Price.LOW, small, encoded, None]
+    texts = ["'1'", "'0.5'", "'0." + "0" * 37 + "1'", "'2.5'", "NULL"]
+    assert value_to_sql(elements) == "[" + ", ".join(texts) + "]"
+    fields = dict(zip("abcde", elements))
+    assert (
+        value_to_sql(fields)
+        == "named_struct("
+        + ", ".join(f"'{k}', {t}" for k, t in zip("abcde", texts))
+        + ")"
+    )
+    with pytest.raises(ValueError, match="^Non-finite Decimal"):
+        value_to_sql([Decimal("NaN")])
+
+
 @pytest.mark.parametrize("value", ["NaN", "sNaN", "NaN123456", "Infinity", "-Infinity"])
 def test_value_to_sql_decimal_non_finite(value):
     with pytest.raises(
