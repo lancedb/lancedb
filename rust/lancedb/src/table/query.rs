@@ -21,23 +21,24 @@ use crate::expr::{expr_to_sql_string, resolve_filter_expr};
 use crate::index::IndexType;
 use crate::index::scalar::{FtsQuery, MatchQuery};
 use crate::query::{
-    DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
-    QueryRequest, QueryResult, Select, TrackTotalHits, VectorQueryRequest,
+    ColumnOrdering, DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions,
+    QueryFilter, QueryRequest, QueryResult, Select, TrackTotalHits, VectorQueryRequest,
     validate_pagination_request,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
 use arrow::datatypes::{Float32Type, Float64Type};
 use arrow_array::Array;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SortOptions};
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Column, DataFusionError, SchemaError};
-use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::union::UnionExec;
 use futures::TryStreamExt;
 use lance::dataset::mem_wal::DatasetMemWalExt;
@@ -46,6 +47,7 @@ use lance::dataset::scanner::Scanner;
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
 use lance::io::exec::ANNIvfBatchExec;
+use lance_core::datatypes::{escape_field_path_for_project, format_field_path};
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
 use lance_datafusion::projection::ProjectionPlan;
@@ -931,12 +933,21 @@ async fn create_plan_canonical(
             // per query and binary query vectors retain their primitive shape.
             // All children must use the dataset already selected by this plan.
             let parent_dataset = &ds_ref;
+            // Each query only sorts its own rows, so select what the combined rows
+            // are sorted by as well.
+            let order_by = base.order_by.as_deref().unwrap_or_default();
+            let select = if order_by.is_empty() {
+                base.select.clone()
+            } else {
+                select_with_order_keys(&base.select, order_by, ds_ref.schema())?
+            };
             let plan_futures = vq
                 .query_vector
                 .iter()
                 .cloned()
                 .map(|query_vector| {
-                    let sub_query = vq.with_single_query_vector(query_vector);
+                    let mut sub_query = vq.with_single_query_vector(query_vector);
+                    sub_query.base.select = select.clone();
                     let options_ref = options.clone();
                     async move {
                         create_plan_canonical(
@@ -950,7 +961,7 @@ async fn create_plan_canonical(
                 })
                 .collect::<Vec<_>>();
             let plans = futures::future::try_join_all(plan_futures).await?;
-            return create_multi_vector_plan(plans);
+            return sort_by_order_keys(create_multi_vector_plan(plans)?, order_by);
         }
     }
 
@@ -1959,6 +1970,87 @@ pub(crate) fn create_multi_vector_plan(
         message: err.to_string(),
     })?;
     Ok(Arc::new(repartitioned))
+}
+
+const ORDER_KEY_PREFIX: &str = "__lancedb_order_key_";
+
+/// Select the `order_by` columns too, under names that [`sort_by_order_keys`] knows.
+fn select_with_order_keys(
+    select: &Select,
+    order_by: &[ColumnOrdering],
+    schema: &lance_core::datatypes::Schema,
+) -> Result<Select> {
+    let mut columns = match select {
+        Select::All => schema
+            .fields
+            .iter()
+            .map(|field| {
+                let path = format_field_path(&[field.name.as_str()]);
+                (field.name.clone(), escape_field_path_for_project(&path))
+            })
+            .collect(),
+        Select::Columns(columns) => columns
+            .iter()
+            .map(|column| (column.clone(), escape_field_path_for_project(column)))
+            .collect(),
+        Select::Dynamic(columns) => columns.clone(),
+        Select::Expr(columns) => columns
+            .iter()
+            .map(|(name, expr)| Ok((name.clone(), expr_to_sql_string(expr)?)))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    for (index, key) in order_by.iter().enumerate() {
+        // Like the scanner, `order_by` ignores the case of column names.
+        let path = match schema.resolve_case_insensitive(&key.column_name) {
+            Some(fields) => {
+                format_field_path(&fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>())
+            }
+            None => key.column_name.clone(),
+        };
+        columns.push((
+            format!("{ORDER_KEY_PREFIX}{index}"),
+            escape_field_path_for_project(&path),
+        ));
+    }
+    Ok(Select::Dynamic(columns))
+}
+
+/// Sort by the columns that [`select_with_order_keys`] added, and drop those.
+fn sort_by_order_keys(
+    plan: Arc<dyn ExecutionPlan>,
+    order_by: &[ColumnOrdering],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = plan.schema();
+    let keys = order_by
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let expr = datafusion_physical_expr::expressions::col(
+                &format!("{ORDER_KEY_PREFIX}{index}"),
+                &schema,
+            )?;
+            let options = SortOptions {
+                descending: !key.ascending,
+                nulls_first: key.nulls_first,
+            };
+            Ok(PhysicalSortExpr::new(expr, options))
+        })
+        .collect::<datafusion_common::Result<Vec<_>>>()?;
+    let Some(ordering) = LexOrdering::new(keys) else {
+        return Ok(plan);
+    };
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !field.name().starts_with(ORDER_KEY_PREFIX))
+        .map(|(index, field)| {
+            let column = Arc::new(PhysicalColumn::new(field.name(), index));
+            (column as Arc<dyn PhysicalExpr>, field.name().clone())
+        })
+        .collect::<Vec<_>>();
+    let sorted = Arc::new(SortExec::new(ordering, plan));
+    Ok(Arc::new(ProjectionExec::try_new(columns, sorted)?))
 }
 
 /// Execute a query on the namespace server instead of locally.
