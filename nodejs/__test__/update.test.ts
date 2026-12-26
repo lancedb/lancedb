@@ -262,7 +262,8 @@ describe("Embedded update with Arrow values", () => {
       ["uint64s and -0", list(new Uint64()), [max, -0]],
       ["bigints and a large number", int64s, [odd, 2 ** 62]],
       ["decimals", list(new Decimal(1, 20)), [odd, 1.5, -0]],
-      ["doubles", list(new Float64()), [odd, 1.5, -0, 1e-7]],
+      ["small decimals", list(new Decimal(9, 30)), [odd, 1e-7, -1.25e-7]],
+      ["doubles", list(new Float64()), [odd, 1.5, -0, 1e-7, -1.25e-7, 5e-324]],
       ["Float32Arrays and bigints", list(int64s), [Float32Array.of(1), [odd]]],
       [
         "Arrow vectors",

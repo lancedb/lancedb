@@ -74,10 +74,19 @@ function mixesBigintsAndFloats(list: unknown[]): boolean {
 
 /** The exact value of a number as SQL text, which casts to any numeric type. */
 function toNumericText(value: number | bigint): string {
-  if (typeof value === "bigint" || !Number.isInteger(value)) {
+  if (typeof value === "bigint") {
     return `'${value}'`;
   }
-  return Object.is(value, -0) ? "'-0'" : `'${BigInt(value)}'`;
+  if (Number.isInteger(value)) {
+    return Object.is(value, -0) ? "'-0'" : `'${BigInt(value)}'`;
+  }
+  // Text with an exponent, such as 1.5e-7, does not cast to a decimal.
+  const text = String(value).replace(
+    /(\d)\.?(\d*)e-(\d+)/,
+    (_, whole, fraction, exponent) =>
+      `0.${"0".repeat(Number(exponent) - 1)}${whole}${fraction}`,
+  );
+  return `'${text}'`;
 }
 
 /**
