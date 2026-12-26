@@ -3414,6 +3414,32 @@ def test_query_table_pushdown_lowers_expr_column_projections(tmp_path):
     }
 
 
+def test_query_table_pushdown_keeps_order_of_renamed_columns(tmp_path):
+    data = pa.table({"id": [1, 2], "x": [10, 20]})
+    lancedb.connect(tmp_path).create_table("t", data)
+    reply = pa.table({"_score": [0.5, 0.25], "a": [1, 2], "b": [10, 20], "c": [2, 4]})
+
+    class UnorderedNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"unordered:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            return _ipc_file(reply)
+
+    table = LanceNamespaceDBConnection(
+        UnorderedNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    result = table.search().select({"c": "id * 2", "a": "id", "b": "x"}).to_arrow()
+    assert result.equals(reply.select(["c", "a", "b", "_score"]))
+
+    result = table.search().select(["id"]).to_arrow()
+    assert result.equals(reply)
+
+
 def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     from lancedb.index import FTS
     from lancedb.query import (
