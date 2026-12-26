@@ -9306,6 +9306,64 @@ def test_write_string_and_binary_views(tmp_db: DBConnection, operation, rows):
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
+@pytest.mark.parametrize("operation", ["create", "add", "merge_insert"])
+@pytest.mark.parametrize("as_reader", [False, True])
+def test_drop_bad_vectors_beside_view_columns(mem_db, operation, as_reader):
+    long = "longer than an inline string view"
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5],
+            "text": pa.array(
+                ["outside", long, "drop", "drop", None, ""], pa.string_view()
+            ),
+            "raw": pa.array(
+                [b"outside", b"\xff" * 20, None, None, None, b""], pa.binary_view()
+            ),
+            "tags": pa.array(
+                [[], [long, None], None, [], None, []], pa.list_(pa.string_view())
+            ),
+            "vector": [[0.0, 0.0], [1.0, 1.0], [2.0], [3.0], [4.0, 4.0], [5.0, 5.0]],
+        }
+    ).slice(1)
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("raw", pa.binary()),
+            ("tags", pa.list_(pa.string())),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    if as_reader:
+        batches = [data.slice(0, 1), data.slice(1, 2), data.slice(3)]
+        data = pa.RecordBatchReader.from_batches(
+            data.schema, (batch for part in batches for batch in part.to_batches())
+        )
+    if operation == "create":
+        table = mem_db.create_table("t", data, schema=schema, on_bad_vectors="drop")
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(data, on_bad_vectors="drop")
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(
+                data, on_bad_vectors="drop"
+            )
+
+    assert table.schema.equals(schema)
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {
+            "id": 1,
+            "text": long,
+            "raw": b"\xff" * 20,
+            "tags": [long, None],
+            "vector": [1.0, 1.0],
+        },
+        {"id": 4, "text": None, "raw": None, "tags": None, "vector": [4.0, 4.0]},
+        {"id": 5, "text": "", "raw": b"", "tags": [], "vector": [5.0, 5.0]},
+    ]
+
+
 @pytest.mark.parametrize("raw", [None, b"\xff\xfe"], ids=["no-view", "invalid-view"])
 def test_unsupported_cast_raises_the_first_error(tmp_db: DBConnection, raw):
     data = pa.table({"value": pa.array([1], pa.int64())})
@@ -9323,7 +9381,8 @@ def test_unsupported_cast_raises_the_first_error(tmp_db: DBConnection, raw):
 
 
 @pytest.mark.parametrize("operation", ["create", "add", "merge_insert"])
-def test_embed_string_view_column(tmp_db: DBConnection, operation):
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_embed_string_view_column(tmp_db: DBConnection, operation, precomputed):
     func = MockTextEmbeddingFunction.create()
     config = EmbeddingFunctionConfig(
         source_column="text", vector_column="vector", function=func
@@ -9332,6 +9391,8 @@ def test_embed_string_view_column(tmp_db: DBConnection, operation):
         [("text", pa.string()), ("vector", pa.list_(pa.float32(), func.ndims()))]
     )
     data = pa.table({"text": pa.array(["hello world", "b"], pa.string_view())})
+    if precomputed:
+        data = data.append_column("vector", pa.array([None, [1.0] * func.ndims()]))
     created = data if operation == "create" else None
     table = tmp_db.create_table(
         "t", created, schema=schema, embedding_functions=[config]
@@ -9345,6 +9406,7 @@ def test_embed_string_view_column(tmp_db: DBConnection, operation):
     assert rows.keys() == {"hello world", "b"}
     expected = func.generate_embeddings(["hello world"])[0]
     np.testing.assert_allclose(rows["hello world"], expected, rtol=1e-5)
+    assert rows["b"] == [float(precomputed)] * func.ndims()
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
