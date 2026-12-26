@@ -11,6 +11,7 @@ import {
   DatabaseNames as NativeDatabaseNames,
 } from "./native.js";
 import { OAuthConfig } from "./oauth";
+import { isPlainRecord } from "./schema";
 
 /** Options shared by a catalog and the database connections it returns. */
 export interface CatalogOptions
@@ -119,19 +120,22 @@ export class Catalog {
   listDatabases(
     options: { pageLimit?: number; pageToken?: string } = {},
   ): DatabaseNames {
+    if (!isPlainRecord(options)) {
+      throw new Error("Database list options must be a plain object");
+    }
+    const { pageLimit, pageToken } = options;
     if (
-      options.pageLimit !== undefined &&
-      (!Number.isInteger(options.pageLimit) ||
-        options.pageLimit <= 0 ||
-        options.pageLimit > 2147483647)
+      pageLimit !== undefined &&
+      (!Number.isInteger(pageLimit) || pageLimit <= 0 || pageLimit > 2147483647)
     ) {
       throw new Error(
         "Database list limit must be an integer between 1 and 2147483647",
       );
     }
-    return new DatabaseNames(
-      this.inner.listDatabases(options.pageToken, options.pageLimit),
-    );
+    if (pageToken !== undefined && typeof pageToken !== "string") {
+      throw new Error("Database list pageToken must be a string");
+    }
+    return new DatabaseNames(this.inner.listDatabases(pageToken, pageLimit));
   }
 }
 
