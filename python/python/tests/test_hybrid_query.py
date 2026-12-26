@@ -1034,6 +1034,38 @@ async def test_async_hybrid_query_top_result_stable_across_limits(tmpdir_factory
     assert await top_id(1) == await top_id(3) == await top_id(10)
 
 
+def test_hybrid_query_picks_vector_column_by_dimension(mem_db):
+    def vectors(size, value_type):
+        rows = [[i] * size for i in range(3)]
+        return pa.array(rows, pa.list_(value_type, size))
+
+    table = mem_db.create_table(
+        "several_vectors",
+        pa.table(
+            {
+                "text": ["apple"] * 3,
+                "title": vectors(2, pa.float32()),
+                "body": vectors(3, pa.float32()),
+                "body_copy": vectors(3, pa.float32()),
+                "small": vectors(4, pa.int8()),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+
+    query = table.search(query_type="hybrid").text("apple").limit(3)
+    for column, vector in [
+        ("title", [1.0] * 2),
+        ("small", np.ones(4, dtype=np.int8)),
+    ]:
+        assert query.vector(vector).to_arrow().num_rows == 3
+        assert f"projection=[{column}]" in query.explain_plan()
+    assert query.vector([[1.0] * 2, [2.0] * 2]).to_arrow().num_rows == 6
+
+    with pytest.raises(ValueError, match="'body', 'body_copy'"):
+        query.vector([1.0] * 3).to_arrow()
+
+
 @pytest.mark.parametrize(
     "query_vector",
     [

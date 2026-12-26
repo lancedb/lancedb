@@ -5591,6 +5591,19 @@ def test_query_sync_infers_vector_column_by_dimension(vector_column, dim):
         assert table.search([1.0] * dim).to_list() == [{"id": 1}]
 
 
+@pytest.mark.parametrize("vector_column, dim", [("v1", 3), ("v2", 4)])
+def test_query_sync_hybrid_infers_vector_column_by_dimension(vector_column, dim):
+    def handler(body):
+        if body.get("full_text_query"):
+            return pa.table({"_rowid": [1], "_score": [1.0]})
+        assert body["vector_column"] == vector_column
+        return pa.table({"_rowid": [1], "_distance": [0.0]})
+
+    with query_test_table(handler, vector_columns={"v1": 3, "v2": 4}) as table:
+        query = table.search(query_type="hybrid").text("puppy").vector([1.0] * dim)
+        assert len(query.to_list()) == 1
+
+
 @pytest.mark.parametrize("vector_columns", [{}, {"v1": 3, "v2": 3}])
 def test_query_sync_empty_query(vector_columns):
     def handler(body):

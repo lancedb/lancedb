@@ -73,6 +73,7 @@ from .util import (
     _arrow_scalar_to_query_vector,
     _is_nested_vector_element,
     _is_variable_vector_list,
+    _query_vector_dim,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
@@ -2965,13 +2966,15 @@ class LanceQueryBuilder(ABC):
         # Check hybrid search first as it supports empty query pattern
         if query_type == "hybrid":
             # hybrid fts and vector query
-            return LanceHybridQueryBuilder(
+            builder = LanceHybridQueryBuilder(
                 table,
                 query,
                 vector_column_name,
                 fts_columns=fts_columns,
                 fast_search=fast_search,
             )
+            builder._infer_vector_column = vector_column_name is None
+            return builder
 
         if query is None:
             builder = LanceEmptyQueryBuilder(table)
@@ -6026,6 +6029,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         super().__init__(table)
         self._query = query
         self._vector_column = vector_column
+        # Whether to pick the column once the dimension of the vector is known.
+        self._infer_vector_column = False
         self._fts_columns = fts_columns
         self._fast_search = fast_search
         self._norm = None
@@ -7247,6 +7252,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._query, self._vector, self._text
         )
         already_normalized = not isinstance(vector_query, str)
+        vector_column = self._vector_column
+        if self._infer_vector_column:
+            vector_column = inf_vector_column_query(
+                schema if schema is not None else self._table.schema,
+                dim=_query_vector_dim(vector_query),
+            )
         self._fts_query = LanceFtsQueryBuilder(
             self._table,
             fts_query,
@@ -7257,23 +7268,23 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if cache is not None and isinstance(vector_query, str):
             embed_schema = schema if schema is not None else self._table.schema
             metadata = (embed_schema.metadata or {}).get(b"embedding_functions")
-            vector_key = (vector_query, self._vector_column, metadata)
+            vector_key = (vector_query, vector_column, metadata)
             cached_vector = cache.get("vector")
             if cached_vector is not None and cached_vector[0] == vector_key:
                 vector_query = cached_vector[1]
             else:
                 vector_query = self._query_to_vector(
-                    self._table, vector_query, self._vector_column, embed_schema
+                    self._table, vector_query, vector_column, embed_schema
                 )
                 cache["vector"] = (vector_key, vector_query)
         else:
             vector_query = self._query_to_vector(
-                self._table, vector_query, self._vector_column, schema
+                self._table, vector_query, vector_column, schema
             )
         self._vector_query = LanceVectorQueryBuilder(
             self._table,
             vector_query,
-            self._vector_column,
+            vector_column,
             fast_search=self._fast_search,
             _normalized=already_normalized,
         )
