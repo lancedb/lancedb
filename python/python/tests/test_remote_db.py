@@ -4566,6 +4566,8 @@ def test_stats():
         # The server does not report num_deleted_rows, and that unsupported
         # state is preserved as None.
         assert res == {**stats, "num_deleted_rows": None}
+        assert res.num_deleted_rows is None
+        assert res.fragment_stats.lengths.mean == 2
 
 
 @contextlib.contextmanager
