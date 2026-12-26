@@ -95,9 +95,11 @@ candidates, so `limit(1)` returns the best eligible row. When namespace query
 pushdown is enabled, this filter requires the client to have access to the
 table storage.
 
-An unquoted table or column name in the subquery matches the exact spelling
-first, then the lower-case spelling. A name in backticks matches only its exact
-spelling.
+An unquoted column in the subquery matches the exact spelling in the tables of its
+own `FROM` first, then the lower-case spelling. An unquoted table name matches the
+lower-case spelling first, then the exact one. Use backticks for mixed-case names
+from `WITH`, a derived table or the outer table: a name in backticks matches only
+its exact spelling.
 
 Use a positive `IN (SELECT ...)` predicate on its own or join it to other
 conditions with `AND`. `OR` is allowed in a separate condition, such as

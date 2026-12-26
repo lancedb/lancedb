@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    ops::ControlFlow,
-    sync::Arc,
-};
+use std::{collections::HashMap, fmt, ops::ControlFlow, sync::Arc};
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -61,7 +56,7 @@ use crate::{
     table::{NativeTable, datafusion::BaseTableAdapter},
 };
 
-use super::subquery_names::{bind_columns, bind_tables, folded_tables};
+use super::subquery_names::{bind_columns, written_table_name};
 
 fn field_has_blob_v2(field: &lance_core::datatypes::Field) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_has_blob_v2)
@@ -554,41 +549,12 @@ impl PreparedSubquery {
                 managed_versioning: None,
             })
         };
-        // The exact table name wins over its lowercase form. A failed lookup, such
-        // as one that the credentials don't allow, must not break a query that
-        // reads the lowercase table.
         let mut statement = DfStatement::Statement(statement);
-        let ctes = resolve_table_references(&statement, true)?
-            .1
-            .iter()
-            .map(|cte| cte.table().to_string())
-            .collect::<HashSet<_>>();
-        let mut exact = HashSet::new();
-        let mut opened = HashMap::new();
-        let mut not_found = HashMap::new();
-        if let DfStatement::Statement(statement) = &mut statement {
-            for name in folded_tables(statement, &ctes) {
-                let folded = name.to_ascii_lowercase();
-                if name == table.name {
-                    exact.insert(name);
-                } else if folded != table.name {
-                    match open(name.clone()).await {
-                        Ok(source) => {
-                            opened.insert(name.clone(), source);
-                            exact.insert(name);
-                        }
-                        Err(err) => {
-                            not_found.insert(folded, err);
-                        }
-                    }
-                }
-            }
-            bind_tables(statement, &exact);
-        }
-
+        let (references, ctes) = resolve_table_references(&statement, true)?;
+        let provider: Arc<dyn TableProvider> = Arc::new(provider);
         let mut schemas = HashMap::from([(table.name.clone(), schema.clone())]);
-        ctx.register_table(TableReference::bare(table.name.clone()), Arc::new(provider))?;
-        for reference in resolve_table_references(&statement, true)?.0 {
+        ctx.register_table(TableReference::bare(table.name.clone()), provider.clone())?;
+        for reference in references {
             let TableReference::Bare { table: name } = reference else {
                 return Err(Error::NotSupported {
                     message: "Use unqualified table names in SQL subquery filters.".into(),
@@ -597,22 +563,33 @@ impl PreparedSubquery {
             if name.as_ref() == table.name {
                 continue;
             }
-            let source = match opened.remove(name.as_ref()) {
-                Some(source) => source,
-                None => open(name.to_string()).await.map_err(|err| match err {
-                    // Report the name as the user wrote it.
-                    Error::TableNotFound { .. } => not_found.remove(name.as_ref()).unwrap_or(err),
-                    err => err,
-                })?,
+            // DataFusion lowercases an unquoted name. If there is no such table,
+            // read the one with the spelling in the query.
+            let written = match &statement {
+                DfStatement::Statement(statement) => written_table_name(statement, &name),
+                _ => None,
             };
-            let provider = BaseTableAdapter::try_new(source)
+            let source = match (open(name.to_string()).await, written) {
+                (Err(Error::TableNotFound { .. }), Some(written)) => {
+                    if written == table.name {
+                        schemas.insert(name.to_string(), schema.clone());
+                        ctx.register_table(TableReference::bare(name), provider.clone())?;
+                        continue;
+                    }
+                    open(written).await?
+                }
+                (source, _) => source?,
+            };
+            let source = BaseTableAdapter::try_new(source)
                 .await?
                 .with_use_scalar_index(use_scalar_index)
                 .with_scan_memory_options(options);
-            schemas.insert(name.to_string(), provider.schema());
-            ctx.register_table(TableReference::bare(name), Arc::new(provider))?;
+            schemas.insert(name.to_string(), source.schema());
+            ctx.register_table(TableReference::bare(name), Arc::new(source))?;
         }
-        schemas.retain(|name, _| !ctes.contains(name));
+        for cte in &ctes {
+            schemas.remove(cte.table());
+        }
         if let DfStatement::Statement(statement) = &mut statement {
             bind_columns(statement, &schemas);
         }
@@ -966,7 +943,7 @@ mod tests {
 
     #[tokio::test]
     async fn subquery_filter_matches_exact_names_before_lowercase() {
-        use arrow_array::{BooleanArray, StructArray};
+        use arrow_array::{BooleanArray, ListArray, StructArray, types::Int32Type};
 
         fn ints(values: &[i32]) -> ArrayRef {
             Arc::new(Int32Array::from(values.to_vec()))
@@ -992,15 +969,25 @@ mod tests {
             Arc::new(Field::new("UserId", DataType::Int32, true)),
             ints(&[1, 3]),
         )]);
+        let nums = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some([Some(10), Some(20)]),
+            Some([Some(0), Some(0)]),
+        ]);
         let vip = RecordBatch::try_from_iter([
             ("UserId", ints(&[1, 3])),
             ("Active", bools(&[true, false])),
             ("Meta", Arc::new(meta) as ArrayRef),
+            ("nums", Arc::new(nums) as ArrayRef),
         ])
         .unwrap();
         db.create_table("Vip", vip).execute().await.unwrap();
+        let meta = StructArray::from(vec![(
+            Arc::new(Field::new("userid", DataType::Int32, true)),
+            ints(&[3, 1]),
+        )]);
         let low = RecordBatch::try_from_iter([
             ("userid", ints(&[1, 3])),
+            ("meta", Arc::new(meta) as ArrayRef),
             ("active", bools(&[false, true])),
         ])
         .unwrap();
@@ -1008,6 +995,10 @@ mod tests {
         let both =
             RecordBatch::try_from_iter([("UserId", ints(&[1])), ("userid", ints(&[2]))]).unwrap();
         db.create_table("both", both).execute().await.unwrap();
+        for (name, id) in [("Pair", &[2][..]), ("pair", &[4]), ("other", &[1, 3])] {
+            let batch = RecordBatch::try_from_iter([("id", ints(id))]).unwrap();
+            db.create_table(name, batch).execute().await.unwrap();
+        }
 
         for (subquery, expected) in [
             // `Active` is a column of the inner table, not `active` of the outer one.
@@ -1047,6 +1038,56 @@ mod tests {
             (
                 "SELECT `UserId` / 4 + 1 AS UserId FROM Vip GROUP BY UserId HAVING COUNT(*) = 2",
                 vec![1],
+            ),
+            (
+                "SELECT `UserId` FROM (SELECT DISTINCT ON (Active) `UserId`, true AS Active \
+                 FROM `Vip` ORDER BY Active, `UserId` DESC) AS t",
+                vec![3],
+            ),
+            // So does a struct field, which has no output name of its own.
+            (
+                "SELECT Meta.USERID FROM low ORDER BY userid DESC LIMIT 1",
+                vec![1],
+            ),
+            (
+                "SELECT t.userid FROM (SELECT userid, Meta.USERID FROM low) AS t",
+                vec![1, 3],
+            ),
+            // A CTE sees the outer table, not the tables of the query it belongs to.
+            (
+                "WITH Kept AS (SELECT id FROM other WHERE Active = true) SELECT `UserId` FROM `Vip`",
+                vec![1, 3],
+            ),
+            (
+                "SELECT a.UserId FROM Vip AS a JOIN other AS b ON UserId = b.id WHERE Active = true",
+                vec![1],
+            ),
+            // `ON` does not see a table that is joined later.
+            (
+                "SELECT a.userid FROM low AS a JOIN other AS b ON a.userid = b.id AND Active = true \
+                 JOIN Vip ON a.userid = Vip.UserId",
+                vec![3],
+            ),
+            // A lambda parameter wins over a column.
+            (
+                "SELECT UserId FROM Vip \
+                 WHERE array_length(array_filter(nums, UserId -> UserId > 2)) > 0",
+                vec![1],
+            ),
+            (
+                "SELECT UserId FROM both GROUP BY UserId HAVING UserId > 0",
+                vec![1],
+            ),
+            (
+                "SELECT UserId FROM Vip GROUP BY UserId ORDER BY UserId LIMIT 1",
+                vec![1],
+            ),
+            // With tables `Pair` and `pair`, an unquoted name still reads `pair`.
+            ("SELECT id FROM Pair", vec![4]),
+            ("SELECT id FROM `Pair`", vec![2]),
+            (
+                "WITH `Pair` AS (SELECT 1 AS id) SELECT id FROM Pair",
+                vec![4],
             ),
         ] {
             assert_eq!(
