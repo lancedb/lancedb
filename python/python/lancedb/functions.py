@@ -3928,25 +3928,25 @@ class _SourcePackager:
         parts.extend(["", entry, ""])
         return "\n".join(parts)
 
-    def _loads_in_order(self) -> bool:
-        """Whether each definition comes after what it needs while the module loads."""
-        missing = set(self._definitions)
-        for name in self._definitions:
-            missing.remove(name)
-            needs, calls = self._needs[name]
-            called: set[str] = set()
-            while calls:  # a function that runs now needs all the names it uses
-                called |= calls
-                running = [self._uses[call] for call in calls if call in self._uses]
-                needs = needs.union(*(uses for uses, _ in running))
-                calls = set().union(*(more for _, more in running)) - called
-            if needs & missing:
-                return False
-        return True
+    def _load_needs(self, name: str) -> set[str]:
+        """The names that the definition of `name` can need while the module loads."""
+        needs, calls = self._needs[name]
+        called: set[str] = set()
+        while calls:  # a function that runs now needs all the names it uses
+            called |= calls
+            running = [self._uses[call] for call in calls if call in self._uses]
+            needs = needs.union(*(uses for uses, _ in running))
+            calls = set().union(*(more for _, more in running)) - called
+        return needs - {name}
 
     def _load_order(self) -> list[str]:
         """The names of the definitions, in an order in which the module loads."""
-        if self._loads_in_order():
+        missing = set(self._definitions)
+        for name in self._definitions:
+            missing.remove(name)
+            if self._load_needs(name) & missing:
+                break
+        else:
             return list(self._definitions)
         # A class whose method names a subclass is finished last, but has to come
         # first. The user's module did load, so follow its order.
@@ -3956,12 +3956,12 @@ class _SourcePackager:
         while waiting:
             # A name keeps its place when a notebook cell runs again, so what it
             # needs can still come later.
-            ready = (
-                name
-                for name in waiting
-                if not self._needs[name][0] & (set(waiting) - {name})
-            )
-            order.append(next(ready, waiting[0]))
+            missing = set(waiting)
+            ready = [name for name in waiting if not self._load_needs(name) & missing]
+            ready += [
+                name for name in waiting if not self._needs[name][0] & missing - {name}
+            ]
+            order.append((ready or waiting)[0])
             waiting.remove(order[-1])
         return order
 

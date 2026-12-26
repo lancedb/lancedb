@@ -3585,11 +3585,45 @@ def result():
     return Registry.shape.grow().sides
 """
 
+# In a notebook, a name keeps its place among the globals when it is defined again.
+_REDEFINED_SCRIPT = """
+def make_product():
+    return 0
+
+
+class Registry:
+    pass
+
+
+class Product:
+    def related(self):
+        return Special()
+
+
+def make_product():
+    return Product()
+
+
+class Registry:
+    product = make_product()
+
+    def value(self):
+        return 7
+
+
+class Special(Registry):
+    pass
+
+
+def result():
+    return Special.product.related().value()
+"""
+
 
 @pytest.mark.parametrize(
     "definitions",
-    [_CALLBACK_SCRIPT, _HELPER_SCRIPT, _SUBCLASS_SCRIPT],
-    ids=["callback", "helper", "subclass"],
+    [_CALLBACK_SCRIPT, _HELPER_SCRIPT, _SUBCLASS_SCRIPT, _REDEFINED_SCRIPT],
+    ids=["callback", "helper", "subclass", "redefined"],
 )
 def test_main_class_body_calls_helpers_that_use_other_classes(tmp_path, definitions):
     script = tmp_path / "helpers.py"
