@@ -10,7 +10,9 @@ from typing import Any
 import numpy as np
 import pytest
 
+from lancedb.embeddings import siglip
 from lancedb.embeddings.siglip import SigLipEmbeddings
+from lancedb.pydantic import LanceModel, Vector
 
 
 def test_siglip_pathlike_source(tmp_path):
@@ -35,12 +37,63 @@ class _Tensor(np.ndarray):
         return np.asarray(self)
 
 
+class _Encoding(dict):
+    def to(self, device):
+        return self
+
+
+@pytest.mark.filterwarnings("ignore:SigLip embeddings are deprecated")
+def test_siglip_uses_an_assigned_model(monkeypatch: pytest.MonkeyPatch, mem_db):
+    vectors = {"first": [[1.0, 0.0]], "second": [[0.0, 1.0]]}
+
+    class Model:
+        def __init__(self, name: str) -> None:
+            self.vector = np.array(vectors[name], dtype=np.float32).view(_Tensor)
+
+        def to(self, device: str) -> None:
+            self.device = device
+
+        def eval(self) -> None:
+            pass
+
+        def get_text_features(self, **_: Any) -> _Tensor:
+            return self.vector
+
+    modules = {
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "transformers": SimpleNamespace(
+            AutoProcessor=SimpleNamespace(from_pretrained=lambda _: _Encoding),
+            SiglipModel=SimpleNamespace(from_pretrained=Model),
+        ),
+    }
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    func: Any = SigLipEmbeddings.create(model_name="first")
+    assert func.ndims() == 2
+    func.model_name = "second"
+    assert func.generate_text_embeddings("same").tolist() == [0.0, 1.0]
+    model = func._model
+    func.normalize = False
+    assert func._model is model
+    func.device = "cuda"
+    assert func.generate_text_embeddings("same").tolist() == [0.0, 1.0]
+    assert func._model.device == "cuda"
+    with pytest.raises(KeyError):
+        func.model_name = "missing"
+
+    class Doc(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(2) = func.VectorField()
+
+    table = mem_db.create_table("docs", schema=Doc)
+    [vector] = func.compute_query_embeddings("same")
+    table.add([{"text": "same", "vector": vector}])
+    assert table.search("same").to_list()[0]["_distance"] == 0.0
+
+
 @pytest.mark.parametrize("output_type", ["tensor", "model_output", "tuple"])
 def test_siglip_extracts_pooled_features(output_type: str) -> None:
-    class Encoding(dict):
-        def to(self, device):
-            return self
-
     tensor = np.array([[3.0, 4.0]], dtype=np.float32).view(_Tensor)
     output: Any = tensor
     if output_type == "model_output":
@@ -50,7 +103,7 @@ def test_siglip_extracts_pooled_features(output_type: str) -> None:
 
     provider: Any = SigLipEmbeddings.model_construct()
     provider._torch = SimpleNamespace(no_grad=nullcontext)
-    provider._processor = lambda **_: Encoding(input_ids=tensor)
+    provider._processor = lambda **_: _Encoding(input_ids=tensor)
     provider._model = SimpleNamespace(
         get_text_features=lambda **_: output,
         get_image_features=lambda _: output,

@@ -53,6 +53,16 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             copied._load_backend()
         return copied
 
+    def __setattr__(self, name, value):
+        if name not in ("model_name", "device") or not hasattr(self, "_model"):
+            super().__setattr__(name, value)
+            return
+        # Load first, so that a model that does not load changes nothing.
+        loaded = self.model_copy(update={name: value})
+        super().__setattr__(name, value)
+        for attribute in ("_torch", "_processor", "_model", "_ndims"):
+            setattr(self, attribute, getattr(loaded, attribute))
+
     def _load_backend(self) -> None:
         transformers = attempt_import_or_raise("transformers")
         self._torch = attempt_import_or_raise("torch")

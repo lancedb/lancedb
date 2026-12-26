@@ -213,7 +213,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             pooling_strategy = None
         if self.pooling_strategy != pooling_strategy:
             # Not a user change, so keep the backend and table metadata.
-            super().__setattr__("pooling_strategy", pooling_strategy)
+            self.__dict__["pooling_strategy"] = pooling_strategy
 
         if self.pooling_strategy not in (None, "hierarchical", "lambda"):
             raise ValueError(
