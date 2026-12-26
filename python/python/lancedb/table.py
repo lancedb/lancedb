@@ -1562,6 +1562,11 @@ def _map_input_type(
         if not (_is_pandas_null(value) if from_pandas else value is None)
     ]
     if pa.types.is_map(target_type):
+        key_field = (
+            target_type.key_type
+            if _field_extension_name(target_type.key_field) == "lance.json"
+            else target_type.key_field
+        )
         pairs = [
             pair
             for value in present
@@ -1571,7 +1576,7 @@ def _map_input_type(
             if use_target_for_nulls or not allow_replacement:
                 return target_type
             return pa.map_(
-                target_type.key_type,
+                key_field,
                 pa.field(target_type.item_field.name, pa.null(), nullable=True),
                 keys_sorted=target_type.keys_sorted,
             )
@@ -1601,7 +1606,7 @@ def _map_input_type(
             )
         )
         return pa.map_(
-            target_type.key_type,
+            key_field,
             item_field,
             keys_sorted=target_type.keys_sorted,
         )
