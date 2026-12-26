@@ -1646,6 +1646,10 @@ and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
 
+::: lancedb.streaming.SampleInfo
+
+::: lancedb.streaming.sample_seed
+
 ::: lancedb.streaming.BatchLatencyObservation
 
 ::: lancedb.streaming.LatencyDistribution

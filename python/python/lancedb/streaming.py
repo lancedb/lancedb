@@ -1561,6 +1561,73 @@ class _ConsumerCommitIterator:
         return getattr(self._iterator, name)
 
 
+def sample_seed(shuffle_seed: int, epoch: int, position: int) -> int:
+    """Derive the random seed of one sample.
+
+    The seed is a hash of the three arguments and nothing else, so a restarted
+    run computes the same seeds without storing any random state. It is the first
+    8 bytes of the BLAKE2b digest of ``"{shuffle_seed}:{epoch}:{position}"``, read
+    as a big-endian integer with the top bit cleared.
+
+    [StreamingDataset][lancedb.streaming.StreamingDataset] calls this for every
+    sample when ``pass_sample_info=True``. Call it directly to seed samples from
+    another run seed or epoch, for example when ``permutation_table`` is set.
+
+    Parameters
+    ----------
+    shuffle_seed:
+        Seed of the training run.
+    epoch:
+        Training epoch.
+    position:
+        The sample's position in the epoch, from
+        [SampleInfo.positions][lancedb.streaming.SampleInfo].
+
+    Returns
+    -------
+    int
+        A seed from 0 to ``2**63 - 1``, which ``torch.manual_seed``,
+        ``random.seed`` and ``numpy.random.default_rng`` accept. The older
+        ``numpy.random.seed`` needs ``seed % 2**32``.
+
+    Examples
+    --------
+    >>> from lancedb.streaming import sample_seed
+    >>> sample_seed(42, 0, 7) == sample_seed(42, 0, 7)
+    True
+    >>> sample_seed(42, 0, 7) == sample_seed(42, 1, 7)
+    False
+    """
+    key = f"{int(shuffle_seed)}:{int(epoch)}:{int(position)}".encode()
+    digest = hashlib.blake2b(key, digest_size=8).digest()
+    return int.from_bytes(digest, "big") >> 1
+
+
+@dataclass(frozen=True)
+class SampleInfo:
+    """The seed and position of each row in a transform's batch.
+
+    [StreamingDataset][lancedb.streaming.StreamingDataset] passes this as the
+    second argument of ``transform`` when ``pass_sample_info=True``. Both lists
+    have one entry per row of the batch, in row order. With a plan of windows,
+    each window is one row.
+
+    Attributes
+    ----------
+    seeds:
+        Random seed of each sample, from
+        [sample_seed][lancedb.streaming.sample_seed].
+    positions:
+        Position of each sample in the epoch's global order, counted from 0
+        across all splits. It does not depend on the rank, the number of ranks
+        or the number of DataLoader workers. ``position % num_splits`` is the
+        split, and ``position // num_splits`` is the row within the split.
+    """
+
+    seeds: list[int]
+    positions: list[int]
+
+
 class StreamingDataset(IterableDataset):
     """An elastic, resumable PyTorch IterableDataset backed by a LanceDB table.
 
@@ -1817,7 +1884,48 @@ class StreamingDataset(IterableDataset):
         Optional callable applied to each ``pyarrow.RecordBatch`` before rows
         are yielded.  Receives one batch at a time and must return an iterable
         whose length equals the number of rows in the batch.  When ``None``
-        (the default) rows are returned as plain Python dicts.
+        (the default) rows are returned as plain Python dicts.  With
+        ``pass_sample_info=True`` it is called as ``transform(batch, samples)``.
+    pass_sample_info:
+        Whether to pass each sample's random seed and position to
+        ``transform``, as a second argument of type
+        [SampleInfo][lancedb.streaming.SampleInfo].  Seed random augmentations
+        from it so that a run resumed from a checkpoint augments the remaining
+        samples exactly as the interrupted run would have.  Requires
+        ``transform``.  ``False`` (the default) passes only the batch.
+
+        A seed depends only on ``shuffle_seed``, ``epoch`` and the sample's
+        position, so it is the same for any ``world_size`` or number of
+        DataLoader workers as long as ``num_splits`` is the same.  Rows dropped
+        by ``on_transform_error`` do not shift the positions of later rows.
+
+        ``shuffle_seed`` and ``epoch`` set the seeds even when they do not set
+        the order, as with ``shuffle=False`` or ``split_strategy``; pass a new
+        ``epoch`` each epoch to get new augmentations.  With
+        ``permutation_table``, which accepts neither, both count as 0, so every
+        epoch that reuses a plan gets the same seeds.  In that case, call
+        [sample_seed][lancedb.streaming.sample_seed] in the transform with your
+        own seed and epoch and the given positions.
+
+        ```python
+        def add_noise(batch, samples):
+            rows = []
+            for vector, seed in zip(batch["vector"].to_pylist(), samples.seeds):
+                rng = torch.Generator().manual_seed(seed)
+                vector = torch.tensor(vector)
+                rows.append(vector + torch.randn(vector.shape, generator=rng))
+            return rows
+
+        ds = StreamingDataset(
+            table, shuffle_seed=42, transform=add_noise, pass_sample_info=True
+        )
+        ```
+
+        Transforms run in several threads, which share PyTorch's global random
+        state.  Use a generator per sample, as above.  For a library that only
+        reads the global state, call ``torch.manual_seed(seed)`` before each
+        sample, with ``transform_parallelism=1`` and at least one DataLoader
+        worker so that nothing else draws from that state.
     transform_parallelism:
         Maximum number of transforms to run concurrently.  Must be greater
         than zero.  When ``None`` (the default), uses ``os.cpu_count()`` or 1
@@ -2000,6 +2108,7 @@ class StreamingDataset(IterableDataset):
         filter: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
+        pass_sample_info: bool = False,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
         pack_label_column: Optional[str] = None,
@@ -2170,6 +2279,8 @@ class StreamingDataset(IterableDataset):
             )
         if transform_parallelism is not None and transform_parallelism <= 0:
             raise ValueError("transform_parallelism must be greater than 0")
+        if pass_sample_info and transform is None:
+            raise ValueError("pass_sample_info requires transform")
         if isinstance(columns, dict) and not columns:
             raise ValueError("Must select at least one column")
         token_index = 0
@@ -2287,6 +2398,7 @@ class StreamingDataset(IterableDataset):
         self._filter = filter
         self._use_scalar_index = use_scalar_index
         self._transform = transform
+        self._pass_sample_info = pass_sample_info
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
         self._pack_label_column = pack_label_column
@@ -3312,7 +3424,7 @@ class StreamingDataset(IterableDataset):
             if self._transform_parallelism is not None
             else (os.cpu_count() or 1)
         )
-        final_transform: Callable[[pa.RecordBatch], Any]
+        final_transform: Callable[..., Any]
         if self._pack_sequences is not None:
             # Packing consumes raw token lists, one per document.
             def arrow_tokens(batch: pa.RecordBatch) -> list[np.ndarray]:
@@ -3433,7 +3545,22 @@ class StreamingDataset(IterableDataset):
                     "transform and pass on_transform_error='skip'."
                 )
 
-        def _transform_isolated(abs_start, batch, batch_exc):
+        def _apply_transform(split_idx, abs_start, batch) -> list:
+            if not self._pass_sample_info:
+                return list(final_transform(batch))
+            # Splits are read round-robin, so row r of split s is sample
+            # r * num_splits + s of the epoch on every topology.
+            positions = [
+                (abs_start + j) * self._num_splits + split_idx
+                for j in range(batch.num_rows)
+            ]
+            seeds = [
+                sample_seed(self._shuffle_seed, self._epoch, position)
+                for position in positions
+            ]
+            return list(final_transform(batch, SampleInfo(seeds, positions)))
+
+        def _transform_isolated(split_idx, abs_start, batch, batch_exc):
             """Re-run the transform on single-row slices to isolate failures."""
             out = []
             skipped = 0
@@ -3442,7 +3569,7 @@ class StreamingDataset(IterableDataset):
             for j in range(batch.num_rows):
                 row_batch = batch.slice(j, 1)
                 try:
-                    rows = list(final_transform(row_batch))
+                    rows = _apply_transform(split_idx, abs_start + j, row_batch)
                 except Exception as exc:
                     if not _should_continue(exc):
                         raise
@@ -3473,23 +3600,23 @@ class StreamingDataset(IterableDataset):
                 )
             return out, skipped
 
-        def _transform_batch(abs_start, batch):
+        def _transform_batch(split_idx, abs_start, batch):
             """Apply the transform, returning ([(abs_pos, row), ...], skipped)."""
             try:
-                rows = list(final_transform(batch))
+                rows = _apply_transform(split_idx, abs_start, batch)
             except Exception as exc:
                 if not _should_continue(exc):
                     raise
-                return _transform_isolated(abs_start, batch, exc)
+                return _transform_isolated(split_idx, abs_start, batch, exc)
             _check_row_count(rows, batch.num_rows)
             return [(abs_start + j, row) for j, row in enumerate(rows)], 0
 
-        def _tx_call_guarded(abs_start, batch, fetch_ms):
+        def _tx_call_guarded(split_idx, abs_start, batch, fetch_ms):
             t0 = time.perf_counter()
             tx_dt: Optional[float] = None
             skipped = 0
             try:
-                result, skipped = _transform_batch(abs_start, batch)
+                result, skipped = _transform_batch(split_idx, abs_start, batch)
                 tx_dt = time.perf_counter() - t0
                 ready_ts = time.perf_counter()
                 return result, fetch_ms, tx_dt * 1000.0, ready_ts
@@ -3520,7 +3647,9 @@ class StreamingDataset(IterableDataset):
                     break
                 abs_start, batch, fetch_ms = raw_batches[i].popleft()
                 tx_pending[i].append(
-                    tx_pool.submit(_tx_call_guarded, abs_start, batch, fetch_ms)
+                    tx_pool.submit(
+                        _tx_call_guarded, my_splits[i], abs_start, batch, fetch_ms
+                    )
                 )
 
         def _drain_tx(i: int) -> None:
@@ -3558,7 +3687,9 @@ class StreamingDataset(IterableDataset):
                     tx_semaphore.acquire()
                     abs_start, batch, fetch_ms = raw_batches[i].popleft()
                     tx_pending[i].append(
-                        tx_pool.submit(_tx_call_guarded, abs_start, batch, fetch_ms)
+                        tx_pool.submit(
+                            _tx_call_guarded, my_splits[i], abs_start, batch, fetch_ms
+                        )
                     )
                 elif io_pending[i]:
                     # Block on the oldest in-flight I/O fetch.
@@ -4165,6 +4296,7 @@ class StreamingDataset(IterableDataset):
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
+        self._pass_sample_info = getattr(self, "_pass_sample_info", False)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(

@@ -2096,6 +2096,187 @@ def test_transform_none_yields_dicts(lance_table):
     assert all("id" in item for item in items)
 
 
+def _record_sample_info(batch: pa.RecordBatch, samples) -> list[dict]:
+    assert len(samples.seeds) == len(samples.positions) == batch.num_rows
+    return [
+        {"id": id_, "seed": seed, "position": position}
+        for id_, seed, position in zip(
+            batch["id"].to_pylist(), samples.seeds, samples.positions
+        )
+    ]
+
+
+def _augment_with_generator(batch: pa.RecordBatch, samples) -> list[dict]:
+    """Seed one generator per sample, so transform threads cannot interfere."""
+    rows = []
+    for id_, seed in zip(batch["id"].to_pylist(), samples.seeds):
+        rng = torch.Generator().manual_seed(seed)
+        rows.append({"id": id_, "noise": torch.rand(4, generator=rng)})
+    return rows
+
+
+def _augment_with_global_state(batch: pa.RecordBatch, samples) -> list[dict]:
+    """Seed the global state, as torchvision's random transforms need."""
+    rows = []
+    for id_, seed in zip(batch["id"].to_pylist(), samples.seeds):
+        torch.manual_seed(seed)
+        rows.append({"id": id_, "noise": torch.rand(4)})
+    return rows
+
+
+def test_sample_seed_is_a_stable_function_of_its_arguments():
+    # Changing these values would change the augmentations of a resumed run.
+    assert streaming.sample_seed(0, 0, 0) == 6436203349130839549
+    assert streaming.sample_seed(42, 3, 1_000_000) == 2404229692808440763
+
+    keys = [(s, e, p) for s in (0, 1, 11) for e in (0, 1, 11) for p in range(200)]
+    seeds = {streaming.sample_seed(*key) for key in keys}
+    assert len(seeds) == len(keys)
+    assert all(0 <= seed < 2**63 for seed in seeds)
+
+
+@pytest.mark.parametrize("block_size", [None, 5])
+def test_sample_info_is_the_same_on_every_topology(lance_table, block_size):
+    def read(world_size, num_workers, epoch=0):
+        return [
+            row
+            for rank in range(world_size)
+            for worker in range(num_workers)
+            for row in StreamingDataset(
+                lance_table,
+                num_splits=NUM_SPLITS,
+                shuffle_seed=SHUFFLE_SEED,
+                epoch=epoch,
+                rank=rank,
+                world_size=world_size,
+                read_batch_size=3,
+                block_size=block_size,
+                transform=_record_sample_info,
+                pass_sample_info=True,
+                worker_info_override=FakeWorkerInfo(worker, num_workers),
+            )
+        ]
+
+    def by_position(rows):
+        return sorted(rows, key=lambda row: row["position"])
+
+    expected = read(1, 1)
+    # A single reader yields the samples in the order of their positions.
+    assert [row["position"] for row in expected] == list(range(NUM_ROWS))
+    assert [row["seed"] for row in expected] == [
+        streaming.sample_seed(SHUFFLE_SEED, 0, position) for position in range(NUM_ROWS)
+    ]
+    for world_size, num_workers in [(3, 1), *MULTI_WORKER_TOPOLOGIES]:
+        assert by_position(read(world_size, num_workers)) == expected
+
+    next_epoch = read(1, 1, epoch=1)
+    assert not {row["seed"] for row in next_epoch} & {row["seed"] for row in expected}
+
+
+@pytest.mark.parametrize("block_size", [None, 5])
+@pytest.mark.parametrize(
+    ("num_workers", "augment", "transform_parallelism"),
+    [
+        (0, _augment_with_generator, None),
+        (2, _augment_with_generator, None),
+        (2, _augment_with_global_state, 1),
+    ],
+)
+def test_sample_seed_repeats_augmentations_after_resume(
+    lance_table, num_workers, augment, transform_parallelism, block_size
+):
+    batch_size, consumed_batches = 6, 4
+
+    def make_loader(checkpoint=None):
+        dataset = StreamingDataset(
+            lance_table,
+            num_splits=4,
+            shuffle_seed=SHUFFLE_SEED,
+            epoch=2,
+            read_batch_size=4,
+            block_size=block_size,
+            transform=augment,
+            transform_parallelism=transform_parallelism,
+            pass_sample_info=True,
+        )
+        if checkpoint is not None:
+            dataset.load_state_dict(checkpoint)
+        return dataset, StreamingDataLoader(
+            dataset, batch_size=batch_size, num_workers=num_workers
+        )
+
+    dataset, loader = make_loader()
+    batches = iter(loader)
+    for _ in range(consumed_batches):
+        next(batches)
+    checkpoint = dataset.state_dict()
+    uninterrupted = list(batches)
+
+    _, resumed_loader = make_loader(checkpoint)
+    # The resumed process starts with a different global random state.
+    torch.manual_seed(987)
+    resumed = list(resumed_loader)
+
+    assert len(resumed) == len(uninterrupted) == NUM_ROWS // batch_size - 4
+    for actual, expected in zip(resumed, uninterrupted):
+        assert actual["id"].tolist() == expected["id"].tolist()
+        assert torch.equal(actual["noise"], expected["noise"])
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fill"])
+def test_sample_info_survives_transform_errors(lance_table, on_error):
+    """The single-row retry and the rows after a bad one keep their positions."""
+
+    def read(bad_ids=(), **kwargs):
+        def transform(batch, samples):
+            if set(batch["id"].to_pylist()) & set(bad_ids):
+                raise ValueError("bad row")
+            return _record_sample_info(batch, samples)
+
+        rows = StreamingDataset(
+            lance_table,
+            num_splits=2,
+            shuffle_seed=SHUFFLE_SEED,
+            read_batch_size=8,
+            transform=transform,
+            pass_sample_info=True,
+            **kwargs,
+        )
+        return {row["id"]: row for row in rows if row["id"] is not None}
+
+    expected = read()
+    # One bad row per split, so that no other row is left out of the epoch.
+    bad_ids = [id_ for id_, row in expected.items() if row["position"] in (20, 21)]
+    kwargs = {"fill_value": {"id": None}} if on_error == "fill" else {}
+    actual = read(bad_ids, on_transform_error=on_error, **kwargs)
+
+    for id_ in bad_ids:
+        del expected[id_]
+    assert actual == expected
+
+
+def test_sample_info_with_permutation_table_uses_seed_and_epoch_zero(lance_table):
+    plan = (
+        lancedb.permutation.permutation_builder(lance_table)
+        .split_random(fixed=4, seed=1)
+        .execute()
+    )
+    rows = StreamingDataset(
+        lance_table,
+        permutation_table=plan,
+        transform=_record_sample_info,
+        pass_sample_info=True,
+    )
+    assert [row["seed"] for row in rows] == [
+        streaming.sample_seed(0, 0, position) for position in range(NUM_ROWS)
+    ]
+
+
+def test_pass_sample_info_requires_transform(lance_table):
+    with pytest.raises(ValueError, match="pass_sample_info requires transform"):
+        StreamingDataset(lance_table, pass_sample_info=True)
+
+
 @pytest.mark.parametrize(
     ("configured", "detected", "expected"),
     [(2, 8, 2), (None, 3, 3), (None, None, 1)],
