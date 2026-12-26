@@ -19,7 +19,7 @@ use tokio::{
 
 use crate::{Error, Result};
 
-use super::EmbeddingFunction;
+use super::{EmbeddingFunction, embed_present_texts};
 
 #[derive(Debug)]
 pub enum EmbeddingModel {
@@ -75,6 +75,9 @@ impl TryFrom<&str> for EmbeddingModel {
 ///
 /// Texts are sent in requests of at most 2,048 inputs and 300,000 tokens each, OpenAI's limits
 /// for one request. Each text must stay within the model's own limit of 8,192 tokens.
+///
+/// Source rows with a null or empty text aren't sent, because OpenAI refuses them, and get a
+/// null vector.
 ///
 /// Direct calls require an active multithreaded Tokio runtime and return
 /// [`Error::Runtime`] otherwise. Embedding writes also work on a
@@ -172,20 +175,22 @@ impl EmbeddingFunction for OpenAIEmbeddingFunction {
     }
 
     fn compute_source_embeddings(&self, source: ArrayRef) -> crate::Result<ArrayRef> {
-        let len = source.len();
-        let n_dims = self.model.ndims();
-        let inner = self.compute_inner(source)?;
+        embed_present_texts(self, source, true, |source| {
+            let len = source.len();
+            let n_dims = self.model.ndims();
+            let inner = self.compute_inner(source)?;
 
-        let fsl = DataType::new_fixed_size_list(DataType::Float32, n_dims as i32, false);
+            let fsl = DataType::new_fixed_size_list(DataType::Float32, n_dims as i32, false);
 
-        // We can't use the FixedSizeListBuilder here because it always adds a null bitmap
-        // and we want to explicitly work with non-nullable arrays.
-        let array_data = ArrayData::builder(fsl)
-            .len(len)
-            .add_child_data(inner.into_data())
-            .build()?;
+            // We can't use the FixedSizeListBuilder here because it always adds a null bitmap
+            // and we want to explicitly work with non-nullable arrays.
+            let array_data = ArrayData::builder(fsl)
+                .len(len)
+                .add_child_data(inner.into_data())
+                .build()?;
 
-        Ok(Arc::new(FixedSizeListArray::from(array_data)))
+            Ok(Arc::new(FixedSizeListArray::from(array_data)))
+        })
     }
 
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
@@ -364,7 +369,8 @@ fn ordered_embedding_values(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::StringArray;
+    use crate::test_utils::embeddings::first_values;
+    use arrow_array::{LargeStringArray, StringArray};
 
     fn response_embedding(index: u32, embedding: &[f32]) -> Embedding {
         Embedding {
@@ -589,5 +595,90 @@ mod tests {
                 row as f32
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn null_and_empty_texts_are_not_sent_and_get_null_vectors() {
+        let texts = [Some("1 a"), None, Some(""), Some("4 b")];
+        let sources: [ArrayRef; 2] = [
+            Arc::new(StringArray::from(texts.to_vec())),
+            Arc::new(LargeStringArray::from(texts.to_vec())),
+        ];
+        for source in sources {
+            let (api_base, counts) = fake_openai();
+            let function = OpenAIEmbeddingFunction::new("test").api_base(api_base);
+            let output = function.compute_source_embeddings(source).unwrap();
+
+            assert_eq!(*counts.lock().unwrap(), [2]);
+            assert_eq!(output.data_type(), function.dest_type().unwrap().as_ref());
+            assert_eq!(first_values(&output), [Some(1.0), None, None, Some(4.0)]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_request_is_sent_without_texts() {
+        let function = OpenAIEmbeddingFunction::new("test").api_base("invalid://offline");
+        for texts in [vec![], vec![None, Some("")]] {
+            let source = Arc::new(StringArray::from(texts.clone()));
+            let output = function.compute_source_embeddings(source).unwrap();
+            assert_eq!(output.data_type(), function.dest_type().unwrap().as_ref());
+            assert_eq!(first_values(&output), vec![None; texts.len()]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn null_queries_are_rejected() {
+        let query = Arc::new(StringArray::from(vec![Some("1 a"), None]));
+        let err = OpenAIEmbeddingFunction::new("test")
+            .api_base("invalid://offline")
+            .compute_query_embeddings(query)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_without_text_are_written_with_null_vectors() {
+        use crate::embeddings::EmbeddingDefinition;
+        use crate::query::ExecutableQuery;
+        use arrow_array::RecordBatch;
+        use futures::TryStreamExt;
+
+        let (api_base, _) = fake_openai();
+        let function = OpenAIEmbeddingFunction::new("test").api_base(api_base);
+        let db = crate::connect("memory://").execute().await.unwrap();
+        db.embedding_registry()
+            .register("openai", Arc::new(function))
+            .unwrap();
+        let batch = |texts: Vec<Option<&str>>| {
+            let texts = Arc::new(StringArray::from(texts)) as ArrayRef;
+            RecordBatch::try_from_iter_with_nullable([("text", texts, true)]).unwrap()
+        };
+
+        let table = db
+            .create_table("docs", batch(vec![Some("1 a"), None]))
+            .add_embedding(EmbeddingDefinition::new("text", "openai", Some("vector")))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add(batch(vec![Some(""), Some("4 b"), None]))
+            .execute()
+            .await
+            .unwrap();
+
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let vectors: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| first_values(&batch["vector"]))
+            .collect();
+        assert_eq!(vectors, [Some(1.0), None, None, Some(4.0), None]);
     }
 }
