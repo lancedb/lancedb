@@ -622,25 +622,24 @@ def test_permutation_torch_unsigned_columns(
 
 
 @pytest.mark.parametrize("format_name", ["torch_col", "torch_row"])
-def test_permutation_torch_unsigned_promotion_is_exact(
-    mem_db, monkeypatch, format_name
+@pytest.mark.parametrize("legacy_torch", [False, True])
+def test_permutation_torch_stacks_large_row_ids_with_floats(
+    mem_db, monkeypatch, format_name, legacy_torch
 ):
-    monkeypatch.delattr(torch, "uint64", raising=False)
-    table = mem_db.create_table(
-        "mixed_unsigned_values",
-        pa.table(
-            {
-                "value": pa.array([2**53, 2**53 + 1, 2**63 - 1], type=pa.uint64()),
-                "score": [0.5, 1.5, 2.5],
-            }
-        ),
-    )
-    permutation = Permutation.identity(table).with_format(format_name)
-    assert permutation.take_offsets([0])[0][0].item() == 2**53
-    with pytest.raises(ValueError, match=r"`value`.*without losing precision"):
-        permutation.take_offsets([1])
-    with pytest.raises(ValueError, match=r"`value`.*without losing precision"):
-        permutation.take_offsets([2])
+    if legacy_torch:
+        monkeypatch.delattr(torch, "uint64", raising=False)
+    data = pa.table({"score": pa.array([0.5, 1.5], type=pa.float32())})
+    table = mem_db.create_table("mixed_row_ids", data)
+    table.add(data)
+    permutation = Permutation.identity(table).select_columns(["_rowid", "score"])
+    row_ids = permutation.with_format("arrow").take_offsets([3])["_rowid"]
+    assert row_ids.to_pylist() == [2**32 + 1]
+
+    batch = permutation.with_format(format_name).take_offsets([3])
+    tensor = batch[:, 0] if format_name == "torch_col" else batch[0]
+    assert tensor.dtype == torch.float32
+    # float32 has 24 bits of precision, so 2**32 + 1 rounds to 2**32.
+    assert tensor.tolist() == [2.0**32, 1.5]
 
 
 def test_permutation_torch_dict_mixed_columns(mem_db):

@@ -2325,8 +2325,7 @@ class Permutation:
 
         PyTorch versions before 2.3 use the corresponding signed integer dtype
         for uint16, uint32, or uint64 tensors when every value fits. Larger
-        values require PyTorch 2.3 or newer. Use "torch_dict" if stacking the
-        signed values with floating-point columns would lose precision.
+        values require PyTorch 2.3 or newer.
 
         ``lance.bfloat16`` values become ``torch.bfloat16`` tensors when the
         leaf field is ``fixed_size_binary[2]`` and carries the
