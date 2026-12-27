@@ -25,6 +25,7 @@ from lancedb.permutation import (
 )
 from utils import (
     MockPermutationServer,
+    TableServer,
     assert_server_safe_row_id_requests,
     mock_remote_table,
 )
@@ -40,6 +41,14 @@ def _read_permutation_in_spawned_process(payload: bytes, output) -> None:
             for row in permutation.__getitems__(list(range(permutation.num_rows)))
         ]
     )
+
+
+def _take_pickled_range(request):
+    import pickle
+
+    payload, start, length = request
+    permutation = pickle.loads(payload)
+    return permutation.take_range(start, length).to_pylist()
 
 
 def test_split_random_ratios(mem_db):
@@ -2632,6 +2641,80 @@ def test_take_offsets_empty_permutation(some_permutation: Permutation):
     result = some_permutation.take_offsets([])
 
     assert result == []
+
+
+def test_take_range_crosses_fragments_with_deletions(tmp_db):
+    table = tmp_db.create_table("ranges", pa.table({"id": range(6), "value": range(6)}))
+    table.add(pa.table({"id": range(6, 12), "value": range(6, 12)}))
+    table.delete("id IN (2, 5, 6)")
+    permutation = Permutation.identity(table).with_skip(2).with_take(5)
+
+    selected = permutation.select_columns(["id"])
+    batch = selected.with_format("arrow").take_range(1, 3)
+    assert batch.to_pydict() == {"id": [4, 7, 8]}
+    assert selected.take_range(1, 3) == [{"id": 4}, {"id": 7}, {"id": 8}]
+
+    computed = permutation.select_columns({"doubled": "value * 2"})
+    transformed = computed.with_transform(
+        lambda batch: batch.column("doubled").to_pylist()
+    )
+    assert transformed.take_range(1, 3) == [8, 14, 16]
+
+
+def test_take_range_empty_and_invalid_spans(mem_db):
+    table = mem_db.create_table("ranges", pa.table({"id": range(10)}))
+    permutation = Permutation.identity(table).with_skip(4).with_take(3)
+
+    for start in (0, 3):
+        empty = permutation.with_format("arrow").take_range(start, 0)
+        assert empty.to_pydict() == {"id": []}
+    for start, length in ((-1, 1), (0, -1)):
+        with pytest.raises(ValueError, match="nonnegative"):
+            permutation.take_range(start, length)
+    for start, length in ((3, 1), (4, 0), (0, 4), (1, 2**64 - 1)):
+        with pytest.raises(ValueError, match="outside the permutation window"):
+            permutation.take_range(start, length)
+
+
+def test_take_range_requires_identity(some_permutation: Permutation):
+    with pytest.raises(ValueError, match="requires an identity permutation"):
+        some_permutation.take_range(0, 1)
+
+
+def test_take_range_pickled_workers_read_pinned_version(tmp_db):
+    import multiprocessing as mp
+    import pickle
+
+    table = tmp_db.create_table("ranges", pa.table({"id": range(5), "value": range(5)}))
+    table.add(pa.table({"id": range(5, 10), "value": range(5, 10)}))
+    table.delete("id = 4")
+    table.checkout(table.version)
+    permutation = (
+        Permutation.identity(table).select_columns(["id"]).with_format("arrow")
+    )
+    payload = pickle.dumps(permutation)
+
+    latest = tmp_db.open_table("ranges")
+    latest.delete("id IN (2, 5)")
+    latest.add(pa.table({"id": [10], "value": [10]}))
+
+    with mp.get_context("spawn").Pool(2) as workers:
+        reads = workers.map_async(
+            _take_pickled_range, [(payload, 2, 4), (payload, 6, 3)]
+        )
+        assert reads.get(timeout=30) == [
+            [{"id": 2}, {"id": 3}, {"id": 5}, {"id": 6}],
+            [{"id": 7}, {"id": 8}, {"id": 9}],
+        ]
+
+
+def test_take_range_remote_preserves_order_across_offset_reads(tmp_db):
+    table = tmp_db.create_table("ranges", pa.table({"id": range(4200)}))
+    table.delete("id = 3")
+    with mock_remote_table(TableServer(table)) as remote:
+        permutation = Permutation.identity(remote).with_skip(1).with_format("arrow")
+        rows = permutation.take_range(0, 4097).column("id").to_pylist()
+        assert rows == [1, 2, *range(4, 4099)]
 
 
 def test_select_rowid(some_permutation: Permutation):
