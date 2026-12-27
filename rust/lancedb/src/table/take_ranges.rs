@@ -330,11 +330,15 @@ pub async fn take_offsets(
     let plan = create_take_plan(table, &request, options, true).await?;
     // Plans return JSON columns as stored. This stream turns them into text.
     let stream = DatasetRecordBatchStream::new(execute_plan(plan, Default::default())?);
-    let stream = SendableRecordBatchStream::from(stream);
+    collect_batch(stream.into()).await
+}
+
+/// Collect the stream into one batch, checking offset widths before concatenating.
+pub(crate) async fn collect_batch(stream: SendableRecordBatchStream) -> Result<RecordBatch> {
     let schema = stream.schema();
     let batches = stream.try_collect::<Vec<_>>().await?;
-    Ok(match batches.len() {
-        1 => batches.into_iter().next().unwrap(),
+    Ok(match batches.as_slice() {
+        [batch] => batch.clone(),
         _ => {
             for index in 0..schema.fields().len() {
                 let parts = batches.iter().map(|batch| batch.column(index).as_ref());

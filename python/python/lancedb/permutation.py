@@ -2608,6 +2608,44 @@ class Permutation:
         batch = LOOP.run(do_take_offsets())
         return self.transform_fn(batch)
 
+    def take_range(self, start: int, length: int) -> Any:
+        """Read `length` consecutive rows from an identity permutation.
+
+        `start` is a zero-based offset among the live rows of the current
+        permutation, including any `with_skip` and `with_take` bounds. Rows are
+        returned in storage order. The selected columns, output format, and
+        transforms apply to the batch as they do for `take_offsets`.
+
+        A zero-length span returns an empty batch through the current
+        transform. `start` may equal the length of the permutation for an
+        empty span. Negative values, spans outside the current permutation,
+        and calls on a permutation backed by a plan raise an error.
+
+        The read honors a table version selected by `checkout`. Pin that
+        version before creating the permutation when reads must stay stable
+        across table writes or worker restarts.
+
+        Examples
+        --------
+        ```python
+        table.checkout(version)
+        permutation = (
+            Permutation.identity(table).select_columns(["frame"]).with_format("arrow")
+        )
+        batch = permutation.take_range(start=0, length=4096)
+        ```
+        """
+        start, length = operator.index(start), operator.index(length)
+        if start < 0 or length < 0:
+            raise ValueError("start and length must be nonnegative")
+        self._ensure_open()
+
+        async def do_take_range():
+            return await self.reader.take_range(start, length, selection=self.selection)
+
+        batch = LOOP.run(do_take_range())
+        return self.transform_fn(batch)
+
     def __getitem__(self, index: int) -> Any:
         """
         Return the row at `index`.

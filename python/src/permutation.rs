@@ -596,6 +596,24 @@ impl PyPermutationReader {
         })
     }
 
+    #[pyo3(signature = (start, length, *, selection=None))]
+    pub fn take_range<'py>(
+        slf: PyRef<'py, Self>,
+        start: u64,
+        length: u64,
+        selection: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let selection = Self::parse_selection(selection)?;
+        let reader = slf.reader.clone();
+        future_into_py(slf.py(), async move {
+            let batch = reader
+                .take_range(start, length, selection)
+                .await
+                .infer_error()?;
+            Ok(PyArrowType(batch))
+        })
+    }
+
     /// The distinct rows of the windows at `indices`, and a batch with one row per
     /// window: for each column the positions of its rows among them, or a mask.
     #[pyo3(signature = (indices, *, selection=None, _positions=None))]
