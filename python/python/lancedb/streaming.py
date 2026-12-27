@@ -1805,9 +1805,9 @@ def sample_seed(shuffle_seed: int, epoch: int, position: int) -> int:
     """Derive the random seed of one sample.
 
     The seed is a hash of the three arguments and nothing else, so a restarted
-    run computes the same seeds without storing any random state. It is the first
-    8 bytes of the BLAKE2b digest of ``"{shuffle_seed}:{epoch}:{position}"``, read
-    as a big-endian integer with the top bit cleared.
+    run computes the same seeds without storing any random state. It is the BLAKE2b
+    digest of ``"{shuffle_seed}:{epoch}:{position}"``, computed with
+    ``digest_size=8``, read as a big-endian integer and shifted right by one bit.
 
     [StreamingDataset][lancedb.streaming.StreamingDataset] calls this for every
     sample when ``pass_sample_info=True``. Call it directly to seed samples from
