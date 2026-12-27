@@ -35,9 +35,11 @@ Use `take_range(start, length)` on a Python identity permutation when each
 training sample is a span of consecutive rows. Offsets count live rows in the
 current permutation, including any `with_skip` and `with_take` bounds. The read
 uses the selected columns and applies the configured format and transforms.
-For tables with real-time writes enabled, use
+
+`take_range` doesn't support tables with the
+[Realtime Engine](/tables/realtime-engine) (RTE) enabled. On an RTE table, use
 `table.take_offsets(..., preserve_order=True).use_rte(False)` to read base-table
-rows in order until `take_range` supports these tables.
+rows in order.
 
 ```python
 frames = db.open_table("frames")
