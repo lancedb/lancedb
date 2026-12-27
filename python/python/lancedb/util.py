@@ -13,6 +13,7 @@ import re
 import sys
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -754,7 +755,16 @@ def _sql_arrow_type(element: str) -> Optional[str]:
     return None
 
 
+@dataclass
+class _WrappedTime:
+    """A scalar wrapper dispatches its time directly, bypassing array casts."""
+
+    value: Union[time, pa.Time32Scalar, pa.Time64Scalar]
+
+
 def _array_element_to_sql(value) -> str:
+    if isinstance(value, _WrappedTime):
+        return _nested_value_to_sql(value.value)
     if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
         return _array_element_to_sql(value.value if value.is_valid else None)
     # make_array cannot coerce different time units, even across nested lists.
@@ -772,27 +782,34 @@ def _array_element_to_sql(value) -> str:
     return _nested_value_to_sql(value)
 
 
+def _prepare_wrapped_element(value, units, path, in_list):
+    prepared = _prepare_struct_element(value, units, path)
+    if in_list and isinstance(prepared, (time, pa.Time32Scalar, pa.Time64Scalar)):
+        return _WrappedTime(prepared)
+    return prepared
+
+
 def _prepare_struct_element(value, units, path=(), in_list=False):
     """Expand wrappers once and record the time units that survive SQL rendering."""
     if value is None or type(value) in (str, int, float, bool):
         return value
     if isinstance(value, pa.Scalar) and not value.is_valid:
         return None
-    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar, Enum)):
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
         return _prepare_struct_element(value.value, units, path, in_list)
+    if isinstance(value, (Enum, _WrappedTime)):
+        return _prepare_wrapped_element(value.value, units, path, in_list)
     if isinstance(value, pydantic.BaseModel):
         from .pydantic import model_to_dict
 
-        value = model_to_dict(value)
+        return _prepare_wrapped_element(model_to_dict(value), units, path, in_list)
     if isinstance(value, np.ndarray) and value.dtype == object:
-        return _prepare_struct_element(value.tolist(), units, path, in_list)
+        return _prepare_wrapped_element(value.tolist(), units, path, in_list)
     if isinstance(value, (set, frozenset)):
         value = _set_to_list(value)
     if isinstance(value, (time, pa.Time32Scalar, pa.Time64Scalar)):
-        if path:
-            # Python lists render time elements as nanoseconds.
-            unit = "us" if isinstance(value, time) else value.type.unit
-            units.setdefault(path, set()).add("ns" if in_list else unit)
+        unit = "us" if isinstance(value, time) else value.type.unit
+        units.setdefault(path, set()).add("ns" if in_list else unit)
     elif isinstance(value, (dict, pa.StructScalar)):
         return {
             key: _prepare_struct_element(value[key], units, (*path, key))
@@ -804,10 +821,7 @@ def _prepare_struct_element(value, units, path=(), in_list=False):
         for item in value.values:
             _prepare_struct_element(item, units, path)
     elif (
-        path
-        and isinstance(
-            value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar)
-        )
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
         and _list_of_times(value.type)
         and len(value.values) > 0
     ):
@@ -821,12 +835,21 @@ def _prepare_struct_element(value, units, path=(), in_list=False):
     return value
 
 
+def _unwrap_times(value):
+    if isinstance(value, _WrappedTime):
+        return value.value
+    if isinstance(value, list):
+        return [_unwrap_times(item) for item in value]
+    return value
+
+
 def _struct_element_to_sql(value, mixed_fields, path=()) -> str:
     if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
         return _struct_element_to_sql(
             value.value if value.is_valid else None, mixed_fields, path
         )
     if path in mixed_fields:
+        value = _unwrap_times(value)
         if mixed_fields[path] == "us":
             if isinstance(value, pa.Time32Scalar):
                 value = value.cast(pa.time64("us"))

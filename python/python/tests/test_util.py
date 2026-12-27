@@ -857,6 +857,43 @@ def test_update_nested_time_list_in_struct(mem_db, times):
     ]
 
 
+@pytest.mark.parametrize("wrapper", ["enum", "array", "model"])
+def test_filter_wrapped_microsecond_times(mem_db, wrapper):
+    from enum import Enum
+
+    from pydantic import RootModel
+
+    class Start(Enum):
+        AT = time(0, 0, 2, 123456)
+
+    at = Start.AT.value
+    wrapped = {
+        "enum": Start.AT,
+        "array": np.array(at, dtype=object),
+        "model": RootModel[time](at),
+    }[wrapper]
+    times = pa.array([[at]], pa.list_(pa.time64("us")))
+    table = mem_db.create_table("appointments", pa.table({"ats": times}))
+    assert table.count_rows(f"ats = {value_to_sql([wrapped])}") == 1
+    table.update(values={"ats": [wrapped, time(0, 0, 3)]})
+    assert table.to_arrow()["ats"][0].as_py() == [at, time(0, 0, 3)]
+
+
+def test_filter_wrapped_times_with_mixed_sibling(mem_db):
+    ats = pa.list_(pa.time64("us"))
+    event = pa.struct([("start", pa.time64("us")), ("ats", ats)])
+    events = pa.array(
+        [[{"start": 1_000_000, "ats": [1]}, {"start": 2_000_000, "ats": [2]}]],
+        pa.list_(event),
+    )
+    table = mem_db.create_table("appointments", pa.table({"events": events}))
+    first = pa.scalar(
+        {"start": 1, "ats": [1]}, pa.struct([("start", pa.time32("s")), ("ats", ats)])
+    )
+    second = {"start": time(0, 0, 2), "ats": [np.array(time(microsecond=2))]}
+    assert table.count_rows(f"events = {value_to_sql([first, second])}") == 1
+
+
 @pytest.mark.parametrize("wrapper", ["model", "enum", "set", "frozenset", "array"])
 def test_update_struct_times_in_wrappers(mem_db, wrapper):
     from enum import Enum
