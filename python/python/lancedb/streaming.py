@@ -24,6 +24,7 @@ import hashlib
 import heapq
 import json
 import logging
+import math
 import operator
 import os
 import pickle
@@ -2163,10 +2164,10 @@ class StreamingDataset(IterableDataset):
         that needs the failed bytes, and ``repair`` receives a one-window batch.
         To stop when a blob's file was deleted, see ``stop_on_missing_file``.
 
-        For large blobs, lower ``io_queue_depth`` and ``read_batch_size``, which
-        limit only the batches waiting for ``transform``. Also set
-        ``transform_queue_depth``, which has no limit by default, to limit the
-        transformed rows, since those hold the bytes if ``transform`` returns them.
+        For large blobs, lower ``read_batch_size`` to fetch fewer blobs at a
+        time. Lower ``io_queue_depth`` to buffer fewer batches before the
+        transform and ``transform_queue_depth`` to buffer fewer results when
+        the transform returns blob bytes.
         There is no byte cap. For a blob column with a span of ``L`` positions,
         a read batch fetches at most ``read_batch_size * L`` values for that column
         (fewer if windows overlap). The window transform may materialize one
@@ -2185,8 +2186,8 @@ class StreamingDataset(IterableDataset):
     block_size:
         Enables 2-phase shuffled reads: rows are shuffled at the granularity
         of contiguous blocks of exactly this many live rows, and each split
-        reads a rolling window of ``window_blocks`` blocks at a time instead
-        of taking individual rows by row-id.  This trades some randomness
+        reads a rolling window of nearby blocks instead of taking individual
+        rows by row-id.  This trades some randomness
         for I/O that is mostly contiguous range scans (or, when ``filter``
         is set, sparse takes of just the live rows) rather than one row-id
         take per row, which is far cheaper on object storage.  ``None`` (the
@@ -2201,9 +2202,10 @@ class StreamingDataset(IterableDataset):
         a block; as in 1-phase, fewer than ``num_splits`` rows are dropped
         per epoch.
     window_blocks:
-        Number of blocks kept in RAM per split at once in 2-phase mode.
-        Larger windows shuffle across more rows at the cost of more memory;
-        must be at least 1.  Requires ``block_size``.  Defaults to
+        Sets the default shuffle distance in units of blocks in 2-phase mode.
+        Larger windows shuffle across more rows at the cost of more memory.
+        Each split may also hold blocks fetched ahead of its current window.
+        Must be at least 1.  Requires ``block_size``.  Defaults to
         ``DEFAULT_WINDOW_BLOCKS`` (8).
     max_shuffle_distance:
         Bounds how far, in rows, 2-phase shuffling may displace a row from
@@ -2211,9 +2213,8 @@ class StreamingDataset(IterableDataset):
         ``block_size``.  Smaller values shuffle less but let a block's RAM
         be reclaimed and refilled with the next block sooner; larger values
         shuffle more but hold blocks in RAM longer.  Defaults to
-        ``window_blocks * block_size``, so the default window actually
-        holds ``window_blocks`` blocks in RAM at once; pass this explicitly
-        to decouple the shuffle bound from ``window_blocks``.
+        ``window_blocks * block_size``. Pass this explicitly to set the
+        shuffle distance in rows.
     reshuffle_blocks_per_epoch:
         Whether ``epoch`` feeds into which blocks are assigned to which
         split, in addition to the row-level shuffle within each split's
@@ -2489,10 +2490,18 @@ class StreamingDataset(IterableDataset):
         stage.  When the combined count of in-flight transform futures and
         already-buffered rows for a split reaches
         ``transform_queue_depth * read_batch_size``, no new transforms are
-        submitted for that split until the consumer catches up.  Useful for
-        capping peak memory when the consumer (e.g. a GPU training step) is
-        slower than the transform stage.  Must be greater than zero.
-        ``None`` (the default) imposes no limit.
+        submitted for that split until there is room for another batch.
+        A small explicit value also limits how many transforms run at once.
+        If omitted, each DataLoader worker (or the main process without
+        workers) uses ``max(4, ceil(transform_parallelism / owned_splits) + 1)``,
+        where ``owned_splits`` is the number of splits it reads.  This lets every
+        transform thread stay busy, but buffers more on hosts with many cores:
+        with 32 transform threads and one split, up to 33 batches, or 2,112
+        samples at the default ``read_batch_size``.  Use a smaller positive value
+        for large rows or windows, or a larger value if training waits for data
+        and memory allows.  This limit counts samples per split.  With a window
+        plan, each window is one sample.  Pass ``None`` explicitly to allow
+        unlimited transform read-ahead.
     connection_factory:
         Optional picklable function that takes the table name and returns an
         open LanceDB table.  When set, pickling the dataset (as DataLoader
@@ -2571,7 +2580,7 @@ class StreamingDataset(IterableDataset):
         fill_value: Any = _UNSET,
         repair: Optional[Callable[[Exception, pa.RecordBatch], Any]] = None,
         stop_on_missing_file: bool = False,
-        transform_queue_depth: Optional[int] = None,
+        transform_queue_depth: Optional[int] = cast(Any, _UNSET),
         connection_factory: Optional[Callable[[str], Any]] = None,
         worker_info_override=None,
         policy_fingerprint: Optional[str] = None,
@@ -2838,7 +2847,9 @@ class StreamingDataset(IterableDataset):
                     "table: the server does not report which reads failed because "
                     "of a missing file"
                 )
-        if transform_queue_depth is not None and transform_queue_depth <= 0:
+        if transform_queue_depth is _UNSET:
+            transform_queue_depth = cast(Any, "auto")
+        elif transform_queue_depth is not None and transform_queue_depth <= 0:
             raise ValueError("transform_queue_depth must be greater than 0")
         if policy_fingerprint is not None:
             if not isinstance(policy_fingerprint, str):
@@ -3127,8 +3138,8 @@ class StreamingDataset(IterableDataset):
             # window_blocks is the primary residency knob: by default,
             # max_shuffle_distance (the displacement bound that actually
             # drives which blocks stay resident -- see
-            # _TwoPhaseSplitReader) is derived from it so that a split
-            # holds roughly window_blocks blocks in RAM at once. Passing
+            # _TwoPhaseSplitReader) is derived from it. A split can also hold
+            # blocks prefetched ahead of the window (io_queue_depth). Passing
             # max_shuffle_distance explicitly overrides that derivation.
             self._window_blocks = (
                 window_blocks if window_blocks is not None else DEFAULT_WINDOW_BLOCKS
@@ -4208,9 +4219,12 @@ class StreamingDataset(IterableDataset):
             )
         # None means no limit; otherwise cap rows per split to
         # transform_queue_depth batches worth (including in-flight transforms).
+        transform_queue_depth = self._transform_queue_depth
+        if transform_queue_depth == "auto":
+            transform_queue_depth = max(4, math.ceil(transform_workers / n) + 1)
         max_cooked_rows = (
-            self._transform_queue_depth * batch_size
-            if self._transform_queue_depth is not None
+            transform_queue_depth * batch_size
+            if transform_queue_depth is not None
             else None
         )
 
