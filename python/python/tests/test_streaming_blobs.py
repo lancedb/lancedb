@@ -574,10 +574,16 @@ def test_plans_without_a_base_version_are_rejected(table, tmp_path):
         StreamingDataset(table, permutation_table=plan, blob_columns=["image"])
 
 
-def test_window_plans_are_rejected(table):
+@pytest.mark.parametrize("shared_rows", [False, True])
+def test_window_plans_are_rejected(table, shared_rows):
     plan = permutation_builder(table).windows(4).split_sequential(fixed=1).execute()
-    with pytest.raises(ValueError, match="permutation of windows"):
-        StreamingDataset(table, permutation_table=plan, blob_columns=["image"])
+    with pytest.raises(ValueError, match="blob_columns cannot be combined"):
+        StreamingDataset(
+            table,
+            permutation_table=plan,
+            blob_columns=["image"],
+            shared_rows=shared_rows,
+        )
 
 
 # ---------------------------------------------------------------------------
