@@ -91,7 +91,9 @@ but group or order them differently, even when the
 
 ## Resuming Across Different Topologies {#resuming-across-different-topologies}
 
-When training across ranks, each rank owns its own subset of splits and only its own splits have exact progress. To
+When training across ranks, each rank owns its own subset of splits and only its own splits have exact progress. One
+rank's state can be right for the others only if all ranks have taken the same number of steps, and it can lag behind
+after an earlier resume or with `StreamingDataLoader`, so merge every rank's state. To
 resume on a different `world_size`, collect the `state_dict()` from every rank of the previous run and merge them with
 `StreamingDataset.merge_state_dicts` before calling `load_state_dict()` on the new run. The merge is topology-agnostic:
 pass the full list of per-rank states in, and hand the identical merged dict to every rank of the resumed job,

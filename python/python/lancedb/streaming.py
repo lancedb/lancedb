@@ -2887,14 +2887,19 @@ class StreamingDataset(IterableDataset):
         self._consumer_iterator_generation = 0
         self._consumer_iterator_lease: Optional[_ConsumerIteratorLease] = None
 
-        # Default sample count for splits without a per-split entry. A legacy
-        # scalar checkpoint can set it. Advancing one split must not change it
-        # for splits this process has not read.
+        # Number of samples each split has already been consumed.  At global
+        # step boundaries all splits have consumed this many samples, so a
+        # single scalar captures the topology-independent checkpoint state.
         self._resume_offset: int = 0
-        # Latest yielded-sample counts, including any loaded per-split baseline.
+        # Exact yielded-sample counts for splits this process has advanced.
+        # Missing entries use _resume_offset, which remains the lower-bound
+        # checkpoint inherited from an earlier uniform/global state.
         self._resume_samples: dict[int, int] = {}
-        # Latest permutation positions. They default to the corresponding sample
-        # counts and can advance further when on_transform_error skips rows.
+        # Permutation position each split has consumed through, keyed by
+        # global split index.  Equal to _resume_offset for every split unless
+        # on_transform_error skipped rows, in which case skipped positions
+        # push the watermark of the affected splits further ahead.  Splits
+        # this instance has never iterated have no entry.
         self._resume_positions: dict[int, int] = {}
 
         base_only = False
@@ -4530,6 +4535,13 @@ class StreamingDataset(IterableDataset):
                                 batch_size=1,
                             )
 
+                    def _update_progress_stats() -> None:
+                        if not real_worker:
+                            self._resume_offset = min(
+                                initial_samples[j] + local_consumed[j] for j in range(n)
+                            )
+                        _update_stats()
+
                     t_consumer_start = time.perf_counter()
 
                     if self._pack_sequences is not None:
@@ -4593,7 +4605,7 @@ class StreamingDataset(IterableDataset):
                             row, fetch_ms, tx_ms, queue_wait_ms = _yield_row(i)
                             if consumed + 1 < catch_up_to:
                                 heapq.heappush(pending, (consumed + 1, my_splits[i], i))
-                            _update_stats()
+                            _update_progress_stats()
                             _emit_sample_metrics(
                                 fetch_ms, tx_ms, queue_wait_ms, t_consumer_start
                             )
@@ -4622,10 +4634,12 @@ class StreamingDataset(IterableDataset):
                         for i in range(n):
                             row, fetch_ms, tx_ms, queue_wait_ms = _yield_row(i)
 
-                            # Refresh shared-memory stats after each cycle so
-                            # the parent can observe worker pipeline depth.
+                            # After the last split in each cycle: update the
+                            # global offset and refresh the shared-memory stats
+                            # so the main process can observe pipeline depth
+                            # even when __iter__ runs in a worker process.
                             if i == n - 1:
-                                _update_stats()
+                                _update_progress_stats()
 
                             _emit_sample_metrics(
                                 fetch_ms, tx_ms, queue_wait_ms, t_consumer_start
@@ -4990,15 +5004,21 @@ class StreamingDataset(IterableDataset):
         boundary, so calling this method after one has started raises
         ``RuntimeError`` instead of returning stale producer state.
 
-        The dict records this reader's ``rank``, ``world_size``, and
-        ``owned_splits`` (including splits with no progress). In row mode,
+        The dict records this reader's ``rank`` and ``owned_splits``
+        (including splits with no progress). In row mode,
         ``positions_consumed_per_split`` records how far each split's
         permutation has advanced, which can differ from the sample count
-        when ``on_transform_error`` skips rows. Entries for unowned splits
-        retain the loaded baseline or start at zero. Combine state dicts
-        from every rank with
-        [merge_state_dicts][lancedb.streaming.StreamingDataset.merge_state_dicts]
-        before resuming on a different topology.
+        when ``on_transform_error`` skips rows.
+
+        Entries for unowned splits are estimates, not recorded progress. One
+        rank's state can be right for the other ranks only if all ranks have taken
+        the same number of steps. The estimates can also lag behind after
+        ``load_state_dict`` or when using
+        [StreamingDataLoader][lancedb.streaming.StreamingDataLoader], which
+        replays rows on the other ranks. The safe way to resume is to combine the
+        state dicts from every rank with
+        [merge_state_dicts][lancedb.streaming.StreamingDataset.merge_state_dicts],
+        which takes each split only from its owners.
 
         Packed state includes partial token buffers and emitted block counts
         for every logical split. When packing is sharded, merge every rank
@@ -5043,7 +5063,6 @@ class StreamingDataset(IterableDataset):
         return dict(
             state,
             rank=self._rank,
-            world_size=self._world_size,
             owned_splits=list(self._rank_splits),
         )
 
@@ -5549,6 +5568,10 @@ class StreamingDataset(IterableDataset):
                 split, self._resume_samples.get(split, self._resume_offset)
             )
             self._resume_positions[split] = max(current, int(position))
+        self._resume_offset = min(
+            self._resume_samples.get(split, self._resume_offset)
+            for split in range(self._num_splits)
+        )
         self._consumer_checkpoint_requires_uniform |= require_uniform
 
     # The plan as built by the constructor, while another version is read.
@@ -5763,15 +5786,15 @@ class StreamingDataset(IterableDataset):
 
         >>> rank0 = {
         ...     "shuffle_seed": 0, "num_splits": 2, "epoch": 0,
-        ...     "rank": 0, "world_size": 2, "owned_splits": [0],
-        ...     "samples_consumed_per_split": [3, 0],
-        ...     "positions_consumed_per_split": [5, 0],
+        ...     "rank": 0, "owned_splits": [0],
+        ...     "samples_consumed_per_split": [3, 3],
+        ...     "positions_consumed_per_split": [5, 3],
         ... }
         >>> rank1 = {
         ...     "shuffle_seed": 0, "num_splits": 2, "epoch": 0,
-        ...     "rank": 1, "world_size": 2, "owned_splits": [1],
-        ...     "samples_consumed_per_split": [0, 3],
-        ...     "positions_consumed_per_split": [0, 4],
+        ...     "rank": 1, "owned_splits": [1],
+        ...     "samples_consumed_per_split": [3, 3],
+        ...     "positions_consumed_per_split": [3, 4],
         ... }
         >>> merged = StreamingDataset.merge_state_dicts([rank0, rank1])
         >>> merged["positions_consumed_per_split"]
@@ -5853,7 +5876,6 @@ class StreamingDataset(IterableDataset):
                     return merged
                 raise ValueError("an already merged checkpoint must be loaded directly")
             merged.pop("rank", None)
-            merged.pop("world_size", None)
             merged["owned_splits"] = None
         else:
             warnings.warn(

@@ -586,12 +586,29 @@ def test_resumability_state_dict_is_topology_independent(lance_table):
                 next(it)
 
     state_dicts = [ds.state_dict() for ds in datasets]
+    for state in state_dicts:
+        del state["rank"], state["owned_splits"]
     for rank in range(1, world_size):
         assert state_dicts[rank] == state_dicts[0], (
             f"state_dict from rank {rank} differs from rank 0.\n"
             f"  rank 0:    {state_dicts[0]}\n"
             f"  rank {rank}: {state_dicts[rank]}"
         )
+
+
+def test_one_ranks_state_resumes_every_rank_in_lockstep(lance_table):
+    """Rank 0's unmerged state is enough when both ranks took the same steps."""
+    world_size, steps = 2, 4
+    rows = steps * NUM_SPLITS // world_size
+    states = [
+        _checkpoint_after(_make_dataset(lance_table, rank, world_size), rows)
+        for rank in range(world_size)
+    ]
+    for rank in range(world_size):
+        expected = _samples(_make_dataset(lance_table, rank, world_size))[rows:]
+        resumed = _make_dataset(lance_table, rank, world_size)
+        resumed.load_state_dict(states[0])
+        assert _samples(resumed) == expected
 
 
 def test_resumability_round_trip_is_deterministic(lance_table):
@@ -3371,10 +3388,7 @@ def test_merge_state_dicts_preserves_each_ranks_resume(
     for rank, state in enumerate(states):
         owned = (split_ranks or [0, 1]).index(rank)
         assert state["rank"] == rank
-        assert state["world_size"] == 2
         assert state["owned_splits"] == [owned]
-        assert state["samples_consumed_per_split"][1 - owned] == 0
-        assert state["positions_consumed_per_split"][1 - owned] == 0
 
 
 @pytest.mark.parametrize("num_workers", [None, 0, 1, 2])
@@ -3428,7 +3442,7 @@ def test_merge_state_dicts_ignores_loaded_progress_on_unowned_splits(lance_table
     assert merged["samples_consumed_per_split"] == [8, 4]
     assert merged["positions_consumed_per_split"] == [8, 4]
     assert merged["owned_splits"] is None
-    assert "rank" not in merged and "world_size" not in merged
+    assert "rank" not in merged
     with pytest.raises(ValueError, match="already merged"):
         StreamingDataset.merge_state_dicts([merged, state1])
 
@@ -3454,7 +3468,7 @@ def test_merge_state_dicts_keeps_legacy_maxima_with_warning(lance_table):
     legacy = {
         key: value
         for key, value in state.items()
-        if key not in {"rank", "world_size", "owned_splits"}
+        if key not in {"rank", "owned_splits"}
     }
     rank0 = dict(legacy, samples_consumed_per_split=[2, 0])
     del rank0["positions_consumed_per_split"]
@@ -4218,7 +4232,7 @@ def test_packed_merge_keeps_legacy_maximum_with_warning(packed_merge_table):
         {
             key: value
             for key, value in state.items()
-            if key not in {"rank", "world_size", "owned_splits"}
+            if key not in {"rank", "owned_splits"}
         }
         for state in states
     ]
