@@ -757,9 +757,17 @@ def _sql_arrow_type(element: str) -> Optional[str]:
 
 @dataclass
 class _WrappedTime:
-    """A scalar wrapper dispatches its time directly, bypassing array casts."""
+    """A wrapper dispatches its time or typed time list without array casts."""
 
-    value: Union[time, pa.Time32Scalar, pa.Time64Scalar]
+    value: Union[time, pa.Scalar]
+
+
+def _is_arrow_time_list(value) -> bool:
+    return (
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
+        and value.is_valid
+        and _list_of_times(value.type)
+    )
 
 
 def _array_element_to_sql(value) -> str:
@@ -773,18 +781,17 @@ def _array_element_to_sql(value) -> str:
     if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
         if value.type.unit != "ns":
             value = value.cast(pa.time64("ns"))
-    if (
-        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
-        and value.is_valid
-        and _list_of_times(value.type)
-    ):
+    if _is_arrow_time_list(value):
         value = value.cast(_with_nanosecond_times(value.type))
     return _nested_value_to_sql(value)
 
 
 def _prepare_wrapped_element(value, units, path, in_list):
     prepared = _prepare_struct_element(value, units, path)
-    if in_list and isinstance(prepared, (time, pa.Time32Scalar, pa.Time64Scalar)):
+    if in_list and (
+        isinstance(prepared, (time, pa.Time32Scalar, pa.Time64Scalar))
+        or _is_arrow_time_list(prepared)
+    ):
         return _WrappedTime(prepared)
     return prepared
 
@@ -820,11 +827,7 @@ def _prepare_struct_element(value, units, path=(), in_list=False):
     elif _is_struct_list(value):
         for item in value.values:
             _prepare_struct_element(item, units, path)
-    elif (
-        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
-        and _list_of_times(value.type)
-        and len(value.values) > 0
-    ):
+    elif _is_arrow_time_list(value) and len(value.values) > 0:
         child_type = value.type.value_type
         if pa.types.is_time(child_type):
             # Even a null child of a non-empty time list gets a typed SQL cast.

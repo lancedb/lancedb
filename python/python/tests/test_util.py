@@ -879,6 +879,40 @@ def test_filter_wrapped_microsecond_times(mem_db, wrapper):
     assert table.to_arrow()["ats"][0].as_py() == [at, time(0, 0, 3)]
 
 
+@pytest.mark.parametrize(
+    "times",
+    [
+        pa.list_(pa.time64("us")),
+        pa.large_list(pa.time32("ms")),
+        pa.list_(pa.time32("s"), 1),
+    ],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_wrapped_arrow_time_lists(mem_db, times):
+    from enum import Enum
+
+    from pydantic import RootModel
+
+    class Starts(Enum):
+        ATS = pa.scalar([1], times)
+
+    array = np.empty((), dtype=object)
+    array[()] = Starts.ATS.value
+    nested = pa.list_(pa.list_(times.value_type))
+    event = pa.struct([("ats", nested)])
+    events = pa.array([[{"ats": [[2]]}, {"ats": [[1]]}]], pa.list_(event))
+    table = mem_db.create_table(
+        "appointments",
+        pa.table(
+            {"ats": pa.array([[[1]]], nested), "events": pa.array([None], events.type)}
+        ),
+    )
+    for wrapped in (Starts.ATS, array, RootModel[object](Starts.ATS.value)):
+        assert table.count_rows(f"ats = {value_to_sql([wrapped])}") == 1
+        table.update(values={"events": [events[0].values[0], {"ats": [wrapped]}]})
+        assert table.to_arrow()["events"][0].equals(events[0])
+
+
 def test_filter_wrapped_times_with_mixed_sibling(mem_db):
     ats = pa.list_(pa.time64("us"))
     event = pa.struct([("start", pa.time64("us")), ("ats", ats)])
