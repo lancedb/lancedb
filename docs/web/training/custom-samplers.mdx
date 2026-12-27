@@ -1,0 +1,72 @@
+---
+title: "Use a custom sampler"
+sidebarTitle: "Custom samplers"
+description: "Choose which LanceDB rows PyTorch reads, group them into batches, and resume from a training checkpoint."
+icon: list
+availability:
+  embedded: available
+  enterprise: available
+---
+
+import { PyOnlineWindows } from '/snippets/online_windows.mdx';
+import { PyLengthBatches } from '/snippets/length_batches.mdx';
+
+A **sampler** chooses which items PyTorch reads and in what order. A **batch sampler** also decides which items belong in each batch. With an identity [Permutation](/training/permutation), an index is a zero-based row position in a table snapshot. PyTorch asks the sampler for positions, reads the corresponding data, then calls `collate_fn` to assemble the fetched items into model inputs. Put row selection in the sampler so it happens before the read.
+
+| When you need | Use |
+|---|---|
+| Streaming reads with built-in shuffling, preprocessing, and checkpointing | [StreamingDataset](/training/data-loading) |
+| A fixed row order you can build and share ahead of time, with batches formed by the loader | [StreamingDataset with a saved permutation](/training/data-loading#reusing-a-persisted-plan) |
+| Windows chosen as training runs, or control over exactly which rows go in a batch | `Permutation` with a PyTorch `DataLoader` and your own `sampler` or `batch_sampler` |
+
+Both examples were tested on CPU with LanceDB Embedded 0.42.1, PyTorch 2.9.1, and Python 3.12. Save each example as a Python script so the data loader can import it in worker processes.
+
+```bash
+python -m pip install "lancedb==0.42.1" "torch==2.9.1"
+```
+
+## Choose windows as training runs {#online-windows}
+
+Each sampler request contains a start position and a length. The dataset adapter fetches the whole window as one item, so `batch_size=None` turns off automatic batching. This example reads one time series and draws a variable-length window for each step. For tables with multiple series or episodes, choose a start and length within a single series or episode.
+
+The window at a given step depends only on that step, the seed, and the table snapshot. The data loader can request future windows while the model trains. After each optimizer step, the training loop saves the next step alongside the model, optimizer, and table version.
+
+<CodeBlock filename="online_windows.py" language="Python" icon="python">
+{PyOnlineWindows}
+</CodeBlock>
+
+Use a new run directory for a fresh model. The second command reopens the same checkpoint, starts at step 5, and trains through step 11 with a different worker count.
+
+```bash
+python online_windows.py window-run 5
+python online_windows.py window-run 12 --workers 0
+```
+
+## Group audio clips of similar length across GPUs {#length-batches}
+
+Padding takes each clip up to the longest clip in its batch. To cut down on padding, read just the clip lengths to build batches of similar-length clips. Each GPU process, or **rank**, builds the same ordered list of global batches from the pinned snapshot and seed. Each rank's batch sampler yields an equal, disjoint slice of each global batch. Drop incomplete batches within each length group so every rank has the same number of examples per step.
+
+Run `python length_batches.py` to see the clip IDs and tensor shapes for two simulated ranks on CPU. In a distributed job, each process calls `make_loader` with its own `rank` and the shared number of ranks, `world_size`. Workers fetch the selected audio rows in batches. The collate function pads the waveforms after the read.
+
+<CodeBlock filename="length_batches.py" language="Python" icon="python">
+{PyLengthBatches}
+</CodeBlock>
+
+## Resume from what the model trained on {#resume}
+
+**Save the next batch the model should train on.** Workers read ahead, so the sampler may already have handed out batch 11 while the model has only finished batch 5. In that case the checkpoint must resume at batch 6. A checkpoint taken from the sampler's live position would skip some of the prefetched batches.
+
+1. Pin the table with `table.checkout(version)` before planning or opening worker readers. Record the table identity and version, and retain that version for as long as the checkpoint is needed.
+2. Save the model, optimizer, and the progress they represent together. With gradient accumulation, checkpoint after an optimizer step and count all batches that contributed to it. Also save the epoch, sampler seed and settings, and any random state needed to reproduce training. If the sampler uses a stateful generator, save its state at the trained position or replay it from its original seed up to that position.
+3. Reopen the table at the saved version. For the audio example, rebuild the same plan and pass the number of completed global batches as `trained_batches` on every rank. In a distributed run, agree on the completed step across ranks before saving it.
+
+You can change `num_workers` in these examples. The sampler runs in the training process, and workers return requests in order. The same requests are regenerated from the training checkpoint. If preprocessing uses randomness, seed it per sample or restore its state separately.
+
+Changing the number of GPUs changes the rank slices. The audio example preserves the **global batch sequence** when the new rank count divides the same global batch size. Individual GPUs receive different slices, and model updates can differ with the new distributed layout. If a sampler uses the rank or world size to generate the global order, keep that layout for exact resume. The online-window script shows a single training process.
+
+## Limits {#limits}
+
+- A sampler that uses the latest loss or model output to choose the next batch needs `num_workers=0` for exact feedback and resume. With background workers, later choices may already have been made before that feedback arrives. Save the sampler's feedback state with the model.
+- With a saved permutation, `StreamingDataset` forms batches from its splits. Changing the worker layout can change which rows land in each batch. Use a PyTorch batch sampler when those batch boundaries are part of your sampling policy.
+- `Permutation` leaves the loading pipeline to your application. PyTorch can prefetch requests, while the [StreamingDataset pipeline](/training/data-loading) also manages LanceDB read-ahead, blob-byte fetching with `blob_columns` where available, a preprocessing `transform` step, and built-in data checkpointing.
+- `take_offsets` gathers the positions you request. Long windows can incur many storage reads. The window example is best suited to short reads. If the table is growing, build a new reader against a newer snapshot when you are ready to see new rows.
