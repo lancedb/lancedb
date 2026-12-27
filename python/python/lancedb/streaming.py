@@ -52,6 +52,7 @@ from .permutation import (
     Permutation,
     PermutationBuilder,
     Transforms,
+    WindowBatch,
     permutation_builder,
     _extract_plan_base_pin,
     _is_persisted_plan,
@@ -1894,6 +1895,28 @@ class StreamingDataset(IterableDataset):
         are yielded.  Receives one batch at a time and must return an iterable
         whose length equals the number of rows in the batch.  When ``None``
         (the default) rows are returned as plain Python dicts.
+    shared_rows:
+        For a plan made of windows of rows, whether ``transform`` runs once per
+        distinct row instead of once per window.  Overlapping windows share rows,
+        so by default a transform that decodes images decodes a frame again for
+        each window it is in.  With ``True``, each fetch of ``read_batch_size``
+        windows reads their distinct rows once and passes them to ``transform``
+        as an ordinary batch of rows.  It must return one dict per row.  The
+        dataset then builds each window from those dicts.  It stacks a column if
+        its values in the window are all tensors or all NumPy arrays, and collects
+        them in a list otherwise, so the samples are the ones that an equivalent
+        transform of whole windows returns.  Tensors and
+        arrays are copied.  Other Python objects are not, including any tensors and
+        arrays in them, so windows that share a row share its objects.  A window
+        fails if the transform of any of its rows fails, or if its rows cannot be
+        combined, such as arrays of different shapes or dicts with different keys.
+        If several of its rows fail, a callable ``on_transform_error`` gets each
+        error, and the window is skipped only if it returns ``True`` for all of
+        them.  ``repair`` gets the first one.  Checkpoints do not
+        depend on this setting.  Rows are only shared within a fetch, so it helps
+        when windows next to each other in the plan overlap.  ``split_random``
+        scatters them unless it gets a ``clump_size``, such as
+        ``read_batch_size``.  Experimental, and may change.
     transform_parallelism:
         Maximum number of transforms to run concurrently.  Must be greater
         than zero.  When ``None`` (the default), uses ``os.cpu_count()`` or 1
@@ -2076,6 +2099,7 @@ class StreamingDataset(IterableDataset):
         filter: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
+        shared_rows: bool = False,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
         pack_label_column: Optional[str] = None,
@@ -2363,6 +2387,7 @@ class StreamingDataset(IterableDataset):
         self._filter = filter
         self._use_scalar_index = use_scalar_index
         self._transform = transform
+        self._shared_rows = bool(shared_rows)
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
         self._pack_label_column = pack_label_column
@@ -2689,6 +2714,10 @@ class StreamingDataset(IterableDataset):
                 "pack_sequences cannot be combined with a permutation of windows; "
                 "a window is already one fixed sample"
             )
+        if self._shared_rows and (
+            self._perm_table is None or not _is_window_plan(self._perm_table.schema)
+        ):
+            raise ValueError("shared_rows requires a permutation of windows")
 
         # Keep the original connection identity and use the selected snapshot
         # for generation and projected schema.
@@ -3381,7 +3410,9 @@ class StreamingDataset(IterableDataset):
                 )
                 if self._columns is not None:
                     perm = perm.select_columns(self._columns)
-                perm = perm.with_transform(Transforms.arrow2arrow)
+                perm = perm.with_transform(Transforms.arrow2arrow).with_shared_rows(
+                    self._shared_rows
+                )
                 sample_count = self._resume_samples.get(split_idx, self._resume_offset)
                 # Both modes resume from absolute permutation positions. Packing
                 # stores them separately because it also checkpoints partial blocks.
@@ -3531,7 +3562,8 @@ class StreamingDataset(IterableDataset):
             t0 = time.perf_counter()
             batch = perm.__getitems__(indices)
             fetch_dt = time.perf_counter() - t0
-            nbytes = batch.nbytes
+            rows = batch.rows if isinstance(batch, WindowBatch) else batch
+            nbytes = rows.nbytes
             fetch_ns = round(fetch_dt * 1_000_000_000)
             with self._worker_stats.get_lock():
                 stats_raw[_STAT_BYTES_LOADED] += nbytes
@@ -3592,22 +3624,76 @@ class StreamingDataset(IterableDataset):
                     "transform and pass on_transform_error='skip'."
                 )
 
-        def _transform_isolated(abs_start, batch, batch_exc):
-            """Re-run the transform on single-row slices to isolate failures."""
-            out = []
-            skipped = 0
-            filled = 0
-            first_exc = None
+        def _check_rows(rows: list, num_rows: int) -> None:
+            _check_row_count(rows, num_rows)
+            if self._shared_rows and not all(isinstance(row, dict) for row in rows):
+                raise TypeError(
+                    "shared_rows requires a transform that returns one dict per row"
+                )
+
+        def _row_outcomes(batch):
+            """Transform one row at a time, yielding (input, output, errors)."""
             for j in range(batch.num_rows):
                 row_batch = batch.slice(j, 1)
                 try:
                     rows = list(final_transform(row_batch))
                 except Exception as exc:
-                    if not _should_continue(exc):
-                        raise
+                    yield row_batch, None, [exc]
+                    continue
+                _check_rows(rows, 1)
+                yield row_batch, rows[0], []
+
+        def _window_outcomes(batch):
+            """Like _row_outcomes, for windows that share rows.
+
+            Each distinct row is transformed once. A window fails with the errors of
+            all of its rows that failed, or because its rows cannot be combined.
+            """
+            rows = []
+            row_errors = []
+            for _, row, errors in _row_outcomes(batch.rows):
+                rows.append(row)
+                row_errors.append(errors)
+            for j in range(len(batch)):
+                indices = {name: idx[j : j + 1] for name, idx in batch.indices.items()}
+                used = sorted({i for idx in indices.values() for i in idx[0].tolist()})
+                errors = [exc for i in used for exc in row_errors[i]]
+                row = None
+                if not errors:
+                    good = [rows[i] for i in used]
+                    positions = {
+                        name: np.searchsorted(used, idx)
+                        for name, idx in indices.items()
+                    }
+                    window = WindowBatch(batch.rows, positions)._with_rows(good)
+                    try:
+                        row = window.assemble()[0]
+                    except Exception as exc:
+                        errors = [exc]
+                if errors:
+                    yield WindowBatch(batch.rows, indices).assemble(), None, errors
+                else:
+                    yield None, row, []
+
+        def _transform_isolated(abs_start, batch, batch_exc):
+            """Re-run the transform on single rows to isolate failures."""
+            out = []
+            skipped = 0
+            filled = 0
+            first_exc = None
+            outcomes = (
+                _window_outcomes(batch)
+                if isinstance(batch, WindowBatch)
+                else _row_outcomes(batch)
+            )
+            for j, (row_batch, row, errors) in enumerate(outcomes):
+                if errors:
+                    for exc in errors:
+                        if not _should_continue(exc):
+                            raise exc
                     if on_error == "fill":
                         row = (
-                            self._repair(exc, row_batch)
+                            self._repair(errors[0], row_batch)
                             if self._repair is not None
                             else deepcopy(self._fill_value)
                         )
@@ -3616,10 +3702,9 @@ class StreamingDataset(IterableDataset):
                         continue
                     skipped += 1
                     if first_exc is None:
-                        first_exc = exc
+                        first_exc = errors[0]
                     continue
-                _check_row_count(rows, 1)
-                out.append((abs_start + j, rows[0]))
+                out.append((abs_start + j, row))
             if filled:
                 with self._filled_count.get_lock():
                     self._filled_count.value += filled
@@ -3627,20 +3712,29 @@ class StreamingDataset(IterableDataset):
                 logger.warning(
                     "Skipped %d of %d rows whose transform failed (first error: %r)",
                     skipped,
-                    batch.num_rows,
+                    len(batch),
                     first_exc if first_exc is not None else batch_exc,
                 )
             return out, skipped
 
         def _transform_batch(abs_start, batch):
             """Apply the transform, returning ([(abs_pos, row), ...], skipped)."""
+            shared = isinstance(batch, WindowBatch)
+            source = batch.rows if shared else batch
             try:
-                rows = list(final_transform(batch))
+                rows = list(final_transform(source))
             except Exception as exc:
                 if not _should_continue(exc):
                     raise
                 return _transform_isolated(abs_start, batch, exc)
-            _check_row_count(rows, batch.num_rows)
+            _check_rows(rows, source.num_rows)
+            if shared:
+                try:
+                    rows = batch._with_rows(rows).assemble()
+                except Exception as exc:
+                    if not _should_continue(exc):
+                        raise
+                    return _transform_isolated(abs_start, batch, exc)
             return [(abs_start + j, row) for j, row in enumerate(rows)], 0
 
         def _tx_call_guarded(abs_start, batch, fetch_ms):
@@ -3729,7 +3823,7 @@ class StreamingDataset(IterableDataset):
                     break  # split exhausted
 
         def _current_queue_depths() -> tuple[int, int]:
-            raw_q = sum(batch.num_rows for q in raw_batches for _, batch, _ in q)
+            raw_q = sum(len(batch) for q in raw_batches for _, batch, _ in q)
             cooked_q = sum(len(q) for q in cooked)
             return raw_q, cooked_q
 
@@ -4069,9 +4163,7 @@ class StreamingDataset(IterableDataset):
         batches.  Returns 0 when not iterating.
         """
         if self._raw_batches_ref is not None:
-            return sum(
-                batch.num_rows for q in self._raw_batches_ref for _, batch, _ in q
-            )
+            return sum(len(batch) for q in self._raw_batches_ref for _, batch, _ in q)
         return int(self._worker_stats.get_obj()[_STAT_RAW])
 
     @property
@@ -4322,6 +4414,7 @@ class StreamingDataset(IterableDataset):
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
+        self._shared_rows = getattr(self, "_shared_rows", False)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(
