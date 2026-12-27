@@ -3819,12 +3819,9 @@ def test_packed_labels_align_and_resume_after_rank_change(
     expected_ids = reference(documents, 9, 0)
     expected_labels = reference(labels, -100, -100)
     ranks = [StreamingDataset(table, world_size=2, rank=i, **kwargs) for i in range(2)]
-    stale = ranks[0].state_dict()
     iters = [iter(ds) for ds in ranks]
     blocks = [next(it) for it in iters]
-    state = StreamingDataset.merge_state_dicts(
-        [stale, *(ds.state_dict() for ds in ranks)]
-    )
+    state = StreamingDataset.merge_state_dicts([ds.state_dict() for ds in ranks])
     for it in iters:
         it.close()
     assert state["blocks_emitted_per_split"] == [1, 1]
@@ -4139,6 +4136,98 @@ def test_pack_sequences_checkpoint_resumes_on_new_topology(tmp_path):
     assert [block["doc_ids"].tolist() for block in actual_remaining] == [
         block["doc_ids"].tolist() for block in reference[2:]
     ]
+
+
+def _packed_rank_checkpoint(table, rank, blocks):
+    dataset = _packed_dataset(
+        table, 5, blocks_per_epoch=6, num_splits=2, rank=rank, world_size=2
+    )
+    return _checkpoint_after(dataset, blocks)
+
+
+@pytest.fixture
+def packed_merge_table(tmp_path):
+    return _create_token_table(
+        tmp_path, [[1], [2], [10, 11, 12, 13, 14, 15, 16, 17], [20]]
+    )
+
+
+def test_packed_merge_rejects_out_of_step_shared_readers(packed_merge_table):
+    ahead, behind, *rank1 = [
+        _packed_rank_checkpoint(packed_merge_table, rank, blocks)
+        for rank, blocks in ((0, 2), (0, 1), (1, 2), (1, 2))
+    ]
+    for states in ([ahead, behind, *rank1], [behind, ahead, *rank1]):
+        with pytest.raises(
+            ValueError, match=r"split 0 between ranks 0 and 0: blocks emitted"
+        ):
+            StreamingDataset.merge_state_dicts(states)
+
+    merged = StreamingDataset.merge_state_dicts([ahead, ahead, *rank1])
+    assert merged["blocks_emitted_per_split"] == [2, 2]
+
+
+@pytest.mark.parametrize("field", ["samples consumed", "pack buffer"])
+def test_packed_merge_rejects_replicas_with_equal_blocks(packed_merge_table, field):
+    rank0, rank1 = [
+        _packed_rank_checkpoint(packed_merge_table, rank, 1) for rank in range(2)
+    ]
+    replica = pickle.loads(pickle.dumps(rank1))
+    if field == "samples consumed":
+        replica["samples_consumed_per_split"][1] += 1
+    else:
+        replica["pack_buffers"][1]["tokens"][0] += 1
+    with pytest.raises(ValueError, match=rf"split 1 between ranks 1 and 1: {field}"):
+        StreamingDataset.merge_state_dicts([rank0, rank1, replica])
+
+
+def test_packed_merge_uses_only_owner_progress(packed_merge_table):
+    kwargs = dict(blocks_per_epoch=6, num_splits=2)
+    baseline = _checkpoint_after(_packed_dataset(packed_merge_table, 5, **kwargs), 4)
+    rank0 = _packed_dataset(packed_merge_table, 5, rank=0, world_size=2, **kwargs)
+    rank0.load_state_dict(baseline)
+    state0 = rank0.state_dict()
+    state1 = _packed_rank_checkpoint(packed_merge_table, 1, 1)
+    assert state0["blocks_emitted_per_split"] == [2, 2]
+
+    with pytest.raises(ValueError, match=r"no owner for split 1.*ranks \[0\]"):
+        StreamingDataset.merge_state_dicts([state0])
+    with pytest.raises(ValueError, match="same global step"):
+        StreamingDataset.merge_state_dicts([state0, state1])
+
+
+def test_packed_merge_copies_buffers_and_accepts_string_keys(packed_merge_table):
+    states = [_packed_rank_checkpoint(packed_merge_table, rank, 1) for rank in range(2)]
+    replica = dict(
+        states[1],
+        pack_buffers={
+            str(split): buffer for split, buffer in states[1]["pack_buffers"].items()
+        },
+    )
+    merged = StreamingDataset.merge_state_dicts([*states, replica])
+    states[1]["pack_buffers"][1]["tokens"].clear()
+    assert merged["pack_buffers"][1]["tokens"] == [15, 16, 17, 9]
+
+
+def test_packed_merge_keeps_legacy_maximum_with_warning(packed_merge_table):
+    states = [
+        _packed_rank_checkpoint(packed_merge_table, rank, blocks)
+        for rank, blocks in ((0, 1), (0, 2), (1, 2))
+    ]
+    legacy = [
+        {
+            key: value
+            for key, value in state.items()
+            if key not in {"rank", "world_size", "owned_splits"}
+        }
+        for state in states
+    ]
+    with pytest.warns(UserWarning, match="legacy.*without split ownership"):
+        merged = StreamingDataset.merge_state_dicts(legacy)
+    assert merged["blocks_emitted_per_split"] == [2, 2]
+    for mixed in ([legacy[1], states[2]], [states[1], legacy[2]]):
+        with pytest.raises(ValueError, match="legacy.*ownership-aware"):
+            StreamingDataset.merge_state_dicts(mixed)
 
 
 def test_rte_packed_projection_uses_the_plan_branch(tmp_path):
