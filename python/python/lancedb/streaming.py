@@ -2126,9 +2126,7 @@ class StreamingDataset(IterableDataset):
         fails every row it touches, so ``"skip"`` drops them; pass a callable to
         re-raise such errors. With windows, the policy applies to each window
         that needs the failed bytes, and ``repair`` receives a one-window batch.
-        A [BlobSourceChangedError][lancedb.exceptions.BlobSourceChangedError]
-        always stops iteration. To also stop when a blob's file was deleted,
-        see ``stop_on_missing_file``.
+        To stop when a blob's file was deleted, see ``stop_on_missing_file``.
 
         For large blobs, lower ``io_queue_depth`` and ``read_batch_size``, which
         limit only the batches waiting for ``transform``. Also set
@@ -2141,7 +2139,7 @@ class StreamingDataset(IterableDataset):
         bytes before that expansion.
 
         Checkpoints don't record this option; use ``policy_fingerprint`` to bind
-        them to it. ``blob_columns`` requires unpacked samples.
+        them to it. Not compatible with ``pack_sequences``.
     shuffle_clump_size:
         When set, rows are shuffled in contiguous groups of this size rather
         than individually.  Larger clumps improve I/O locality (important on
