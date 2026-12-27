@@ -191,22 +191,23 @@ def test_transform_receives_blob_as_large_binary(table, block_size, columns, exp
         assert schema.field("video").type == pa.large_binary()
 
 
+@pytest.mark.parametrize("struct", ["info", "camera-front", "camera front"])
 @pytest.mark.parametrize("windowed", [False, True])
-def test_nested_blob(tmp_path, windowed):
+def test_nested_blob(tmp_path, windowed, struct):
     info = pa.struct([pa.field("name", pa.string()), lancedb.blob("raw")])
     table = lancedb.connect(tmp_path).create_table(
-        "nested", schema=pa.schema([pa.field("id", pa.int64()), pa.field("info", info)])
+        "nested", schema=pa.schema([pa.field("id", pa.int64()), pa.field(struct, info)])
     )
-    table.add([{"id": i, "info": {"name": str(i), "raw": b"%d" % i}} for i in range(4)])
+    table.add([{"id": i, struct: {"name": str(i), "raw": b"%d" % i}} for i in range(4)])
     plan = (
-        permutation_builder(table).windows(offsets={"info": [-1, 0]}).execute()
+        permutation_builder(table).windows(offsets={struct: [-1, 0]}).execute()
         if windowed
         else None
     )
     ds = StreamingDataset(
-        table, columns=["id"], blob_columns=["info.raw"], permutation_table=plan
+        table, columns=["id"], blob_columns=[f"{struct}.raw"], permutation_table=plan
     )
-    got = {row["id"]: row["info.raw"] for row in ds}
+    got = {row["id"]: row[f"{struct}.raw"] for row in ds}
     if windowed:
         assert got == {
             0: [b"0", b"0"],

@@ -249,6 +249,16 @@ impl FieldWindows {
         Ok(first)
     }
 
+    /// The offsets of a column given by its field path, which is not SQL.
+    fn path_window(&self, base: &Schema, path: &str) -> Result<Option<&[i64]>> {
+        let offsets = if base.column_with_name(path).is_some() {
+            self.offsets.get(path)
+        } else {
+            self.offsets.get(&parse_field_path(path)?.swap_remove(0))
+        };
+        Ok(offsets.map(Vec::as_slice))
+    }
+
     pub fn project(&self, base: SchemaRef, selection: Select) -> Result<Projection<'_>> {
         self.project_with_positions(base, selection, &[])
     }
@@ -305,7 +315,7 @@ impl FieldWindows {
                 }
                 self.window(&planner, &base, source)?
             } else {
-                self.window(&planner, &base, &name)?
+                self.path_window(&base, &name)?
             };
             let read = match read_offsets.iter().position(|other| *other == offsets) {
                 Some(read) => read,
