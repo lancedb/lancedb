@@ -2366,7 +2366,10 @@ def test_transform_queue_depth_correctness(lance_table, transform_queue_depth):
 def test_transform_queue_depth_matches_no_backpressure(lance_table):
     """With backpressure enabled the same samples are produced as without it."""
     ds_unlimited = StreamingDataset(
-        lance_table, num_splits=NUM_SPLITS, shuffle_seed=SHUFFLE_SEED
+        lance_table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        transform_queue_depth=None,
     )
     ds_limited = StreamingDataset(
         lance_table,
@@ -2377,6 +2380,34 @@ def test_transform_queue_depth_matches_no_backpressure(lance_table):
     assert [item["id"] for item in ds_unlimited] == [
         item["id"] for item in ds_limited
     ], "transform_queue_depth must not affect the sample ordering or set"
+
+
+def test_default_transform_queue_depth_bounds_read_ahead(lance_table, monkeypatch):
+    from concurrent.futures import Future
+
+    def submit_immediately(executor, fn, *args, **kwargs):
+        # Simulate I/O and transforms that always finish between training steps.
+        future = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+    monkeypatch.setattr(streaming.ThreadPoolExecutor, "submit", submit_immediately)
+    read_batch_size = 4
+    io_queue_depth = 2
+    ds = StreamingDataset(
+        lance_table,
+        num_splits=1,
+        shuffle_seed=SHUFFLE_SEED,
+        read_batch_size=read_batch_size,
+        io_queue_depth=io_queue_depth,
+    )
+
+    peak = 0
+    for consumed, _ in enumerate(ds, start=1):
+        ahead = NUM_ROWS - ds.unscanned_rows - consumed
+        peak = max(peak, ahead)
+
+    assert peak <= (io_queue_depth + 4) * read_batch_size, f"Read {peak} rows ahead"
 
 
 def test_transform_queue_depth_bounds_cooked_rows(lance_table):

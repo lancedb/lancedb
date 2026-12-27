@@ -7,7 +7,8 @@ import hashlib
 import json
 import logging
 import pickle
-from contextlib import contextmanager
+from concurrent.futures import Future
+from contextlib import closing, contextmanager
 
 import lancedb
 import pyarrow as pa
@@ -1176,6 +1177,58 @@ def test_overlapping_windows_fetch_each_row_once_per_batch(table, fetches, share
             ("fetch_blob_ranges", "video", 4),
         ]
     )
+
+
+@pytest.mark.parametrize("shared_rows", [False, True])
+def test_window_blob_default_read_ahead_and_resume(tmp_path, monkeypatch, shared_rows):
+    def submit_immediately(executor, fn, *args, **kwargs):
+        future = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+    monkeypatch.setattr(streaming.ThreadPoolExecutor, "submit", submit_immediately)
+    payloads = [bytes([i]) * (64 * 1024) for i in range(48)]
+    schema = pa.schema([lancedb.blob("image")])
+    table = lancedb.connect(tmp_path).create_table(
+        "frames", [{"image": payload} for payload in payloads], schema=schema
+    )
+    plan = (
+        permutation_builder(table)
+        .windows(4, stride=1)
+        .split_sequential(fixed=1)
+        .execute()
+    )
+    read_batch_size = 2
+    io_queue_depth = 2
+    options = dict(
+        permutation_table=plan,
+        blob_columns=["image"],
+        shared_rows=shared_rows,
+        read_batch_size=read_batch_size,
+        io_queue_depth=io_queue_depth,
+    )
+    expected = [payloads[i : i + 4] for i in range(len(payloads) - 3)]
+    checkpoint_after = 17
+    max_ahead = (io_queue_depth + 4) * read_batch_size
+
+    unlimited = StreamingDataset(table, transform_queue_depth=None, **options)
+    with closing(iter(unlimited)) as windows:
+        prefix = [next(windows)["image"] for _ in range(checkpoint_after)]
+        assert len(expected) - unlimited.unscanned_rows - checkpoint_after > max_ahead
+        checkpoint = json.loads(json.dumps(unlimited.state_dict()))
+
+    bounded = StreamingDataset(table, **options)
+    consumed = 0
+    for consumed, window in enumerate(bounded, start=1):
+        assert window["image"] == expected[consumed - 1]
+        assert len(expected) - bounded.unscanned_rows - consumed <= max_ahead
+        if consumed == checkpoint_after:
+            assert json.loads(json.dumps(bounded.state_dict())) == checkpoint
+    assert consumed == len(expected)
+
+    resumed = StreamingDataset(table, **options)
+    resumed.load_state_dict(checkpoint)
+    assert prefix + [window["image"] for window in resumed] == expected
 
 
 @pytest.mark.parametrize("shared_rows", [False, True])
