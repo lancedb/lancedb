@@ -121,7 +121,13 @@ class BlobSourceChangedError(IOError):
 
 
 class BlobSourceNotFoundError(RuntimeError):
-    """The file that holds a blob's bytes does not exist."""
+    """The file that holds a blob's bytes does not exist.
+
+    On ``db://`` tables, the fetch methods raise an HTTP error for a missing file
+    instead. A ``StreamingDataset`` transform that reads from such a table must
+    raise this error or ``FileNotFoundError`` itself for ``stop_on_missing_file``
+    to apply.
+    """
 
 
 class UnsupportedMetadata(NotImplementedError):

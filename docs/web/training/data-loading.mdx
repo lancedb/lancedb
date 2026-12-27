@@ -447,48 +447,79 @@ file later. The table is then out of date for every row that uses the file, so
 dropping those rows would quietly change your training set.
 
 To catch this, store a digest of each clip when you build the table, compare it
-in the transform, and raise `BlobSourceChangedError` if it differs. Training then
-stops in every `on_transform_error` mode, even with a callable that returns
-`True`, and also from DataLoader workers. Other errors still follow the mode you
-chose.
+in the transform, and raise `BlobSourceChangedError` if it differs. That error
+stops training in every `on_transform_error` mode, even with a callable that
+returns `True`, and also from DataLoader workers.
+
+The digest check runs only on bytes that could be read. If a file was overwritten
+by a shorter one, a clip can end past the end of the file, and the read fails
+before the transform runs. So raise your own error for clips that don't decode,
+and skip only that error:
 
 <CodeGroup>
 ```py Python icon=Python
 import hashlib
 from lancedb.exceptions import BlobSourceChangedError
+from torchcodec.decoders import VideoDecoder
+
+class ClipDecodeError(ValueError):
+    """The clip has the expected bytes, but they don't decode."""
+
+def skip_bad_clips(exc: Exception) -> bool:
+    return isinstance(exc, ClipDecodeError)
 
 def decode_checked(batch: pa.RecordBatch) -> list[dict]:
-    rows = batch.to_pylist()
-    for row in rows:
+    samples = []
+    for row in batch.to_pylist():
         if hashlib.sha256(row["video"]).hexdigest() != row["clip_digest"]:
             raise BlobSourceChangedError(
                 f"{row['video_uri']} changed after it was recorded in this table "
                 f'(column "video", row {row["clip_id"]})'
             )
-    return rows  # decode the clips here
+        try:
+            frame = VideoDecoder(row["video"])[0]
+        except (RuntimeError, ValueError) as exc:  # what your decoder raises
+            raise ClipDecodeError(f"clip {row['clip_id']} doesn't decode") from exc
+        samples.append({"clip_id": row["clip_id"], "frame": frame})
+    return samples
 
 ds = StreamingDataset(
     clips,
     columns=["clip_id", "video_uri", "clip_offset", "clip_length", "clip_digest"],
     blob_columns={"video": ("clip_offset", "clip_length")},
     transform=decode_checked,
-    on_transform_error="skip",   # still drops clips that fail to decode
-    stop_on_missing_file=True,   # also stop if a file was deleted
+    on_transform_error=skip_bad_clips,  # any other error stops training
 )
 ```
 </CodeGroup>
+
+Clips that don't decode are skipped. Every other failure stops training: a changed
+digest, a clip past the end of a shortened file, a deleted file, or a server error.
+A temporary read failure stops training too. This also works on `db://` tables.
+
+Define the callable, the error and the transform at the top level of a module, not
+as a lambda or a nested function. DataLoader workers that start with `spawn` or
+`forkserver` must be able to unpickle them.
 
 Name the file, column and row in the message, so you know what to rebuild.
 `StreamingDataset` doesn't compare files itself: without a check like this one, it
 reads the new bytes with no error.
 
-A deleted file is an ordinary failure by default, so `"skip"` drops its rows. Pass
-`stop_on_missing_file=True` to stop on it too. This covers `blob_columns` and any
-transform that raises `FileNotFoundError`. It can miss a deleted file that the
-transform reads through a handle from `fetch_blob_files`, so fetch the bytes with
-`blob_columns` instead. It can't be combined with `blob_columns`
-on a `db://` table, because the server doesn't report which reads failed because of
-a missing file.
+With `"skip"`, `"warn"`, `"fill"` or a callable that accepts every error, a failed
+read is an ordinary failure. The rows of a shortened or deleted file are then
+dropped or replaced, and training continues.
+
+If you keep one of those modes, pass `stop_on_missing_file=True` to still stop on a
+deleted file. It doesn't stop on a shortened one. It covers `blob_columns` and any
+transform that raises `BlobSourceNotFoundError` or `FileNotFoundError`. It can miss
+a deleted file that the transform reads through a handle from `fetch_blob_files`,
+so fetch the bytes with `blob_columns` instead.
+
+On a `db://` table, the server doesn't report which reads failed because of a
+missing file, so `stop_on_missing_file=True` can't be combined with `blob_columns`.
+The fetch methods raise an HTTP error for a missing file there, not
+`BlobSourceNotFoundError`, so a transform must raise `BlobSourceNotFoundError` or
+`FileNotFoundError` itself.
 
 ### Share Arrow buffers with PyTorch {#zero-copy-tensors}
 

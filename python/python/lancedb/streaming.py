@@ -2349,6 +2349,28 @@ class StreamingDataset(IterableDataset):
         the callable or ``repair``. It means that a file changed after the table
         was built, so all rows that use the file are out of date.
 
+        That needs a check in ``transform`` that raises it, and the check runs
+        only on bytes that could be read.  If a file was overwritten by a shorter
+        one, a ``blob_columns`` range can end past the end of the file.  The
+        fetch then fails with an ordinary error before ``transform`` runs, so
+        ``"skip"``, ``"warn"``, ``"fill"`` or a callable that accepts the error
+        drops or replaces those rows.  To stop on such failures too, raise your
+        own error type for clips that don't decode, and pass a callable that
+        returns ``True`` only for that type:
+
+        ```python
+        class ClipDecodeError(ValueError):
+            pass
+
+
+        def skip_bad_clips(exc):
+            return isinstance(exc, ClipDecodeError)
+        ```
+
+        Define the callable at module level, so that DataLoader workers can
+        unpickle it.  Every other failure then stops iteration, including a
+        temporary read failure.
+
         Skipping weakens the elastic-determinism guarantee at the end of the
         epoch: splits that lose more rows than others run dry earlier, and
         each rank's iterator ends at the last cycle where every split *it
@@ -2389,14 +2411,23 @@ class StreamingDataset(IterableDataset):
     stop_on_missing_file:
         Whether a missing file always aborts iteration, as a changed file does.
         ``False`` (the default) applies ``on_transform_error`` to it like any
-        other failure, so ``"skip"`` drops the rows of a deleted file.  Covers
-        ``blob_columns`` and transforms that raise
+        other failure, so ``"skip"`` drops the rows of a deleted file.  Use
+        ``True`` to keep ``"skip"``, ``"warn"``, ``"fill"`` or a callable that
+        accepts most errors, but still stop on a deleted file.  A callable that
+        accepts only your own decode error, as shown in ``on_transform_error``,
+        doesn't need it.
+
+        Covers ``blob_columns`` and transforms that raise
         [BlobSourceNotFoundError][lancedb.exceptions.BlobSourceNotFoundError], as
         ``fetch_blobs`` and ``fetch_blob_ranges`` do, or ``FileNotFoundError``.
         Reading a handle from ``fetch_blob_files`` can raise a plain
-        ``RuntimeError`` instead, which isn't covered.  A server doesn't report
-        which reads failed because of a missing file, so ``db://`` tables don't
-        support ``True`` with ``blob_columns`` and raise an error.
+        ``RuntimeError`` instead, which isn't covered.
+
+        On ``db://`` tables, the server doesn't report which reads failed because
+        of a missing file.  ``True`` with ``blob_columns`` therefore raises an
+        error.  The fetch methods raise an HTTP error for a missing file, not
+        ``BlobSourceNotFoundError``, so a transform must raise
+        ``BlobSourceNotFoundError`` or ``FileNotFoundError`` itself.
     transform_queue_depth:
         Number of transform-result batches to buffer per split in the
         post-transform queue before backpressure is applied to the transform

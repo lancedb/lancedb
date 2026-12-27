@@ -3,6 +3,7 @@
 
 """StreamingDataset(blob_columns=...): blob bytes fetched with each read batch."""
 
+import hashlib
 import json
 import logging
 import pickle
@@ -511,9 +512,8 @@ def test_changed_file_stops_dataloader_workers(table, mode):
 MISSING = 3
 
 
-@pytest.fixture
-def external_table(tmp_path):
-    """Six rows that point at one file each. The file of row 3 was deleted."""
+def make_external_table(tmp_path, record_size=False):
+    """Six rows that point at one file each. Returns the table and the files."""
     options = {"allow_external_blob_outside_bases": True}
     db = lancedb.connect(tmp_path / "db")
     table = db.create_table(
@@ -523,6 +523,7 @@ def external_table(tmp_path):
                 pa.field("id", pa.int64()),
                 pa.field("start", pa.int64()),
                 pa.field("size", pa.int64()),
+                pa.field("digest", pa.string()),
                 lancedb.blob("video"),
             ]
         ),
@@ -532,13 +533,62 @@ def external_table(tmp_path):
         path.write_bytes(video(i))
     table.add(
         [
-            {"id": i, "start": 1, "size": 10, "video": path.as_uri()}
+            {
+                "id": i,
+                "start": 1,
+                "size": 10,
+                "digest": hashlib.sha256(video(i)[1:11]).hexdigest(),
+                "video": {
+                    "uri": path.as_uri(),
+                    "position": 0,
+                    "size": len(video(i)),
+                }
+                if record_size
+                else path.as_uri(),
+            }
             for i, path in enumerate(paths)
         ],
         **options,
     )
+    return db.open_table("external", **options), paths
+
+
+@pytest.fixture
+def external_table(tmp_path):
+    """An external table where the file of row 3 was deleted."""
+    table, paths = make_external_table(tmp_path)
     paths[MISSING].unlink()
-    return db.open_table("external", **options)
+    return table
+
+
+SHORTENED = 3
+UNDECODABLE = 1
+
+
+@pytest.fixture(params=[False, True], ids=["unknown_size", "recorded_size"])
+def shortened_table(tmp_path, request):
+    """An external table where a shorter file replaced the file of row 3."""
+    table, paths = make_external_table(tmp_path, record_size=request.param)
+    paths[SHORTENED].write_bytes(b"short")
+    return table
+
+
+class ClipDecodeError(ValueError):
+    pass
+
+
+def skip_bad_clips(exc):
+    return isinstance(exc, ClipDecodeError)
+
+
+def decode_checked(batch):
+    rows = batch.to_pylist()
+    for row in rows:
+        if hashlib.sha256(row["video"]).hexdigest() != row["digest"]:
+            raise BlobSourceChangedError(f"{row['id']}.mp4 changed")
+        if row["id"] == UNDECODABLE:
+            raise ClipDecodeError(f"{row['id']}.mp4 does not decode")
+    return [{"id": row["id"]} for row in rows]
 
 
 def external_dataset(table, blob_columns=RANGE, num_splits=1, **kwargs):
@@ -547,10 +597,49 @@ def external_dataset(table, blob_columns=RANGE, num_splits=1, **kwargs):
         num_splits=num_splits,
         shuffle=False,
         read_batch_size=3,
-        columns=["id", "start", "size"],
+        columns=["id", "start", "size", "digest"],
         blob_columns=blob_columns,
         **kwargs,
     )
+
+
+def test_shortened_file_stops_with_a_decode_error_callable(shortened_table):
+    ds = external_dataset(
+        shortened_table, transform=decode_checked, on_transform_error=skip_bad_clips
+    )
+    with pytest.raises(Exception) as raised:
+        list(ds)
+    # The fetch fails, so the digest check never sees this row.
+    assert not isinstance(raised.value, (BlobSourceChangedError, ClipDecodeError))
+
+
+def test_shortened_file_stops_dataloader_workers(shortened_table):
+    ds = external_dataset(
+        shortened_table,
+        num_splits=2,
+        transform=decode_checked,
+        on_transform_error=skip_bad_clips,
+    )
+    error, _ = worker_error(ds, torch.utils.data.DataLoader)
+    assert not issubclass(error, (BlobSourceChangedError, ClipDecodeError))
+
+
+def test_decode_errors_are_skipped_with_a_decode_error_callable(tmp_path):
+    table, _ = make_external_table(tmp_path)
+    ds = external_dataset(
+        table, transform=decode_checked, on_transform_error=skip_bad_clips
+    )
+    assert [row["id"] for row in ds] == [i for i in range(6) if i != UNDECODABLE]
+    assert ds.rows_skipped == 1
+
+
+def test_skip_drops_the_rows_of_a_shortened_file(shortened_table):
+    ds = external_dataset(
+        shortened_table, transform=decode_checked, on_transform_error="skip"
+    )
+    dropped = (UNDECODABLE, SHORTENED)
+    assert [row["id"] for row in ds] == [i for i in range(6) if i not in dropped]
+    assert ds.rows_skipped == len(dropped)
 
 
 @pytest.mark.parametrize("blob_columns", [["video"], RANGE])
