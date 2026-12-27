@@ -1579,6 +1579,18 @@ def _leaf_to_tensor(array: pa.Array, field: pa.Field, torch, column_name: str):
                 f"Cannot convert column `{column_name}` of type {data_type} to a "
                 f"torch tensor without copying: {err}"
             ) from err
+        if pa.types.is_unsigned_integer(data_type) and not hasattr(
+            torch, numpy_values.dtype.name
+        ):
+            signed_dtype = np.dtype(f"int{data_type.bit_width}")
+            # Within the signed range, both dtypes have the same bit pattern.
+            if int(numpy_values.max(initial=0)) > np.iinfo(signed_dtype).max:
+                raise ValueError(
+                    f"Column `{column_name}` contains {data_type} values outside "
+                    f"the {signed_dtype} range. PyTorch 2.3 or newer is required "
+                    f"to convert these values to a {data_type} tensor."
+                )
+            numpy_values = numpy_values.view(signed_dtype)
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(
@@ -1700,6 +1712,34 @@ def _uniform_column_tensors(
     return torch, columns
 
 
+def _check_torch_unsigned_promotion(
+    batch: pa.RecordBatch, columns, stacked, column_axis: int, torch
+):
+    if not stacked.dtype.is_floating_point:
+        return
+    for i, (field, (_, tensor)) in enumerate(zip(batch.schema, columns)):
+        data_type = field.type
+        if isinstance(data_type, pa.FixedShapeTensorType):
+            data_type = data_type.storage_type
+        while pa.types.is_fixed_size_list(data_type):
+            data_type = data_type.value_type
+        if (
+            not pa.types.is_unsigned_integer(data_type)
+            or hasattr(torch, str(data_type))
+            or tensor.dtype.is_floating_point
+        ):
+            continue
+        promoted = stacked.select(column_axis, i)
+        # A rounded int64 maximum may saturate when converted back to int64.
+        if torch.any(promoted >= float(1 << 63)) or not torch.equal(
+            promoted.to(torch.int64), tensor
+        ):
+            raise ValueError(
+                f"Cannot combine column `{field.name}` with floating-point columns "
+                'without losing precision. Use "torch_dict" for exact values.'
+            )
+
+
 def batch_to_tensor(batch: pa.RecordBatch):
     """
     Convert a PyArrow RecordBatch to a PyTorch Tensor.
@@ -1728,7 +1768,9 @@ def batch_to_tensor(batch: pa.RecordBatch):
         return torch.empty((0, batch.num_rows))
     if len(columns) == 1:
         return columns[0][1].unsqueeze(0)
-    return torch.stack([tensor for _, tensor in columns], dim=0)
+    stacked = torch.stack([tensor for _, tensor in columns], dim=0)
+    _check_torch_unsigned_promotion(batch, columns, stacked, 0, torch)
+    return stacked
 
 
 def _check_torch_row_nullable_integer_precision(batch: pa.RecordBatch) -> None:
@@ -1807,6 +1849,7 @@ def batch_to_tensor_rows(batch: pa.RecordBatch):
         tensor if tensor.dtype == dtype else tensor.to(dtype) for _, tensor in columns
     ]
     stacked = torch.stack(tensors, dim=1)
+    _check_torch_unsigned_promotion(batch, columns, stacked, 1, torch)
     return list(stacked.unbind(dim=0))
 
 
