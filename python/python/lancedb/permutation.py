@@ -248,14 +248,16 @@ class PermutationBuilder:
         """
         Sample rows uniformly **with replacement**, independently per split.
 
-        Unlike the other split strategies, the number of output rows is
+        Unlike the ``split_*`` strategies, the number of output rows is
         ``num_samples``, not the number of (optionally filtered) input rows: the
         same row can appear zero, one, or many times, and ``num_samples`` may be
         larger or smaller than the input row count. Useful for bootstrap
-        resampling, oversampling rare classes, or any training workload that
-        wants a fixed-size stream of random draws rather than a single
-        deterministic pass over every row. Combine with :meth:`filter` to
-        restrict the eligible population.
+        resampling, or any training workload that wants a fixed-size stream of
+        random draws rather than a single deterministic pass over every row. To
+        draw some rows more often than others, for example to oversample rare
+        classes, use
+        [weighted_sample][lancedb.permutation.PermutationBuilder.weighted_sample].
+        Combine with :meth:`filter` to restrict the eligible population.
 
         One of ratios, counts, or fixed must be provided, with the same meaning
         as in :meth:`split_random`, except they divide ``num_samples`` across
@@ -271,6 +273,90 @@ class PermutationBuilder:
         """
         self._async.bootstrap_sample(
             num_samples,
+            ratios=ratios,
+            counts=counts,
+            fixed=fixed,
+            seed=seed,
+            split_names=split_names,
+        )
+        return self
+
+    def weighted_sample(
+        self,
+        num_samples: int,
+        weight: str,
+        *,
+        replacement: bool = True,
+        ratios: Optional[list[float]] = None,
+        counts: Optional[list[int]] = None,
+        fixed: Optional[int] = None,
+        seed: Optional[int] = None,
+        split_names: Optional[list[str]] = None,
+    ) -> "PermutationBuilder":
+        """
+        Sample rows in proportion to a weight.
+
+        Use this to show some rows to the model more often than others, for example to
+        balance classes or to favor high-quality samples.  A row with weight 2 is twice
+        as likely to be drawn as a row with weight 1, and a row with weight 0 is never
+        drawn.  The weights do not need to sum to 1.
+
+        The same table version, builder settings and seed always produce the same rows
+        in the same order.
+
+        Parameters
+        ----------
+        num_samples: int
+            The number of rows to draw in total, for all splits.
+        weight: str
+            The name of a numeric column, or a SQL expression that returns a number for
+            each row.  A null, negative, NaN or infinite weight raises an error.  Use
+            `coalesce(weight, 0)` to leave out rows without a weight.  With
+            [windows][lancedb.permutation.PermutationBuilder.windows], the expression
+            can use the window `key` and `window_start`.
+        replacement: bool, default True
+            If True, a row can be drawn many times, and `num_samples` can be larger
+            than the table.  Each split draws its own sample.  If False, a row is drawn
+            at most once across all splits, so there must be enough rows with a weight
+            above 0.
+        ratios: list[float], optional
+            The share of `num_samples` in each split.  Exactly one of `ratios`,
+            `counts` and `fixed` is required.
+        counts: list[int], optional
+            The number of samples in each split.
+        fixed: int, optional
+            The number of equally sized splits.
+        seed: int, optional
+            Makes the sample reproducible.
+        split_names: list[str], optional
+            Names for the splits.  Without names, splits can only be referenced by
+            their index.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.permutation import Permutation, permutation_builder
+        >>> db = lancedb.connect("memory:///")
+        >>> images = db.create_table(
+        ...     "images",
+        ...     [
+        ...         {"label": "cat", "sample_weight": 1.0},
+        ...         {"label": "dog", "sample_weight": 0.0},
+        ...     ],
+        ... )
+        >>> plan = (
+        ...     permutation_builder(images)
+        ...     .weighted_sample(3, "sample_weight", fixed=1, seed=42)
+        ...     .execute()
+        ... )
+        >>> samples = Permutation.from_tables(images, plan).select_columns(["label"])
+        >>> samples.take_offsets([0, 1, 2])
+        [{'label': 'cat'}, {'label': 'cat'}, {'label': 'cat'}]
+        """
+        self._async.weighted_sample(
+            num_samples,
+            weight,
+            replacement=replacement,
             ratios=ratios,
             counts=counts,
             fixed=fixed,
@@ -864,6 +950,18 @@ def _extract_plan_base_pin(
         except UnicodeDecodeError:
             base_branch = None
     return base_version, base_branch
+
+
+def _extract_plan_base_snapshot(
+    perm_table: Table,
+) -> Optional[tuple[str, Optional[str]]]:
+    """Read what identifies the commit of the pinned version, if it was recorded."""
+    metadata = dict(perm_table.schema.metadata or {})
+    identity = metadata.get(b"base_snapshot")
+    if identity is None:
+        return None
+    commit = metadata.get(b"base_commit")
+    return identity.decode(), commit.decode() if commit is not None else None
 
 
 def _table_to_pickle_state(

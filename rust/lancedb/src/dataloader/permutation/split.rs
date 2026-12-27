@@ -7,12 +7,20 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
+use arrow_array::{
+    Array, BooleanArray, RecordBatch, UInt64Array,
+    cast::AsArray,
+    types::{Float64Type, UInt64Type},
+};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::SchemaExt;
-use rand::Rng;
+use rand::{
+    Rng, RngCore,
+    distr::{Distribution, weighted::WeightedIndex},
+    seq::{SliceRandom, index::sample_weighted},
+};
 
 use lance_core::ROW_ID;
 
@@ -27,6 +35,9 @@ use crate::{
 };
 
 pub const SPLIT_ID_COLUMN: &str = "split_id";
+
+/// Name of the evaluated weight while [`SplitStrategy::Weighted`] draws rows. It is not stored.
+pub(super) const SAMPLE_WEIGHT_COLUMN: &str = "sample_weight";
 
 /// Maximum number of `u64` elements a `Vec<u64>` can represent (`isize::MAX / size_of::<u64>()`).
 const MAX_U64_VEC_LEN: u64 = (isize::MAX as u64) / (std::mem::size_of::<u64>() as u64);
@@ -87,8 +98,8 @@ pub enum SplitStrategy {
     /// dataset's properties by resampling it with replacement -- the same sense `bootstrap=True`
     /// has in scikit-learn's bagging classifiers.
     ///
-    /// Every other strategy partitions the table: each row goes to exactly one split, exactly
-    /// once. `Bootstrap` does not partition -- it resamples. The number of output rows is
+    /// Every strategy except this one and [`Self::Weighted`] partitions the table: a row goes to
+    /// at most one split, at most once. `Bootstrap` resamples instead. The number of output rows is
     /// `num_samples`, not the number of input rows: the same row can appear zero, one, or many
     /// times, and `num_samples` may be larger or smaller than the (filtered) input row count.
     /// Typical uses:
@@ -131,6 +142,58 @@ pub enum SplitStrategy {
     /// exactly the with-replacement behavior the name promises, not an even round-robin.
     Bootstrap {
         num_samples: u64,
+        sizes: SplitSizes,
+        seed: Option<u64>,
+    },
+    /// Rows are sampled in proportion to a weight, with or without replacement.
+    ///
+    /// `weight` is a SQL expression over the base table, usually the name of a numeric column.
+    /// A row with weight 2 is twice as likely to be drawn as a row with weight 1, and a row
+    /// with weight 0 is never drawn. Weights do not need to sum to 1. A null, negative, NaN or
+    /// infinite weight is an error; use `coalesce(weight, 0)` to leave out rows without one.
+    /// For a permutation of [windows](super::window), the expression can use the window key
+    /// and `window_start`.
+    ///
+    /// As with [`Self::Bootstrap`], `sizes` divides `num_samples` across the splits.
+    ///
+    /// With `replacement`, each split draws its own sample, from a seed derived from
+    /// `(seed, split_index)`, and a row can appear many times.
+    ///
+    /// Without `replacement`, one sample is drawn for all splits, so a row appears at most
+    /// once in the whole permutation. The drawn rows are put in random order before they are
+    /// divided, so every split has the same expected mix of weights. There must be enough
+    /// rows with a weight above 0 to fill the splits.
+    ///
+    /// The same base table version, configuration and seed always produce the same rows in the
+    /// same order.
+    ///
+    /// ```
+    /// use lancedb::dataloader::permutation::{
+    ///     builder::PermutationBuilder,
+    ///     split::{SplitSizes, SplitStrategy},
+    /// };
+    ///
+    /// # async fn weighted(images: lancedb::Table) -> lancedb::Result<()> {
+    /// let plan = PermutationBuilder::new(images)
+    ///     .with_split_strategy(
+    ///         SplitStrategy::Weighted {
+    ///             weight: "sample_weight".to_string(),
+    ///             num_samples: 10_000,
+    ///             replacement: true,
+    ///             sizes: SplitSizes::Fixed(1),
+    ///             seed: Some(42),
+    ///         },
+    ///         None,
+    ///     )
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    Weighted {
+        weight: String,
+        num_samples: u64,
+        replacement: bool,
         sizes: SplitSizes,
         seed: Option<u64>,
     },
@@ -183,29 +246,38 @@ impl SplitStrategy {
             Self::Calculated { .. } => Ok(()),
             Self::Bootstrap {
                 num_samples, sizes, ..
+            }
+            | Self::Weighted {
+                num_samples, sizes, ..
             } => {
+                let name = match self {
+                    Self::Weighted { .. } => "Weighted",
+                    _ => "Bootstrap",
+                };
                 if num_rows == 0 {
                     return Err(Error::InvalidInput {
-                        message: "Bootstrap strategy requires at least one eligible row to \
-                                  sample from (check the filter, if one is set)"
-                            .to_string(),
+                        message: format!(
+                            "{name} strategy requires at least one eligible row to \
+                             sample from (check the filter, if one is set)"
+                        ),
                     });
                 }
                 if *num_samples == 0 {
                     return Err(Error::InvalidInput {
-                        message: "Bootstrap strategy requires num_samples > 0".to_string(),
+                        message: format!("{name} strategy requires num_samples > 0"),
                     });
                 }
                 if *num_samples > MAX_U64_VEC_LEN {
                     return Err(Error::InvalidInput {
                         message: format!(
-                            "Bootstrap strategy's num_samples ({num_samples}) exceeds the maximum \
+                            "{name} strategy's num_samples ({num_samples}) exceeds the maximum \
                              representable vector length ({MAX_U64_VEC_LEN})"
                         ),
                     });
                 }
-                // Validated against num_samples, not num_rows: sampling is with replacement,
-                // so num_samples may exceed the number of eligible rows.
+                // Validated against num_samples, not num_rows: with replacement, num_samples
+                // may exceed the number of eligible rows. Without it, the limit is the number
+                // of rows with a weight above 0, which is only known after the scan.
                 sizes.validate(*num_samples)
             }
         }
@@ -476,12 +548,144 @@ impl Splitter {
         let row_ids = arrow::compute::concat(&row_id_arrays)?;
         let num_eligible_rows = row_ids.len() as u64;
 
-        let split_sample_counts = sizes.try_to_counts(num_samples)?;
-        let total_samples = split_sample_counts
+        let counts = sizes.try_to_counts(num_samples)?;
+        Self::sampled_rows(row_id_field, row_ids.as_ref(), &counts, |positions| {
+            for (split_idx, &count) in counts.iter().enumerate() {
+                let mut rng = Self::split_rng(seed, split_idx);
+                positions.extend((0..count).map(|_| rng.random_range(0..num_eligible_rows)));
+            }
+            Ok(())
+        })
+    }
+
+    /// Draws rows in proportion to the weight [`Self::project`] evaluated for each one.
+    ///
+    /// Holds the id and weight of every row with a weight above 0 in memory.
+    async fn apply_weighted(
+        &self,
+        mut source: SendableRecordBatchStream,
+        num_samples: u64,
+        replacement: bool,
+        sizes: &SplitSizes,
+        seed: Option<u64>,
+    ) -> Result<SendableRecordBatchStream> {
+        let invalid = |message: String| Error::InvalidInput { message };
+
+        let schema = source.schema();
+        let weight_index = schema.index_of(SAMPLE_WEIGHT_COLUMN)?;
+        let weight_type = schema.field(weight_index).data_type();
+        if !weight_type.is_numeric() {
+            return Err(invalid(format!(
+                "Sample weights must be numeric, got {weight_type}"
+            )));
+        }
+        let row_id_index = schema.index_of(ROW_ID)?;
+
+        let mut row_ids = Vec::new();
+        let mut weights = Vec::new();
+        while let Some(batch) = source.try_next().await? {
+            let batch_weights = arrow_cast::cast(batch.column(weight_index), &DataType::Float64)?;
+            if batch_weights.null_count() > 0 {
+                return Err(invalid(
+                    "Sample weights must not be null; use coalesce(weight, 0) to leave out \
+                     rows without a weight"
+                        .to_string(),
+                ));
+            }
+            let batch_weights = batch_weights.as_primitive::<Float64Type>().values();
+            let batch_row_ids = batch.column(row_id_index).as_primitive::<UInt64Type>();
+            for (&row_id, &weight) in batch_row_ids.values().iter().zip(batch_weights) {
+                if !weight.is_finite() || weight < 0.0 {
+                    return Err(invalid(format!(
+                        "Sample weights must be finite and at least 0, got {weight}"
+                    )));
+                }
+                if weight > 0.0 {
+                    row_ids.push(row_id);
+                    weights.push(weight);
+                }
+            }
+        }
+        if weights.is_empty() {
+            return Err(invalid(
+                "Weighted strategy found no rows with a weight above 0".to_string(),
+            ));
+        }
+        // Only the ratios matter, so scale the largest weight to 1. Otherwise the arithmetic
+        // of the samplers overflows for very small weights, which skews the sample, and for
+        // very large ones. The lower limit keeps a weight above 0 from being rounded to 0.
+        let largest = weights.iter().copied().fold(0.0, f64::max);
+        for weight in &mut weights {
+            *weight = (*weight / largest).max(f64::MIN_POSITIVE);
+        }
+
+        let counts = sizes.try_to_counts(num_samples)?;
+        let row_id_field = schema.field(row_id_index).clone();
+        let row_ids = UInt64Array::from(row_ids);
+        Self::sampled_rows(row_id_field, &row_ids, &counts, |positions| {
+            let weight_error = |error| invalid(format!("Invalid sample weights: {error}"));
+            if replacement {
+                let distribution = WeightedIndex::new(weights).map_err(weight_error)?;
+                for (split_idx, &count) in counts.iter().enumerate() {
+                    let mut rng = Self::split_rng(seed, split_idx);
+                    positions.extend((0..count).map(|_| distribution.sample(&mut rng) as u64));
+                }
+                return Ok(());
+            }
+
+            let num_draws = counts.iter().sum::<u64>();
+            if num_draws > weights.len() as u64 {
+                return Err(invalid(format!(
+                    "Cannot draw {num_draws} rows without replacement: only {} rows have a \
+                     weight above 0",
+                    weights.len()
+                )));
+            }
+            let mut rng = Self::split_rng(seed, 0);
+            let drawn = sample_weighted(
+                &mut rng,
+                weights.len(),
+                |position| weights[position],
+                num_draws as usize,
+            )
+            .map_err(weight_error)?;
+            positions.extend(drawn.into_iter().map(|position| position as u64));
+            // The draw does not specify an order, so sort before shuffling to make the result
+            // depend on the seed alone.
+            positions.sort_unstable();
+            positions.shuffle(&mut rng);
+            Ok(())
+        })
+    }
+
+    /// The random number generator for one split of a sample.
+    ///
+    /// Each split gets its own seed (rather than one RNG shared across all splits) so a
+    /// split's sample doesn't depend on how many other splits there are.
+    fn split_rng(seed: Option<u64>, split_idx: usize) -> Box<dyn RngCore + Send> {
+        let split_seed = seed.map(|s| {
+            s.wrapping_add(
+                (split_idx as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(1),
+            )
+        });
+        non_crypto_rng(&split_seed)
+    }
+
+    /// Returns the rows at the positions `draw` adds, which must be `counts[0]` positions for
+    /// the first split, then `counts[1]` for the second, and so on.
+    fn sampled_rows(
+        row_id_field: Field,
+        row_ids: &dyn Array,
+        counts: &[u64],
+        draw: impl FnOnce(&mut Vec<u64>) -> Result<()>,
+    ) -> Result<SendableRecordBatchStream> {
+        let total_samples = counts
             .iter()
             .try_fold(0u64, |acc, &c| acc.checked_add(c))
             .ok_or_else(|| Error::InvalidInput {
-                message: "Bootstrap split sample counts overflowed u64".to_string(),
+                message: "Split sample counts overflowed u64".to_string(),
             })?;
 
         // `try_reserve_exact` (fallible) rather than `with_capacity` (infallible --
@@ -491,47 +695,32 @@ impl Splitter {
         // memory itself: the output is still one fully materialized RecordBatch, not
         // streamed in chunks.
         let too_large = || Error::InvalidInput {
-            message: format!(
-                "Bootstrap strategy's num_samples ({num_samples}) is too large to \
-                 allocate in memory"
-            ),
+            message: format!("A sample of {total_samples} rows is too large to allocate in memory"),
         };
         let total_samples_usize = usize::try_from(total_samples).map_err(|_| too_large())?;
-        let mut position_indices = Vec::<u64>::new();
-        position_indices
+        let mut positions = Vec::<u64>::new();
+        positions
             .try_reserve_exact(total_samples_usize)
             .map_err(|_| too_large())?;
         let mut split_ids = Vec::<u64>::new();
         split_ids
             .try_reserve_exact(total_samples_usize)
             .map_err(|_| too_large())?;
-        for (split_idx, &count) in split_sample_counts.iter().enumerate() {
-            // Derive an independent seed per split (rather than one RNG shared across all
-            // splits) so a split's sample doesn't depend on how many other splits there are.
-            let split_seed = seed.map(|s| {
-                s.wrapping_add(
-                    (split_idx as u64)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .wrapping_add(1),
-                )
-            });
-            let mut rng = non_crypto_rng(&split_seed);
-            for _ in 0..count {
-                position_indices.push(rng.random_range(0..num_eligible_rows));
-                split_ids.push(split_idx as u64);
-            }
+
+        draw(&mut positions)?;
+        for (split_idx, &count) in counts.iter().enumerate() {
+            split_ids.extend(std::iter::repeat_n(split_idx as u64, count as usize));
         }
 
-        let indices = UInt64Array::from(position_indices);
-        let sampled_row_ids = arrow::compute::take(row_ids.as_ref(), &indices, None)?;
-        let split_id_array: Arc<dyn Array> = Arc::new(UInt64Array::from(split_ids));
-
+        let sampled_row_ids = arrow::compute::take(row_ids, &UInt64Array::from(positions), None)?;
         let new_schema = Arc::new(Schema::new(vec![
             row_id_field,
             Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
         ]));
-        let result_batch =
-            RecordBatch::try_new(new_schema.clone(), vec![sampled_row_ids, split_id_array])?;
+        let result_batch = RecordBatch::try_new(
+            new_schema.clone(),
+            vec![sampled_row_ids, Arc::new(UInt64Array::from(split_ids))],
+        )?;
 
         Ok(Box::pin(SimpleRecordBatchStream::new(
             futures::stream::once(std::future::ready(Ok(result_batch))),
@@ -590,6 +779,16 @@ impl Splitter {
                 self.apply_bootstrap(source, *num_samples, sizes, *seed)
                     .await
             }
+            SplitStrategy::Weighted {
+                weight: _,
+                num_samples,
+                replacement,
+                sizes,
+                seed,
+            } => {
+                self.apply_weighted(source, *num_samples, *replacement, sizes, *seed)
+                    .await
+            }
         }
     }
 
@@ -597,6 +796,10 @@ impl Splitter {
         match &self.strategy {
             SplitStrategy::Calculated { calculation } => query.select(Select::Dynamic(vec![
                 (SPLIT_ID_COLUMN.to_string(), calculation.clone()),
+                (ROW_ID.to_string(), ROW_ID.to_string()),
+            ])),
+            SplitStrategy::Weighted { weight, .. } => query.select(Select::Dynamic(vec![
+                (SAMPLE_WEIGHT_COLUMN.to_string(), weight.clone()),
                 (ROW_ID.to_string(), ROW_ID.to_string()),
             ])),
             SplitStrategy::Hash { columns, .. } => {
@@ -619,8 +822,8 @@ impl Splitter {
     /// Returns `true` if this split strategy inherently emits rows in non-decreasing `split_id`
     /// order from [`Self::apply`].
     ///
-    /// This classifies the strategy itself (`NoSplit`, `Sequential`, `Random`, and `Bootstrap`
-    /// return `true`; `Hash` and `Calculated` return `false` regardless of weight count).
+    /// This classifies the strategy itself (`NoSplit`, `Sequential`, `Random`, `Bootstrap`, and
+    /// `Weighted` return `true`; `Hash` and `Calculated` return `false` regardless of weight count).
     /// Single-split sort elision (including 1-weight `Hash` and single-split post-shuffle) is
     /// handled separately by the permutation builder.
     pub fn orders_by_split_id(&self) -> bool {
@@ -629,14 +832,15 @@ impl Splitter {
             // NoSplit and Sequential assign split IDs monotonically via `apply_sequential`.
             // Random shuffles first and then assigns split IDs via `apply_sequential`, so its
             // output is also ordered by split_id (for both single-run and multi-run shuffles).
-            // Bootstrap emits samples grouped split-by-split already (see `apply_bootstrap`),
+            // Bootstrap and Weighted emit samples grouped split-by-split (see `sampled_rows`),
             // rather than relying on the shared pipeline's sort-by-split-id step: within-split
             // draw order is meaningful to callers (e.g. a warmup/measured split within one
             // split's stream), and sort stability for ties isn't documented behavior to lean on.
             SplitStrategy::NoSplit
             | SplitStrategy::Sequential { .. }
             | SplitStrategy::Random { .. }
-            | SplitStrategy::Bootstrap { .. } => true,
+            | SplitStrategy::Bootstrap { .. }
+            | SplitStrategy::Weighted { .. } => true,
             SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. } => false,
         }
     }
@@ -648,26 +852,30 @@ impl Splitter {
             SplitStrategy::NoSplit => true,
             SplitStrategy::Sequential { sizes }
             | SplitStrategy::Random { sizes, .. }
-            | SplitStrategy::Bootstrap { sizes, .. } => sizes.is_single_split(),
+            | SplitStrategy::Bootstrap { sizes, .. }
+            | SplitStrategy::Weighted { sizes, .. } => sizes.is_single_split(),
             SplitStrategy::Hash { split_weights, .. } => split_weights.len() <= 1,
             SplitStrategy::Calculated { .. } => false,
         }
     }
 
     /// The row count `apply` produces from `num_rows` input rows. Equal to `num_rows`
-    /// for every strategy except `Bootstrap`, whose output size is `num_samples`
+    /// for every strategy except `Bootstrap` and `Weighted`, whose output size is `num_samples`
     /// regardless of how many (filtered) input rows it draws from. Callers that need
     /// to validate or pre-size `apply`'s output (e.g. the shuffler) must use this
     /// instead of assuming the input and output row counts match.
     ///
-    /// For `Bootstrap`, this is `sizes.to_counts(num_samples)`'s sum, not
+    /// For those two, this is `sizes.to_counts(num_samples)`'s sum, not
     /// `num_samples` itself: `to_counts` can emit less than its input (e.g.
     /// `Fixed(n)` when `n` does not divide `num_samples` evenly, or explicit
-    /// `counts`/`ratios` that do not use every sample) and `apply_bootstrap` only
+    /// `counts`/`ratios` that do not use every sample) and `sampled_rows` only
     /// ever emits exactly what `to_counts` returns.
     pub(crate) fn try_output_row_count(&self, num_rows: u64) -> Result<u64> {
         match &self.strategy {
             SplitStrategy::Bootstrap {
+                num_samples, sizes, ..
+            }
+            | SplitStrategy::Weighted {
                 num_samples, sizes, ..
             } => sizes.checked_total_rows(*num_samples),
             _ => Ok(num_rows),
@@ -677,6 +885,9 @@ impl Splitter {
     pub fn output_row_count(&self, num_rows: u64) -> u64 {
         match &self.strategy {
             SplitStrategy::Bootstrap {
+                num_samples, sizes, ..
+            }
+            | SplitStrategy::Weighted {
                 num_samples, sizes, ..
             } => match sizes {
                 SplitSizes::Fixed(num_splits) => {
@@ -1626,6 +1837,233 @@ mod tests {
             panic!("expected Bootstrap over zero eligible rows to fail");
         };
         assert!(err.to_string().contains("at least one eligible row"));
+    }
+
+    /// Checkpoints depend on a seed drawing the same rows in every release.
+    #[tokio::test]
+    async fn test_bootstrap_draws_the_documented_example() {
+        let rows = lance_datagen::gen_batch()
+            .col(ID_COLUMN, lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(5), BatchCount::from(1));
+        let splitter = Splitter::new(
+            TemporaryDirectory::None,
+            SplitStrategy::Bootstrap {
+                num_samples: 8,
+                sizes: SplitSizes::Fixed(2),
+                seed: Some(42),
+            },
+        );
+        let batches = splitter.apply(rows, 5).await.unwrap();
+        let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
+        let row_ids = batches[0].column(0).as_primitive::<Int32Type>();
+        let split_ids = batches[0].column(1).as_primitive::<UInt64Type>();
+        assert_eq!(row_ids.values(), &[0, 2, 4, 4, 4, 4, 1, 2]);
+        assert_eq!(split_ids.values(), &[0, 0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    /// Draws from rows 100, 101, ... with these weights. Returns `(row_id, split_id)` pairs.
+    async fn draw_weighted(
+        weights: arrow_array::ArrayRef,
+        num_samples: u64,
+        replacement: bool,
+        sizes: SplitSizes,
+        seed: u64,
+    ) -> Result<Vec<(u64, u64)>> {
+        let num_rows = weights.len() as u64;
+        let row_ids = UInt64Array::from_iter_values(100..100 + num_rows);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (SAMPLE_WEIGHT_COLUMN, weights, true),
+            (ROW_ID, Arc::new(row_ids) as _, false),
+        ])?;
+        // Two batches, to check that rows are drawn across all of them.
+        let half = batch.num_rows() / 2;
+        let batches = [
+            batch.slice(0, half),
+            batch.slice(half, batch.num_rows() - half),
+        ];
+        let source =
+            SimpleRecordBatchStream::new(futures::stream::iter(batches.map(Ok)), batch.schema());
+        let splitter = Splitter::new(
+            TemporaryDirectory::None,
+            SplitStrategy::Weighted {
+                weight: "unused".to_string(),
+                num_samples,
+                replacement,
+                sizes,
+                seed: Some(seed),
+            },
+        );
+        let output_rows = splitter.try_output_row_count(num_rows)?;
+        let batches: Vec<RecordBatch> = splitter
+            .apply(Box::pin(source), num_rows)
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows() as u64, output_rows);
+        assert_eq!(batches[0].schema().field(0).name(), ROW_ID);
+        assert_eq!(batches[0].schema().field(1).name(), SPLIT_ID_COLUMN);
+        let [row_ids, split_ids] =
+            [0, 1].map(|i| batches[0].column(i).as_primitive::<UInt64Type>().values());
+        Ok(row_ids
+            .iter()
+            .copied()
+            .zip(split_ids.iter().copied())
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn test_weighted_with_replacement_matches_weights() {
+        let weights = || Arc::new(Int32Array::from(vec![1, 0, 3, 0, 6, 0])) as _;
+        let num_samples = 100_000;
+        let sizes = SplitSizes::Fixed(2);
+        let drawn = draw_weighted(weights(), num_samples, true, sizes.clone(), 42)
+            .await
+            .unwrap();
+        assert_eq!(drawn.len(), num_samples as usize);
+
+        for split in [0, 1] {
+            for (row, expected) in [0.1, 0.0, 0.3, 0.0, 0.6, 0.0].into_iter().enumerate() {
+                let entry = (100 + row as u64, split);
+                let share = drawn.iter().filter(|e| **e == entry).count() as f64 / 50_000.0;
+                assert!(
+                    (share - expected).abs() < 0.01 && (expected > 0.0 || share == 0.0),
+                    "row {row} is {share} of split {split}, expected {expected}"
+                );
+            }
+        }
+
+        let again = draw_weighted(weights(), num_samples, true, sizes.clone(), 42).await;
+        assert_eq!(again.unwrap(), drawn);
+        let other = draw_weighted(weights(), num_samples, true, sizes, 43).await;
+        assert_ne!(other.unwrap(), drawn);
+
+        // A split's sample does not depend on how many other splits there are.
+        let one = draw_weighted(weights(), num_samples / 2, true, SplitSizes::Fixed(1), 42).await;
+        assert_eq!(one.unwrap(), drawn[..num_samples as usize / 2]);
+    }
+
+    #[tokio::test]
+    async fn test_weighted_without_replacement_matches_weights() {
+        let weights = || Arc::new(arrow_array::Float32Array::from(vec![1.0, 0.0, 2.0, 3.0])) as _;
+        let mut counts = [[0u32; 2]; 4];
+        let trials = 20_000;
+        for seed in 0..trials {
+            let sizes = SplitSizes::Counts(vec![1, 1]);
+            let drawn = draw_weighted(weights(), 2, false, sizes, seed)
+                .await
+                .unwrap();
+            assert_ne!(drawn[0].0, drawn[1].0, "row repeated with seed {seed}");
+            assert_eq!((drawn[0].1, drawn[1].1), (0, 1));
+            for (row, split) in drawn {
+                counts[row as usize - 100][split as usize] += 1;
+            }
+        }
+        // The chance that drawing 2 rows one after another includes each row, for example
+        // 1/6 + 2/6 * 1/4 + 3/6 * 1/3 for the first. Splits share it equally.
+        for (row, included) in [5.0 / 12.0, 0.0, 11.0 / 15.0, 17.0 / 20.0]
+            .into_iter()
+            .enumerate()
+        {
+            for (split, count) in counts[row].into_iter().enumerate() {
+                let share = count as f64 / trials as f64;
+                let expected = included / 2.0;
+                assert!(
+                    (share - expected).abs() < 0.02 && (expected > 0.0 || count == 0),
+                    "row {row} is in split {split} {share} of the time, expected {expected}"
+                );
+            }
+        }
+
+        // Drawing every eligible row returns each one exactly once.
+        let mut all = draw_weighted(weights(), 3, false, SplitSizes::Fixed(1), 1)
+            .await
+            .unwrap();
+        all.sort_unstable();
+        assert_eq!(all, [(100, 0), (102, 0), (103, 0)]);
+    }
+
+    /// Only the ratios between weights matter, however small or large the weights are.
+    #[tokio::test]
+    async fn test_weighted_handles_extreme_weights() {
+        let floats = |values: Vec<f64>| Arc::new(arrow_array::Float64Array::from(values)) as _;
+        // The smallest positive value, and one where the sum of the weights is infinite.
+        for unit in [f64::from_bits(1), f64::MAX / 4.0] {
+            let weights = || floats(vec![unit, 2.0 * unit, 3.0 * unit]);
+            let share = |drawn: &[(u64, u64)], row: u64, total: f64| {
+                drawn.iter().filter(|entry| entry.0 == 100 + row).count() as f64 / total
+            };
+
+            let drawn = draw_weighted(weights(), 60_000, true, SplitSizes::Fixed(1), 42)
+                .await
+                .unwrap();
+            for (row, expected) in [1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0].into_iter().enumerate() {
+                let share = share(&drawn, row as u64, 60_000.0);
+                assert!(
+                    (share - expected).abs() < 0.01,
+                    "row {row} is {share} of the sample, expected {expected} (unit {unit:e})"
+                );
+            }
+
+            let mut drawn = Vec::new();
+            for seed in 0..5_000 {
+                let pair = draw_weighted(weights(), 2, false, SplitSizes::Fixed(1), seed).await;
+                drawn.extend(pair.unwrap());
+            }
+            // See test_weighted_without_replacement_matches_weights.
+            for (row, expected) in [5.0 / 12.0, 11.0 / 15.0, 17.0 / 20.0]
+                .into_iter()
+                .enumerate()
+            {
+                let share = share(&drawn, row as u64, 5_000.0);
+                assert!(
+                    (share - expected).abs() < 0.03,
+                    "row {row} is drawn {share} of the time, expected {expected} (unit {unit:e})"
+                );
+            }
+        }
+
+        // A row with a weight above 0 still counts when another weight is far larger.
+        let weights = floats(vec![f64::MAX, f64::from_bits(1)]);
+        let mut drawn = draw_weighted(weights, 2, false, SplitSizes::Fixed(1), 1)
+            .await
+            .unwrap();
+        drawn.sort_unstable();
+        assert_eq!(drawn, [(100, 0), (101, 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_weighted_rejects_invalid_weights() {
+        use arrow_array::{ArrayRef, Float64Array, StringArray};
+
+        let floats = |values: Vec<Option<f64>>| Arc::new(Float64Array::from(values)) as ArrayRef;
+        let cases = [
+            (floats(vec![Some(1.0), None]), "must not be null"),
+            (floats(vec![Some(1.0), Some(-1.0)]), "at least 0, got -1"),
+            (floats(vec![Some(1.0), Some(f64::NAN)]), "got NaN"),
+            (floats(vec![Some(1.0), Some(f64::INFINITY)]), "got inf"),
+            (floats(vec![Some(0.0); 2]), "no rows with a weight above 0"),
+            (
+                Arc::new(StringArray::from(vec!["1", "2"])) as ArrayRef,
+                "must be numeric, got Utf8",
+            ),
+        ];
+        for (weights, expected) in cases {
+            for replacement in [true, false] {
+                let err = draw_weighted(weights.clone(), 2, replacement, SplitSizes::Fixed(1), 1)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+
+        // Rows with weight 0 do not count toward a sample without replacement.
+        let weights = floats(vec![Some(1.0), Some(0.0), Some(1.0)]);
+        let err = draw_weighted(weights, 3, false, SplitSizes::Fixed(1), 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("only 2 rows"), "{err}");
     }
 
     fn empty_data() -> SendableRecordBatchStream {

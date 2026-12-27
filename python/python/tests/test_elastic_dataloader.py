@@ -51,6 +51,7 @@ from utils import (
     MockPermutationServer,
     assert_server_safe_row_id_requests,
     mock_remote_table,
+    parse_in_list,
 )
 
 torch = pytest.importorskip("torch")
@@ -2094,6 +2095,205 @@ def test_transform_none_yields_dicts(lance_table):
     assert len(items) == NUM_ROWS
     assert all(isinstance(item, dict) for item in items)
     assert all("id" in item for item in items)
+
+
+def _record_sample_info(batch: pa.RecordBatch, samples) -> list[dict]:
+    assert len(samples.seeds) == len(samples.positions) == batch.num_rows
+    return [
+        {"id": id_, "seed": seed, "position": position}
+        for id_, seed, position in zip(
+            batch["id"].to_pylist(), samples.seeds, samples.positions
+        )
+    ]
+
+
+def _augment_with_generator(batch: pa.RecordBatch, samples) -> list[dict]:
+    """Seed one generator per sample, so transform threads cannot interfere."""
+    rows = []
+    for id_, seed in zip(batch["id"].to_pylist(), samples.seeds):
+        rng = torch.Generator().manual_seed(seed)
+        rows.append({"id": id_, "noise": torch.rand(4, generator=rng)})
+    return rows
+
+
+def _augment_with_global_state(batch: pa.RecordBatch, samples) -> list[dict]:
+    """Seed the global state, as torchvision's random transforms need."""
+    rows = []
+    for id_, seed in zip(batch["id"].to_pylist(), samples.seeds):
+        torch.manual_seed(seed)
+        rows.append({"id": id_, "noise": torch.rand(4)})
+    return rows
+
+
+def test_sample_seed_is_a_stable_function_of_its_arguments():
+    # Changing these values would change the augmentations of a resumed run.
+    assert streaming.sample_seed(0, 0, 0) == 6436203349130839549
+    assert streaming.sample_seed(42, 3, 1_000_000) == 2404229692808440763
+
+    keys = [(s, e, p) for s in (0, 1, 11) for e in (0, 1, 11) for p in range(200)]
+    seeds = {streaming.sample_seed(*key) for key in keys}
+    assert len(seeds) == len(keys)
+    assert all(0 <= seed < 2**63 for seed in seeds)
+
+
+@pytest.mark.parametrize("block_size", [None, 5])
+def test_sample_info_is_the_same_on_every_topology(lance_table, block_size):
+    def read(world_size, num_workers, epoch=0):
+        return [
+            row
+            for rank in range(world_size)
+            for worker in range(num_workers)
+            for row in StreamingDataset(
+                lance_table,
+                num_splits=NUM_SPLITS,
+                shuffle_seed=SHUFFLE_SEED,
+                epoch=epoch,
+                rank=rank,
+                world_size=world_size,
+                read_batch_size=3,
+                block_size=block_size,
+                transform=_record_sample_info,
+                pass_sample_info=True,
+                worker_info_override=FakeWorkerInfo(worker, num_workers),
+            )
+        ]
+
+    def by_position(rows):
+        return sorted(rows, key=lambda row: row["position"])
+
+    expected = read(1, 1)
+    # A single reader yields the samples in the order of their positions.
+    assert [row["position"] for row in expected] == list(range(NUM_ROWS))
+    assert [row["seed"] for row in expected] == [
+        streaming.sample_seed(SHUFFLE_SEED, 0, position) for position in range(NUM_ROWS)
+    ]
+    for world_size, num_workers in [(3, 1), *MULTI_WORKER_TOPOLOGIES]:
+        assert by_position(read(world_size, num_workers)) == expected
+
+    next_epoch = read(1, 1, epoch=1)
+    assert not {row["seed"] for row in next_epoch} & {row["seed"] for row in expected}
+
+
+@pytest.mark.parametrize("block_size", [None, 5])
+@pytest.mark.parametrize(
+    ("num_workers", "augment", "transform_parallelism"),
+    [
+        (0, _augment_with_generator, None),
+        (2, _augment_with_generator, None),
+        (2, _augment_with_global_state, 1),
+    ],
+)
+def test_sample_seed_repeats_augmentations_after_resume(
+    lance_table, num_workers, augment, transform_parallelism, block_size
+):
+    batch_size, consumed_batches = 6, 4
+
+    def make_loader(checkpoint=None):
+        dataset = StreamingDataset(
+            lance_table,
+            num_splits=4,
+            shuffle_seed=SHUFFLE_SEED,
+            epoch=2,
+            read_batch_size=4,
+            block_size=block_size,
+            transform=augment,
+            transform_parallelism=transform_parallelism,
+            pass_sample_info=True,
+        )
+        if checkpoint is not None:
+            dataset.load_state_dict(checkpoint)
+        return dataset, StreamingDataLoader(
+            dataset, batch_size=batch_size, num_workers=num_workers
+        )
+
+    dataset, loader = make_loader()
+    batches = iter(loader)
+    for _ in range(consumed_batches):
+        next(batches)
+    checkpoint = dataset.state_dict()
+    uninterrupted = list(batches)
+
+    _, resumed_loader = make_loader(checkpoint)
+    # The resumed process starts with a different global random state.
+    torch.manual_seed(987)
+    resumed = list(resumed_loader)
+
+    assert len(resumed) == len(uninterrupted) == NUM_ROWS // batch_size - 4
+    for actual, expected in zip(resumed, uninterrupted):
+        assert actual["id"].tolist() == expected["id"].tolist()
+        assert torch.equal(actual["noise"], expected["noise"])
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fill"])
+def test_sample_info_survives_transform_errors(lance_table, on_error):
+    """The single-row retry and the rows after a bad one keep their positions."""
+
+    def read(bad_ids=(), **kwargs):
+        def transform(batch, samples):
+            if set(batch["id"].to_pylist()) & set(bad_ids):
+                raise ValueError("bad row")
+            return _record_sample_info(batch, samples)
+
+        rows = StreamingDataset(
+            lance_table,
+            num_splits=2,
+            shuffle_seed=SHUFFLE_SEED,
+            read_batch_size=8,
+            transform=transform,
+            pass_sample_info=True,
+            **kwargs,
+        )
+        return {row["id"]: row for row in rows if row["id"] is not None}
+
+    expected = read()
+    # One bad row per split, so that no other row is left out of the epoch.
+    bad_ids = [id_ for id_, row in expected.items() if row["position"] in (20, 21)]
+    kwargs = {"fill_value": {"id": None}} if on_error == "fill" else {}
+    actual = read(bad_ids, on_transform_error=on_error, **kwargs)
+
+    for id_ in bad_ids:
+        del expected[id_]
+    assert actual == expected
+
+
+def test_sample_info_with_permutation_table_uses_seed_and_epoch_zero(lance_table):
+    plan = (
+        lancedb.permutation.permutation_builder(lance_table)
+        .split_random(fixed=4, seed=1)
+        .execute()
+    )
+    rows = StreamingDataset(
+        lance_table,
+        permutation_table=plan,
+        transform=_record_sample_info,
+        pass_sample_info=True,
+    )
+    assert [row["seed"] for row in rows] == [
+        streaming.sample_seed(0, 0, position) for position in range(NUM_ROWS)
+    ]
+
+
+def test_pass_sample_info_requires_transform(lance_table):
+    with pytest.raises(ValueError, match="pass_sample_info requires transform"):
+        StreamingDataset(lance_table, pass_sample_info=True)
+
+
+def test_pass_sample_info_rejects_shared_rows(lance_table):
+    """A row shared by several windows has no single seed or position."""
+    plan = (
+        lancedb.permutation.permutation_builder(lance_table)
+        .windows(4)
+        .split_random(fixed=1, seed=1)
+        .execute()
+    )
+    with pytest.raises(ValueError, match="cannot be combined with shared_rows"):
+        StreamingDataset(
+            lance_table,
+            permutation_table=plan,
+            transform=_record_sample_info,
+            pass_sample_info=True,
+            shared_rows=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -4293,6 +4493,48 @@ def test_streaming_dataset_over_remote_table_in_dataloader_workers(start_method)
     )
 
 
+class _WeightScanServer(MockPermutationServer):
+    """Also answers the scan that evaluates each row's weight, which is its id."""
+
+    def _query(self, request, body):
+        if body.get("columns") != {"sample_weight": "id", "_rowid": "_rowid"}:
+            return super()._query(request, body)
+        self.query_bodies.append(body)
+        row_ids = list(range(self.num_rows))
+        weights = pa.table(
+            {
+                "sample_weight": pa.array(row_ids, pa.int64()),
+                "_rowid": pa.array(row_ids, pa.uint64()),
+            }
+        )
+        return self._arrow(request, weights)
+
+
+def test_weighted_sample_over_remote_table_in_dataloader_workers():
+    """Workers read each occurrence of a repeated row, and ask the server for a
+    row once per fetch."""
+    server = _WeightScanServer()
+
+    def strategy(builder):
+        return builder.weighted_sample(32, "id", fixed=2, seed=SHUFFLE_SEED)
+
+    with mock_remote_table(server) as table:
+        dataset = StreamingDataset(table, split_strategy=strategy, num_splits=2)
+        plan = dataset._perm_table.to_arrow()
+        loader = torch.utils.data.DataLoader(
+            dataset, batch_size=4, num_workers=2, multiprocessing_context="spawn"
+        )
+        ids = [i for batch in loader for i in batch["id"].tolist()]
+
+    assert len(ids) == 32
+    assert 0 not in ids
+    # Each row's id equals its row id.
+    assert sorted(ids) == sorted(plan["row_id"].to_pylist())
+    requested = [parse_in_list(body["filter"]) for body in server.takes]
+    assert requested
+    assert all(len(row_ids) == len(set(row_ids)) for row_ids in requested)
+
+
 class _ReorderingOffsetScanServer(MockPermutationServer):
     """Answers offset/limit pages as if the table's two fragments complete in a
     different order on each request, which remote scans are allowed to do."""
@@ -5351,6 +5593,52 @@ def test_split_strategy_bootstrap_sample(lance_table):
     # 4x oversampling a small table must produce at least one repeat.
     assert len(set(ids)) < len(ids)
     assert set(ids).issubset(set(range(NUM_ROWS)))
+
+
+def _weighted_strategy(builder):
+    """Every id has itself as its weight, so 0 is never drawn."""
+    return builder.weighted_sample(4 * NUM_ROWS, "id", fixed=NUM_SPLITS, seed=7)
+
+
+def test_split_strategy_weighted_sample_in_workers(lance_table):
+    """DataLoader workers together read every occurrence of every sampled row."""
+    make_dataset = functools.partial(
+        StreamingDataset,
+        lance_table,
+        split_strategy=_weighted_strategy,
+        num_splits=NUM_SPLITS,
+    )
+    expected = [row["id"] for row in make_dataset()]
+    assert len(expected) == 4 * NUM_ROWS
+    assert len(set(expected)) < len(expected)
+    assert 0 not in expected
+
+    loader = torch.utils.data.DataLoader(
+        make_dataset(), batch_size=8, num_workers=2, multiprocessing_context="spawn"
+    )
+    ids = [i for batch in loader for i in batch["id"].tolist()]
+    assert sorted(ids) == sorted(expected)
+
+
+def test_split_strategy_weighted_sample_resumes(lance_table):
+    """A checkpoint of a plan with repeated rows continues at the same position."""
+
+    def make_dataset():
+        return StreamingDataset(
+            lance_table, split_strategy=_weighted_strategy, num_splits=NUM_SPLITS
+        )
+
+    dataset = make_dataset()
+    rows = iter(dataset)
+    for _ in range(3 * NUM_SPLITS):
+        next(rows)
+    checkpoint = dataset.state_dict()
+    remaining = [row["id"] for row in rows]
+    assert len(remaining) == 4 * NUM_ROWS - 3 * NUM_SPLITS
+
+    resumed = make_dataset()
+    resumed.load_state_dict(checkpoint)
+    assert [row["id"] for row in resumed] == remaining
 
 
 def test_split_strategy_matches_direct_permutation_builder_use(lance_table):
@@ -8959,3 +9247,164 @@ def test_rank_safety_accelerate_prepare_shards_once(
     _assert_disjoint_cover(
         _run_ranks(tmp_path, _read_accelerate, dispatch_batches=dispatch_batches)
     )
+
+
+# ---------------------------------------------------------------------------
+# split_ranks: an explicit map from splits to ranks
+# ---------------------------------------------------------------------------
+
+SIX_RANK_MAP = [0, 0, 1, 1, 2, 3, 4, 5]
+
+
+def _run_global_steps(table, world_size, state=None, steps=None, split_ranks=None):
+    """Run every rank for ``steps`` global steps of 8 splits, or to the epoch end.
+
+    Returns the rows of each global step in rank order, and the merged checkpoint.
+    """
+    owners = split_ranks or [split * world_size // 8 for split in range(8)]
+    datasets = [
+        StreamingDataset(
+            table,
+            num_splits=8,
+            shuffle_seed=SHUFFLE_SEED,
+            rank=rank,
+            world_size=world_size,
+            split_ranks=split_ranks,
+        )
+        for rank in range(world_size)
+    ]
+    if state is not None:
+        for dataset in datasets:
+            dataset.load_state_dict(state)
+    loaders = [
+        iter(StreamingDataLoader(dataset, batch_size=owners.count(rank)))
+        for rank, dataset in enumerate(datasets)
+    ]
+    seen = []
+    while steps is None or len(seen) < steps:
+        batches = [next(loader, None) for loader in loaders]
+        if None in batches:
+            assert batches == [None] * world_size, "ranks took different step counts"
+            break
+        seen.append(_ids(batches))
+    merged = StreamingDataset.merge_state_dicts([ds.state_dict() for ds in datasets])
+    return seen, merged
+
+
+def test_split_ranks_restart_8_4_6_keeps_global_order(lance_table):
+    """A job with 8 splits restarts on 4 ranks, then on 6."""
+    reference, _ = _run_global_steps(lance_table, 1)
+    assert len(reference) == NUM_ROWS // 8
+
+    on_8, state = _run_global_steps(lance_table, 8, steps=3)
+    on_4, state = _run_global_steps(lance_table, 4, state, steps=4)
+    with pytest.raises(ValueError, match="supports world sizes 1, 2, 4, 8"):
+        _run_global_steps(lance_table, 6, state)
+    on_6, state = _run_global_steps(lance_table, 6, state, split_ranks=SIX_RANK_MAP)
+
+    assert on_8 + on_4 + on_6 == reference
+    assert state["samples_consumed_per_split"] == [len(reference)] * 8
+
+
+@pytest.mark.parametrize(
+    "split_ranks, message",
+    [
+        ([0, 1, 2], "one rank per split"),
+        ([0, 0, 1, 1], "at least one split"),
+        ([0, 1, 2, 3], "name no other rank"),
+        ([0, 1, 2, -1], "name no other rank"),
+    ],
+)
+def test_split_ranks_rejects_invalid_maps(lance_table, split_ranks, message):
+    with pytest.raises(ValueError, match=message):
+        StreamingDataset(
+            lance_table, num_splits=4, rank=0, world_size=3, split_ranks=split_ranks
+        )
+
+
+def test_split_ranks_requires_num_splits(lance_table):
+    with pytest.raises(ValueError, match="requires num_splits or a permutation_table"):
+        StreamingDataset(lance_table, rank=0, world_size=2, split_ranks=[0, 1])
+
+
+def test_split_ranks_not_suggested_for_more_ranks_than_splits(lance_table):
+    with pytest.raises(ValueError, match="sizes 1, 2, 4. .*larger num_splits") as error:
+        StreamingDataset(lance_table, num_splits=4, rank=0, world_size=6)
+    assert "split_ranks" not in str(error.value)
+
+
+def _read_late_group_with_unsupported_size(table, init):
+    cases = [
+        ({"num_splits": 3}, "sizes 1, 3. .*split_ranks"),
+        ({"num_splits": 1}, "sizes 1. .*larger num_splits"),
+        ({"num_splits": 2, "split_ranks": [0, 0]}, "at least one split"),
+    ]
+    datasets = [StreamingDataset(table, **kwargs) for kwargs, _ in cases]
+    init()
+    for dataset, (_, message) in zip(datasets, cases):
+        for _ in range(2):
+            with pytest.raises(
+                ValueError, match=f"{message}.*initialized after this StreamingDataset"
+            ):
+                next(iter(dataset))
+    return True
+
+
+def test_split_ranks_late_group_with_unsupported_size_keeps_failing(
+    lance_table, tmp_path
+):
+    """A retry must not read the splits assigned before the group existed."""
+    assert all(_run_ranks(tmp_path, _read_late_group_with_unsupported_size))
+
+
+def _read_split_ranks_omitted_rank(table, init):
+    kwargs = {"num_splits": 3, "split_ranks": [0, 1, 0]}
+    with pytest.raises(ValueError, match="torch.distributed is not initialized"):
+        StreamingDataset(table, **kwargs)
+    init()
+    return _ids(StreamingDataset(table, **kwargs))
+
+
+def test_split_ranks_omitted_rank_needs_process_group(lance_table, tmp_path):
+    per_rank = _run_ranks(tmp_path, _read_split_ranks_omitted_rank)
+    split_size = NUM_ROWS // 3
+    assert [len(ids) for ids in per_rank] == [2 * split_size, split_size]
+    assert not set(per_rank[0]) & set(per_rank[1])
+
+
+def test_split_ranks_non_contiguous_with_spawned_workers(lance_table):
+    """Spawned workers keep the map."""
+    split_ranks = [0, 1, 1, 0]
+    owners = {}
+    for rank in range(2):
+        dataset = StreamingDataset(
+            lance_table,
+            num_splits=4,
+            rank=rank,
+            world_size=2,
+            split_ranks=split_ranks,
+        )
+        owners[rank] = _ids(StreamingDataLoader(dataset, batch_size=5, num_workers=2))
+        assert dataset.consumed_rows == len(owners[rank])
+        consumed = dataset.state_dict()["samples_consumed_per_split"]
+        assert [split for split in range(4) if consumed[split] == NUM_ROWS // 4] == [
+            split for split in range(4) if split_ranks[split] == rank
+        ]
+    _assert_disjoint_cover(list(owners.values()))
+
+
+def test_split_ranks_survives_table_ref(lance_table):
+    from lancedb.integrations import TableRef
+
+    options = {"num_splits": 8, "shuffle_seed": SHUFFLE_SEED}
+    dataset = StreamingDataset(
+        lance_table, rank=1, world_size=6, split_ranks=SIX_RANK_MAP, **options
+    )
+    ref = TableRef.from_dict(TableRef.from_source(dataset).to_dict())
+    opened = ref._open_streaming(
+        db=lancedb.connect(lance_table._conn.uri), permutation_db=None
+    )
+    assert _ids(opened) == _ids(dataset)
+    # Refs without a map keep the digest they had before split_ranks existed.
+    plain = TableRef.from_source(StreamingDataset(lance_table, **options))
+    assert "split_ranks" not in plain.spec["streaming"]

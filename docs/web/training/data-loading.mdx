@@ -161,7 +161,7 @@ The `block_size` and `window_blocks` options are available in the Python SDK sta
 
 Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded reads each block with a range scan. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
 
-The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`.
+The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`, unless you [assign splits to ranks yourself](/training/distributed-training#split-ranks).
 
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
@@ -255,6 +255,46 @@ If you already have a sampler that produces batches of offsets, you can
 [group several training batches into one take](/curation/selective-sampling#group-training-batches)
 against a fixed table version.
 
+### Fetching blob bytes {#fetching-blobs}
+
+<Note>`blob_columns` is experimental, and the API may change.</Note>
+
+A [Blob column](/management/table#managed-blobs) normally reaches your transform as small descriptors. Name it in `blob_columns` to get its bytes instead. Each read batch fetches the column with one call, in the background along with the rest of the batch, so the transform doesn't have to fetch blobs one row at a time.
+
+Pass a list to fetch whole blobs. Pass a dictionary to read a byte range of each blob, giving the names of the integer columns that hold each row's offset and length:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+import pyarrow as pa
+from PIL import Image
+
+def decode(batch: pa.RecordBatch) -> list[dict]:
+    return [
+        {"label": row["label"], "image": Image.open(io.BytesIO(row["image"]))}
+        for row in batch.to_pylist()
+    ]
+
+# Whole images
+ds = StreamingDataset(
+    images, columns=["label"], blob_columns=["image"], transform=decode
+)
+
+# One clip from each video, at the byte range stored in the row
+ds = StreamingDataset(
+    clips,
+    columns=["label", "clip_offset", "clip_length"],
+    blob_columns={"video": ("clip_offset", "clip_length")},
+)
+```
+</CodeGroup>
+
+A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them.
+
+The bytes come from the same table version as the rows. If you pass a `permutation_table`, it must record that version, as plans built with `permutation_builder` do. Rebuild an older or hand-made plan that doesn't.
+
+For large blobs, lower `io_queue_depth` and `read_batch_size`, which limit only the batches waiting for the transform. Also set `transform_queue_depth`, which has no limit by default, to limit the transformed rows, since those hold the bytes if the transform returns them. Alternatively, open file handles in the transform to read only parts of each file, as in the video example below.
+
 ## Transforming {#transforming}
 
 To compute columns while reading, pass a dictionary of output names and SQL expressions to `columns`. For a sales table with `price` and `quantity` columns, `StreamingDataset(sales, columns={"total": "price * quantity"})` yields rows with a single `total` field. If you also pass a Python `transform`, its input batch contains the projected columns.
@@ -324,6 +364,82 @@ drops only the rows that raise, and counts them in `dataset.rows_skipped`.
 When the bad rows match a SQL predicate, prefer `filter=` instead: it runs
 before the splits are built, so every split keeps the same length.
 
+### Random augmentations {#random-augmentations}
+
+Random crops, flips and noise normally differ each time a sample is read, so a run resumed from a checkpoint
+would not see the same data as an uninterrupted one. Set `pass_sample_info=True` to make them repeatable.
+`StreamingDataset` then calls `transform(batch, samples)`, where `samples.seeds` has one random seed per row and
+`samples.positions` has each row's position in the epoch.
+
+Torchvision's random transforms draw from PyTorch's global random state, so seed that state before each sample:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+
+import pyarrow as pa
+import torch
+from lancedb.streaming import SampleInfo, StreamingDataLoader, StreamingDataset
+from PIL import Image
+from torchvision.transforms import v2
+
+augment = v2.Compose(
+    [
+        v2.RandomResizedCrop(224),
+        v2.RandomHorizontalFlip(),
+        v2.ToImage(),
+        v2.ToDtype(torch.float32, scale=True),
+    ]
+)
+
+def augment_images(batch: pa.RecordBatch, samples: SampleInfo) -> list[torch.Tensor]:
+    images = []
+    for data, seed in zip(batch["image"].to_pylist(), samples.seeds):
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        torch.manual_seed(seed)
+        images.append(augment(image))
+    return images
+
+# `images` is a table with a binary column "image" of encoded images
+ds = StreamingDataset(
+    images,
+    columns=["image"],
+    num_splits=4,
+    shuffle_seed=42,
+    epoch=epoch,
+    transform=augment_images,
+    pass_sample_info=True,
+    transform_parallelism=1,  # threads would share the global random state
+)
+loader = StreamingDataLoader(ds, batch_size=32, num_workers=4)
+```
+</CodeGroup>
+
+Two settings keep other code from drawing on the same random state: `transform_parallelism=1` runs one transform at
+a time in each process, and `num_workers` of at least 1 keeps the transform out of the training process.
+
+To run transforms in several threads, or with `num_workers=0`, give each sample its own generator instead:
+
+<CodeGroup>
+```py Python icon=Python
+def random_flip(batch: pa.RecordBatch, samples: SampleInfo) -> list[torch.Tensor]:
+    images = []
+    for data, seed in zip(batch["image"].to_pylist(), samples.seeds):
+        image = v2.functional.pil_to_tensor(Image.open(io.BytesIO(data)).convert("RGB"))
+        rng = torch.Generator().manual_seed(seed)
+        if torch.rand(1, generator=rng) < 0.5:
+            image = v2.functional.horizontal_flip(image)
+        images.append(image)
+    return images
+```
+</CodeGroup>
+
+A seed depends only on `shuffle_seed`, `epoch` and the sample's position. It stays the same when you resume, and when
+you change the number of ranks or workers but keep `num_splits`. Pass a new `epoch` each epoch to get new
+augmentations. A dataset with a `permutation_table` accepts neither a seed nor an epoch, so every epoch that reuses the
+plan gets the same seeds. To vary them, call `lancedb.streaming.sample_seed(seed, epoch, position)` in the transform
+with each position in `samples.positions`.
+
 ### Share Arrow buffers with PyTorch {#zero-copy-tensors}
 
 If your model consumes one vector at a time, you can convert Arrow values to
@@ -362,7 +478,8 @@ and `StreamingDataset` uses `get_worker_info()` to give each worker a non-overla
 
 Multiprocessing adds pickling and transfer overhead and increases memory use. Start with `num_workers=0`, which keeps
 loading in the rank's main process, and add workers only after confirming an unavoidable GIL bottleneck. If you use
-workers, `num_splits` must be divisible by `world_size * num_workers`. Use the `forkserver` or `spawn` multiprocessing
+workers, `num_splits` must be divisible by `world_size * num_workers`, unless you
+[assign splits to ranks yourself](/training/distributed-training#split-ranks). Use the `forkserver` or `spawn` multiprocessing
 context because LanceDB uses internal threads.
 
 <CodeGroup>
