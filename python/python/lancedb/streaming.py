@@ -251,8 +251,6 @@ def _resolve_output_schema(
     if columns is None:
         return table.schema
     if not isinstance(columns, dict):
-        if not columns:
-            return pa.schema([])
         try:
             schema = table.schema
             return pa.schema([schema.field(name) for name in columns])
