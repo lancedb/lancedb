@@ -206,6 +206,9 @@ take reads the base table, which is what the offsets count.
 To read windows through a `Permutation`, with its selected columns, format and
 transforms, use [`take_range`](/training/permutation#take-range). It doesn't
 check segment boundaries, so keep the segment check.
+For tables with real-time writes enabled, use
+`table.take_offsets(..., preserve_order=True).use_rte(False)` to read base-table
+rows in order until `take_range` supports these tables.
 
 To train on many shuffled windows of the same length, use
 [windows in a permutation](/training/permutation#windows). It finds the windows
