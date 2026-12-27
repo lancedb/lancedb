@@ -1735,8 +1735,10 @@ class StreamingDataset(IterableDataset):
         fresh ``PermutationBuilder`` for ``table`` and returns a configured one;
         it is called and ``.execute()``'d directly, taking over permutation
         construction entirely.  When provided, ``shuffle``, ``shuffle_seed``,
-        ``epoch``, and ``shuffle_clump_size`` are ignored -- the callable is
-        solely responsible for how rows are split and ordered.  For example,
+        ``epoch``, and ``shuffle_clump_size`` do not affect the plan -- the
+        callable is solely responsible for how rows are split and ordered.
+        (``shuffle_seed`` and ``epoch`` still set the per-sample seeds; see
+        ``pass_sample_info``.)  For example,
         ``split_strategy=lambda b: b.bootstrap_sample(10_000, fixed=num_splits,
         seed=42)`` draws 10,000 samples with replacement, divided evenly across
         ``num_splits`` splits.
