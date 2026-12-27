@@ -291,6 +291,11 @@ ingest is no longer limited by how fast the table can commit. On Embedded,
 durability means your local disk or object store, so throughput is bounded by
 your own machine's resources.
 
+If an Embedded write can't reach the log, for example because the storage is
+unavailable, reads through that table handle fail until a later `merge_insert()`
+or `delete()` reopens the writer. With `durable_write` set to `false`, the first
+of these writes returns the earlier error and is not applied, so run it again.
+
 An Enterprise table can be split into shards that write independently, with
 each shard's durable-append throughput bounded by its WAL node's own
 capacity -- measured, not an enforced cap. See
