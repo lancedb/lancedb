@@ -17,7 +17,7 @@ use crate::runtime::{
 use crate::{
     arrow::RecordBatchStream,
     connection::Connection,
-    error::PythonErrorExt,
+    error::{PythonErrorExt, blob_read_error, blob_source_not_found},
     expr::PyExpr,
     index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
@@ -1315,6 +1315,7 @@ fn blob_file_error(operation: &str, error: lance_core::Error) -> pyo3::PyErr {
     let message = format!("blob {operation} failed: {error}");
     match error {
         lance_core::Error::InvalidInput { .. } => PyValueError::new_err(message),
+        error if error.is_not_found() => blob_source_not_found(message),
         _ => PyRuntimeError::new_err(message),
     }
 }
@@ -2711,7 +2712,7 @@ impl Table {
             let blobs: LargeBinaryArray = inner
                 .fetch_blobs(column.as_str(), &row_ids)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             Python::attach(|py| blobs.to_data().to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -2748,7 +2749,7 @@ impl Table {
             let blobs: LargeBinaryArray = inner
                 .fetch_blob_ranges(column, requests)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             Python::attach(|py| blobs.to_data().to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -2780,7 +2781,7 @@ impl Table {
             let handles = inner
                 .fetch_blob_files(column.as_str(), &row_ids)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
@@ -2808,7 +2809,7 @@ impl Table {
             let handles = inner
                 .take_blob_files(column, &offsets)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
@@ -2823,7 +2824,10 @@ impl Table {
             .map_err(|error| PyValueError::new_err(format!("invalid blob descriptor: {error}")))?;
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
-            let file = inner.open_blob_file(&descriptor).await.infer_error()?;
+            let file = inner
+                .open_blob_file(&descriptor)
+                .await
+                .map_err(blob_read_error)?;
             if let Some(size) = buffer_size {
                 file.set_buffer_size(size)
                     .await

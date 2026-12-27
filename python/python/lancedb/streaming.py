@@ -64,6 +64,7 @@ from .permutation import (
 )
 from .arrow import AsyncRecordBatchReader
 from .background_loop import LOOP
+from .exceptions import BlobSourceChangedError, BlobSourceNotFoundError
 from .query import _U32_MAX
 from .schema import row_addressable_blob_paths, schema_has_blob_field
 from .table import LanceTable, Table
@@ -2114,7 +2115,8 @@ class StreamingDataset(IterableDataset):
         ``"raise"`` the rows of a failed fetch are retried one at a time to find
         those rows, and ``repair`` receives null for the missing bytes. An outage
         fails every row it touches, so ``"skip"`` drops them; pass a callable to
-        re-raise such errors.
+        re-raise such errors. To stop when a blob's file was deleted, see
+        ``stop_on_missing_file``.
 
         For large blobs, lower ``io_queue_depth`` and ``read_batch_size``, which
         limit only the batches waiting for ``transform``. Also set
@@ -2342,6 +2344,11 @@ class StreamingDataset(IterableDataset):
         accept batches of any size (including one row).  Skipped and filled
         rows are counted in ``rows_skipped`` and ``rows_filled`` respectively.
 
+        A [BlobSourceChangedError][lancedb.exceptions.BlobSourceChangedError]
+        always propagates and aborts iteration, in every mode and without calling
+        the callable or ``repair``. It means that a file changed after the table
+        was built, so all rows that use the file are out of date.
+
         Skipping weakens the elastic-determinism guarantee at the end of the
         epoch: splits that lose more rows than others run dry earlier, and
         each rank's iterator ends at the last cycle where every split *it
@@ -2379,6 +2386,17 @@ class StreamingDataset(IterableDataset):
         transformed output.  Replacements should have the same structure as
         successful transform outputs.  The repair must be deterministic for
         reproducible checkpoints and elastic steps.
+    stop_on_missing_file:
+        Whether a missing file always aborts iteration, as a changed file does.
+        ``False`` (the default) applies ``on_transform_error`` to it like any
+        other failure, so ``"skip"`` drops the rows of a deleted file.  Covers
+        ``blob_columns`` and transforms that raise
+        [BlobSourceNotFoundError][lancedb.exceptions.BlobSourceNotFoundError], as
+        ``fetch_blobs`` and ``fetch_blob_ranges`` do, or ``FileNotFoundError``.
+        Reading a handle from ``fetch_blob_files`` can raise a plain
+        ``RuntimeError`` instead, which isn't covered.  A server doesn't report
+        which reads failed because of a missing file, so ``db://`` tables don't
+        support ``True`` with ``blob_columns`` and raise an error.
     transform_queue_depth:
         Number of transform-result batches to buffer per split in the
         post-transform queue before backpressure is applied to the transform
@@ -2466,6 +2484,7 @@ class StreamingDataset(IterableDataset):
         on_transform_error: Union[str, Callable[[Exception], bool]] = "raise",
         fill_value: Any = _UNSET,
         repair: Optional[Callable[[Exception, pa.RecordBatch], Any]] = None,
+        stop_on_missing_file: bool = False,
         transform_queue_depth: Optional[int] = None,
         connection_factory: Optional[Callable[[str], Any]] = None,
         worker_info_override=None,
@@ -2724,6 +2743,15 @@ class StreamingDataset(IterableDataset):
                 )
         elif fill_value is not _UNSET or repair is not None:
             raise ValueError("fill_value and repair require on_transform_error='fill'")
+        if stop_on_missing_file and normalized_blob_columns:
+            from .remote.table import RemoteTable
+
+            if isinstance(table, RemoteTable):
+                raise NotImplementedError(
+                    "stop_on_missing_file does not support blob_columns on a db:// "
+                    "table: the server does not report which reads failed because "
+                    "of a missing file"
+                )
         if transform_queue_depth is not None and transform_queue_depth <= 0:
             raise ValueError("transform_queue_depth must be greater than 0")
         if policy_fingerprint is not None:
@@ -2787,6 +2815,7 @@ class StreamingDataset(IterableDataset):
         self._on_transform_error = on_transform_error
         self._fill_value = None if fill_value is _UNSET else fill_value
         self._repair = repair
+        self._stop_on_missing_file = stop_on_missing_file
         self._transform_queue_depth = transform_queue_depth
         self._connection_factory = connection_factory
         self._worker_info_override = worker_info_override
@@ -3225,6 +3254,14 @@ class StreamingDataset(IterableDataset):
                     f"{name!r} has type {schema.field(name).type}"
                 )
 
+    def _always_stops(self, exc: Exception) -> bool:
+        """Whether ``exc`` aborts iteration whatever ``on_transform_error`` says."""
+        if isinstance(exc, BlobSourceChangedError):
+            return True
+        return self._stop_on_missing_file and isinstance(
+            exc, (BlobSourceNotFoundError, FileNotFoundError)
+        )
+
     def _attach_blobs(
         self, table, batch: pa.RecordBatch
     ) -> tuple[pa.RecordBatch, dict[int, Exception]]:
@@ -3240,8 +3277,8 @@ class StreamingDataset(IterableDataset):
             try:
                 fetched[name] = _fetch_blob_column(table, batch, name, byte_range)
                 continue
-            except Exception:
-                if self._on_transform_error == "raise":
+            except Exception as exc:
+                if self._on_transform_error == "raise" or self._always_stops(exc):
                     raise
             # One bad row rejects the whole call, so find it row by row.
             values = []
@@ -3253,6 +3290,8 @@ class StreamingDataset(IterableDataset):
                             table, batch.slice(j, 1), name, byte_range
                         )
                     except Exception as exc:
+                        if self._always_stops(exc):
+                            raise
                         errors[j] = exc
                 values.append(value)
             fetched[name] = pa.concat_arrays(values)
@@ -4085,7 +4124,7 @@ class StreamingDataset(IterableDataset):
         on_error = self._on_transform_error
 
         def _should_continue(exc: Exception) -> bool:
-            if on_error == "raise":
+            if on_error == "raise" or self._always_stops(exc):
                 return False
             if callable(on_error):
                 return bool(on_error(exc))

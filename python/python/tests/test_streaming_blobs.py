@@ -5,11 +5,13 @@
 
 import json
 import logging
+import pickle
 from contextlib import contextmanager
 
 import lancedb
 import pyarrow as pa
 import pytest
+from lancedb.exceptions import BlobSourceChangedError, BlobSourceNotFoundError
 from lancedb.permutation import permutation_builder
 from utils import TableServer, mock_remote_table
 
@@ -395,6 +397,257 @@ def test_transform_errors_do_not_refetch(table, fetches):
 
 
 # ---------------------------------------------------------------------------
+# Changed and missing source files
+# ---------------------------------------------------------------------------
+
+CHANGED = 's3://media/13.mp4 changed after it was recorded (column "video", row 13)'
+
+
+def always_continue(exc):
+    return True
+
+
+def never_repair(exc, row_batch):
+    raise AssertionError("repair was called")
+
+
+ALL_MODES = [
+    pytest.param({}, id="raise"),
+    pytest.param({"on_transform_error": "skip"}, id="skip"),
+    pytest.param({"on_transform_error": "warn"}, id="warn"),
+    pytest.param({"on_transform_error": "fill", "fill_value": {"id": -1}}, id="fill"),
+    pytest.param({"on_transform_error": "fill", "repair": never_repair}, id="repair"),
+    pytest.param({"on_transform_error": always_continue}, id="callable"),
+]
+
+
+def raise_changed(batch):
+    if 13 in batch["id"].to_pylist():
+        raise BlobSourceChangedError(CHANGED)
+    return batch.to_pylist()
+
+
+def raise_missing(batch):
+    if 13 in batch["id"].to_pylist():
+        raise FileNotFoundError("13.mp4")
+    return batch.to_pylist()
+
+
+def in_workers(ds, loader):
+    return loader(ds, batch_size=None, num_workers=2, multiprocessing_context="spawn")
+
+
+def worker_error(ds, loader):
+    """Return the type and message of the error that iterating in workers raises.
+
+    Keeping the error itself keeps the loader alive, which delays its shutdown.
+    """
+    try:
+        rows = list(in_workers(ds, loader))
+    except Exception as exc:
+        return type(exc), str(exc)
+    pytest.fail(f"expected an error, got {rows}")
+
+
+def test_changed_error_keeps_its_type_and_message():
+    error = pickle.loads(pickle.dumps(BlobSourceChangedError(CHANGED)))
+    assert type(error) is BlobSourceChangedError
+    assert isinstance(error, IOError)
+    assert str(error) == CHANGED
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_changed_file_in_transform_always_stops(table, mode, block_size):
+    ds = bad_dataset(table, transform=raise_changed, block_size=block_size, **mode)
+    with pytest.raises(BlobSourceChangedError) as raised:
+        list(ds)
+    assert str(raised.value) == CHANGED
+    assert ds.rows_skipped == ds.rows_filled == 0
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_changed_file_in_fetch_stops_without_refetching(table, monkeypatch, mode):
+    calls = []
+
+    def changed(self, column, requests):
+        calls.append(len(requests))
+        raise BlobSourceChangedError(CHANGED)
+
+    monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", changed)
+    ds = bad_dataset(table, io_queue_depth=1, **mode)
+    with pytest.raises(BlobSourceChangedError, match="13.mp4"):
+        list(ds)
+    assert calls == [4]
+
+
+def test_changed_file_found_row_by_row_stops(table, monkeypatch):
+    calls = []
+
+    def fetch(self, column, requests):
+        calls.append(len(requests))
+        # The batch and its first row fail for another reason.
+        if len(requests) > 1 or len(calls) == 2:
+            raise ValueError("bad range")
+        raise BlobSourceChangedError(CHANGED)
+
+    monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch)
+    ds = bad_dataset(table, io_queue_depth=1, on_transform_error="skip")
+    with pytest.raises(BlobSourceChangedError):
+        list(ds)
+    assert calls == [4, 1, 1]
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_changed_file_stops_dataloader_workers(table, mode):
+    ds = StreamingDataset(
+        table, num_splits=2, columns=["id"], transform=raise_changed, **mode
+    )
+    error, message = worker_error(ds, StreamingDataLoader)
+    assert error is BlobSourceChangedError
+    assert CHANGED in message
+
+
+MISSING = 3
+
+
+@pytest.fixture
+def external_table(tmp_path):
+    """Six rows that point at one file each. The file of row 3 was deleted."""
+    options = {"allow_external_blob_outside_bases": True}
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "external",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("start", pa.int64()),
+                pa.field("size", pa.int64()),
+                lancedb.blob("video"),
+            ]
+        ),
+    )
+    paths = [tmp_path / f"{i}.mp4" for i in range(6)]
+    for i, path in enumerate(paths):
+        path.write_bytes(video(i))
+    table.add(
+        [
+            {"id": i, "start": 1, "size": 10, "video": path.as_uri()}
+            for i, path in enumerate(paths)
+        ],
+        **options,
+    )
+    paths[MISSING].unlink()
+    return db.open_table("external", **options)
+
+
+def external_dataset(table, blob_columns=RANGE, num_splits=1, **kwargs):
+    return StreamingDataset(
+        table,
+        num_splits=num_splits,
+        shuffle=False,
+        read_batch_size=3,
+        columns=["id", "start", "size"],
+        blob_columns=blob_columns,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("blob_columns", [["video"], RANGE])
+def test_missing_file_follows_the_mode_by_default(external_table, blob_columns):
+    def ids(**mode):
+        ds = external_dataset(external_table, blob_columns, **mode)
+        return sorted(row["id"] for row in ds), ds
+
+    others = [i for i in range(6) if i != MISSING]
+    for mode in ("skip", "warn"):
+        got, ds = ids(on_transform_error=mode)
+        assert got == others
+        assert ds.rows_skipped == 1
+    got, ds = ids(on_transform_error="fill", fill_value={"id": -1})
+    assert got == [-1, *others]
+    assert ds.rows_filled == 1
+
+    seen = []
+    got, _ = ids(on_transform_error=lambda exc: seen.append(exc) or True)
+    assert got == others
+    # Handlers written for the untyped error still see a RuntimeError.
+    assert [type(exc) for exc in seen] == [BlobSourceNotFoundError]
+    assert isinstance(seen[0], RuntimeError) and not isinstance(seen[0], OSError)
+    assert "3.mp4" in str(seen[0])
+
+    with pytest.raises(RuntimeError, match="3.mp4"):
+        ids()
+
+
+@pytest.mark.parametrize("blob_columns", [["video"], RANGE])
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_stop_on_missing_file(external_table, mode, blob_columns):
+    ds = external_dataset(
+        external_table, blob_columns, stop_on_missing_file=True, **mode
+    )
+    with pytest.raises(BlobSourceNotFoundError, match="3.mp4"):
+        list(ds)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_missing_file_in_dataloader_workers(external_table, stop):
+    ds = external_dataset(
+        external_table,
+        num_splits=2,
+        on_transform_error="skip",
+        stop_on_missing_file=stop,
+    )
+    if stop:
+        error, message = worker_error(ds, torch.utils.data.DataLoader)
+        assert error is BlobSourceNotFoundError
+        assert "3.mp4" in message
+    else:
+        got = {int(row["id"]) for row in in_workers(ds, torch.utils.data.DataLoader)}
+        assert got and MISSING not in got
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_stop_on_missing_file_in_transform(table, mode):
+    ds = bad_dataset(table, transform=raise_missing, stop_on_missing_file=True, **mode)
+    with pytest.raises(FileNotFoundError):
+        list(ds)
+
+
+def test_missing_file_in_transform_is_skipped_by_default(table):
+    ds = bad_dataset(table, transform=raise_missing, on_transform_error="skip")
+    assert len(list(ds)) == NUM_ROWS - 1
+
+
+def test_stop_on_missing_file_keeps_the_mode_for_other_errors(bad_table):
+    ds = bad_dataset(bad_table, on_transform_error="skip", stop_on_missing_file=True)
+    assert good_rows(ds) == EXPECTED_GOOD
+    assert ds.rows_skipped == len(BAD_ROWS)
+
+
+def test_blob_files_report_a_missing_file(external_table):
+    hits = external_table.search().select(["id"]).with_row_id(True).to_arrow()
+    with pytest.raises(BlobSourceNotFoundError, match="3.mp4"):
+        external_table.fetch_blob_files("video", hits)
+    with pytest.raises(BlobSourceNotFoundError, match="3.mp4"):
+        external_table.take_blob_files("video", [MISSING])
+
+
+def test_open_blob_file_reports_a_missing_file(tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(video(0))
+    options = {"allow_external_blob_outside_bases": True}
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table("clips", schema=pa.schema([lancedb.blob("video")]))
+    # With a known size, the file is not opened until the first read.
+    table.add([{"video": {"uri": path.as_uri(), "position": 0, "size": 10}}], **options)
+    file = db.open_table("clips", **options).take_blob_files("video", [0])[0]
+    path.unlink()
+    with pytest.raises(BlobSourceNotFoundError, match="clip.mp4"):
+        file.read()
+
+
+# ---------------------------------------------------------------------------
 # Checkpoints
 # ---------------------------------------------------------------------------
 
@@ -744,6 +997,22 @@ def test_remote_table_failed_range(tmp_path, mode):
         else:
             assert good_rows(ds) == EXPECTED_GOOD
             assert ds.rows_skipped == len(BAD_ROWS)
+
+
+def test_remote_table_rejects_stop_on_missing_file_with_blob_columns(table):
+    with remote(table) as (_, remote_table):
+        with pytest.raises(NotImplementedError, match="stop_on_missing_file"):
+            bad_dataset(remote_table, stop_on_missing_file=True)
+        # A transform can still report a missing file itself.
+        ds = StreamingDataset(
+            remote_table,
+            columns=["id"],
+            transform=raise_missing,
+            on_transform_error="skip",
+            stop_on_missing_file=True,
+        )
+        with pytest.raises(FileNotFoundError):
+            list(ds)
 
 
 def test_remote_table_resume(table):

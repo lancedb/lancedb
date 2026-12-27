@@ -440,6 +440,56 @@ augmentations. A dataset with a `permutation_table` accepts neither a seed nor a
 plan gets the same seeds. To vary them, call `lancedb.streaming.sample_seed(seed, epoch, position)` in the transform
 with each position in `samples.positions`.
 
+### Stop when a source file changed {#changed-files}
+
+A blob can point to a file outside the table, and someone can overwrite that
+file later. The table is then out of date for every row that uses the file, so
+dropping those rows would quietly change your training set.
+
+To catch this, store a digest of each clip when you build the table, compare it
+in the transform, and raise `BlobSourceChangedError` if it differs. Training then
+stops in every `on_transform_error` mode, even with a callable that returns
+`True`, and also from DataLoader workers. Other errors still follow the mode you
+chose.
+
+<CodeGroup>
+```py Python icon=Python
+import hashlib
+from lancedb.exceptions import BlobSourceChangedError
+
+def decode_checked(batch: pa.RecordBatch) -> list[dict]:
+    rows = batch.to_pylist()
+    for row in rows:
+        if hashlib.sha256(row["video"]).hexdigest() != row["clip_digest"]:
+            raise BlobSourceChangedError(
+                f"{row['video_uri']} changed after it was recorded in this table "
+                f'(column "video", row {row["clip_id"]})'
+            )
+    return rows  # decode the clips here
+
+ds = StreamingDataset(
+    clips,
+    columns=["clip_id", "video_uri", "clip_offset", "clip_length", "clip_digest"],
+    blob_columns={"video": ("clip_offset", "clip_length")},
+    transform=decode_checked,
+    on_transform_error="skip",   # still drops clips that fail to decode
+    stop_on_missing_file=True,   # also stop if a file was deleted
+)
+```
+</CodeGroup>
+
+Name the file, column and row in the message, so you know what to rebuild.
+`StreamingDataset` doesn't compare files itself: without a check like this one, it
+reads the new bytes with no error.
+
+A deleted file is an ordinary failure by default, so `"skip"` drops its rows. Pass
+`stop_on_missing_file=True` to stop on it too. This covers `blob_columns` and any
+transform that raises `FileNotFoundError`. It can miss a deleted file that the
+transform reads through a handle from `fetch_blob_files`, so fetch the bytes with
+`blob_columns` instead. It can't be combined with `blob_columns`
+on a `db://` table, because the server doesn't report which reads failed because of
+a missing file.
+
 ### Share Arrow buffers with PyTorch {#zero-copy-tensors}
 
 If your model consumes one vector at a time, you can convert Arrow values to
