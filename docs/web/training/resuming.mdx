@@ -116,7 +116,8 @@ dataset.load_state_dict(merged)
 
 If the new `world_size` does not divide `num_splits`, pass
 [`split_ranks`](/training/distributed-training#split-ranks) to choose which rank reads each split. The checkpoint does not
-depend on which rank read a split, so the remaining rows keep their global order.
+depend on which rank read a split, so the remaining rows of each split keep their order. If `split_ranks` does not list
+the ranks in ascending order, the global order across splits can change.
 
 ## Next steps {#next}
 
