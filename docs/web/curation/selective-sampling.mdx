@@ -203,6 +203,10 @@ missing rows without an error, and returns rows in no particular order unless yo
 set `preserve_order=True`. On an RTE table, append `.use_rte(False)` so that the
 take reads the base table, which is what the offsets count.
 
+To read windows through a `Permutation`, with its selected columns, format and
+transforms, use [`take_range`](/training/permutation#take-range). It doesn't
+check segment boundaries, so keep the segment check.
+
 To train on many shuffled windows of the same length, use
 [windows in a permutation](/training/permutation#windows). It finds the windows
 inside each recording, pins the version and splits the data for you.

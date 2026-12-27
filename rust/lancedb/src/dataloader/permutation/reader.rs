@@ -21,7 +21,8 @@ use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
-use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt};
+use crate::table::take_ranges::collect_batch;
+use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, TakeRangesRequest};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
@@ -568,6 +569,54 @@ impl PermutationReader {
                 Ok(RecordBatch::new_empty(self.output_schema(selection).await?))
             }
         }
+    }
+
+    /// Fetch a contiguous span from an identity permutation in storage order.
+    ///
+    /// `start` counts live rows in the reader's current skip/take window.
+    /// A zero length returns an empty batch, and the whole span must fit in
+    /// that window. The read honors the table snapshot if it is pinned.
+    ///
+    /// ```
+    /// use lancedb::dataloader::permutation::reader::PermutationReader;
+    /// use lancedb::query::Select;
+    ///
+    /// # async fn read_frames(reader: &PermutationReader) -> lancedb::Result<()> {
+    /// let _batch = reader.take_range(0, 4096, Select::columns(&["frame"])).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_range(
+        &self,
+        start: u64,
+        length: u64,
+        selection: Select,
+    ) -> Result<RecordBatch> {
+        if self.permutation_table.is_some() {
+            return Err(Error::InvalidInput {
+                message: "take_range requires an identity permutation".into(),
+            });
+        }
+        if start > self.available_rows || length > self.available_rows - start {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Range starting at {start} with length {length} is outside the permutation window of length {}",
+                    self.available_rows
+                ),
+            });
+        }
+        if length == 0 {
+            return self.take_offsets(&[], selection).await;
+        }
+
+        let start = self.offset.unwrap_or(0) + start;
+        let request = TakeRangesRequest {
+            ranges: std::iter::once(start..start + length).collect(),
+            select: selection,
+            use_rte: None,
+        };
+        let stream = self.base_table.take_ranges(request).await?;
+        collect_batch(stream).await
     }
 
     /// Fetch the windows at the requested positions as their distinct rows.
