@@ -76,10 +76,11 @@ LanceDB handles embedding generation for both inserts and queries automatically,
 
 <CodeGroup>
 ```python Python icon="python"
+from lancedb.index import FTS
 from sie_lancedb import SIEReranker
 
 # Create FTS index for hybrid search
-table.create_fts_index("text", replace=True)
+table.create_index("text", config=FTS(), replace=True)
 
 results = (
     table.search("What is deep learning?", query_type="hybrid")

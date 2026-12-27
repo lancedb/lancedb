@@ -136,9 +136,9 @@ table
 - Indexes can contain copies of indexed values, including vector, full-text, and
   scalar indexes. On tables with stable row IDs, compaction does not remap index
   entries. Rebuild affected indexes with their original configuration, for
-  example with Python's `table.create_index(..., replace=True)` or
-  `table.create_fts_index(..., replace=True)`. Run pruning again after the
-  rebuild so that versions referencing the superseded index files can expire.
+  example with Python's `table.create_index(..., replace=True)`. Run pruning
+  again after the rebuild so that versions referencing the superseded index files
+  can expire.
 
 TypeScript's Embedded `optimize()` does not expose
 `materialize_deletions_threshold`. If the available maintenance settings

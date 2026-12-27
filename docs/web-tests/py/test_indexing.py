@@ -451,21 +451,25 @@ def test_scalar_index_build(tmp_db):
     )
     db = tmp_db
     # --8<-- [start:scalar_index_build]
+    from lancedb.index import Bitmap, BTree
+
     tbl = db.open_table("scalar_index_build")
-    tbl.create_scalar_index("book_id")
-    tbl.create_scalar_index("publisher", index_type="BITMAP")
+    tbl.create_index("book_id", config=BTree())
+    tbl.create_index("publisher", config=Bitmap())
     # --8<-- [end:scalar_index_build]
 
     assert tbl.list_indices()
 
 
 def test_scalar_index_wait(tmp_db):
+    from lancedb.index import BTree
+
     table = tmp_db.create_table(
         "scalar_index_wait",
         [{"label": "fiction"}],
         mode="overwrite",
     )
-    table.create_scalar_index("label")
+    table.create_index("label", config=BTree())
 
     # --8<-- [start:scalar_index_wait]
     index_name = "label_idx"
@@ -565,8 +569,10 @@ def test_scalar_index_uuid(tmp_db):
     # --8<-- [end:scalar_index_uuid_table]
 
     # --8<-- [start:scalar_index_uuid_wait]
+    from lancedb.index import BTree
+
     index_name = "id_idx"
-    table.create_scalar_index("id")
+    table.create_index("id", config=BTree())
     table.wait_for_index([index_name])
     # --8<-- [end:scalar_index_uuid_wait]
 
@@ -724,9 +730,11 @@ def test_fts_index_create(tmp_db):
 
     db = tmp_db
     # --8<-- [start:fts_index_create]
+    from lancedb.index import FTS
+
     table_name = "fts-index-create"
     table = db.open_table(table_name)
-    table.create_fts_index("text")
+    table.create_index("text", config=FTS())
     # --8<-- [end:fts_index_create]
 
     assert table.list_indices()
@@ -741,10 +749,12 @@ def test_fts_index_wait(tmp_db):
     
     db = tmp_db
     # --8<-- [start:fts_index_wait]
+    from lancedb.index import FTS
+
     table_name = "fts-index-wait"
 
     table = db.open_table(table_name)
-    table.create_fts_index("text")
+    table.create_index("text", config=FTS())
 
     index_name = "text_idx"
     table.wait_for_index([index_name])
@@ -782,12 +792,13 @@ def test_fts_index_nested_field(tmp_db):
 
     db = tmp_db
     # --8<-- [start:fts_index_nested]
+    from lancedb.index import FTS
     from lancedb.query import MatchQuery, PhraseQuery
 
     table = db.open_table("fts-index-nested")
 
     # Index a text leaf inside a struct column using a dotted path.
-    table.create_fts_index("payload.text", with_position=True)
+    table.create_index("payload.text", config=FTS(with_position=True))
 
     # The same dotted path works in MatchQuery and PhraseQuery.
     matches = (

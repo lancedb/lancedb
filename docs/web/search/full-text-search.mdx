@@ -291,7 +291,7 @@ The default tokenizer splits text at whitespace and punctuation, lowercases
 tokens and removes tokens longer than 40 characters. Stemming, stop-word
 removal and accent folding are also enabled by default.
 
-Stemming is useful for improving search results by reducing words to their root form, e.g. "running" to "run". LanceDB supports stemming for Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil, and Turkish. You should set the `base_tokenizer` parameter rather than `tokenizer_name` because you cannot customize the tokenizer if `tokenizer_name` is specified.
+Stemming is useful for improving search results by reducing words to their root form, e.g. "running" to "run". LanceDB supports stemming for Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil, and Turkish. Set these options on the `FTS` config.
 
 Tokenization and language filters are separate settings. `base_tokenizer` controls how text is split into searchable tokens. `language` controls stemming and stop-word removal when `stem=True` or `remove_stop_words=True`; choose the tokenizer for CJK or mixed-language segmentation.
 
@@ -299,7 +299,9 @@ For example, to enable stemming for English:
 
 <CodeGroup>
 ```python Python icon="python"
-table.create_fts_index("text", language="English", replace=True)
+from lancedb.index import FTS
+
+table.create_index("text", config=FTS(language="English"), replace=True)
 ```
 </CodeGroup>
 
@@ -323,12 +325,16 @@ For Chinese text without spaces, `base_tokenizer="jieba/default"` splits text in
 
 <CodeGroup>
 ```python Python icon="python"
-table.create_fts_index(
+from lancedb.index import FTS
+
+table.create_index(
     "text",
-    base_tokenizer="jieba/default",
-    stem=False,
-    remove_stop_words=False,
-    ascii_folding=False,
+    config=FTS(
+        base_tokenizer="jieba/default",
+        stem=False,
+        remove_stop_words=False,
+        ascii_folding=False,
+    ),
     replace=True,
 )
 ```
@@ -353,13 +359,13 @@ Use `ascii_folding=True` to match accented and unaccented forms, such as
 
 <CodeGroup>
 ```python Python icon="python"
-table.create_fts_index(
-        "text",
-        language="French",
-        stem=True,
-        ascii_folding=True,
-        replace=True,
-    )
+from lancedb.index import FTS
+
+table.create_index(
+    "text",
+    config=FTS(language="French", stem=True, ascii_folding=True),
+    replace=True,
+)
 ```
 </CodeGroup>
 
