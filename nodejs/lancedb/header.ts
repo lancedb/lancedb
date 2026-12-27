@@ -112,7 +112,8 @@ export class StaticHeaderProvider extends HeaderProvider {
  */
 export interface TokenResponse {
   accessToken: string;
-  expiresIn?: number;
+  /** Seconds until the token expires. A numeric string such as "3599" also works. */
+  expiresIn?: number | string;
 }
 
 /**
@@ -224,12 +225,16 @@ export class OAuthHeaderProvider extends HeaderProvider {
           throw new Error("Token fetcher did not return 'accessToken'");
         }
 
+        // Some token endpoints return the lifetime as a string
+        const expiresIn =
+          typeof tokenData.expiresIn === "string" &&
+          tokenData.expiresIn.trim() !== ""
+            ? Number(tokenData.expiresIn)
+            : tokenData.expiresIn;
+
         // Set expiration if provided (0 / negative means already expired)
-        if (
-          typeof tokenData.expiresIn === "number" &&
-          Number.isFinite(tokenData.expiresIn)
-        ) {
-          this._tokenExpiresAt = Date.now() / 1000 + tokenData.expiresIn;
+        if (typeof expiresIn === "number" && Number.isFinite(expiresIn)) {
+          this._tokenExpiresAt = Date.now() / 1000 + expiresIn;
         } else {
           // Token doesn't expire or expiration unknown
           this._tokenExpiresAt = null;

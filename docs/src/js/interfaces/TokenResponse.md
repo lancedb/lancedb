@@ -21,5 +21,7 @@ accessToken: string;
 ### expiresIn?
 
 ```ts
-optional expiresIn: number;
+optional expiresIn: string | number;
 ```
+
+Seconds until the token expires. A numeric string such as "3599" also works.

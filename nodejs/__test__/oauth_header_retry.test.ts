@@ -356,4 +356,49 @@ describe("OAuthHeaderProvider refresh retry", () => {
     });
     expect(attempts).toBe(2);
   });
+
+  it("refreshes a token whose expiresIn is a numeric string", async () => {
+    let attempts = 0;
+    const provider = new OAuthHeaderProvider(() => {
+      attempts += 1;
+      return { accessToken: `token-${attempts}`, expiresIn: "3599" };
+    });
+    const refreshIfNeeded = () =>
+      (
+        provider as unknown as { _refreshTokenIfNeeded(): Promise<void> }
+      )._refreshTokenIfNeeded();
+    const now = Date.now();
+    const clock = jest.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await refreshIfNeeded();
+      await refreshIfNeeded();
+      expect(attempts).toBe(1);
+
+      clock.mockReturnValue(now + 3600 * 1000);
+      await refreshIfNeeded();
+      expect(attempts).toBe(2);
+      expect(provider.getHeaders().authorization).toBe("Bearer token-2");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(["", "soon"])(
+    "keeps a token whose expiresIn is %p, which is not a number",
+    async (expiresIn) => {
+      let attempts = 0;
+      const provider = new OAuthHeaderProvider(() => {
+        attempts += 1;
+        return { accessToken: `token-${attempts}`, expiresIn };
+      });
+      const refreshIfNeeded = () =>
+        (
+          provider as unknown as { _refreshTokenIfNeeded(): Promise<void> }
+        )._refreshTokenIfNeeded();
+
+      await refreshIfNeeded();
+      await refreshIfNeeded();
+      expect(attempts).toBe(1);
+    },
+  );
 });
