@@ -48,10 +48,6 @@ With async connections (`connect_async`), await the same call:
     </CodeBlock>
 </CodeGroup>
 
-<Note>
-`create_fts_index` is deprecated on synchronous tables and not available on `AsyncTable`. Use `create_index` with the `FTS` config instead.
-</Note>
-
 The current FTS implementation is Lance-native. Legacy Tantivy-only options, including
 `use_tantivy`, are no longer accepted by the index creation APIs.
 
