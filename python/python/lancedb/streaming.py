@@ -2422,7 +2422,9 @@ class StreamingDataset(IterableDataset):
         [BlobSourceNotFoundError][lancedb.exceptions.BlobSourceNotFoundError], as
         ``fetch_blobs`` and ``fetch_blob_ranges`` do, or ``FileNotFoundError``.
         Reading a handle from ``fetch_blob_files`` can raise a plain
-        ``RuntimeError`` instead, which isn't covered.
+        ``RuntimeError`` instead, which isn't covered.  The store must report the
+        file as missing, and S3 does so only if your credentials can list the
+        bucket.
 
         On ``db://`` tables, the server doesn't report which reads failed because
         of a missing file.  ``True`` with ``blob_columns`` therefore raises an

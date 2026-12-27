@@ -514,7 +514,8 @@ If you keep one of those modes, pass `stop_on_missing_file=True` to still stop o
 deleted file. It doesn't stop on a shortened one. It covers `blob_columns` and any
 transform that raises `BlobSourceNotFoundError` or `FileNotFoundError`. It can miss
 a deleted file that the transform reads through a handle from `fetch_blob_files`,
-so fetch the bytes with `blob_columns` instead.
+so fetch the bytes with `blob_columns` instead. The store must report the file as
+missing, and S3 does so only if your credentials can list the bucket.
 
 On a `db://` table, the server doesn't report which reads failed because of a
 missing file, so `stop_on_missing_file=True` can't be combined with `blob_columns`.
