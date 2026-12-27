@@ -1611,6 +1611,10 @@ impl BaseTable for NativeTable {
         Ok(Arc::new(table))
     }
 
+    async fn checked_out_version(&self) -> Result<Option<u64>> {
+        Ok(self.dataset.time_travel_version())
+    }
+
     async fn checkout(&self, version: u64) -> Result<()> {
         self.dataset.as_time_travel(version).await
     }

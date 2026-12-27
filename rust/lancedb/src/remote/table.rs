@@ -4316,6 +4316,10 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         Ok(Some(Arc::new(snapshot)))
     }
 
+    async fn checked_out_version(&self) -> Result<Option<u64>> {
+        Ok(*self.version.read().await)
+    }
+
     async fn snapshot_id(&self) -> Result<Option<SnapshotId>> {
         let identity = self.snapshot_identity().cloned();
         Ok(identity.map(|identity| SnapshotId {

@@ -1471,6 +1471,7 @@ class Permutation:
         _plan_version: Optional[int] = None,
         _plan_branch: Optional[str] = None,
         _strict_snapshot: bool = False,
+        _base_snapshot: Optional[tuple] = None,
     ):
         """
         Internal constructor.  Use
@@ -1495,6 +1496,9 @@ class Permutation:
         self._plan_version = _plan_version
         self._plan_branch = _plan_branch
         self._strict_snapshot = _strict_snapshot
+        # What an identity permutation of a checked-out table reads. Permutation
+        # tables record it themselves.
+        self._base_snapshot = _base_snapshot
         if _reader is None:
             _reader = LOOP.run(self._build_reader())
         self.reader: PermutationReader = _reader
@@ -1506,6 +1510,7 @@ class Permutation:
             self.permutation_table,
             self.split,
             strict_snapshot=self._strict_snapshot,
+            _base_snapshot=self._base_snapshot,
         )
         if self.offset is not None:
             reader = await reader.with_offset(self.offset)
@@ -1683,6 +1688,12 @@ class Permutation:
     def identity(cls, table: Table) -> "Permutation":
         """
         Creates an identity permutation for the given table.
+
+        If the table is checked out to a version, reads raise
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        if it is found to have been dropped and created again since, also in
+        DataLoader workers. A table that is not checked out is read at its latest
+        version, whatever that is.
         """
         return Permutation.from_tables(table, None, None)
 
@@ -1797,6 +1808,7 @@ class Permutation:
                 _plan_version=plan_version,
                 _plan_branch=plan_branch,
                 _strict_snapshot=strict_snapshot,
+                _base_snapshot=await reader._identity_snapshot(),
             )
 
         return LOOP.run(do_from_tables())
@@ -1845,6 +1857,14 @@ class Permutation:
         elif self.permutation_table is not None:
             permutation_data = self.permutation_table.to_arrow()
 
+        base_snapshot = self._base_snapshot
+        if self.reader is not None and self._pid == os.getpid():
+            # The caller may have moved the table handle that the reader shares.
+            async def do_identity_snapshot():
+                return await self.reader._identity_snapshot()
+
+            base_snapshot = LOOP.run(do_identity_snapshot())
+
         common = {
             "base_table_name": self.base_table.name,
             "split": self.split,
@@ -1856,6 +1876,7 @@ class Permutation:
             "limit": self.limit,
             "connection_factory": self.connection_factory,
             "strict_snapshot": self._strict_snapshot,
+            "base_snapshot": base_snapshot,
             "shared_rows": self._shared_rows,
         }
         if permutation_table_state is not None:
@@ -1924,6 +1945,7 @@ class Permutation:
         self._plan_branch = plan_branch
         # Absent from pickles written by earlier releases.
         self._strict_snapshot = state.get("strict_snapshot", False)
+        self._base_snapshot = state.get("base_snapshot")
         self.split = state["split"]
         self.selection = state["selection"]
         self.batch_size = state["batch_size"]

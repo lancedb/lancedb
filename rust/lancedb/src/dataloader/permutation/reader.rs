@@ -211,8 +211,54 @@ impl PermutationReader {
 
     /// A reader over the base table in storage order, with no permutation.
     /// Fallible because construction counts the base table.
+    ///
+    /// If the table is checked out to a version, reads fail with
+    /// [`Error::SnapshotVerification`] once they reach a table that replaced it.
+    /// Otherwise they follow the latest version.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
+        // A native handle keeps the manifest it opened, so only a server can
+        // start to answer from another table.
+        let base_table = match base_table.checked_out_version().await? {
+            Some(_) if base_table.as_native().is_none() => base_table
+                .identified_snapshot(false)
+                .await?
+                .unwrap_or(base_table),
+            _ => base_table,
+        };
         Self::inner_new(base_table, None, 0).await
+    }
+
+    /// Like [`Self::identity`], for the snapshot that [`Self::identity_snapshot`]
+    /// returned earlier, maybe in another process.
+    #[doc(hidden)]
+    pub async fn identity_at(
+        base_table: Arc<dyn BaseTable>,
+        version: u64,
+        branch: Option<&str>,
+        id: &SnapshotId,
+    ) -> Result<Self> {
+        let base_table = base_table
+            .checkout_branch_version(branch.unwrap_or(MAIN_BRANCH), Some(version))
+            .await?
+            .require_snapshot(version, id, false)
+            .await?;
+        Self::inner_new(base_table, None, 0).await
+    }
+
+    /// The version, branch and commit that this reader's offsets count rows of.
+    ///
+    /// `None` for a permutation, which records them itself, for a table that is
+    /// not checked out, and if nothing identifies the commit.
+    #[doc(hidden)]
+    pub async fn identity_snapshot(&self) -> Result<Option<(u64, Option<String>, SnapshotId)>> {
+        if self.permutation_table.is_some() {
+            return Ok(None);
+        }
+        let Some(version) = self.base_table.checked_out_version().await? else {
+            return Ok(None);
+        };
+        let id = self.base_table.snapshot_id().await?;
+        Ok(id.map(|id| (version, self.base_table.current_branch(), id)))
     }
 
     /// Validates the limit and offset and returns the number of rows that will be read

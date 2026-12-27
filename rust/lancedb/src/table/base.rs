@@ -779,6 +779,12 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
         Ok(None)
     }
+    /// The version this handle is checked out to, or `None` if it follows the
+    /// latest version, so its reads are not tied to one snapshot.
+    #[doc(hidden)]
+    async fn checked_out_version(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Like [`Self::snapshot_at_current_version`], but every read of the returned
     /// handle fails if it reaches another table, such as one created under the
     /// same name after this one was dropped. If `strict`, a read also fails if

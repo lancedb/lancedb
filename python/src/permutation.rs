@@ -32,6 +32,7 @@ use lancedb::{
         window::{WindowEnds, WindowRows, WindowSpec},
     },
     query::Select,
+    table::SnapshotId,
 };
 use pyo3::{
     Bound, PyAny, PyRef, PyRefMut, PyResult, Python,
@@ -39,6 +40,9 @@ use pyo3::{
     pyclass, pymethods,
     types::{PyAnyMethods, PyDict, PyDictMethods, PyType},
 };
+
+/// Version, branch, snapshot identity and commit.
+type IdentitySnapshot = (u64, Option<String>, String, Option<String>);
 
 fn table_from_py<'a>(table: Bound<'a, PyAny>) -> PyResult<Bound<'a, Table>> {
     if table.hasattr("_inner")? {
@@ -483,13 +487,14 @@ impl PyPermutationReader {
     }
 
     #[classmethod]
-    #[pyo3(signature = (base_table, permutation_table, split, *, strict_snapshot=false))]
+    #[pyo3(signature = (base_table, permutation_table, split, *, strict_snapshot=false, _base_snapshot=None))]
     pub fn from_tables<'py>(
         cls: &Bound<'py, PyType>,
         base_table: Bound<'py, PyAny>,
         permutation_table: Option<Bound<'py, PyAny>>,
         split: u64,
         strict_snapshot: bool,
+        _base_snapshot: Option<IdentitySnapshot>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if strict_snapshot && permutation_table.is_none() {
             return Err(PyValueError::new_err(
@@ -513,12 +518,29 @@ impl PyPermutationReader {
                     PermutationReader::try_from_tables(base_table, permutation_table, split).await
                 };
                 reader.infer_error()?
+            } else if let Some((version, branch, identity, commit)) = _base_snapshot {
+                let id = SnapshotId { identity, commit };
+                PermutationReader::identity_at(base_table, version, branch.as_deref(), &id)
+                    .await
+                    .infer_error()?
             } else {
                 PermutationReader::identity(base_table)
                     .await
                     .infer_error()?
             };
             Ok(Self::from_reader(reader))
+        })
+    }
+
+    /// What `from_tables` takes as `_base_snapshot` to read the same rows of a
+    /// table without a permutation, or None if nothing identifies them.
+    pub fn _identity_snapshot<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let reader = slf.reader.clone();
+        future_into_py(slf.py(), async move {
+            let snapshot = reader.identity_snapshot().await.infer_error()?;
+            Ok(snapshot.map(|(version, branch, id)| -> IdentitySnapshot {
+                (version, branch, id.identity, id.commit)
+            }))
         })
     }
 

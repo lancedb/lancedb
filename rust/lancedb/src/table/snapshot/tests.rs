@@ -691,6 +691,23 @@ mod remote {
         }
     }
 
+    /// A reader without a plan is tied to the snapshot its table is checked out to.
+    #[tokio::test]
+    async fn identity_reads_of_a_replaced_table_fail() {
+        let server = Server::new(ORIGINAL);
+        let table = server.open();
+        table.checkout(VERSION).await.unwrap();
+        let reader = PermutationReader::identity(table.base_table().clone());
+        let reader = reader.await.unwrap();
+        let columns = || Select::columns(&["id"]);
+        let rows = reader.take_range(0, 4, columns()).await.unwrap();
+        assert_eq!(rows.num_rows(), 4);
+
+        *server.table.lock().unwrap() = RECREATED;
+        assert_replaced(reader.take_range(0, 4, columns()).await);
+        assert_replaced(reader.take_offsets(&[0, 1], columns()).await);
+    }
+
     /// The plan must not describe a mix of two tables.
     #[rstest]
     #[tokio::test]
