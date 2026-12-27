@@ -346,6 +346,43 @@ def test_failed_fetch_repair_receives_null_bytes(bad_table):
         assert batch["video"].to_pylist() == [None]
 
 
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_sample_info_matches_the_fetched_rows(bad_table, block_size):
+    def transform(batch, samples):
+        return [
+            {**row, "sample": (seed, position)}
+            for row, seed, position in zip(
+                batch.to_pylist(), samples.seeds, samples.positions
+            )
+        ]
+
+    options = {
+        "num_splits": 2,
+        "shuffle_seed": 7,
+        "epoch": 3,
+        "read_batch_size": 4,
+        "block_size": block_size,
+        "columns": ["id", "start", "size"],
+        "transform": transform,
+        "pass_sample_info": True,
+    }
+    without_blobs = {
+        row["id"]: row["sample"] for row in StreamingDataset(bad_table, **options)
+    }
+    assert sorted(p for _, p in without_blobs.values()) == list(range(NUM_ROWS))
+
+    # Rows that share a batch with a failed fetch keep their own seed and position.
+    rows = list(
+        StreamingDataset(
+            bad_table, blob_columns=RANGE, on_transform_error="skip", **options
+        )
+    )
+    assert {row["id"]: row["video"] for row in rows} == EXPECTED_GOOD
+    assert {row["id"]: row["sample"] for row in rows} == {
+        i: without_blobs[i] for i in EXPECTED_GOOD
+    }
+
+
 def test_transform_errors_do_not_refetch(table, fetches):
     def transform(batch):
         if 2 in batch["id"].to_pylist():
