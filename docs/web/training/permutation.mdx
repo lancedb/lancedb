@@ -179,7 +179,9 @@ for batch in torch.utils.data.DataLoader(windows, batch_size=32, shuffle=True):
   by the key.
 
 A batch takes one read for each distinct list of offsets, plus one if it has columns without offsets. Each read fetches
-only the columns that use it, and rows that several windows share are read once.
+only the columns that use it, and rows that several windows share are read once. `StreamingDataset` with
+[`blob_columns`](/training/data-loading#fetching-blobs) instead reads the other columns in one read, for every row that
+any window needs.
 
 These windows also work with [shared rows](#shared-rows), for `Permutation` and `StreamingDataset`:
 
