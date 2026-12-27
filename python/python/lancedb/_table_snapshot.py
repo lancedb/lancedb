@@ -51,7 +51,8 @@ def _require_snapshot(
 ) -> None:
     """Make reads of ``table``, checked out to ``version``, fail if they reach
     another commit than `_identify_snapshot` found. If ``strict``, they also fail
-    if the server does not say which one they reached."""
+    if that cannot be verified: the server does not say which one they reached, or
+    only one of the two handles reads through a server."""
 
     async def require():
         return await table._table._inner._require_snapshot(version, *snapshot, strict)

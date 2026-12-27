@@ -1976,13 +1976,15 @@ class StreamingDataset(IterableDataset):
         table that the dataset was planned for.  Reads always use one version
         of the table, and raise
         [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
-        if a server reports that the table was dropped and created again.  With
-        ``False`` (the default), a server that does not report which snapshot
-        it read, for example during a rolling upgrade, is trusted to have read
-        that version.  With ``True``, that is an error too, and so is a table or
-        ``permutation_table`` that does not identify its snapshot, such as a
-        table in memory or a permutation built by an earlier release.  Workers
-        use the same setting.
+        if the table is found to have been dropped and created again, or to be
+        stored at a different location.  With ``False`` (the default), a server
+        that does not report which snapshot it read, for example during a rolling
+        upgrade, is trusted to have read that version.  With ``True``, that is an
+        error too, and so is a table or ``permutation_table`` that does not
+        identify its snapshot, such as a table in memory or a permutation built
+        by an earlier release, or a plan made from a table opened directly and
+        read through a server, or the other way round.  Workers use the same
+        setting.
     worker_info_override:
         If set, used in place of ``torch.utils.data.get_worker_info()`` to
         determine the DataLoader worker assignment.  Intended for unit tests

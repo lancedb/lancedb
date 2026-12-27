@@ -1406,12 +1406,14 @@ class Permutation:
         Reads use the version of the base table that the permutation was built for,
         and raise
         [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
-        if a server reports that the table was dropped and created again.  By
-        default, a server that does not report which snapshot it read, for example
-        during a rolling upgrade, is trusted to have read that version.  With
-        ``strict_snapshot=True``, that is an error too, and so is a permutation
-        table that does not record the snapshot, such as one built by an earlier
-        release or from a table in memory.  The setting is kept when the
+        if the table is found to have been dropped and created again, or to be
+        stored at a different location.  By default, a server that does not report
+        which snapshot it read, for example during a rolling upgrade, is trusted to
+        have read that version.  With ``strict_snapshot=True``, that is an error
+        too, and so is a permutation table that does not record the snapshot, such
+        as one built by an earlier release or from a table in memory, or that was
+        built from a table opened directly and is read through a server, or the
+        other way round.  The setting is kept when the
         permutation is pickled, so DataLoader workers use it too.  It requires a
         permutation table.
         """

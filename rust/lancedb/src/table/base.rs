@@ -801,7 +801,9 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// an earlier [`Self::identified_snapshot`], maybe in another process.
     ///
     /// Fails now or on the first read if the version is from another commit, or,
-    /// if `strict`, if the server does not say which commit it read.
+    /// if `strict`, if that cannot be verified: the server does not say which
+    /// commit it read, or `id` was found by the other kind of access (directly, or
+    /// through a server). If not `strict`, those are pinned by version only.
     #[doc(hidden)]
     async fn require_snapshot(
         &self,

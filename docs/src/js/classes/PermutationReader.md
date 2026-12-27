@@ -18,9 +18,11 @@ handle as-is.
 
 Callers must pass the matching base table. Reads fail with
 `SnapshotVerificationError` if it is found to have been dropped and created
-again since the plan was built; plans or servers that do not identify the
-snapshot are pinned by version only. Retained versions must remain available
-on the base table.
+again, or moved to a different location, since the plan was built. Reads are
+pinned by version only if the plan or server does not identify the snapshot, or
+if the plan was built from a table opened directly and is read through a
+server, or the other way round. Retained versions must remain available on
+the base table.
 Streaming does not cache window row IDs. The first non-empty
 [takeOffsets](PermutationReader.md#takeoffsets) call caches the window's row IDs (roughly 8 bytes per
 position before allocation overhead) and later calls reuse that cache.

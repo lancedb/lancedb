@@ -192,9 +192,11 @@ impl PermutationReader {
     /// reached the snapshot the permutation was built for.
     ///
     /// Both fail with [`Error::SnapshotVerification`] if the base table turns out
-    /// to have been dropped and created again. This one also fails if a server
-    /// does not say which snapshot it read, or if the permutation does not record
-    /// one, instead of relying on the version number.
+    /// to have been dropped and created again, or to be stored at a different
+    /// location. This one also fails if a server does not say which snapshot it
+    /// read, or if the permutation does not record one or was built through the
+    /// other kind of access (directly, or through a server), instead of relying on the
+    /// version number.
     pub async fn try_from_tables_strict(
         base_table: Arc<dyn BaseTable>,
         permutation_table: Arc<dyn BaseTable>,

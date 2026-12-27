@@ -112,8 +112,28 @@ fn assert_unidentified<T: std::fmt::Debug>(result: Result<T>) {
 }
 
 fn assert_replaced<T: std::fmt::Debug>(result: Result<T>) {
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("dropped and created again"), "{error}");
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, Error::SnapshotVerification { .. }),
+        "{error}"
+    );
+    let error = error.to_string();
+    for part in [
+        "dropped and created again, or is now stored at a different location",
+        "Rebuild the permutation",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+}
+
+#[cfg(feature = "remote")]
+fn assert_incomparable<T: std::fmt::Debug>(result: Result<T>) {
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, Error::SnapshotVerification { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("same kind of access"), "{error}");
 }
 
 async fn open_dir(path: &Path) -> Connection {
@@ -414,24 +434,75 @@ mod remote {
 
     /// Before the first read, in a client that never saw the original table.
     #[rstest]
-    #[case::recreated(RECREATED, "dropped and created again")]
-    #[case::other_version(Hosted { version: 3, ..ORIGINAL }, "dropped and created again")]
+    #[case::recreated(RECREATED)]
+    #[case::other_version(Hosted { version: 3, ..ORIGINAL })]
     #[tokio::test]
     async fn reads_of_a_replacement_fail(
         #[case] replacement: Hosted,
-        #[case] message: &str,
         #[values(Entries::Rows, Entries::Windows)] entries: Entries,
     ) {
         let server = Server::new(ORIGINAL);
         let plan = plan(&server.open(), entries).await.unwrap();
         server.replace_after(0, replacement);
-        for result in [
-            read(&server.open(), &plan).await,
-            read_strict(&server.open(), &plan).await,
-        ] {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains(message), "{error}");
+        assert_replaced(read(&server.open(), &plan).await);
+        assert_replaced(read_strict(&server.open(), &plan).await);
+    }
+
+    /// A server may open the same storage under another URI, which gives the same
+    /// commit another identity.
+    #[rstest]
+    #[tokio::test]
+    async fn plans_from_the_other_kind_of_access_are_pinned_by_version(
+        #[values(Entries::Rows, Entries::Windows)] entries: Entries,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_dir(dir.path()).await;
+        let direct = db.create_table("t", ids(0, ROWS)).execute().await.unwrap();
+        let version = direct.version().await.unwrap();
+        let server = Server::new(Hosted {
+            version,
+            ..ORIGINAL
+        });
+        let direct_plan = plan(&direct, entries).await.unwrap();
+        let remote_plan = plan(&server.open(), entries).await.unwrap();
+        for (base, plan) in [(server.open(), &direct_plan), (direct, &remote_plan)] {
+            let rows = read(&base, plan).await.unwrap();
+            assert_eq!(rows, (0..ROWS).collect::<Vec<_>>());
+            assert_incomparable(read_strict(&base, plan).await);
         }
+        let requests = server.requests.lock().unwrap();
+        let (_, last) = requests.reads.last().unwrap();
+        assert_eq!(last["version"], version);
+    }
+
+    #[tokio::test]
+    async fn incomparable_snapshots_still_pin_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_dir(dir.path()).await;
+        let direct = db.create_table("t", ids(0, ROWS)).execute().await.unwrap();
+        let (direct, direct_id) = direct.identified_snapshot(false).await.unwrap();
+        let version = direct.version().await.unwrap();
+        let server = Server::new(ORIGINAL);
+        let (remote, remote_id) = server.open().identified_snapshot(false).await.unwrap();
+        let (direct_id, remote_id) = (direct_id.unwrap(), remote_id.unwrap());
+
+        direct
+            .require_snapshot(version, &remote_id, false)
+            .await
+            .unwrap();
+        let other = direct.require_snapshot(version + 1, &remote_id, false);
+        assert_replaced(other.await.map(|_| ()));
+
+        // The identity that the handle had before must not be compared either.
+        let pinned = remote
+            .require_snapshot(VERSION, &direct_id, false)
+            .await
+            .unwrap();
+        assert_eq!(pinned.base_table().snapshot_id().await.unwrap(), None);
+        server.replace_after(0, RECREATED);
+        assert_eq!(pinned.count_rows(None).await.unwrap(), ROWS as usize);
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.reads.last().unwrap().1["version"], VERSION);
     }
 
     /// The snapshot stays the same, but from some read on the server, or a proxy,

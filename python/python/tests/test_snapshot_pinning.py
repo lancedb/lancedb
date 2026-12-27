@@ -10,6 +10,7 @@ version in a permutation or dataset names other rows afterwards.
 import pickle
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.exceptions import SnapshotVerificationError
@@ -24,7 +25,8 @@ from lancedb.streaming import StreamingDataset  # noqa: E402
 ROWS = 32
 # Ids in the replacement table start here, so its rows can be told apart.
 REPLACEMENT = 1000
-CREATED_AGAIN = "created again"
+CREATED_AGAIN = "created again, or is now stored at a different location"
+OTHER_ACCESS = "same kind of access"
 
 
 def _rows(first=0):
@@ -111,6 +113,70 @@ def test_shared_window_rows_of_a_recreated_table_are_rejected(source):
         read()
 
 
+@pytest.fixture(params=["embedded plan", "remote plan"])
+def across(request, tmp_path):
+    """Handles to plan with and to read with. Both reach the same storage, one of
+    them through a server that identifies the snapshot in another way."""
+    embedded = lancedb.connect(tmp_path).create_table("t", _rows())
+    with mock_remote_table(TableServer(embedded)) as client:
+        handles = (embedded, client)
+        yield handles if request.param == "embedded plan" else handles[::-1]
+
+
+@pytest.mark.parametrize("make_plan", [_row_plan, _window_plan])
+def test_plan_read_through_the_other_kind_of_access(across, make_plan, tmp_path):
+    planned, base = across
+    plan = make_plan(planned, strict=True)
+    assert _read(planned, plan, strict=True) == list(range(ROWS))
+    assert _read(base, plan) == list(range(ROWS))
+    lancedb.connect(tmp_path).open_table("t").add(_rows(REPLACEMENT))
+    assert _read(base, plan) == list(range(ROWS))
+    with pytest.raises(SnapshotVerificationError, match=OTHER_ACCESS):
+        _read(base, plan, strict=True)
+
+
+@pytest.mark.parametrize("make_plan", [_row_plan, _window_plan])
+def test_dataset_with_a_plan_from_the_other_kind_of_access(across, make_plan):
+    planned, base = across
+    plan = make_plan(planned)
+    default, strict = (
+        StreamingDataset(base, permutation_table=plan, strict_snapshot=strict)
+        for strict in (False, True)
+    )
+    assert sorted(_worker_ids(default, num_workers=1)) == list(range(ROWS))
+    with pytest.raises(SnapshotVerificationError, match=OTHER_ACCESS):
+        _worker_ids(strict, num_workers=1)
+
+
+class _OpenTable:
+    """A connection factory that can be pickled and told what to open."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def __call__(self, name):
+        return self.table
+
+
+@pytest.mark.parametrize("mode", ["blocks", "filtered_blocks"])
+def test_blocks_reopened_through_the_other_kind_of_access(across, mode):
+    planned, base = across
+    default, strict = (
+        _dataset(
+            planned,
+            mode,
+            connection_factory=_OpenTable(planned),
+            strict_snapshot=strict,
+        )
+        for strict in (False, True)
+    )
+    for dataset in (default, strict):
+        dataset._connection_factory.table = base
+    assert sorted(_worker_ids(default)) == list(range(ROWS))
+    with pytest.raises(SnapshotVerificationError, match=OTHER_ACCESS):
+        list(strict)
+
+
 # How a StreamingDataset reads its table.
 MODES = {
     "rows": {},
@@ -125,11 +191,14 @@ def _dataset(table, mode, **kwargs):
     )
 
 
-def _worker_ids(dataset):
+def _worker_ids(dataset, num_workers=2):
     loader = torch.utils.data.DataLoader(
-        dataset, batch_size=4, num_workers=2, multiprocessing_context="spawn"
+        dataset,
+        batch_size=4,
+        num_workers=num_workers,
+        multiprocessing_context="spawn",
     )
-    return [i for batch in loader for i in batch["id"].tolist()]
+    return [i for batch in loader for i in np.ravel(batch["id"]).tolist()]
 
 
 @pytest.mark.parametrize("make_plan", [_row_plan, _window_plan])

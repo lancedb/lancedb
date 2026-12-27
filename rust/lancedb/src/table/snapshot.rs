@@ -29,7 +29,9 @@ pub const BASE_COMMIT_CONFIG_KEY: &str = "base_commit";
 pub struct SnapshotId {
     /// Lance's [`SnapshotIdentity`], which remote tables report with every query.
     pub identity: String,
-    /// UUID of the commit, known if the snapshot was opened directly.
+    /// UUID of the commit. Always set for a snapshot that was opened directly,
+    /// and never for one that a server reported, so it also tells which of the
+    /// two found the snapshot.
     ///
     /// Unlike the identity it does not depend on the table's URI, so a database
     /// that was copied or mounted somewhere else still matches.
@@ -73,12 +75,22 @@ impl SnapshotId {
         }
     }
 
-    /// Whether `actual`, read from an open dataset, is the same commit.
-    pub(crate) fn matches(&self, actual: &Self) -> bool {
-        match (&self.commit, &actual.commit) {
-            (Some(expected), Some(actual)) => expected == actual,
-            _ => self.identity == actual.identity,
+    /// Whether a reader of `table` can compare this with the snapshot it reaches.
+    ///
+    /// The identity depends on the table's URI, and a server may use another URI
+    /// than a client that opens the table directly. So only snapshots found by the
+    /// same kind of access compare. If `strict`, others are an error.
+    pub(crate) fn is_comparable(
+        &self,
+        opened_directly: bool,
+        table: &str,
+        strict: bool,
+    ) -> Result<bool> {
+        let comparable = self.commit.is_some() == opened_directly;
+        if strict && !comparable {
+            return Err(incomparable_error(table));
         }
+        Ok(comparable)
     }
 }
 
@@ -88,8 +100,19 @@ pub fn replaced_error(table: &str, branch: Option<&str>, version: u64) -> Error 
     Error::SnapshotVerification {
         message: format!(
             "version {version} of table '{table}'{branch} is not the snapshot this read was \
-             planned for: the table or branch was dropped and created again. Rebuild the \
-             permutation or dataset from the current table"
+             planned for: the table or branch was dropped and created again, or is now stored \
+             at a different location. Rebuild the permutation or dataset from the current table"
+        ),
+    }
+}
+
+/// The error for a strict read of a snapshot found by the other kind of access.
+fn incomparable_error(table: &str) -> Error {
+    Error::SnapshotVerification {
+        message: format!(
+            "a strict read cannot compare the snapshot of table '{table}' with the one it was \
+             planned for: one was opened directly and the other through a server. Rebuild \
+             the permutation or dataset through the same kind of access that reads it"
         ),
     }
 }

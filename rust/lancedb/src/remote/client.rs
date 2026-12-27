@@ -1371,7 +1371,8 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             {
                 return Err(Error::SnapshotVerification {
                     message: format!(
-                        "the table was dropped and created again (request {request_id}): {message}"
+                        "the table was dropped and created again, or is now stored at a different \
+                         location (request {request_id}): {message}"
                     ),
                 });
             }

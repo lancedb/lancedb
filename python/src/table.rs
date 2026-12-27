@@ -2319,7 +2319,8 @@ impl Table {
 
     /// Return an independent handle whose reads fail unless they reach the commit
     /// that `_identify_snapshot` found. A server that does not say which one it
-    /// read is an error only if `strict`.
+    /// read, or a commit found by the other kind of access, is an error only if
+    /// `strict`.
     pub fn _require_snapshot(
         self_: PyRef<'_, Self>,
         version: u64,

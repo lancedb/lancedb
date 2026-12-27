@@ -167,7 +167,8 @@ fn check_query_snapshot_response(
     {
         return Err(Error::SnapshotVerification {
             message: "Blob response did not verify the query snapshot identity: the table was \
-                      dropped and created again, or a serving node needs an upgrade"
+                      dropped and created again, is now stored at a different location, or a \
+                      serving node needs an upgrade"
                 .into(),
         });
     }
@@ -186,7 +187,8 @@ fn check_planned_snapshot_response(
     {
         return Err(Error::SnapshotVerification {
             message: "Blob response is from another snapshot than the one this read was planned \
-                      for: the table was dropped and created again"
+                      for: the table was dropped and created again, or is now stored at a \
+                      different location"
                 .into(),
         });
     }
@@ -1316,12 +1318,13 @@ impl<S: HttpSend> RemoteTable<S> {
             .or(self.planned_query_snapshot.as_ref())
     }
 
-    /// Compare responses with `identity`, and require one if `strict`.
-    fn with_snapshot_identity(mut self, identity: String, strict: bool) -> Self {
+    /// Compare responses with `identity`, and require one if `strict`. Without an
+    /// `identity`, accept any response.
+    fn with_snapshot_identity(mut self, identity: Option<String>, strict: bool) -> Self {
         (self.expected_query_snapshot, self.planned_query_snapshot) = if strict {
-            (Some(identity), None)
+            (identity, None)
         } else {
-            (None, Some(identity))
+            (None, identity)
         };
         self
     }
@@ -4265,7 +4268,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let snapshot = self
             .pinned_copy(version, None, None)
             .await
-            .with_snapshot_identity(identity.to_owned(), true);
+            .with_snapshot_identity(Some(identity.to_owned()), true);
         Ok(Arc::new(snapshot))
     }
 
@@ -4274,7 +4277,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             let strict = strict || self.expected_query_snapshot.is_some();
             self.copy_at_current_version()
                 .await?
-                .with_snapshot_identity(identity.clone(), strict)
+                .with_snapshot_identity(Some(identity.clone()), strict)
         } else {
             // A query response names a version and its identity together. Asking for
             // them separately could pair one table's version with the identity of
@@ -4293,7 +4296,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                     }
                     self.pinned_copy(version, None, None)
                         .await
-                        .with_snapshot_identity(identity, strict)
+                        .with_snapshot_identity(Some(identity), strict)
                 }
                 _ => self.copy_at_current_version().await?,
             }
@@ -4315,10 +4318,13 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         id: &SnapshotId,
         strict: bool,
     ) -> Result<Arc<dyn BaseTable>> {
+        let identity = id
+            .is_comparable(false, &self.name, strict)?
+            .then(|| id.identity.clone());
         let snapshot = self
             .pinned_copy(version, None, None)
             .await
-            .with_snapshot_identity(id.identity.clone(), strict);
+            .with_snapshot_identity(identity, strict);
         Ok(Arc::new(snapshot))
     }
 

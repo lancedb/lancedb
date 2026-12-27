@@ -1592,14 +1592,14 @@ impl BaseTable for NativeTable {
         &self,
         version: u64,
         id: &SnapshotId,
-        _strict: bool,
+        strict: bool,
     ) -> Result<Arc<dyn BaseTable>> {
         // A pinned handle keeps the manifest it opened, and data files are never
         // rewritten in place, so checking the manifest once covers every read.
         let dataset = self.dataset.get().await?;
-        let same_commit =
-            SnapshotId::for_dataset(&dataset).is_some_and(|actual| id.matches(&actual));
-        if dataset.version().version != version || !same_commit {
+        let replaced = id.is_comparable(true, &self.name, strict)?
+            && SnapshotId::for_dataset(&dataset).is_none_or(|actual| actual.commit != id.commit);
+        if dataset.version().version != version || replaced {
             let branch = self.current_branch();
             return Err(replaced_error(&self.name, branch.as_deref(), version));
         }

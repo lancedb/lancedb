@@ -919,7 +919,8 @@ impl<S: HttpSend> BlobLocationsContext<S> {
             {
                 return Err(Error::SnapshotVerification {
                     message: "blob_locations returned a different identity from the cached \
-                              snapshot: the table was dropped and created again"
+                              snapshot: the table was dropped and created again, or is now \
+                              stored at a different location"
                         .into(),
                 });
             }

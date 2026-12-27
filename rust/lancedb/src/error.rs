@@ -546,8 +546,10 @@ pub enum Error {
     /// A read could not be confirmed to come from the snapshot it was planned for.
     ///
     /// Either the table or branch was dropped and created again, possibly at the
-    /// same version number, or the server did not say which snapshot it read.
-    /// None of the rows or bytes that the read reached are returned.
+    /// same version number, or it is now stored at a different location, or the
+    /// snapshot that the read reached could not be compared, for example because
+    /// the server did not report it. None of the rows or bytes that the read
+    /// reached are returned.
     #[snafu(display("LanceDBError: snapshot not verified: {message}"))]
     SnapshotVerification { message: String },
     /// External error pass through from user code.
