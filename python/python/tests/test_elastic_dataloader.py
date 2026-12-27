@@ -2277,6 +2277,24 @@ def test_pass_sample_info_requires_transform(lance_table):
         StreamingDataset(lance_table, pass_sample_info=True)
 
 
+def test_pass_sample_info_rejects_shared_rows(lance_table):
+    """A row shared by several windows has no single seed or position."""
+    plan = (
+        lancedb.permutation.permutation_builder(lance_table)
+        .windows(4)
+        .split_random(fixed=1, seed=1)
+        .execute()
+    )
+    with pytest.raises(ValueError, match="cannot be combined with shared_rows"):
+        StreamingDataset(
+            lance_table,
+            permutation_table=plan,
+            transform=_record_sample_info,
+            pass_sample_info=True,
+            shared_rows=True,
+        )
+
+
 @pytest.mark.parametrize(
     ("configured", "detected", "expected"),
     [(2, 8, 2), (None, 3, 3), (None, None, 1)],
