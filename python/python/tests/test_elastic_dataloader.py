@@ -261,8 +261,8 @@ def _advance_and_checkpoint(
     """Run `steps` global steps, then snapshot the dataset state.
 
     Returns (batches_consumed, checkpoint) where checkpoint is the state_dict
-    from rank 0's dataset.  Because state is per-split (not per-rank), any
-    rank's state_dict can be used to resume on any compatible topology.
+    from rank 0's dataset.  Every rank takes the same number of steps here, so
+    rank 0's estimates for the splits it does not own are also right.
     """
     assert num_splits % world_size == 0
     assert global_batch_size % num_splits == 0
@@ -564,12 +564,8 @@ def test_resumability_elastic_world_size_change(
 
 
 def test_resumability_state_dict_is_topology_independent(lance_table):
-    """state_dict() captures per-split consumption, so it must be identical
-    across all ranks at the same training step.
-
-    If ranks produce different state dicts, resumption with a different
-    world_size would give inconsistent results depending on which rank's
-    checkpoint was saved.
+    """When every rank has taken the same number of steps, state_dict() must be
+    identical across ranks, except for ``rank`` and ``owned_splits``.
     """
     checkpoint_at_step = 4
     world_size = 4
