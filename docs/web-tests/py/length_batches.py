@@ -13,9 +13,10 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 GLOBAL_BATCH_SIZE = 4
+SAMPLER_SEED = 42
 
 
-def global_batches(rows):
+def global_batches(rows, epoch=0):
     # Only the length column is read during planning, in permutation order.
     lengths = rows.select_columns(["num_frames"]).with_format("arrow")
     groups = defaultdict(list)
@@ -25,7 +26,7 @@ def global_batches(rows):
             groups[length // 4].append(offset)
             offset += 1
 
-    rng = random.Random(42)
+    rng = random.Random(SAMPLER_SEED + epoch)
     batches = []
     for group in sorted(groups):
         indices = groups[group]
@@ -45,14 +46,14 @@ def collate_clips(clips):
     )
 
 
-def make_loader(table, rank, world_size, trained_batches=0, workers=2):
+def make_loader(table, rank, world_size, epoch=0, trained_batches=0, workers=2):
     if not 0 <= rank < world_size or GLOBAL_BATCH_SIZE % world_size:
         raise ValueError(
             "Provide a valid rank and a world size that divides the batch size"
         )
 
     rows = Permutation.identity(table)
-    batches = global_batches(rows)
+    batches = global_batches(rows, epoch)
     if not 0 <= trained_batches <= len(batches):
         raise ValueError("The saved batch position is outside this epoch")
 
@@ -88,8 +89,10 @@ if __name__ == "__main__":
     with TemporaryDirectory() as uri:
         table = create_clips(uri)
         table.checkout(table.version)
-        for rank in range(2):
-            loader = make_loader(table, rank=rank, world_size=2)
-            for step, (clip_ids, waveforms, lengths) in enumerate(loader):
-                print(rank, step, clip_ids, tuple(waveforms.shape), lengths.tolist())
+        for epoch in range(2):
+            for rank in range(2):
+                loader = make_loader(table, rank=rank, world_size=2, epoch=epoch)
+                for step, (clip_ids, waveforms, lengths) in enumerate(loader):
+                    shape = tuple(waveforms.shape)
+                    print(epoch, rank, step, clip_ids, shape, lengths.tolist())
 # --8<-- [end:length_batches]

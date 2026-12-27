@@ -27,7 +27,7 @@ python -m pip install "lancedb==0.42.1" "torch==2.9.1"
 
 ## Choose windows as training runs {#online-windows}
 
-Each sampler request contains a start position and a length. The dataset adapter fetches the whole window as one item, so `batch_size=None` turns off automatic batching. This example reads one time series and draws a variable-length window for each step. For tables with multiple series or episodes, choose a start and length within a single series or episode.
+Each sampler request contains a start position and a length. The dataset adapter fetches the whole window as one item, so `batch_size=None` turns off automatic batching. This example reads one time series and draws a variable-length window for each step. For tables with multiple series or episodes, choose a start and length within a single series or episode. These windows are drawn independently, so they can overlap or repeat; a sampler that must not repeat keeps its own shuffled list of starts and saves the round as well.
 
 The window at a given step depends only on that step, the seed, and the table snapshot. The data loader can request future windows while the model trains. After each optimizer step, the training loop saves the next step alongside the model, optimizer, and table version.
 
@@ -44,9 +44,11 @@ python online_windows.py window-run 12 --workers 0
 
 ## Group audio clips of similar length across GPUs {#length-batches}
 
-Padding takes each clip up to the longest clip in its batch. To cut down on padding, read just the clip lengths to build batches of similar-length clips. Each GPU process, or **rank**, builds the same ordered list of global batches from the pinned snapshot and seed. Each rank's batch sampler yields an equal, disjoint slice of each global batch. Drop incomplete batches within each length group so every rank has the same number of examples per step.
+Padding takes each clip up to the longest clip in its batch. To cut down on padding, read just the clip lengths to build batches of similar-length clips. Each GPU process, or **rank**, builds the same ordered list of global batches from the pinned snapshot, seed, and epoch. Each rank's batch sampler yields an equal, disjoint slice of each global batch. Drop incomplete batches within each length group so every rank has the same number of examples per step.
 
-Run `python length_batches.py` to see the clip IDs and tensor shapes for two simulated ranks on CPU. In a distributed job, each process calls `make_loader` with its own `rank` and the shared number of ranks, `world_size`. Workers fetch the selected audio rows in batches. The collate function pads the waveforms after the read.
+Pass the epoch number to `make_loader` to get a new shuffle each epoch. Clips left over from a length group are skipped for that epoch only, because each epoch's shuffle picks its own leftovers. A length group with fewer clips than one global batch never fills a batch, so use wider groups if that happens.
+
+Run `python length_batches.py` to see the clip IDs and tensor shapes for two epochs and two simulated ranks on CPU. In a distributed job, each process calls `make_loader` with its own `rank`, the shared number of ranks, `world_size`, and the current `epoch`. Workers fetch the selected audio rows in batches. The collate function pads the waveforms after the read.
 
 <CodeBlock filename="length_batches.py" language="Python" icon="python">
 {PyLengthBatches}
@@ -57,8 +59,8 @@ Run `python length_batches.py` to see the clip IDs and tensor shapes for two sim
 **Save the next batch the model should train on.** Workers read ahead, so the sampler may already have handed out batch 11 while the model has only finished batch 5. In that case the checkpoint must resume at batch 6. A checkpoint taken from the sampler's live position would skip some of the prefetched batches.
 
 1. Pin the table with `table.checkout(version)` before planning or opening worker readers. Record the table identity and version, and retain that version for as long as the checkpoint is needed.
-2. Save the model, optimizer, and the progress they represent together. With gradient accumulation, checkpoint after an optimizer step and count all batches that contributed to it. Also save the epoch, sampler seed and settings, and any random state needed to reproduce training. If the sampler uses a stateful generator, save its state at the trained position or replay it from its original seed up to that position.
-3. Reopen the table at the saved version. For the audio example, rebuild the same plan and pass the number of completed global batches as `trained_batches` on every rank. In a distributed run, agree on the completed step across ranks before saving it.
+2. Save the model, optimizer, and the progress they represent together. With gradient accumulation, checkpoint after an optimizer step and count all batches that contributed to it. Save the epoch with the trained position, and restart the position at 0 for the next epoch. Also save the sampler seed and settings, and any random state needed to reproduce training. If the sampler uses a stateful generator, save its state at the trained position or replay it from its original seed up to that position.
+3. Reopen the table at the saved version. For the audio example, rebuild the same plan by passing the saved `epoch`, and pass the number of global batches completed in that epoch as `trained_batches`, on every rank. In a distributed run, agree on the completed step across ranks before saving it.
 
 You can change `num_workers` in these examples. The sampler runs in the training process, and workers return requests in order. The same requests are regenerated from the training checkpoint. If preprocessing uses randomness, seed it per sample or restore its state separately.
 

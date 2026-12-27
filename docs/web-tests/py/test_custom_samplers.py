@@ -57,37 +57,46 @@ def _run_audio(root, workers, world_size, pause_at):
         table = lancedb.connect(uri).open_table("clips")
     else:
         table = length_batches.create_clips(uri)
-        state = {"version": table.version, "trained_batches": 0}
+        state = {"version": table.version, "epoch": 0, "trained_batches": 0}
 
     table.checkout(state["version"])
-    first_batch = state["trained_batches"]
-    loaders = [
-        length_batches.make_loader(table, rank, world_size, first_batch, workers)
-        for rank in range(world_size)
-    ]
+    for epoch in range(state["epoch"], 2):
+        first_batch = state["trained_batches"]
+        loaders = [
+            length_batches.make_loader(
+                table,
+                rank,
+                world_size,
+                epoch=epoch,
+                trained_batches=first_batch,
+                workers=workers,
+            )
+            for rank in range(world_size)
+        ]
 
-    for step, shards in enumerate(zip(*loaders, strict=True), start=first_batch):
-        global_ids = []
-        for clip_ids, waveforms, lengths in shards:
-            assert len(clip_ids) == 4 // world_size
-            assert waveforms.shape == (len(clip_ids), int(lengths.max()))
-            for clip_id, waveform, length in zip(
-                clip_ids, waveforms, lengths, strict=True
-            ):
-                row_number = int(clip_id.removeprefix("clip-"))
-                assert length == 8 + row_number % 12
-                assert waveform[:length].tolist() == [float(row_number)] * length
-                assert waveform[length:].count_nonzero() == 0
-            global_ids.extend(clip_ids)
+        for step, shards in enumerate(zip(*loaders, strict=True), start=first_batch):
+            global_ids = []
+            for clip_ids, waveforms, lengths in shards:
+                assert len(clip_ids) == 4 // world_size
+                assert waveforms.shape == (len(clip_ids), int(lengths.max()))
+                for clip_id, waveform, length in zip(
+                    clip_ids, waveforms, lengths, strict=True
+                ):
+                    row_number = int(clip_id.removeprefix("clip-"))
+                    assert length == 8 + row_number % 12
+                    assert waveform[:length].tolist() == [float(row_number)] * length
+                    assert waveform[length:].count_nonzero() == 0
+                global_ids.extend(clip_ids)
 
-        pending = checkpoint.with_suffix(".tmp")
-        state["trained_batches"] = step + 1
-        pending.write_text(json.dumps(state))
-        pending.replace(checkpoint)
-        print(step, global_ids, flush=True)
-        if step + 1 == pause_at:
-            print("ready", flush=True)
-            time.sleep(180)
+            pending = checkpoint.with_suffix(".tmp")
+            state["trained_batches"] = step + 1
+            pending.write_text(json.dumps(state))
+            pending.replace(checkpoint)
+            print(step, global_ids, flush=True)
+            if epoch == 1 and step + 1 == pause_at:
+                print("ready", flush=True)
+                time.sleep(180)
+        state.update(epoch=epoch + 1, trained_batches=0)
 
 
 @unittest.skipUnless(
@@ -201,6 +210,7 @@ class TestCustomSamplers(unittest.TestCase):
         )
         interrupted = self.directory / "audio-resume"
         saved = json.loads((interrupted / "audio-checkpoint.json").read_text())
+        self.assertEqual(saved["epoch"], 1)
         self.assertEqual(saved["trained_batches"], 5)
 
         table = lancedb.connect(str(interrupted / "data")).open_table("clips")
@@ -213,15 +223,18 @@ class TestCustomSamplers(unittest.TestCase):
         self.assertGreater(table.version, saved["version"])
 
         suffix = self.run_example("audio", "audio-resume", workers=0, world_size=1)
-        self.assertEqual(len(prefix), 5)
+        self.assertEqual(len(prefix), 17)
         self.assertEqual(len(suffix), 7)
         self.assertEqual(prefix + suffix, baseline)
 
         # Fixture supplies 18 clips in the first group and 16 in each other
-        # group, so dropping two rows leaves 12 complete batches of four.
-        all_ids = [clip for batch in baseline for clip in batch]
-        self.assertEqual(len(baseline), 12)
-        self.assertEqual(len(set(all_ids)), 48)
+        # group, so dropping two rows leaves 12 complete batches of four per epoch.
+        self.assertEqual(len(baseline), 24)
+        epochs = [baseline[:12], baseline[12:]]
+        self.assertNotEqual(epochs[0], epochs[1])
+        trained = [{clip for batch in epoch for clip in batch} for epoch in epochs]
+        self.assertEqual([len(clips) for clips in trained], [48, 48])
+        self.assertNotEqual(trained[0], trained[1])
         for batch in baseline:
             self.assertEqual(len(batch), 4)
             lengths = [8 + int(clip.removeprefix("clip-")) % 12 for clip in batch]
