@@ -598,17 +598,22 @@ impl PyPermutationReader {
 
     /// The distinct rows of the windows at `indices`, and a batch with one row per
     /// window: for each column the positions of its rows among them, or a mask.
-    #[pyo3(signature = (indices, *, selection=None))]
+    #[pyo3(signature = (indices, *, selection=None, _positions=None))]
     pub fn take_window_rows<'py>(
         slf: PyRef<'py, Self>,
         indices: Vec<u64>,
         selection: Option<Bound<'py, PyAny>>,
+        _positions: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let selection = Self::parse_selection(selection)?;
         let reader = slf.reader.clone();
         future_into_py(slf.py(), async move {
             let windows = reader
-                .take_window_rows(&indices, selection)
+                .take_window_rows_with_positions(
+                    &indices,
+                    selection,
+                    _positions.as_deref().unwrap_or_default(),
+                )
                 .await
                 .infer_error()?;
             Ok((PyArrowType(windows.rows), PyArrowType(windows.windows)))
