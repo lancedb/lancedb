@@ -15,7 +15,8 @@ use crate::dataloader::permutation::builder::{
 };
 use crate::dataloader::permutation::split::SPLIT_ID_COLUMN;
 use crate::dataloader::permutation::window::{
-    WINDOW_START_COL, rows_to_windows, window_length, window_schema,
+    WINDOW_START_COL, WindowRows, concat_rows, distinct_offsets, rows_to_windows, window_length,
+    window_schema,
 };
 use crate::error::Error;
 use crate::query::{
@@ -26,11 +27,12 @@ use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, SnapshotId, Take
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
-use arrow_array::{Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field, SchemaRef};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::refs::MAIN_BRANCH;
 use lance_core::{ROW_ID, ROW_OFFSET};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Reads a permutation of a source table based on row IDs stored in a separate table
@@ -439,6 +441,13 @@ impl PermutationReader {
         length: i32,
         selection: Select,
     ) -> Result<RecordBatch> {
+        let ranges = Self::window_ranges(starts, length)?;
+        let (rows, batches) = Self::load_ranges(base_table, ranges, selection).await?;
+        rows_to_windows(&rows, &batches, length, starts.len())
+    }
+
+    /// The row offsets of each window, given where it starts.
+    fn window_ranges(starts: &UInt64Array, length: i32) -> Result<Vec<Range<u64>>> {
         if starts.null_count() > 0 {
             return Err(Error::InvalidInput {
                 message: format!(
@@ -446,11 +455,17 @@ impl PermutationReader {
                 ),
             });
         }
-        let ranges = starts
-            .values()
-            .iter()
+        let starts = starts.values().iter();
+        Ok(starts
             .map(|start| *start..start.saturating_add(length as u64))
-            .collect();
+            .collect())
+    }
+
+    async fn load_ranges(
+        base_table: &Arc<dyn BaseTable>,
+        ranges: Vec<Range<u64>>,
+        selection: Select,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
         let batches = base_table
             .take_ranges(TakeRangesRequest {
                 ranges,
@@ -458,9 +473,8 @@ impl PermutationReader {
                 use_rte: Some(false),
             })
             .await?;
-        let rows = batches.schema();
-        let batches = batches.try_collect::<Vec<_>>().await?;
-        rows_to_windows(&rows, &batches, length, starts.len())
+        let schema = batches.schema();
+        Ok((schema, batches.try_collect().await?))
     }
 
     /// Load the starts of this reader's windows by their position in the
@@ -549,12 +563,7 @@ impl PermutationReader {
         }
 
         if let Some(permutation_table) = &self.permutation_table {
-            let row_ids_by_offset = self.get_row_ids_by_offset(permutation_table).await?;
-            let ids = arrow_select::take::take(
-                &row_ids_by_offset,
-                &UInt64Array::from(offsets.to_vec()),
-                Some(arrow_select::take::TakeOptions { check_bounds: true }),
-            )?;
+            let ids = self.entries_at(permutation_table, offsets).await?;
             if let Some(length) = self.window_length {
                 let starts = ids.as_primitive::<UInt64Type>();
                 return Self::load_windows(&self.base_table, starts, length, selection).await;
@@ -600,6 +609,47 @@ impl PermutationReader {
                 Ok(RecordBatch::new_empty(self.output_schema(selection).await?))
             }
         }
+    }
+
+    /// Row IDs, or window starts, at the given positions of the permutation.
+    async fn entries_at(
+        &self,
+        permutation_table: &Arc<dyn BaseTable>,
+        offsets: &[u64],
+    ) -> Result<ArrayRef> {
+        let row_ids_by_offset = self.get_row_ids_by_offset(permutation_table).await?;
+        Ok(arrow_select::take::take(
+            &row_ids_by_offset,
+            &UInt64Array::from(offsets.to_vec()),
+            Some(arrow_select::take::TakeOptions { check_bounds: true }),
+        )?)
+    }
+
+    /// Fetch the windows at the requested positions as their distinct rows.
+    ///
+    /// Unlike [`Self::take_offsets`], this reads and returns a row that several of the
+    /// windows share only once. It is an error if the permutation is not made of
+    /// [windows](super::window).
+    ///
+    /// This API is experimental and may change.
+    pub async fn take_window_rows(&self, offsets: &[u64], selection: Select) -> Result<WindowRows> {
+        let (Some(permutation_table), Some(length)) = (&self.permutation_table, self.window_length)
+        else {
+            return Err(Error::InvalidInput {
+                message: "This permutation is made of rows, not windows of rows".to_string(),
+            });
+        };
+        let starts = self.entries_at(permutation_table, offsets).await?;
+        let windows = Self::window_ranges(starts.as_primitive::<UInt64Type>(), length)?;
+        let offsets_in_windows = windows.into_iter().flatten().collect::<Vec<_>>();
+        let (ranges, positions) = distinct_offsets(&offsets_in_windows);
+        let (schema, batches) = Self::load_ranges(&self.base_table, ranges, selection).await?;
+        let item = Arc::new(Field::new_list_field(DataType::UInt64, false));
+        let positions = Arc::new(UInt64Array::from(positions));
+        Ok(WindowRows {
+            rows: concat_rows(&schema, &batches, offsets.len())?,
+            indices: FixedSizeListArray::try_new(item, length, positions, None)?,
+        })
     }
 
     pub async fn output_schema(&self, selection: Select) -> Result<SchemaRef> {

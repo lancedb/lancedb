@@ -96,6 +96,21 @@ def _ids(permutation):
     return ids
 
 
+def test_shared_window_rows_of_a_recreated_table_are_rejected(source):
+    """A batch that holds the rows of overlapping windows once."""
+    plan = permutation_builder(source.open()).windows(4, stride=1).execute()
+
+    def read():
+        windows = Permutation.from_tables(source.open(), plan).with_shared_rows()
+        batch = windows.with_format("arrow").take_offsets([0, 1])
+        return batch.rows.column("id").to_pylist()
+
+    assert read() == list(range(5))
+    source.recreate()
+    with pytest.raises(SnapshotVerificationError, match=CREATED_AGAIN):
+        read()
+
+
 # How a StreamingDataset reads its table.
 MODES = {
     "rows": {},
