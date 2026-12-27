@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import re
+import sys
 import threading
 import time
 import warnings
@@ -48,6 +49,7 @@ from .permutation import (
     Permutation,
     PermutationBuilder,
     Transforms,
+    WindowBatch,
     permutation_builder,
     _extract_plan_base_pin,
     _is_persisted_plan,
@@ -1142,6 +1144,49 @@ class _TwoPhaseSplitReader:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+def _default_process_group() -> Optional[tuple[int, int]]:
+    """This process's rank and world size in the default process group, if any."""
+    dist = torch.distributed
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    return dist.get_rank(), dist.get_world_size()
+
+
+def _infer_rank() -> Optional[tuple[int, int]]:
+    """The rank and world size to use when the caller passed neither."""
+    group = _default_process_group()
+    # Accelerator.prepare() shards an iterable dataset itself, so inferring a rank
+    # here would drop rows. Whether the loader will be prepared is not knowable.
+    accelerate_state = sys.modules.get("accelerate.state")
+    if (
+        group is not None
+        and group[1] > 1
+        and accelerate_state is not None
+        and accelerate_state.is_initialized()
+    ):
+        raise ValueError(
+            "StreamingDataset cannot infer rank and world_size while an Accelerate "
+            "Accelerator is active, because Accelerator.prepare() also splits the "
+            "data among ranks. If the DataLoader is prepared (the Hugging Face "
+            "Trainer always prepares it), pass rank=0, world_size=1. Otherwise pass "
+            "rank=accelerator.process_index, world_size=accelerator.num_processes."
+        )
+    return group
+
+
+def _check_rank_pair(rank: Optional[int], world_size: Optional[int]) -> None:
+    """Reject a lone rank or world size in a job with more than one rank."""
+    if (rank is None) == (world_size is None):
+        return
+    group = _default_process_group()
+    if (rank or 0) > 0 or (world_size or 1) > 1 or (group is not None and group[1] > 1):
+        raise ValueError(
+            "rank and world_size must be passed together in a job with more "
+            "than one rank; omit both to use the default torch.distributed "
+            "process group"
+        )
+
+
 def _default_worker_start_method() -> str:
     """Return the worker start method used when the caller omits a context."""
     if "forkserver" in get_all_start_methods():
@@ -1579,6 +1624,7 @@ class StreamingDataset(IterableDataset):
         ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
         ``split_strategy``, or ``block_size``; passing any of those alongside
         ``permutation_table`` raises ``ValueError``.
+        With more than one rank, every rank must use the same plan; see ``rank``.
         Enterprise permutation tables are not supported.
 
         ```python
@@ -1635,19 +1681,52 @@ class StreamingDataset(IterableDataset):
         ``split_strategy=lambda b: b.bootstrap_sample(10_000, fixed=num_splits,
         seed=42)`` draws 10,000 samples with replacement, divided evenly across
         ``num_splits`` splits.
+        With more than one rank, the callable must build the same plan on every
+        rank, so pass a fixed ``seed`` to any random strategy; see ``rank``.
         Cannot be combined with ``block_size``.
     shuffle_seed:
         Base seed for the random permutation.  Combined with ``epoch`` so
         each epoch produces a different ordering.  Pass ``None`` to generate
-        a random seed at construction time.
+        a random seed at construction time.  Each rank would generate its own
+        seed, so with more than one rank pass the same integer on every rank;
+        see ``rank``.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
         epoch produces a different sample ordering.  By default the epoch also
         changes which rows each split holds; see ``reshuffle_splits_per_epoch``.
     rank:
-        This process's rank in the distributed training group.
+        This process's data-parallel rank: which share of the splits it reads.
+        Pass ``rank`` and ``world_size`` together, or omit both to use the
+        default ``torch.distributed`` process group.  Passing only a ``rank``
+        above 0 or only a ``world_size`` above 1 raises ``ValueError``, as does
+        passing only one of them when the default group has more than one rank.
+        Without an initialized group, omitting both reads the whole table in one
+        process.  A group initialized after construction is picked up when
+        iteration starts: passing only one of them is then checked again, and
+        omitting both requires ``num_splits``.
+
+        Pass both explicitly when the default group is not the data-parallel
+        group.  With tensor or pipeline parallelism, ranks that share a batch
+        must pass the same ``rank``.  Pass ``rank=0, world_size=1`` to read the
+        whole table on every rank or on a single one, such as when only rank 0
+        evaluates.  Pass it too when something else splits the data among
+        ranks, as Accelerate's ``Accelerator.prepare()`` and the Hugging Face
+        ``Trainer`` do.  Omitting both while an ``Accelerator`` is active on
+        more than one rank raises ``ValueError``.
+
+        Ranks only read different rows if they shuffle with the same seed.
+        When shuffling with ``shuffle_seed=None`` on more than one rank, an
+        omitted rank raises ``ValueError`` and an explicit one emits a warning.
+        Accelerate also needs the same integer ``shuffle_seed`` on every rank.
+        With ``split_strategy`` or ``permutation_table``, every rank must use
+        the same plan: pass a fixed seed to each random step that builds it, or
+        share one persisted plan.  Differing plans are not detected.
     world_size:
-        Total number of processes in the distributed training group.
+        Total number of data-parallel ranks.  See ``rank``.
+
+        The dataset has no length, so trainers that derive the number of steps
+        from ``len()`` need it set explicitly, such as ``max_steps`` in the
+        Hugging Face ``TrainingArguments``.
     read_batch_size:
         Number of rows fetched from each split in a single ``take_offsets``
         call.  Larger values amortise per-request overhead (critical on object
@@ -1747,6 +1826,31 @@ class StreamingDataset(IterableDataset):
         are yielded.  Receives one batch at a time and must return an iterable
         whose length equals the number of rows in the batch.  When ``None``
         (the default) rows are returned as plain Python dicts.
+    shared_rows:
+        For a plan made of windows of rows, whether ``transform`` runs once per
+        distinct row instead of once per window.  Overlapping windows share rows,
+        so by default a transform that decodes images decodes a frame again for
+        each window it is in.  With ``True``, each fetch of ``read_batch_size``
+        windows reads their distinct rows once and passes them to ``transform``
+        as an ordinary batch of rows.  It must return one dict per row.  The
+        dataset then builds each window from those dicts.  It stacks a column if
+        its values in the window are all tensors or all NumPy arrays, and collects
+        them in a list otherwise, so the samples are the ones that an equivalent
+        transform of whole windows returns.  Columns with windows of their own, their
+        ``pad.time`` masks and what ``transform`` must return for them work as in
+        [Permutation.with_shared_rows][lancedb.permutation.Permutation.with_shared_rows].
+        Tensors and
+        arrays are copied.  Other Python objects are not, including any tensors and
+        arrays in them, so windows that share a row share its objects.  A window
+        fails if the transform of any of its rows fails, or if its rows cannot be
+        combined, such as arrays of different shapes or dicts with different keys.
+        If several of its rows fail, a callable ``on_transform_error`` gets each
+        error, and the window is skipped only if it returns ``True`` for all of
+        them.  ``repair`` gets the first one.  Checkpoints do not
+        depend on this setting.  Rows are only shared within a fetch, so it helps
+        when windows next to each other in the plan overlap.  ``split_random``
+        scatters them unless it gets a ``clump_size``, such as
+        ``read_batch_size``.  Experimental, and may change.
     transform_parallelism:
         Maximum number of transforms to run concurrently.  Must be greater
         than zero.  When ``None`` (the default), uses ``os.cpu_count()`` or 1
@@ -1915,8 +2019,8 @@ class StreamingDataset(IterableDataset):
         ] = None,
         shuffle_seed: Optional[int] = cast(Any, _UNSET),
         epoch: int = cast(Any, _UNSET),
-        rank: int = 0,
-        world_size: int = 1,
+        rank: Optional[int] = None,
+        world_size: Optional[int] = None,
         read_batch_size: int = DEFAULT_READ_BATCH_SIZE,
         io_queue_depth: int = DEFAULT_PREFETCH_BATCHES,
         columns: Optional[list[str] | dict[str, str]] = None,
@@ -1929,6 +2033,7 @@ class StreamingDataset(IterableDataset):
         filter: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
+        shared_rows: bool = False,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
         pack_label_column: Optional[str] = None,
@@ -1954,6 +2059,21 @@ class StreamingDataset(IterableDataset):
                 "version; use io_queue_depth instead"
             )
             io_queue_depth = prefetch_batches
+
+        _check_rank_pair(rank, world_size)
+        # Checked again once a process group exists; see _refresh_rank.
+        self._passed_rank_pair = (rank, world_size)
+        self._rank_omitted = rank is None and world_size is None
+        if self._rank_omitted:
+            rank, world_size = _infer_rank() or (0, 1)
+        else:
+            rank = 0 if rank is None else rank
+            world_size = 1 if world_size is None else world_size
+        if not 0 <= rank < world_size:
+            raise ValueError(
+                f"rank ({rank}) must be at least 0 and less than "
+                f"world_size ({world_size})"
+            )
 
         pinned_external_plan: Optional[LanceTable] = None
         plan_version: Optional[int] = None
@@ -2038,8 +2158,9 @@ class StreamingDataset(IterableDataset):
             epoch = 0 if epoch is _UNSET else epoch
             if num_splits is None:
                 num_splits = world_size
-            if shuffle_seed is None:
-                shuffle_seed = random.randrange(2**32)
+        random_seed = shuffle_seed is None
+        if random_seed:
+            shuffle_seed = random.randrange(2**32)
         if num_splits % world_size != 0:
             raise ValueError(
                 f"num_splits ({num_splits}) must be divisible by "
@@ -2183,9 +2304,9 @@ class StreamingDataset(IterableDataset):
         self._num_splits = num_splits
         self._shuffle = shuffle
         self._shuffle_seed = shuffle_seed
+        self._uses_random_seed = random_seed and shuffle and split_strategy is None
         self._epoch = epoch
-        self._rank = rank
-        self._world_size = world_size
+        self._assign_rank(rank, world_size)
         self._read_batch_size = read_batch_size
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
@@ -2200,6 +2321,7 @@ class StreamingDataset(IterableDataset):
         self._filter = filter
         self._use_scalar_index = use_scalar_index
         self._transform = transform
+        self._shared_rows = bool(shared_rows)
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
         self._pack_label_column = pack_label_column
@@ -2526,6 +2648,10 @@ class StreamingDataset(IterableDataset):
                 "pack_sequences cannot be combined with a permutation of windows; "
                 "a window is already one fixed sample"
             )
+        if self._shared_rows and (
+            self._perm_table is None or not _is_window_plan(self._perm_table.schema)
+        ):
+            raise ValueError("shared_rows requires a permutation of windows")
 
         # Keep the original connection identity and use the selected snapshot
         # for generation and projected schema.
@@ -2566,12 +2692,45 @@ class StreamingDataset(IterableDataset):
         if self._estimates_blocks:
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
 
-        # Contiguous block of global split indices assigned to this rank.
-        splits_per_rank = num_splits // world_size
+    def _assign_rank(self, rank: int, world_size: int) -> None:
+        """Give this rank its contiguous block of global split indices."""
+        if self._uses_random_seed and world_size > 1:
+            message = (
+                "shuffle_seed=None draws a different random seed on every rank, so "
+                "ranks can read the same rows and skip others. Pass the same integer "
+                "shuffle_seed on every rank"
+            )
+            if self._rank_omitted:
+                raise ValueError(message)
+            warnings.warn(message, stacklevel=3)
+        self._rank = rank
+        self._world_size = world_size
+        splits_per_rank = self._num_splits // world_size
         rank_start = rank * splits_per_rank
         self._rank_splits: list[int] = list(
             range(rank_start, rank_start + splits_per_rank)
         )
+
+    def _refresh_rank(self) -> None:
+        """Follow the default process group when the caller omitted the rank.
+
+        The group may be initialized after construction, so a lone rank or world
+        size is checked again too. Without a group, as in a spawned DataLoader
+        worker, keep the assignment made in the parent.
+        """
+        _check_rank_pair(*self._passed_rank_pair)
+        inferred = _infer_rank() if self._rank_omitted else None
+        if inferred is None or inferred == (self._rank, self._world_size):
+            return
+        rank, world_size = inferred
+        if self._num_splits % world_size != 0:
+            raise ValueError(
+                f"num_splits ({self._num_splits}) must be divisible by world_size "
+                f"({world_size}). torch.distributed was initialized after this "
+                "StreamingDataset was created; create the dataset afterwards or "
+                "pass num_splits"
+            )
+        self._assign_rank(rank, world_size)
 
     def _build_plan(self, table, split_strategy=None):
         """Build the 1-phase permutation table over ``table``'s current version."""
@@ -3011,6 +3170,7 @@ class StreamingDataset(IterableDataset):
 
     def _resolve_my_splits(self) -> list[int]:
         """Return the split indices this instance should read in __iter__."""
+        self._refresh_rank()
         torch_worker_info = get_worker_info()
         if self._worker_info_override is not None:
             if torch_worker_info is not None:
@@ -3104,7 +3264,9 @@ class StreamingDataset(IterableDataset):
                 )
                 if self._columns is not None:
                     perm = perm.select_columns(self._columns)
-                perm = perm.with_transform(Transforms.arrow2arrow)
+                perm = perm.with_transform(Transforms.arrow2arrow).with_shared_rows(
+                    self._shared_rows
+                )
                 sample_count = self._resume_samples.get(split_idx, self._resume_offset)
                 # Both modes resume from absolute permutation positions. Packing
                 # stores them separately because it also checkpoints partial blocks.
@@ -3249,7 +3411,8 @@ class StreamingDataset(IterableDataset):
             t0 = time.perf_counter()
             batch = perm.__getitems__(indices)
             fetch_dt = time.perf_counter() - t0
-            nbytes = batch.nbytes
+            rows = batch.rows if isinstance(batch, WindowBatch) else batch
+            nbytes = rows.nbytes
             fetch_ns = round(fetch_dt * 1_000_000_000)
             with self._worker_stats.get_lock():
                 stats_raw[_STAT_BYTES_LOADED] += nbytes
@@ -3310,22 +3473,75 @@ class StreamingDataset(IterableDataset):
                     "transform and pass on_transform_error='skip'."
                 )
 
-        def _transform_isolated(abs_start, batch, batch_exc):
-            """Re-run the transform on single-row slices to isolate failures."""
-            out = []
-            skipped = 0
-            filled = 0
-            first_exc = None
+        def _check_rows(rows: list, num_rows: int) -> None:
+            _check_row_count(rows, num_rows)
+            if self._shared_rows and not all(isinstance(row, dict) for row in rows):
+                raise TypeError(
+                    "shared_rows requires a transform that returns one dict per row"
+                )
+
+        def _row_outcomes(batch):
+            """Transform one row at a time, yielding (input, output, errors)."""
             for j in range(batch.num_rows):
                 row_batch = batch.slice(j, 1)
                 try:
                     rows = list(final_transform(row_batch))
                 except Exception as exc:
-                    if not _should_continue(exc):
-                        raise
+                    yield row_batch, None, [exc]
+                    continue
+                _check_rows(rows, 1)
+                yield row_batch, rows[0], []
+
+        def _window_outcomes(batch):
+            """Like _row_outcomes, for windows that share rows.
+
+            Each distinct row is transformed once. A window fails with the errors of
+            all of its rows that failed, or because its rows cannot be combined.
+            """
+            rows = []
+            row_errors = []
+            for _, row, errors in _row_outcomes(batch.rows):
+                rows.append(row)
+                row_errors.append(errors)
+            for j in range(len(batch)):
+                window = batch._window(j)
+                used = window._used_rows()
+                errors = [exc for i in used for exc in row_errors[i]]
+                row = None
+                if not errors:
+                    good = [rows[i] for i in used]
+                    compact = window._map_indices(
+                        lambda idx, used=used: np.searchsorted(used, idx)
+                    )
+                    compact = compact._with_rows(good)
+                    try:
+                        row = compact.assemble()[0]
+                    except Exception as exc:
+                        errors = [exc]
+                if errors:
+                    yield window.assemble(), None, errors
+                else:
+                    yield None, row, []
+
+        def _transform_isolated(abs_start, batch, batch_exc):
+            """Re-run the transform on single rows to isolate failures."""
+            out = []
+            skipped = 0
+            filled = 0
+            first_exc = None
+            outcomes = (
+                _window_outcomes(batch)
+                if isinstance(batch, WindowBatch)
+                else _row_outcomes(batch)
+            )
+            for j, (row_batch, row, errors) in enumerate(outcomes):
+                if errors:
+                    for exc in errors:
+                        if not _should_continue(exc):
+                            raise exc
                     if on_error == "fill":
                         row = (
-                            self._repair(exc, row_batch)
+                            self._repair(errors[0], row_batch)
                             if self._repair is not None
                             else deepcopy(self._fill_value)
                         )
@@ -3334,10 +3550,9 @@ class StreamingDataset(IterableDataset):
                         continue
                     skipped += 1
                     if first_exc is None:
-                        first_exc = exc
+                        first_exc = errors[0]
                     continue
-                _check_row_count(rows, 1)
-                out.append((abs_start + j, rows[0]))
+                out.append((abs_start + j, row))
             if filled:
                 with self._filled_count.get_lock():
                     self._filled_count.value += filled
@@ -3345,20 +3560,31 @@ class StreamingDataset(IterableDataset):
                 logger.warning(
                     "Skipped %d of %d rows whose transform failed (first error: %r)",
                     skipped,
-                    batch.num_rows,
+                    len(batch),
                     first_exc if first_exc is not None else batch_exc,
                 )
             return out, skipped
 
         def _transform_batch(abs_start, batch):
             """Apply the transform, returning ([(abs_pos, row), ...], skipped)."""
+            shared = isinstance(batch, WindowBatch)
+            source = batch.rows if shared else batch
             try:
-                rows = list(final_transform(batch))
+                rows = list(final_transform(source))
             except Exception as exc:
                 if not _should_continue(exc):
                     raise
                 return _transform_isolated(abs_start, batch, exc)
-            _check_row_count(rows, batch.num_rows)
+            _check_rows(rows, source.num_rows)
+            if shared:
+                # Not an error of these rows if it fails: the names are wrong.
+                windows = batch._with_rows(rows)
+                try:
+                    rows = windows.assemble()
+                except Exception as exc:
+                    if not _should_continue(exc):
+                        raise
+                    return _transform_isolated(abs_start, batch, exc)
             return [(abs_start + j, row) for j, row in enumerate(rows)], 0
 
         def _tx_call_guarded(abs_start, batch, fetch_ms):
@@ -3447,7 +3673,7 @@ class StreamingDataset(IterableDataset):
                     break  # split exhausted
 
         def _current_queue_depths() -> tuple[int, int]:
-            raw_q = sum(batch.num_rows for q in raw_batches for _, batch, _ in q)
+            raw_q = sum(len(batch) for q in raw_batches for _, batch, _ in q)
             cooked_q = sum(len(q) for q in cooked)
             return raw_q, cooked_q
 
@@ -3787,9 +4013,7 @@ class StreamingDataset(IterableDataset):
         batches.  Returns 0 when not iterating.
         """
         if self._raw_batches_ref is not None:
-            return sum(
-                batch.num_rows for q in self._raw_batches_ref for _, batch, _ in q
-            )
+            return sum(len(batch) for q in self._raw_batches_ref for _, batch, _ in q)
         return int(self._worker_stats.get_obj()[_STAT_RAW])
 
     @property
@@ -3951,6 +4175,8 @@ class StreamingDataset(IterableDataset):
         plan as Arrow data, unless the base table itself is an in-memory table
         rebuilt from Arrow.
         """
+        # A spawned worker has no process group, so it reads the splits resolved here.
+        self._refresh_rank()
         state = self.__dict__.copy()
         # _table: replace with reconnect info (credentials must not be embedded).
         state["_table_name"] = self._table.name
@@ -4031,12 +4257,16 @@ class StreamingDataset(IterableDataset):
         perm_table_state = state.pop("_perm_table_state", None)
         perm_table_inline = state.pop("_perm_table", None)
         self.__dict__.update(state)
+        self._rank_omitted = getattr(self, "_rank_omitted", False)
+        self._passed_rank_pair = getattr(self, "_passed_rank_pair", (None, None))
+        self._uses_random_seed = getattr(self, "_uses_random_seed", False)
         self._uses_external_plan = getattr(self, "_uses_external_plan", False)
         self._plan_version = getattr(self, "_plan_version", None)
         self._plan_branch = getattr(self, "_plan_branch", None)
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
+        self._shared_rows = getattr(self, "_shared_rows", False)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(
@@ -5097,6 +5327,7 @@ class StreamingDataLoader(DataLoader):
         owner_token = None
         try:
             owner_token = dataset._acquire_consumer_iterator()
+            dataset._refresh_rank()
             state = dataset._checkpoint_snapshot()
             packed = dataset._pack_sequences is not None
             if packed:

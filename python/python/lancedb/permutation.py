@@ -6,6 +6,8 @@ import copy
 import json
 import operator
 import os
+import sys
+from dataclasses import dataclass, field as dataclass_field, replace
 
 from deprecation import deprecated
 import numpy as np
@@ -977,6 +979,245 @@ def _table_to_pickle_state(
     }
 
 
+@dataclass(frozen=True, eq=False)
+class WindowBatch:
+    """
+    A batch of windows that holds each of their rows once.
+
+    Read these with
+    [Permutation.with_shared_rows][lancedb.permutation.Permutation.with_shared_rows].
+    Window `w` of column `c` is `rows[c][indices[c][w]]`, and for tensors
+    `rows[c][indices[c]]` is the whole batch, of shape ``(B, length, *S)``.
+
+    This API is experimental and may change.
+
+    Attributes
+    ----------
+    rows: Any
+        The distinct rows of the windows, in table order, as returned by the
+        permutation's format or transform.  If columns have windows of their own,
+        these are all the rows that any of the columns needs.
+    indices: dict[str, np.ndarray]
+        For each column of `rows`, under the name it has there, the positions of
+        every window's values: an int64 array of shape ``(B, length)``.  The length is
+        the column's own if windows have
+        [offsets][lancedb.permutation.PermutationBuilder.windows] for each column, and
+        a column without offsets has an array of shape ``(B,)``, the positions of the
+        anchor rows.  If a transform returns something without column names, such as
+        one tensor, the keys are the selected columns.
+    masks: dict[str, np.ndarray]
+        The selected `pad.time.<column>` masks: bool arrays of shape ``(B, length)``,
+        true where a row stands in for one that the run does not have.  A row can be
+        padding in one window and not in another, so these are not columns of `rows`,
+        and transforms do not get them.
+    """
+
+    rows: Any
+    indices: dict[str, np.ndarray]
+    masks: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
+    # The names of the selected columns and masks, in order
+    _selected: tuple[str, ...] = dataclass_field(default=(), repr=False)
+
+    @classmethod
+    def _from_arrow(
+        cls, rows: pa.RecordBatch, windows: pa.RecordBatch, same_windows: bool
+    ) -> "WindowBatch":
+        """What `PermutationReader.take_window_rows` returns.
+
+        With `same_windows`, every column has the same array of indices.
+        """
+        indices, masks = {}, {}
+        for name, column in zip(windows.schema.names, windows.columns):
+            if not pa.types.is_fixed_size_list(column.type):
+                indices[name] = column.to_numpy().astype(np.int64)
+                continue
+            shape = (len(column), column.type.list_size)
+            values = column.flatten().to_numpy(zero_copy_only=False).reshape(shape)
+            if pa.types.is_boolean(column.type.value_type):
+                masks[name] = values
+            else:
+                indices[name] = values.astype(np.int64)
+        if same_windows and indices:
+            indices = dict.fromkeys(indices, next(iter(indices.values())))
+        return cls(rows, indices, masks, tuple(windows.schema.names))
+
+    def __len__(self) -> int:
+        """The number of windows"""
+        return len(next(iter(self.indices.values())))
+
+    def _with_rows(self, rows: Any) -> "WindowBatch":
+        """The same windows of transformed rows, whose columns can have new names."""
+        names = _column_names(rows) or list(self.indices)
+        first, *others = self.indices.values()
+        if all(positions is first for positions in others):
+            indices = dict.fromkeys(names, first)
+        else:
+            unknown = [name for name in names if name not in self.indices]
+            if unknown:
+                raise ValueError(
+                    f"The transform returned columns {unknown}, which it did not "
+                    "receive, so their windows are unknown. Columns have windows of "
+                    "their own here, so a transform must keep the name of the column "
+                    f"each output comes from: {list(self.indices)}"
+                )
+            indices = {name: self.indices[name] for name in names}
+        masks = [name for name in names if name in self.masks]
+        if masks:
+            raise ValueError(
+                f"The transform returned columns named like masks: {masks}"
+            )
+        return replace(self, rows=rows, indices=indices)
+
+    def _map_indices(
+        self, function: Callable[[np.ndarray], np.ndarray]
+    ) -> "WindowBatch":
+        """Change every array of indices. Columns that share one still do after it."""
+        arrays = {id(positions): positions for positions in self.indices.values()}
+        arrays = {key: function(positions) for key, positions in arrays.items()}
+        indices = {name: arrays[id(idx)] for name, idx in self.indices.items()}
+        return replace(self, indices=indices)
+
+    def _window(self, window: int) -> "WindowBatch":
+        """One window, as a batch with the same rows."""
+        one = slice(window, window + 1)
+        masks = {name: mask[one] for name, mask in self.masks.items()}
+        return replace(self._map_indices(lambda idx: idx[one]), masks=masks)
+
+    def _used_rows(self) -> list[int]:
+        """The positions of the rows that any window uses, in ascending order."""
+        return np.unique(
+            np.concatenate([idx.ravel() for idx in self.indices.values()])
+        ).tolist()
+
+    def assemble(self) -> Any:
+        """
+        Build the batch that the permutation returns without shared rows.
+
+        Works if `rows` is a RecordBatch, a dict of columns, or a list with one dict
+        per row, which covers the "arrow", "python", "python_col", "torch" and
+        "torch_dict" formats and [map][lancedb.permutation.Permutation.map].  For
+        anything else, use `indices` and `masks`.
+
+        Tensors and arrays are copied, so changing one window does not change another.
+        Other Python objects are not, including any tensors and arrays in them, so
+        windows that share a row share its objects.  Masks are tensors if any column
+        is, or else arrays if any column is, or else lists.
+
+        Raises a ValueError if the rows of one window are dicts with different keys.
+        """
+        rows = self.rows
+        if isinstance(rows, pa.RecordBatch):
+            return PermutationReader._rows_to_windows(rows, self._to_arrow())
+        if isinstance(rows, dict):
+            windows = {
+                name: _gather(values, self.indices[name])
+                for name, values in rows.items()
+            }
+            return {**windows, **_masks_like(self.masks, rows.values())}
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            positions = {name: idx.tolist() for name, idx in self.indices.items()}
+            masks = _masks_like(self.masks, rows[0].values() if rows else ())
+            windows = []
+            for window in range(len(self)):
+                # A list of positions, or one position for a column without a window
+                at = {name: idx[window] for name, idx in positions.items()}
+                used = dict.fromkeys(
+                    i for p in at.values() for i in (p if isinstance(p, list) else [p])
+                )
+                names = rows[next(iter(used))].keys()
+                if any(rows[i].keys() != names for i in used):
+                    raise ValueError(
+                        "Cannot assemble a window because the transform did not "
+                        "return the same keys for each of its rows"
+                    )
+                columns = {
+                    name: _stack([rows[i][name] for i in at[name]])
+                    if isinstance(at[name], list)
+                    else _copy(rows[at[name]][name])
+                    for name in names
+                }
+                columns.update((name, mask[window]) for name, mask in masks.items())
+                windows.append(columns)
+            return windows
+        raise TypeError(
+            "Can only assemble windows from a RecordBatch, a dict of columns, or a "
+            f"list with one dict per row, not {type(rows).__name__}; "
+            "use indices instead"
+        )
+
+    def _to_arrow(self) -> pa.RecordBatch:
+        """One row per window, with the positions and masks of each column."""
+        names = self.rows.schema.names
+        # Masks stay where they were selected, unless the transform moved the columns.
+        if [name for name in self._selected if name not in self.masks] == names:
+            names = self._selected
+        else:
+            names = [*names, *self.masks]
+        fields, columns = [], []
+        for name in names:
+            is_mask = name in self.masks
+            values = self.masks[name] if is_mask else self.indices[name]
+            column = pa.array(values.ravel(), pa.bool_() if is_mask else pa.uint64())
+            if values.ndim == 2:
+                item = pa.field("item", column.type, nullable=False)
+                list_type = pa.list_(item, values.shape[1])
+                column = pa.FixedSizeListArray.from_arrays(column, type=list_type)
+            fields.append(pa.field(name, column.type, nullable=False))
+            columns.append(column)
+        return pa.RecordBatch.from_arrays(columns, schema=pa.schema(fields))
+
+
+def _masks_like(masks: dict[str, np.ndarray], values: Iterable[Any]) -> dict[str, Any]:
+    """Copies of the masks as tensors, arrays or lists, whichever `values` has."""
+    values = list(values)
+    torch = sys.modules.get("torch")
+    if torch is not None and any(isinstance(value, torch.Tensor) for value in values):
+        return {name: torch.from_numpy(mask.copy()) for name, mask in masks.items()}
+    if any(isinstance(value, np.ndarray) for value in values):
+        return {name: mask.copy() for name, mask in masks.items()}
+    return {name: mask.tolist() for name, mask in masks.items()}
+
+
+def _column_names(rows: Any) -> list[str]:
+    """The names of the columns in the output of a transform, if it has any."""
+    if isinstance(rows, (pa.RecordBatch, pa.Table)):
+        return rows.schema.names
+    if isinstance(rows, dict):
+        return list(rows)
+    if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+        return list(dict.fromkeys(name for row in rows for name in row))
+    return list(getattr(rows, "columns", ()))
+
+
+def _gather(values: Any, positions: np.ndarray) -> Any:
+    """The values of a column at `positions`, in the same shape."""
+    if not isinstance(values, list):
+        return values[positions]
+    if positions.ndim == 1:
+        return [_copy(values[i]) for i in positions.tolist()]
+    return [[_copy(values[i]) for i in window] for window in positions.tolist()]
+
+
+def _stack(values: list[Any]) -> Any:
+    """One window of a column, given its value in each row."""
+    if all(isinstance(value, np.ndarray) for value in values):
+        return np.stack(values)
+    torch = sys.modules.get("torch")
+    if torch is not None and all(isinstance(value, torch.Tensor) for value in values):
+        return torch.stack(values)
+    return [_copy(value) for value in values]
+
+
+def _copy(value: Any) -> Any:
+    """A copy of a tensor or array. Any other value is returned as it is."""
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(value, torch.Tensor):
+        return value.clone()
+    return value
+
+
 def _is_window_plan(schema: pa.Schema) -> bool:
     """Whether a permutation table's entries are windows of rows."""
     return "window_start" in schema.names or "window_anchor" in schema.names
@@ -1111,6 +1352,7 @@ class Permutation:
         self.offset = offset
         self.limit = limit
         self.connection_factory = connection_factory
+        self._shared_rows = False
         self._plan_metadata = _plan_metadata
         self._plan_version = _plan_version
         self._plan_branch = _plan_branch
@@ -1149,6 +1391,74 @@ class Permutation:
         size = _validate_count(batch_size, "batch_size", minimum=1, maximum=2**32 - 1)
         new = copy.copy(self)
         new.batch_size = size
+        return new
+
+    def with_shared_rows(self, enabled: bool = True) -> "Permutation":
+        """
+        Read each row of a batch once, even if several of its windows contain it.
+
+        Overlapping [windows][lancedb.permutation.PermutationBuilder.windows] share
+        rows.  By default every window gets its own copy, so a transform that decodes
+        images decodes a frame again for each window it is in.  With shared rows, the
+        format or transform receives every distinct row of the batch once, as an
+        ordinary batch of rows, and the result is a
+        [WindowBatch][lancedb.permutation.WindowBatch]: those rows, and the positions
+        of each window's rows among them.  A transform must return as many rows as it
+        receives, in the same order, because the positions are those of its input.
+
+        Rows are shared within a batch, so this helps when windows of the same batch
+        overlap.  To shuffle and still keep neighboring windows together, pass a
+        `clump_size` to
+        [shuffle][lancedb.permutation.PermutationBuilder.shuffle], and also to
+        [split_random][lancedb.permutation.PermutationBuilder.split_random] if you
+        use it.
+
+        If columns have windows of their own, the transform receives every selected
+        column of every row that any of the columns needs.  Decoding is then only
+        shared, not reduced to the rows whose image is used: with
+        `{"image": [0], "action": range(16)}`, it decodes the images of 16 rows around
+        each anchor.  The transform must keep the name of the column each of its outputs
+        comes from, so that it gets that column's window.  Masks are in
+        [WindowBatch.masks][lancedb.permutation.WindowBatch], not in the batch that the
+        transform receives.
+
+        Lengths, offsets and batch sizes still count windows, and
+        [schema][lancedb.permutation.Permutation.schema] still describes the assembled
+        windows.  Raises a ValueError if the permutation is not made of windows.
+
+        This API is experimental and may change.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.permutation import Permutation, permutation_builder
+        >>> db = lancedb.connect("memory:///")
+        >>> frames = db.create_table("frames", [{"t": t} for t in range(5)])
+        >>> plan = permutation_builder(frames).windows(3, stride=1).execute()
+        >>> windows = Permutation.from_tables(frames, plan).with_shared_rows()
+        >>> batch = windows.take_offsets([0, 1])
+        >>> batch.rows
+        [{'t': 0}, {'t': 1}, {'t': 2}, {'t': 3}]
+        >>> batch.indices["t"].tolist()
+        [[0, 1, 2], [1, 2, 3]]
+        >>> batch.assemble()
+        [{'t': [0, 1, 2]}, {'t': [1, 2, 3]}]
+
+        A DataLoader can decode each frame once and still return whole windows::
+
+            loader = torch.utils.data.DataLoader(
+                windows.with_transform(decode_frames),
+                batch_size=32,
+                collate_fn=WindowBatch.assemble,
+            )
+        """
+        if enabled and (
+            self.permutation_table is None
+            or not _is_window_plan(self.permutation_table.schema)
+        ):
+            raise ValueError("Only a permutation of windows has shared rows")
+        new = copy.copy(self)
+        new._shared_rows = enabled
         return new
 
     def with_connection_factory(
@@ -1383,6 +1693,7 @@ class Permutation:
             "offset": self.offset,
             "limit": self.limit,
             "connection_factory": self.connection_factory,
+            "shared_rows": self._shared_rows,
         }
         if permutation_table_state is not None:
             common["permutation_table_state"] = permutation_table_state
@@ -1460,6 +1771,7 @@ class Permutation:
         self.offset = state["offset"]
         self.limit = state["limit"]
         self.connection_factory = connection_factory
+        self._shared_rows = state.get("shared_rows", False)
         self.reader = None
         self._pid = None
 
@@ -1839,6 +2151,16 @@ class Permutation:
         )
         self._ensure_open()
 
+        if self._shared_rows:
+            stop = len(self)
+            if skip_last_batch:
+                stop -= stop % batch_size
+            for start in range(0, stop, batch_size):
+                yield self.take_offsets(
+                    list(range(start, min(start + batch_size, stop)))
+                )
+            return
+
         async def get_iter():
             return await self.reader.read(self.selection, batch_size=batch_size)
 
@@ -2095,8 +2417,25 @@ class Permutation:
         outside that window raises an error. The batch is returned as-is,
         including a one-element list. For a single row, use
         [__getitem__][lancedb.permutation.Permutation.__getitem__].
+
+        After [with_shared_rows][lancedb.permutation.Permutation.with_shared_rows],
+        this returns a [WindowBatch][lancedb.permutation.WindowBatch] that holds the
+        transformed rows.
         """
         self._ensure_open()
+
+        if self._shared_rows:
+
+            async def do_take_window_rows():
+                return await self.reader.take_window_rows(
+                    offsets, selection=self.selection
+                )
+
+            rows, windows = LOOP.run(do_take_window_rows())
+            # Only offsets give columns windows of their own.
+            same_windows = "window_start" in self.permutation_table.schema.names
+            batch = WindowBatch._from_arrow(rows, windows, same_windows)
+            return batch._with_rows(self.transform_fn(rows))
 
         async def do_take_offsets():
             return await self.reader.take_offsets(offsets, selection=self.selection)
@@ -2133,6 +2472,10 @@ class Permutation:
         `"pandas"` and `"polars"` stay one-row frames. `"numpy"` stays a
         one-row ndarray. `"python_col"`, `"torch_dict"`, and `"torch_col"`
         stay a dict or tensor covering that single row.
+
+        After [with_shared_rows][lancedb.permutation.Permutation.with_shared_rows],
+        this returns a [WindowBatch][lancedb.permutation.WindowBatch] of one window
+        for every transform.
 
         [__getitems__][lancedb.permutation.Permutation.__getitems__] and
         `take_offsets` still return the transformed batch. A list-producing
@@ -2324,6 +2667,11 @@ class MultiSource:
                     f"source {name!r} must be a Permutation, got "
                     f"{type(source).__name__}; use Permutation.identity(table) to read "
                     "a whole table"
+                )
+            if source._shared_rows:
+                raise ValueError(
+                    f"source {name!r} has shared rows, which MultiSource cannot read "
+                    "yet; use with_shared_rows(False)"
                 )
         self._sources = dict(sources)
 

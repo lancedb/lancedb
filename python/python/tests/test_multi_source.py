@@ -168,6 +168,10 @@ def test_multi_source_rejects_bad_sources(tmp_path):
         MultiSource({})
     with pytest.raises(TypeError, match="Permutation.identity"):
         MultiSource({"kitchen": kitchen})
+    plan = permutation_builder(kitchen).windows(2).execute()
+    shared = Permutation.from_tables(kitchen, plan).with_shared_rows()
+    with pytest.raises(ValueError, match="shared rows"):
+        MultiSource({"a": shared})
     whole = Permutation.identity(kitchen)
     for source in (whole.with_format("arrow"), whole.with_transform(lambda _: [1])):
         with pytest.raises(TypeError, match="one item per row"):

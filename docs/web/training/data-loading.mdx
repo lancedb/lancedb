@@ -77,6 +77,7 @@ In model training, model quality can be hurt by unintentionally learning pattern
 <Note>
 `StreamingDataset` shuffle seeds combine `shuffle_seed` with `epoch`; each epoch produces a different permutation while runs
 with the same inputs remain reproducible. Set `shuffle_seed = None` to generate a random seed upon pipeline initialization.
+With more than one rank, [pass the same integer seed on every rank](/training/distributed-training#choosing-the-rank) instead.
 </Note>
 
 ### Row-Level Shuffle {#one-phase-shuffle}
@@ -96,7 +97,8 @@ for epoch in range(num_epochs):
         train_step(sample)
 
 #Evaluation: deterministic sequential order, no shuffle.
-eval_ds = StreamingDataset(table, shuffle=False)
+# rank=0, world_size=1 reads the whole table, even in a multi-rank job.
+eval_ds = StreamingDataset(table, shuffle=False, rank=0, world_size=1)
 for sample in eval_ds:
     eval_step(sample)
 ```
@@ -144,7 +146,8 @@ for epoch in range(num_epochs):
         train_step(sample)
 
 # Evaluation: deterministic sequential order, no shuffle.
-eval_ds = StreamingDataset(table, shuffle=False)
+# rank=0, world_size=1 reads the whole table, even in a multi-rank job.
+eval_ds = StreamingDataset(table, shuffle=False, rank=0, world_size=1)
 for sample in eval_ds:
     eval_step(sample)
 ```
@@ -258,7 +261,7 @@ To compute columns while reading, pass a dictionary of output names and SQL expr
 
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 
-A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. With a plan made of [windows of rows](/training/permutation#windows), each row of the batch is one window, and the columns that have a window are lists. If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
+A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. With a plan made of [windows of rows](/training/permutation#windows), each row of the batch is one window, and the columns that have a window are lists. If those windows overlap, pass `shared_rows=True` to transform each distinct row of a fetch once instead (see [Decode shared rows once](/training/permutation#shared-rows)). If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
 
 <CodeGroup>
 ```py Python icon=Python

@@ -1670,6 +1670,8 @@ and sample positions.
 
 ::: lancedb.permutation.SourceSample
 
+::: lancedb.permutation.WindowBatch
+
 ::: lancedb.permutation.Transforms
 
 ## Reranking

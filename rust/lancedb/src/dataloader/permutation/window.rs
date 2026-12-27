@@ -6,7 +6,8 @@
 //! Models trained on time series or robot episodes take a window of consecutive
 //! rows as one sample. A window permutation orders and splits those windows. It
 //! stores where each one starts and how long they are, never the rows. Reading it
-//! returns one row per window, whose columns are lists of the window's values.
+//! returns one row per window, whose columns are lists of the window's values, or
+//! the distinct rows of the windows as [`WindowRows`].
 //!
 //! With [`WindowSpec::offsets`], each column has its own offsets from an anchor row
 //! instead, and columns without offsets keep the anchor row's value.
@@ -38,6 +39,7 @@ use super::util::{TemporaryDirectory, rename_column};
 use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use crate::query::{ExecutableQuery, Query, QueryBase, Select};
 use crate::table::take_ranges::check_offsets;
+use crate::table::{BaseTable, TakeRangesRequest};
 use crate::{Error, Result, Table};
 
 pub(super) use offsets::FieldWindows;
@@ -205,6 +207,172 @@ fn wide_schema(rows: &Schema) -> Schema {
     Schema::new_with_metadata(fields.collect::<Vec<_>>(), rows.metadata().clone())
 }
 
+/// The rows that a set of windows reads, each of them once.
+///
+/// Overlapping windows share rows. This form holds one copy of a shared row, so
+/// costly work such as decoding an image can run once per row, not once per window.
+/// [`Self::to_windows`] gives the usual batch of one row per window.
+///
+/// This API is experimental and may change.
+#[derive(Debug, Clone)]
+pub struct WindowRows {
+    /// The distinct rows, in table order. Text and binary values use the same offsets
+    /// as in a batch of windows. If columns have different windows, this has every row
+    /// that any of them needs, with all of its columns.
+    pub rows: RecordBatch,
+    /// One row per window, and one column per output column. Its type says what it is:
+    ///
+    /// - a fixed-size list of `UInt64`: the positions of the window's rows in `rows`.
+    ///   They can repeat or skip rows and be in any order.
+    /// - `UInt64`: the position of the one row whose value the window has, for a column
+    ///   without a window.
+    /// - a fixed-size list of `Boolean`: a mask, which is not a column of `rows`.
+    pub windows: RecordBatch,
+}
+
+impl WindowRows {
+    /// Build the batch of one row per window that
+    /// [`PermutationReader::take_offsets`](super::reader::PermutationReader::take_offsets)
+    /// returns for the same windows.
+    pub fn to_windows(&self) -> Result<RecordBatch> {
+        let schema = self.windows.schema();
+        let num_windows = self.windows.num_rows();
+        let mut fields = Vec::with_capacity(schema.fields().len());
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for (field, column) in schema.fields().iter().zip(self.windows.columns()) {
+            if is_mask(field) {
+                fields.push(field.clone());
+                columns.push(column.clone());
+                continue;
+            }
+            let rows = self
+                .rows
+                .project(&[self.rows.schema().index_of(field.name())?])?;
+            let window = match column.as_fixed_size_list_opt() {
+                Some(lists) => {
+                    let parts = self.rows_at(&rows, column, lists.values())?;
+                    let length = lists.value_length();
+                    rows_to_windows(&rows.schema(), &parts, length, num_windows)?
+                }
+                None => {
+                    let parts = self.rows_at(&rows, column, column)?;
+                    concat_rows(rows.schema(), &parts, num_windows)?
+                }
+            };
+            fields.push(window.schema().fields()[0].clone());
+            columns.push(window.column(0).clone());
+        }
+        let schema = Schema::new_with_metadata(fields, self.rows.schema().metadata().clone());
+        let options = RecordBatchOptions::new().with_row_count(Some(num_windows));
+        Ok(RecordBatch::try_new_with_options(
+            Arc::new(schema),
+            columns,
+            &options,
+        )?)
+    }
+
+    /// The rows at `positions`, which are the values of `column`, in consecutive parts.
+    fn rows_at(
+        &self,
+        rows: &RecordBatch,
+        column: &ArrayRef,
+        positions: &ArrayRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let num_rows = rows.num_rows() as u64;
+        let positions = positions
+            .as_primitive_opt::<UInt64Type>()
+            .filter(|positions| positions.null_count() == 0 && column.null_count() == 0)
+            .filter(|positions| positions.values().iter().all(|p| *p < num_rows))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "window indices must be positions among the {num_rows} rows, of type UInt64"
+                ))
+            })?;
+        let part = |run: Range<u64>| rows.slice(run.start as usize, (run.end - run.start) as usize);
+        Ok(contiguous(positions.values()).map(part).collect())
+    }
+}
+
+/// Whether a column of [`WindowRows::windows`] is a mask.
+fn is_mask(field: &Field) -> bool {
+    matches!(field.data_type(), DataType::FixedSizeList(item, _) if item.data_type() == &DataType::Boolean)
+}
+
+/// The positions of each window's rows, `length` for every window.
+fn position_lists(positions: &[u64], length: i32) -> Result<ArrayRef> {
+    let item = Arc::new(Field::new_list_field(DataType::UInt64, false));
+    let positions = Arc::new(UInt64Array::from(positions.to_vec()));
+    Ok(Arc::new(FixedSizeListArray::try_new(
+        item, length, positions, None,
+    )?))
+}
+
+/// Read rows of the base table by their offsets.
+async fn read_ranges(
+    base_table: &dyn BaseTable,
+    ranges: Vec<Range<u64>>,
+    select: Select,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let request = TakeRangesRequest {
+        ranges,
+        select,
+        use_rte: Some(false),
+    };
+    let batches = base_table.take_ranges(request).await?;
+    Ok((batches.schema(), batches.try_collect().await?))
+}
+
+/// Read windows of `length` consecutive rows, given where each one starts.
+pub(super) async fn load_fixed(
+    base_table: &dyn BaseTable,
+    starts: &UInt64Array,
+    length: i32,
+    select: Select,
+) -> Result<RecordBatch> {
+    let ranges = fixed_ranges(starts, length).collect();
+    let (schema, batches) = read_ranges(base_table, ranges, select).await?;
+    rows_to_windows(&schema, &batches, length, starts.len())
+}
+
+/// Like [`load_fixed`], but read and return each distinct row once.
+pub(super) async fn load_fixed_rows(
+    base_table: &dyn BaseTable,
+    starts: &UInt64Array,
+    length: i32,
+    select: Select,
+) -> Result<WindowRows> {
+    let wanted = fixed_ranges(starts, length).flatten().collect::<Vec<_>>();
+    let (ranges, positions) = distinct_offsets(&wanted);
+    let (schema, batches) = read_ranges(base_table, ranges, select).await?;
+    let rows = concat_rows(Arc::new(wide_schema(&schema)), &batches, starts.len())?;
+    let positions = position_lists(&positions, length)?;
+    let fields = schema.fields().iter();
+    let fields = fields.map(|field| Field::new(field.name(), positions.data_type().clone(), false));
+    let windows = Schema::new(fields.collect::<Vec<_>>());
+    let columns = vec![positions; windows.fields().len()];
+    let options = RecordBatchOptions::new().with_row_count(Some(starts.len()));
+    Ok(WindowRows {
+        rows,
+        windows: RecordBatch::try_new_with_options(Arc::new(windows), columns, &options)?,
+    })
+}
+
+fn fixed_ranges(starts: &UInt64Array, length: i32) -> impl Iterator<Item = Range<u64>> + '_ {
+    let starts = starts.values().iter();
+    starts.map(move |start| *start..start.saturating_add(length as u64))
+}
+
+/// The distinct offsets, as ascending ranges, and the position of each given offset
+/// among them.
+fn distinct_offsets(offsets: &[u64]) -> (Vec<Range<u64>>, Vec<u64>) {
+    let mut distinct = offsets.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let position = |offset: &u64| distinct.partition_point(|other| other < offset) as u64;
+    let positions = offsets.iter().map(position).collect();
+    (contiguous(&distinct).collect(), positions)
+}
+
 /// The schema of a batch of windows, given the schema of their rows.
 ///
 /// Each column becomes a list of `length` values. The list item keeps the
@@ -243,8 +411,25 @@ fn concat_column(
     Ok(concat(&parts)?)
 }
 
+/// Join batches of rows into one with the given schema.
+fn concat_rows(
+    schema: SchemaRef,
+    batches: &[RecordBatch],
+    num_windows: usize,
+) -> Result<RecordBatch> {
+    let fields = schema.fields().iter().enumerate();
+    let columns = fields
+        .map(|(index, field)| concat_column(batches, index, field, num_windows))
+        .collect::<Result<Vec<_>>>()?;
+    let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
+}
+
 /// Turn the rows of `num_windows` windows, back to back, into one row per window.
-pub(super) fn rows_to_windows(
+fn rows_to_windows(
     rows: &Schema,
     batches: &[RecordBatch],
     length: i32,
@@ -1350,6 +1535,146 @@ mod tests {
             text.as_string::<i64>().iter().collect::<Vec<_>>(),
             [None, Some("c")]
         );
+    }
+
+    #[tokio::test]
+    async fn window_rows_hold_each_row_once() {
+        // Offsets: ep0 0..20, ep1 20..23, ep2 23..41
+        let table = frames(&[20, 3, 18]).await;
+        let plan = PermutationBuilder::new(table.clone())
+            .with_windows(WindowSpec::fixed_by_key(16, 1, "episode"))
+            .build()
+            .await
+            .unwrap();
+        let reader = reader(&table, &plan).await;
+        // Windows start at 0..=4 and 23..=25.
+        assert_eq!(reader.count_rows(), 8);
+        for (positions, distinct) in [
+            (vec![0, 1, 2, 3], (0..19).collect::<Vec<_>>()),
+            (vec![6, 4, 5, 6], (4..20).chain(23..40).collect()),
+            (vec![7], (25..41).collect()),
+            (vec![], vec![]),
+        ] {
+            let shared = reader.take_window_rows(&positions, Select::All).await;
+            let shared = shared.unwrap();
+            let rows = shared.rows["t"].as_primitive::<Int32Type>();
+            assert_eq!(rows.values().to_vec(), distinct);
+            assert_eq!(shared.windows.num_rows(), positions.len());
+            let windows = reader.take_offsets(&positions, Select::All).await.unwrap();
+            assert_eq!(shared.to_windows().unwrap(), windows);
+        }
+        assert!(reader.take_window_rows(&[8], Select::All).await.is_err());
+
+        let mut shared = reader.take_window_rows(&[0], Select::All).await.unwrap();
+        shared.rows = shared.rows.slice(0, 15);
+        let error = shared.to_windows().unwrap_err().to_string();
+        assert!(error.contains("15 rows"), "{error}");
+
+        let rows = PermutationReader::identity(table.base_table().clone()).await;
+        let error = rows.unwrap().take_window_rows(&[0], Select::All).await;
+        assert!(error.unwrap_err().to_string().contains("not windows"));
+    }
+
+    #[tokio::test]
+    async fn window_rows_have_masks_and_the_window_of_each_column() {
+        // ep0 is rows 0..3 and ep1 is rows 3..7.
+        let table = frames(&[3, 4]).await;
+        let offsets = [("t", vec![-1, 0, 2])];
+        let spec = WindowSpec::offsets(offsets, 1, WindowEnds::Pad).with_key("episode");
+        let plan = PermutationBuilder::new(table.clone()).with_windows(spec);
+        let plan = plan.build().await.unwrap();
+        let reader = reader(&table, &plan).await;
+        let shared = reader.take_window_rows(&[6, 0, 6], Select::All).await;
+        let shared = shared.unwrap();
+
+        // Row 6 is the last of ep1, row 0 the first of ep0.
+        let rows = shared.rows["t"].as_primitive::<Int32Type>();
+        assert_eq!(rows.values().to_vec(), [0, 2, 5, 6]);
+        assert_eq!(
+            lists::<UInt64Type>(&shared.windows, "t"),
+            [[2, 3, 3], [0, 0, 1], [2, 3, 3]]
+        );
+        let episodes = shared.windows["episode"].as_primitive::<UInt64Type>();
+        assert_eq!(episodes.values().to_vec(), [3, 0, 3]);
+        let at_end = [false, false, true];
+        let at_start = [true, false, false];
+        assert_eq!(
+            masks(&shared.windows, "pad.time.t"),
+            [at_end, at_start, at_end]
+        );
+
+        let selections = [
+            Select::All,
+            Select::columns(&["pad.time.t", "episode", "t"]),
+            Select::dynamic(&[("m", "pad.time.t"), ("next", "t + 1")]),
+        ];
+        for select in selections {
+            for positions in [vec![6, 0, 6], (0..7).collect(), vec![]] {
+                let shared = reader.take_window_rows(&positions, select.clone()).await;
+                let windows = reader.take_offsets(&positions, select.clone()).await;
+                assert_eq!(shared.unwrap().to_windows().unwrap(), windows.unwrap());
+            }
+        }
+        let only_masks = Select::columns(&["pad.time.t"]);
+        let error = reader.take_window_rows(&[0], only_masks).await.unwrap_err();
+        assert!(error.to_string().contains("not only masks"), "{error}");
+    }
+
+    #[test]
+    fn distinct_offsets_can_repeat_skip_and_go_back() {
+        let (ranges, positions) = distinct_offsets(&[7, 7, 8, 3, 9, 1, 3]);
+        assert_eq!(ranges, [1..2, 3..4, 7..10]);
+        assert_eq!(positions, [2, 2, 3, 1, 4, 0, 1]);
+    }
+
+    /// One take reads a repeated row once, but a large batch takes several.
+    #[tokio::test]
+    async fn window_rows_are_read_from_storage_once() {
+        const ROW_BYTES: usize = 4096;
+        let mut noise = 1u64;
+        let images = (0..2000).map(|_| {
+            let bytes = (0..ROW_BYTES).map(|_| {
+                noise = noise.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                (noise >> 56) as u8
+            });
+            bytes.collect::<Vec<_>>()
+        });
+        let images = Arc::new(BinaryArray::from_iter_values(images)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("image", images)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap()).execute().await;
+        let table = db.unwrap().create_table("frames", batch).execute().await;
+        let table = table.unwrap();
+        let plan = PermutationBuilder::new(table.clone())
+            .with_windows(WindowSpec::fixed(16, 1))
+            .with_shuffle_strategy(ShuffleStrategy::Random {
+                seed: Some(1),
+                clump_size: None,
+            })
+            .build()
+            .await
+            .unwrap();
+        let reader = reader(&table, &plan).await;
+        let dataset = table.dataset().unwrap().get().await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
+        let positions = (0..1024).collect::<Vec<_>>();
+        // The first read also loads metadata.
+        reader.take_offsets(&[0], Select::All).await.unwrap();
+
+        store.io_tracker().incremental_stats();
+        let windows = reader.take_offsets(&positions, Select::All).await.unwrap();
+        let usual = store.io_tracker().incremental_stats().read_bytes as usize;
+        let shared = reader.take_window_rows(&positions, Select::All).await;
+        let shared = shared.unwrap();
+        let once = store.io_tracker().incremental_stats().read_bytes as usize;
+
+        assert_eq!(shared.to_windows().unwrap(), windows);
+        assert!(shared.rows.num_rows() <= 2000);
+        assert!(
+            once < shared.rows.num_rows() * ROW_BYTES * 11 / 10,
+            "{once}"
+        );
+        assert!(usual > 2 * once, "{usual} {once}");
     }
 
     /// One value of 64 MiB. 32 of them need one more byte than 32-bit offsets address.

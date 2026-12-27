@@ -80,6 +80,55 @@ and binary values use 64-bit offsets (`large_string` and `large_binary`). Lists,
 keep 32-bit offsets, so one batch of windows can hold at most 2 GiB of nested text or binary, or 2,147,483,647 list
 items, per column. Reading more raises an error that names the column; use a smaller batch size.
 
+### Decode shared rows once {#shared-rows}
+
+Overlapping windows share rows. With `stride=1`, a frame can be in 16 windows of the same batch, and by default a
+transform that decodes images decodes it 16 times. Call `with_shared_rows` to read and transform every distinct row of a
+batch once:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+
+import numpy as np
+import torch
+from PIL import Image
+from lancedb.permutation import Permutation, WindowBatch
+
+
+def decode_frames(rows):
+    # An ordinary batch of rows: each frame of the batch, once
+    images = [Image.open(io.BytesIO(image)) for image in rows["image"].to_pylist()]
+    return {"pixels": torch.from_numpy(np.stack([np.array(image) for image in images]))}
+
+
+windows = (
+    Permutation.from_tables(frames, plan, "train")
+    .select_columns(["image"])
+    .with_transform(decode_frames)
+    .with_shared_rows()
+)
+loader = torch.utils.data.DataLoader(
+    windows, batch_size=32, collate_fn=WindowBatch.assemble
+)
+for batch in loader:
+    print(batch["pixels"].shape)  # (32, 16, height, width, 3)
+```
+</CodeGroup>
+
+Each batch is a `WindowBatch`. `rows` is what the format or transform returned for the distinct rows, and `indices` maps
+each column of `rows` to the positions of every window's rows, an array of shape `(windows, length)`. `assemble()`
+builds the batch you get without shared rows. To assemble on the GPU instead, and copy each frame there once, return the
+`WindowBatch` from the data loader and index the tensor yourself: `pixels[batch.indices["pixels"]]`, where `pixels` is
+`batch.rows["pixels"]`.
+
+Rows are shared within a batch only. If windows are fully shuffled, few windows of a batch overlap. To shuffle and still
+keep neighboring windows together, pass `clump_size` to `shuffle`, and to `split_random` if you use it. Training batches
+are then less random, since they hold runs of neighboring windows.
+
+`StreamingDataset` has the same option, `shared_rows=True`. Its transform must return one dict per row, and it yields
+whole windows as before. Build its plan with `split_random(fixed=..., clump_size=...)` to keep neighbors together.
+
 To read one long window at a position you choose, see
 [Read a contiguous window](/curation/selective-sampling#contiguous-windows).
 
@@ -131,6 +180,16 @@ for batch in torch.utils.data.DataLoader(windows, batch_size=32, shuffle=True):
 
 A batch takes one read for each distinct list of offsets, plus one if it has columns without offsets. Each read fetches
 only the columns that use it, and rows that several windows share are read once.
+
+These windows also work with [shared rows](#shared-rows), for `Permutation` and `StreamingDataset`:
+
+- `WindowBatch.masks` has the selected masks, and `assemble()` adds them to the batch. The transform does not get them,
+  because one row can be padding in one window and not in another.
+- Each column has its own `indices`. A column without offsets has one position per window.
+- The transform must keep the name of the column each output comes from, so that the output gets that column's window.
+  In the example above, `decode_frames` would return `image` instead of `pixels`.
+- All the selected columns are read, in one read, for every row that any of them needs. If images have shorter windows
+  than actions, shared rows can decode more images than the default. Compare the two on your data.
 
 ## Reading several tables {#multi-source}
 

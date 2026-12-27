@@ -15,13 +15,13 @@ use crate::dataloader::permutation::builder::{
 };
 use crate::dataloader::permutation::split::SPLIT_ID_COLUMN;
 use crate::dataloader::permutation::window::{
-    WINDOW_START_COL, Windows, rows_to_windows, window_schema,
+    WINDOW_START_COL, WindowRows, Windows, load_fixed, load_fixed_rows, window_schema,
 };
 use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
-use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, TakeRangesRequest};
+use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
@@ -399,6 +399,20 @@ impl PermutationReader {
         windows: &Windows,
         selection: Select,
     ) -> Result<RecordBatch> {
+        Self::check_entries(entries, windows)?;
+        match windows {
+            Windows::Fixed(length) => {
+                let starts = entries[WINDOW_START_COL].as_primitive();
+                load_fixed(base_table.as_ref(), starts, *length, selection).await
+            }
+            Windows::Fields(fields) => {
+                let projection = fields.project(base_table.schema().await?, selection)?;
+                projection.load(base_table.as_ref(), entries).await
+            }
+        }
+    }
+
+    fn check_entries(entries: &RecordBatch, windows: &Windows) -> Result<()> {
         for name in windows.entry_columns() {
             if entries[*name].null_count() > 0 {
                 return Err(Error::InvalidInput {
@@ -406,29 +420,7 @@ impl PermutationReader {
                 });
             }
         }
-        let length = match windows {
-            Windows::Fixed(length) => *length,
-            Windows::Fields(fields) => {
-                let projection = fields.project(base_table.schema().await?, selection)?;
-                return projection.load(base_table.as_ref(), entries).await;
-            }
-        };
-        let starts = entries[WINDOW_START_COL].as_primitive::<UInt64Type>();
-        let ranges = starts
-            .values()
-            .iter()
-            .map(|start| *start..start.saturating_add(length as u64))
-            .collect();
-        let batches = base_table
-            .take_ranges(TakeRangesRequest {
-                ranges,
-                select: selection,
-                use_rte: Some(false),
-            })
-            .await?;
-        let rows = batches.schema();
-        let batches = batches.try_collect::<Vec<_>>().await?;
-        rows_to_windows(&rows, &batches, length, starts.len())
+        Ok(())
     }
 
     /// Load the columns that locate this reader's windows, by their position in the
@@ -574,6 +566,41 @@ impl PermutationReader {
                 Ok(batch)
             } else {
                 Ok(RecordBatch::new_empty(self.output_schema(selection).await?))
+            }
+        }
+    }
+
+    /// Fetch the windows at the requested positions as their distinct rows.
+    ///
+    /// Unlike [`Self::take_offsets`], this reads and returns a row that several of the
+    /// windows share only once. It is an error if the permutation is not made of
+    /// [windows](super::window).
+    ///
+    /// If columns have [windows of their own](super::window::WindowSpec::offsets), every
+    /// selected column is read at each row that any of them needs, in one read. Masks
+    /// belong to a window, not to a row, so they are in [`WindowRows::windows`]. The
+    /// selection must have at least one column that is not a mask.
+    ///
+    /// This API is experimental and may change.
+    pub async fn take_window_rows(&self, offsets: &[u64], selection: Select) -> Result<WindowRows> {
+        let (Some(permutation_table), Some(windows)) = (&self.permutation_table, &self.windows)
+        else {
+            return Err(Error::InvalidInput {
+                message: "This permutation is made of rows, not windows of rows".to_string(),
+            });
+        };
+        let entries = self.get_entries_by_offset(permutation_table).await?;
+        let entries = Self::take_entries(&entries, offsets)?;
+        Self::check_entries(&entries, windows)?;
+        let base_table = self.base_table.as_ref();
+        match windows {
+            Windows::Fixed(length) => {
+                let starts = entries[WINDOW_START_COL].as_primitive();
+                load_fixed_rows(base_table, starts, *length, selection).await
+            }
+            Windows::Fields(fields) => {
+                let projection = fields.project(base_table.schema().await?, selection)?;
+                projection.load_rows(base_table, &entries).await
             }
         }
     }

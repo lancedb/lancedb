@@ -18,17 +18,19 @@ use arrow_array::{
     ArrayRef, BooleanArray, FixedSizeListArray, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use futures::TryStreamExt;
 use futures::future::try_join_all;
 use lance_core::datatypes::parse_field_path;
 use lance_datafusion::planner::Planner;
 use serde::{Deserialize, Serialize};
 
-use super::{concat_column, contiguous, invalid, rows_to_windows, window_schema};
+use super::{
+    WindowRows, concat_rows, distinct_offsets, invalid, position_lists, read_ranges,
+    rows_to_windows, wide_field, wide_schema, window_schema,
+};
 use crate::Result;
 use crate::expr::expr_to_sql_string;
 use crate::query::Select;
-use crate::table::{BaseTable, TakeRangesRequest};
+use crate::table::BaseTable;
 
 /// Offset of the row a window is relative to, in the base table version the
 /// permutation records.
@@ -71,6 +73,27 @@ impl Anchor {
         i128::from(self.row) + i128::from(offset)
     }
 
+    /// The anchors of these entries of a permutation table.
+    fn from_entries(entries: &RecordBatch) -> Result<Vec<Self>> {
+        let [rows, starts, ends] = [WINDOW_ANCHOR_COL, RUN_START_COL, RUN_END_COL]
+            .map(|name| entries[name].as_primitive::<UInt64Type>());
+        (0..entries.num_rows())
+            .map(|i| {
+                let anchor = Self {
+                    row: rows.value(i),
+                    run: starts.value(i)..ends.value(i),
+                };
+                if anchor.run.contains(&anchor.row) {
+                    return Ok(anchor);
+                }
+                Err(invalid(format!(
+                    "Window permutation table has an anchor at offset {} outside its run {:?}",
+                    anchor.row, anchor.run
+                )))
+            })
+            .collect()
+    }
+
     fn is_padding(&self, offset: i64) -> bool {
         let target = self.target(offset);
         target < i128::from(self.run.start) || target >= i128::from(self.run.end)
@@ -95,9 +118,32 @@ enum Output<'a> {
     Mask { name: String, offsets: &'a [i64] },
 }
 
+fn mask_field(name: &str, offsets: &[i64]) -> Field {
+    let item = Field::new(Field::LIST_FIELD_DEFAULT_NAME, DataType::Boolean, false);
+    Field::new_fixed_size_list(name, item, offsets.len() as i32, false)
+}
+
+/// Which places of each anchor's window are padding.
+fn mask_values(anchors: &[Anchor], offsets: &[i64]) -> Result<ArrayRef> {
+    let item = Arc::new(Field::new_list_field(DataType::Boolean, false));
+    let mask = anchors
+        .iter()
+        .flat_map(|anchor| offsets.iter().map(|offset| anchor.is_padding(*offset)))
+        .collect::<Vec<_>>();
+    let mask = Arc::new(BooleanArray::from(mask));
+    Ok(Arc::new(FixedSizeListArray::try_new(
+        item,
+        offsets.len() as i32,
+        mask,
+        None,
+    )?))
+}
+
 /// How to read the output columns of a selection.
 pub struct Projection<'a> {
     pub reads: Vec<Read<'a>>,
+    /// The columns of all the reads, in output order.
+    select: Select,
     outputs: Vec<Output<'a>>,
 }
 
@@ -227,7 +273,15 @@ impl FieldWindows {
         };
 
         let planner = Planner::new(base.clone());
+        let to_select = |columns: Vec<(String, String)>| {
+            if is_sql {
+                Select::Dynamic(columns)
+            } else {
+                Select::Columns(columns.into_iter().map(|(name, _)| name).collect())
+            }
+        };
         let mut outputs = Vec::with_capacity(columns.len());
+        let mut all_columns = Vec::with_capacity(columns.len());
         let mut read_offsets: Vec<Option<&[i64]>> = Vec::new();
         let mut read_columns: Vec<Vec<(String, String)>> = Vec::new();
         for (name, source) in columns {
@@ -244,20 +298,18 @@ impl FieldWindows {
                     read_offsets.len() - 1
                 }
             };
+            all_columns.push((name.clone(), source.clone()));
             read_columns[read].push((name.clone(), source));
             outputs.push(Output::Column { read, name });
         }
         let reads = read_offsets.into_iter().zip(read_columns);
         let reads = reads.map(|(offsets, columns)| Read {
             offsets,
-            select: if is_sql {
-                Select::Dynamic(columns)
-            } else {
-                Select::Columns(columns.into_iter().map(|(name, _)| name).collect())
-            },
+            select: to_select(columns),
         });
         Ok(Projection {
             reads: reads.collect(),
+            select: to_select(all_columns),
             outputs,
         })
     }
@@ -273,16 +325,7 @@ impl Read<'_> {
     }
 
     async fn load(&self, base_table: &dyn BaseTable, anchors: &[Anchor]) -> Result<RecordBatch> {
-        let read_ranges = async |ranges| {
-            let request = TakeRangesRequest {
-                ranges,
-                select: self.select.clone(),
-                use_rte: Some(false),
-            };
-            let stream = base_table.take_ranges(request).await?;
-            let schema = stream.schema();
-            Ok::<_, crate::Error>((schema, stream.try_collect::<Vec<_>>().await?))
-        };
+        let read_ranges = |ranges| read_ranges(base_table, ranges, self.select.clone());
         let Some(offsets) = self.offsets else {
             let ranges = anchors.iter().map(|anchor| anchor.row..anchor.row + 1);
             let (schema, batches) = read_ranges(ranges.collect()).await?;
@@ -294,40 +337,21 @@ impl Read<'_> {
             .flat_map(|anchor| offsets.iter().map(|offset| anchor.row_at(*offset)))
             .collect::<Vec<_>>();
         // Windows overlap and padding repeats a row, but each row is read once.
-        let mut rows = wanted.clone();
-        rows.sort_unstable();
-        rows.dedup();
-        let (schema, batches) = read_ranges(contiguous(&rows).collect()).await?;
+        let (ranges, positions) = distinct_offsets(&wanted);
+        let (schema, batches) = read_ranges(ranges).await?;
         // Text and binary values get 64-bit offsets before they are repeated.
         let length = offsets.len() as i32;
-        let wide = Arc::new(super::wide_schema(&schema));
+        let wide = Arc::new(wide_schema(&schema));
         let batch = concat_rows(wide, &batches, anchors.len())?;
-        let windows = wanted
+        let windows = positions
             .chunks(offsets.len())
-            .map(|window| {
-                let positions = window.iter().map(|row| {
-                    let position = rows.binary_search(row);
-                    position.expect("every wanted row was read") as u64
-                });
-                let positions = UInt64Array::from_iter_values(positions);
+            .map(|positions| {
+                let positions = UInt64Array::from(positions.to_vec());
                 Ok(arrow_select::take::take_record_batch(&batch, &positions)?)
             })
             .collect::<Result<Vec<_>>>()?;
         rows_to_windows(&schema, &windows, length, anchors.len())
     }
-}
-
-/// Join batches into one with the given schema.
-fn concat_rows(
-    schema: SchemaRef,
-    batches: &[RecordBatch],
-    num_windows: usize,
-) -> Result<RecordBatch> {
-    let fields = schema.fields().iter().enumerate();
-    let columns = fields
-        .map(|(index, field)| concat_column(batches, index, field, num_windows))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 impl Projection<'_> {
@@ -344,11 +368,7 @@ impl Projection<'_> {
     fn output_schema(&self, reads: &[SchemaRef]) -> Result<SchemaRef> {
         let field = |output: &Output| match output {
             Output::Column { read, name } => Ok(reads[*read].field_with_name(name)?.clone()),
-            Output::Mask { name, offsets } => {
-                let item = Field::new(Field::LIST_FIELD_DEFAULT_NAME, DataType::Boolean, false);
-                let length = offsets.len() as i32;
-                Ok(Field::new_fixed_size_list(name, item, length, false))
-            }
+            Output::Mask { name, offsets } => Ok(mask_field(name, offsets)),
         };
         let fields = self.outputs.iter().map(field).collect::<Result<Vec<_>>>()?;
         let metadata = reads.first().map(|schema| schema.metadata().clone());
@@ -362,24 +382,7 @@ impl Projection<'_> {
         base_table: &dyn BaseTable,
         entries: &RecordBatch,
     ) -> Result<RecordBatch> {
-        let [rows, starts, ends] = [WINDOW_ANCHOR_COL, RUN_START_COL, RUN_END_COL]
-            .map(|name| entries[name].as_primitive::<UInt64Type>());
-        let anchors = (0..entries.num_rows())
-            .map(|i| {
-                let anchor = Anchor {
-                    row: rows.value(i),
-                    run: starts.value(i)..ends.value(i),
-                };
-                if anchor.run.contains(&anchor.row) {
-                    return Ok(anchor);
-                }
-                Err(invalid(format!(
-                    "Window permutation table has an anchor at offset {} outside its run {:?}",
-                    anchor.row, anchor.run
-                )))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
+        let anchors = Anchor::from_entries(entries)?;
         let reads = self
             .reads
             .iter()
@@ -387,27 +390,79 @@ impl Projection<'_> {
         let reads = try_join_all(reads).await?;
         let schemas = reads.iter().map(|batch| batch.schema()).collect::<Vec<_>>();
         let schema = self.output_schema(&schemas)?;
-        let columns = self.outputs.iter().zip(schema.fields());
-        let columns = columns
-            .map(|(output, field)| match output {
-                Output::Column { read, name } => Ok(reads[*read][name.as_str()].clone()),
-                Output::Mask { offsets, .. } => {
-                    let DataType::FixedSizeList(item, length) = field.data_type() else {
-                        unreachable!("a mask is a fixed-size list");
-                    };
-                    let mask = anchors
-                        .iter()
-                        .flat_map(|anchor| offsets.iter().map(|offset| anchor.is_padding(*offset)))
-                        .collect::<Vec<_>>();
-                    let mask = Arc::new(BooleanArray::from(mask));
-                    let lists = FixedSizeListArray::try_new(item.clone(), *length, mask, None)?;
-                    Ok(Arc::new(lists) as ArrayRef)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let columns = self.outputs.iter().map(|output| match output {
+            Output::Column { read, name } => Ok(reads[*read][name.as_str()].clone()),
+            Output::Mask { offsets, .. } => mask_values(&anchors, offsets),
+        });
+        let columns = columns.collect::<Result<Vec<_>>>()?;
         let options = RecordBatchOptions::new().with_row_count(Some(anchors.len()));
         Ok(RecordBatch::try_new_with_options(
             schema, columns, &options,
         )?)
+    }
+
+    /// Like [`Self::load`], but read and return each distinct row once.
+    pub async fn load_rows(
+        &self,
+        base_table: &dyn BaseTable,
+        entries: &RecordBatch,
+    ) -> Result<WindowRows> {
+        if self.reads.is_empty() {
+            return Err(invalid(
+                "shared rows need at least one column of the table, not only masks".into(),
+            ));
+        }
+        let anchors = Anchor::from_entries(entries)?;
+        // The rows of every window of each read, one read after the other
+        let mut wanted = Vec::new();
+        let mut ends = Vec::with_capacity(self.reads.len());
+        for read in &self.reads {
+            // A column without offsets has the anchor row's value.
+            let offsets = read.offsets.unwrap_or(&[0]);
+            let rows = anchors.iter();
+            wanted.extend(rows.flat_map(|anchor| offsets.iter().map(|o| anchor.row_at(*o))));
+            ends.push(wanted.len());
+        }
+        let (ranges, positions) = distinct_offsets(&wanted);
+        let (schema, batches) = read_ranges(base_table, ranges, self.select.clone()).await?;
+
+        let has_window = |field: &Field| {
+            self.outputs.iter().any(|output| {
+                matches!(output, Output::Column { read, name }
+                    if name == field.name() && self.reads[*read].offsets.is_some())
+            })
+        };
+        let fields = schema.fields().iter().map(|field| match has_window(field) {
+            true => wide_field(field),
+            false => field.as_ref().clone(),
+        });
+        let fields = fields.collect::<Vec<_>>();
+        let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+        let rows = concat_rows(Arc::new(schema), &batches, anchors.len())?;
+
+        let mut fields = Vec::with_capacity(self.outputs.len());
+        let mut columns = Vec::with_capacity(self.outputs.len());
+        for output in &self.outputs {
+            match output {
+                Output::Column { read, name } => {
+                    let start = read.checked_sub(1).map_or(0, |before| ends[before]);
+                    let positions = &positions[start..ends[*read]];
+                    let positions = match self.reads[*read].offsets {
+                        Some(offsets) => position_lists(positions, offsets.len() as i32)?,
+                        None => Arc::new(UInt64Array::from(positions.to_vec())) as ArrayRef,
+                    };
+                    fields.push(Field::new(name, positions.data_type().clone(), false));
+                    columns.push(positions);
+                }
+                Output::Mask { name, offsets } => {
+                    fields.push(mask_field(name, offsets));
+                    columns.push(mask_values(&anchors, offsets)?);
+                }
+            }
+        }
+        let windows = Arc::new(Schema::new(fields));
+        let options = RecordBatchOptions::new().with_row_count(Some(anchors.len()));
+        let windows = RecordBatch::try_new_with_options(windows, columns, &options)?;
+        Ok(WindowRows { rows, windows })
     }
 }
