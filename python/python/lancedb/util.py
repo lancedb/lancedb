@@ -316,8 +316,8 @@ def is_vector_column(data_type: pa.DataType) -> bool:
         or pa.types.is_uint8(data_type.value_type)
     ):
         return True
-    # LargeList can carry a discoverable vector dimension, but Lance does not
-    # currently accept it as a vector column for query execution.
+    # LanceDB stores inferred LargeList multivectors as List for vector search.
+    # Declared LargeList columns stay excluded because Lance cannot search them.
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False

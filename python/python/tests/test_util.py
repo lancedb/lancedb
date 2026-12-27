@@ -2836,7 +2836,101 @@ def test_inf_vector_column_query_prefers_other_types_to_int8(value_type):
     assert inf_vector_column_query(schema, dim=3) == "small"
 
 
-def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
+@pytest.mark.parametrize("column", ["vector", "colbert"])
+def test_inferred_large_list_multivector_is_searchable(tmp_db, column):
+    data = pa.table(
+        {
+            "id": [2, 1],
+            column: pa.array(
+                [[[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+                type=pa.large_list(pa.list_(pa.float32(), 3)),
+            ),
+        }
+    )
+    table = tmp_db.create_table("inferred", data)
+    declared = tmp_db.create_table("declared", data, schema=data.schema)
+    declared.add(data)
+    assert declared.schema.field(column).type == data.schema.field(column).type
+    declared.add(data, mode="overwrite")
+    assert declared.schema.field(column).type == data.schema.field(column).type
+    with pytest.raises(ValueError, match="There is no vector column"):
+        declared.search([[1.0, 0.0, 0.0]])
+
+    normalized = pa.list_(pa.list_(pa.float32(), 3))
+    assert table.schema.field(column).type == normalized
+    # Overwriting with the same LargeList data keeps the searchable List type.
+    table.add(data, mode="overwrite")
+    assert table.schema.field(column).type == normalized
+    for name in (None, column):
+        results = (
+            table.search([[1.0, 0.0, 0.0]], vector_column_name=name).limit(2).to_list()
+        )
+        assert [result["id"] for result in results] == [1, 2]
+
+
+def test_infer_nested_large_list_multivector_preserves_fields():
+    item = pa.field("token", pa.list_(pa.uint8(), 3), False, {b"item": b"metadata"})
+    child = pa.field("colbert", pa.large_list(item), False, {b"child": b"metadata"})
+    field = pa.field("record", pa.struct([child]), metadata={b"parent": b"metadata"})
+    schema = pa.schema([field], metadata={b"schema": b"metadata"})
+    data = pa.table({"record": [{"colbert": [[1, 2, 3]]}, None]}, schema=schema)
+
+    output = _sanitize_data(data).read_all()
+
+    expected = schema.set(
+        0, field.with_type(pa.struct([child.with_type(pa.list_(item))]))
+    )
+    assert output.schema.equals(expected, check_metadata=True)
+    assert output.to_pylist() == data.to_pylist()
+
+
+def test_overwrite_keeps_only_existing_nested_large_list_multivectors(tmp_db):
+    large = pa.large_list(pa.list_(pa.float32(), 3))
+    small = pa.list_(pa.list_(pa.float32(), 3))
+    rows = [{"payload": {"legacy": [[1.0, 0.0, 0.0]], "searchable": [[0.0, 1.0, 0.0]]}}]
+    declared = pa.schema(
+        [pa.field("payload", pa.struct([("legacy", large), ("searchable", small)]))]
+    )
+    table = tmp_db.create_table(
+        "nested", pa.Table.from_pylist(rows, declared), schema=declared
+    )
+
+    incoming = pa.schema(
+        [pa.field("payload", pa.struct([("legacy", large), ("searchable", large)]))]
+    )
+    table.add(pa.Table.from_pylist(rows, incoming), mode="overwrite")
+
+    payload = table.schema.field("payload").type
+    assert payload.field("legacy").type == large
+    assert payload.field("searchable").type == small
+    assert table.to_arrow().to_pylist() == rows
+
+
+def test_overwrite_normalizes_large_list_multivector_replacing_other_type(tmp_db):
+    tokens = pa.large_list(pa.string())
+    table = tmp_db.create_table(
+        "replaced",
+        pa.table({"id": [1], "vector": pa.array([["a"]], tokens)}),
+        schema=pa.schema([pa.field("id", pa.int64()), pa.field("vector", tokens)]),
+    )
+    data = pa.table(
+        {
+            "id": [2, 1],
+            "vector": pa.array(
+                [[[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]]],
+                type=pa.large_list(pa.list_(pa.float32(), 3)),
+            ),
+        }
+    )
+
+    table.add(data, mode="overwrite")
+
+    assert table.schema.field("vector").type == pa.list_(pa.list_(pa.float32(), 3))
+    results = table.search([[1.0, 0.0, 0.0]]).limit(2).to_list()
+    assert [result["id"] for result in results] == [1, 2]
+
+
+def test_auto_vector_query_is_ambiguous_with_inferred_large_list(tmp_path):
     data = pa.table(
         {
             "id": [1, 2],
@@ -2852,9 +2946,15 @@ def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
     )
     table = lancedb.connect(tmp_path).create_table("vectors", data)
 
-    results = table.search([0.0, 0.0, 0.0]).limit(1).to_list()
+    with pytest.raises(ValueError, match="more than one vector column"):
+        table.search([0.0, 0.0, 0.0])
 
-    assert [result["id"] for result in results] == [1]
+    for query, column in (
+        ([0.0, 0.0, 0.0], "vector"),
+        ([[0.0, 0.0, 0.0]], "large_multivector"),
+    ):
+        results = table.search(query, vector_column_name=column).limit(1).to_list()
+        assert [result["id"] for result in results] == [1]
 
 
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
