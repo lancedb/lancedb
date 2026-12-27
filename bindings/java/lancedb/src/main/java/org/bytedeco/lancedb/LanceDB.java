@@ -33,6 +33,22 @@ public final class LanceDB {
         public static native void nativeQuerySelect(long query, String columnsJson);
         public static native String nativeQueryToArrow(long query);
         public static native void nativeQueryDelete(long query);
+        public static native long nativeTableAddCount(long handle, String json);
+        public static native long nativeTableDeleteCount(long handle, String predicate);
+        public static native long nativeTableUpdate(long handle, String predicate, String updates);
+        public static native long nativeTableCreateIndex(long handle, String column, String cfg);
+        public static native String nativeTableListIndices(long handle);
+        public static native long nativeTableMergeInsert(long handle, String on, String rows);
+        public static native long nativeTableVersion(long handle);
+        public static native long nativeTableRestore(long handle, long version);
+        public static native long nativeTableAddColumns(long handle, String defs);
+        public static native void nativeQueryOffset(long query, long offset);
+        public static native void nativeQueryFts(long query, String text, String cols);
+        public static native void nativeQueryDistanceMetric(long query, String metric);
+        public static native long nativeConnectionCreateNamespace(long handle, String path);
+        public static native String nativeConnectionListNamespaces(long handle);
+        public static native long nativeConnectionDropTable(long handle, String name);
+        public static native long nativeConnectionCreateMaterializedView(long handle, String name, String query);
         public static native void nativeCloseConnection(long handle);
         public static native void nativeCloseTable(long handle);
     }

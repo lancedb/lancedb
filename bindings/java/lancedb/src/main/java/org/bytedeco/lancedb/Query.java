@@ -38,6 +38,30 @@ public final class Query implements AutoCloseable {
         return this;
     }
 
+    public Query offset(long offset) {
+        ensureOpen();
+        LanceDB.Native.nativeQueryOffset(address, offset);
+        return this;
+    }
+
+    public Query fts(String text, String... columns) {
+        ensureOpen();
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < columns.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append('"').append(escape(columns[i])).append('"');
+        }
+        sb.append(']');
+        LanceDB.Native.nativeQueryFts(address, text, sb.toString());
+        return this;
+    }
+
+    public Query distanceMetric(String metric) {
+        ensureOpen();
+        LanceDB.Native.nativeQueryDistanceMetric(address, metric);
+        return this;
+    }
+
     /** Mirrors Python {@code query.to_arrow()}; returns column-oriented JSON batches. */
     public String toArrowJson() {
         ensureOpen();

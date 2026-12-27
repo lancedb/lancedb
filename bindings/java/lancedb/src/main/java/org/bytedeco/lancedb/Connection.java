@@ -44,7 +44,24 @@ public final class Connection implements AutoCloseable {
 
     public void dropTable(String name) {
         ensureOpen();
-        throw new UnsupportedOperationException("dropTable requires LanceDB remote or explicit URI clean-up");
+        if (LanceDB.Native.nativeConnectionDropTable(address, name) != 0)
+            throw new IllegalStateException("Failed to drop table " + name);
+    }
+
+    public boolean createNamespace(String name) {
+        ensureOpen();
+        return LanceDB.Native.nativeConnectionCreateNamespace(address, name) == 0;
+    }
+
+    public List<String> listNamespaces() {
+        ensureOpen();
+        String json = LanceDB.Native.nativeConnectionListNamespaces(address);
+        return json == null ? new ArrayList<>() : Json.parseStringArray(json);
+    }
+
+    public boolean createMaterializedView(String name, String query) {
+        ensureOpen();
+        return LanceDB.Native.nativeConnectionCreateMaterializedView(address, name, query) == 0;
     }
 
     private void ensureOpen() {
