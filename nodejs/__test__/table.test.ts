@@ -4539,6 +4539,28 @@ describe("When creating an index", () => {
     expect(fs.readdirSync(indexDir)).toHaveLength(1);
   });
 
+  test.each([
+    [undefined, 8],
+    [4, 4],
+    [8, 8],
+  ])("create a hnswPq index with numBits %p", async (numBits, expected) => {
+    await tbl.createIndex("vec", {
+      config: Index.hnswPq({ numPartitions: 2, numBits }),
+    });
+
+    const indices = await tbl.listIndices();
+    expect(indices).toHaveLength(1);
+    expect(indices[0].indexType).toBe("IvfHnswPq");
+    const details = indices[0].indexDetails as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(details.compression.type).toBe("pq");
+    expect(details.compression["num_bits"]).toBe(expected);
+    const rows = await tbl.vectorSearch(queryVec).limit(2).toArray();
+    expect(rows).toHaveLength(2);
+  });
+
   test("create a HnswSq index", async () => {
     await tbl.createIndex("vec", {
       config: Index.hnswSq({

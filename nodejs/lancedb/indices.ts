@@ -370,6 +370,16 @@ export interface HnswPqOptions {
   numSubVectors?: number;
 
   /**
+   * Number of bits per sub-vector.
+   *
+   * This value controls how much each subvector is compressed.  The more bits the more
+   * accurate the index will be but the slower search.  The default is 8 bits.
+   *
+   * The number of bits must be 4 or 8.
+   */
+  numBits?: number;
+
+  /**
    * Max iterations to train kmeans.
    *
    * The default value is 50.
@@ -1274,6 +1284,7 @@ export class Index {
   static hnswPq(options?: Partial<HnswPqOptions>) {
     validateU32Integer(options?.numPartitions, "numPartitions");
     validateU32Integer(options?.numSubVectors, "numSubVectors");
+    validateU32Integer(options?.numBits, "numBits");
     validateU32Integer(options?.maxIterations, "maxIterations");
     validateU32Integer(options?.sampleRate, "sampleRate");
     validateU32Integer(options?.m, "m");
@@ -1289,6 +1300,7 @@ export class Index {
         options?.m,
         options?.efConstruction,
         options?.targetPartitionSize,
+        options?.numBits,
       ),
     );
   }

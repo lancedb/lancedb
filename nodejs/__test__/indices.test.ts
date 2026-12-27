@@ -127,6 +127,7 @@ describe("u32 option validation", () => {
         fields: [
           "numPartitions",
           "numSubVectors",
+          "numBits",
           "maxIterations",
           "sampleRate",
           "m",
