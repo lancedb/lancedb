@@ -68,6 +68,7 @@ Changing the number of GPUs changes the rank slices. The audio example preserves
 
 ## Limits {#limits}
 
+- On LanceDB Embedded 0.42.1, reads through an identity `Permutation` fail on tables with [real-time writes](/ingestion/realtime-write) enabled.
 - A sampler that uses the latest loss or model output to choose the next batch needs `num_workers=0` for exact feedback and resume. With background workers, later choices may already have been made before that feedback arrives. Save the sampler's feedback state with the model.
 - With a saved permutation, `StreamingDataset` forms batches from its splits. Changing the worker layout can change which rows land in each batch. Use a PyTorch batch sampler when those batch boundaries are part of your sampling policy.
 - `Permutation` leaves the loading pipeline to your application. PyTorch can prefetch requests, while the [StreamingDataset pipeline](/training/data-loading) also manages LanceDB read-ahead, blob-byte fetching with `blob_columns` where available, a preprocessing `transform` step, and built-in data checkpointing.
