@@ -587,10 +587,11 @@ reopen state, including its connection, table identity, open options and
 explicit storage overrides. A standard-mode handle reopens at the latest
 version; `checkout(version)` and branch-scoped handles keep their pinned
 version and branch. For `memory://` tables, workers receive an Arrow snapshot
-instead of reopening the table. When a `Permutation` or `StreamingDataset`
-plan pins a base snapshot, workers receive that snapshot even if the source
-table changes before pickling. An in-memory connection by itself is not
-picklable.
+instead of reopening the table. When a `Permutation` (including an identity
+permutation) or a `StreamingDataset` plan [pins a base
+snapshot](/training/permutation#version-pinning), workers receive that snapshot
+even if the source table changes before pickling. An in-memory connection by
+itself is not picklable.
 
 Connections opened with a `Session` cannot be pickled. For a Session-backed
 table, pass a picklable `connection_factory` to
