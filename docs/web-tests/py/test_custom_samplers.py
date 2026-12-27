@@ -20,8 +20,8 @@ import lancedb
 import pytest
 
 torch = pytest.importorskip("torch")
-import length_batches
-import online_windows
+import length_batches  # noqa: E402
+import online_windows  # noqa: E402
 
 
 def _run_windows(root, workers, pause_at):
