@@ -669,6 +669,14 @@ def test_skip_drops_the_rows_of_a_shortened_file(shortened_table):
     assert ds.rows_skipped == len(dropped)
 
 
+def test_state_from_before_stop_on_missing_file_still_loads(table):
+    state = StreamingDataset(table, num_splits=1, columns=["id"]).__getstate__()
+    del state["_stop_on_missing_file"]
+    restored = StreamingDataset.__new__(StreamingDataset)
+    restored.__setstate__(state)
+    assert not restored._always_stops(FileNotFoundError())
+
+
 @pytest.mark.parametrize("blob_columns", [["video"], RANGE])
 def test_missing_file_follows_the_mode_by_default(external_table, blob_columns):
     def ids(**mode):

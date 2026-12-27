@@ -4997,6 +4997,7 @@ class StreamingDataset(IterableDataset):
         self._read_columns = getattr(self, "_read_columns", self._columns)
         self._pass_sample_info = getattr(self, "_pass_sample_info", False)
         self._shared_rows = getattr(self, "_shared_rows", False)
+        self._stop_on_missing_file = getattr(self, "_stop_on_missing_file", False)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(
