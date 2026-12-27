@@ -48,8 +48,10 @@ batch = permutation.take_range(start=8192, length=4096)
 ```
 
 Checkout keeps these offsets tied to the selected table version across reads
-and worker restarts. If the table is dropped and created again, later reads raise
-`SnapshotVerificationError` instead of returning rows of the new table. Use `take_offsets` for individual positions, and for any
+and worker restarts. If the table is found to have been dropped and created again,
+later reads raise `SnapshotVerificationError` instead of returning rows of the new
+table. If the snapshot cannot be compared, reads are [pinned by version
+only](#version-pinning). Use `take_offsets` for individual positions, and for any
 permutation backed by a plan.
 
 ## Training on windows of rows {#windows}
