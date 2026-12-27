@@ -2628,7 +2628,9 @@ class MultiSource:
         row, as the default `"python"` format, the `"torch"` and `"torch_row"`
         formats, and [map][lancedb.permutation.Permutation.map] do.  A function
         passed to [with_transform][lancedb.permutation.Permutation.with_transform]
-        must return a list with one item per row.
+        must return a list with one item per row.  Permutations with
+        [shared rows][lancedb.permutation.Permutation.with_shared_rows] are not
+        supported yet and raise an error.
 
     Examples
     --------
