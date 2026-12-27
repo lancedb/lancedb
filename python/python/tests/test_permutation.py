@@ -1081,6 +1081,45 @@ def test_split_error_cases(mem_db):
         permutation_builder(tbl).split_sequential(ratios=[0.5, 0.5], fixed=2).execute()
 
 
+@pytest.mark.parametrize("clump_size", [None, 4])
+def test_shuffle_from_table_matches_builder(mem_db, clump_size):
+    table = mem_db.create_table("data", pa.table({"id": range(32)}))
+    original = Permutation.from_table(table)
+    plan = permutation_builder(table).shuffle(seed=42, clump_size=clump_size).execute()
+    expected = Permutation.from_tables(table, plan)
+    shuffled = original.shuffle(seed=42, clump_size=clump_size)
+
+    indices = list(range(32))
+    assert shuffled.__getitems__(indices) == expected.__getitems__(indices)
+    assert original.__getitems__(indices) == table.to_arrow().to_pylist()
+
+
+def test_shuffle_from_table_preserves_read_settings(mem_db):
+    table = mem_db.create_table("data", pa.table({"id": range(8), "x": range(8)}))
+    view = (
+        Permutation.from_table(table)
+        .select_columns(["id"])
+        .with_format("arrow")
+        .with_batch_size(3)
+    )
+    shuffled = view.shuffle()
+    assert shuffled.batch_size == 3
+    batch = shuffled.__getitems__(list(range(8)))
+    assert isinstance(batch, pa.RecordBatch)
+    assert batch.schema.names == ["id"]
+    assert sorted(batch["id"].to_pylist()) == list(range(8))
+
+
+def test_shuffle_does_not_discard_a_plan_or_slice(mem_db):
+    table = mem_db.create_table("data", pa.table({"id": range(8)}))
+    plan = permutation_builder(table).filter("id < 4").execute()
+    filtered = Permutation.from_tables(table, plan)
+    original = Permutation.from_table(table)
+    for view in (filtered, original.with_take(3), original.with_skip(2)):
+        with pytest.raises(ValueError, match="shuffle"):
+            view.shuffle()
+
+
 def test_shuffle_no_seed(mem_db):
     """Test shuffling without a seed."""
     tbl = mem_db.create_table(
