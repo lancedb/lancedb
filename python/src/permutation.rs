@@ -622,7 +622,10 @@ impl PyPermutationReader {
                 )
                 .await
                 .infer_error()?;
-            Ok((PyArrowType(windows.rows), PyArrowType(windows.windows)))
+            Python::attach(|py| {
+                let rows = batch_to_pyarrow(windows.rows, py)?.unbind();
+                Ok((rows, PyArrowType(windows.windows)))
+            })
         })
     }
 
@@ -632,12 +635,12 @@ impl PyPermutationReader {
         py: Python<'_>,
         rows: PyArrowType<RecordBatch>,
         windows: PyArrowType<RecordBatch>,
-    ) -> PyResult<PyArrowType<RecordBatch>> {
+    ) -> PyResult<Bound<'_, PyAny>> {
         let windows = WindowRows {
             rows: rows.0,
             windows: windows.0,
         };
         let batch = py.detach(|| windows.to_windows()).infer_error()?;
-        Ok(PyArrowType(batch))
+        batch_to_pyarrow(batch, py)
     }
 }

@@ -1757,6 +1757,7 @@ def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_
 
         import lancedb
         import pyarrow as pa
+        from lancedb.permutation import Permutation, permutation_builder
 
         uri, nested, use_async = sys.argv[1:]
         nested = nested == "True"
@@ -1822,6 +1823,14 @@ def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_
                        for batch in batches)
 
         asyncio.run(main())
+
+        table = lancedb.connect(uri).open_table("images")
+        plan = permutation_builder(table).windows(2).execute()
+        windows = Permutation.from_tables(table, plan).with_format("arrow")
+        assert windows.take_offsets([0]).num_rows == 1
+        shared = windows.with_shared_rows().take_offsets([0])
+        assert shared.rows.num_rows == 2
+        assert shared.assemble().num_rows == 1
         """
     )
     result = subprocess.run(
