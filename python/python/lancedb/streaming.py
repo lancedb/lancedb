@@ -24,6 +24,7 @@ import hashlib
 import heapq
 import json
 import logging
+import math
 import operator
 import os
 import pickle
@@ -49,6 +50,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from ._lancedb import _parse_field_path
 from .permutation import (
     Permutation,
     PermutationBuilder,
@@ -75,6 +77,7 @@ from .exceptions import (
 from .query import _U32_MAX
 from .schema import row_addressable_blob_paths, schema_has_blob_field
 from .table import LanceTable, Table
+from .util import _format_field_path
 
 logger = logging.getLogger(__name__)
 
@@ -259,7 +262,8 @@ def _resolve_output_schema(
         return table.schema
     if not isinstance(columns, dict):
         try:
-            return pa.schema([table.schema.field(name) for name in columns])
+            schema = table.schema
+            return pa.schema([schema.field(name) for name in columns])
         except KeyError:
             pass
     query = table.search().select(columns).limit(1)
@@ -308,6 +312,21 @@ def _normalize_blob_columns(
     return normalized
 
 
+def _check_blob_columns(schema: pa.Schema, blob_columns: _BlobColumns) -> None:
+    """Raise unless each name, quoted or not, is a blob fetchable by row id."""
+    fetchable = row_addressable_blob_paths(schema, quote_paths=True)
+    for name in blob_columns:
+        try:
+            path = _format_field_path(_parse_field_path(name))
+        except ValueError:
+            path = None
+        if path is None or path not in fetchable:
+            raise ValueError(
+                f"blob_columns: {name!r} is not a blob column that can be fetched "
+                f"by row; this table has {fetchable}"
+            )
+
+
 def _plan_blob_read(
     schema: pa.Schema,
     columns: Optional[list[str] | dict[str, str]],
@@ -319,13 +338,6 @@ def _plan_blob_read(
     fetched bytes take the place of a selected blob column, and are appended
     when the blob column is not selected.
     """
-    fetchable = row_addressable_blob_paths(schema)
-    for name in blob_columns:
-        if name not in fetchable:
-            raise ValueError(
-                f"blob_columns: {name!r} is not a blob column that can be fetched "
-                f"by row; this table has {fetchable}"
-            )
     selected = schema.names if columns is None else list(columns)
     if isinstance(columns, dict):
         for name in blob_columns:
@@ -1081,6 +1093,35 @@ def _build_bounded_permutation(n: int, max_distance: int, seed: int) -> np.ndarr
     return sigma
 
 
+class _BlockSlice(NamedTuple):
+    """Rows ``[start, stop)`` of one 2-phase block, by position within the block."""
+
+    block_id: int
+    start: int
+    stop: int
+
+
+class _UnshuffledBlockSlices(Sequence[_BlockSlice]):
+    """Block slices for a contiguous range of live row positions."""
+
+    def __init__(self, rows: range, block_size: int):
+        self.rows = rows
+        self.block_size = block_size
+        self.ids = range(rows.start // block_size, -(-rows.stop // block_size))
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> _BlockSlice:
+        block_id = self.ids[index]
+        start = block_id * self.block_size
+        return _BlockSlice(
+            block_id,
+            max(self.rows.start - start, 0),
+            min(self.rows.stop - start, self.block_size),
+        )
+
+
 class _TwoPhaseSplitReader:
     """Sequential-only stand-in for ``Permutation`` driving 2-phase reads.
 
@@ -1100,6 +1141,7 @@ class _TwoPhaseSplitReader:
     in to replace it, as soon as every one of its rows has been read past
     in the output order -- which happens naturally once ``sigma`` has been
     applied, without any extra bookkeeping about "generations" or "slots".
+    Unshuffled reads derive block slices and offsets as each batch is fetched.
 
     Only one ``__getitems__`` call executes its own gather/evict logic at a
     time (serialized by ``_lock``): the block cache and read plan are
@@ -1120,8 +1162,8 @@ class _TwoPhaseSplitReader:
 
     def __init__(
         self,
-        block_ids: list[Any],
-        block_live_counts: list[int],
+        block_ids: list[Any] | _UnshuffledBlockSlices,
+        block_live_counts: Optional[list[int]],
         shuffle: bool,
         max_shuffle_distance: int,
         seed: int,
@@ -1137,6 +1179,23 @@ class _TwoPhaseSplitReader:
         self._loaded: dict[int, pa.Table] = {}
         self._pending: dict[int, Future] = {}
         self._prefetch_depth = max(1, prefetch_depth)
+        self._served_prefix = 0
+        # Avoid rescanning blocks whose last use is behind the read watermark.
+        self._visit_cursor = 0
+        self._unshuffled_blocks = (
+            block_ids if isinstance(block_ids, _UnshuffledBlockSlices) else None
+        )
+        if isinstance(block_ids, _UnshuffledBlockSlices):
+            rows = block_ids.rows
+            if not 0 <= skip <= len(rows):
+                raise ValueError(f"skip ({skip}) out of range for {len(rows)} row(s)")
+            self.num_rows = len(rows) - skip
+            self._unshuffled_start = rows.start + skip
+            first = self._unshuffled_start // block_ids.block_size - block_ids.ids.start
+            self._block_visit_order = range(first, len(block_ids))
+            self._served_batches: dict[int, int] = {}
+            self._executor = ThreadPoolExecutor(max_workers=self._prefetch_depth)
+            return
 
         counts = np.asarray(block_live_counts, dtype=np.int64)
         total_rows = int(counts.sum())
@@ -1209,11 +1268,6 @@ class _TwoPhaseSplitReader:
             self._block_visit_order = self._plan_block_pos[np.sort(first_pos)].tolist()
         else:
             self._block_visit_order = []
-        # Prefetch's starting point in _block_visit_order. Every entry
-        # before it is a block whose last use is already behind the read
-        # watermark, so rescanning that ever-growing prefix on each top-up
-        # would make prefetch cost quadratic in the split's block count.
-        self._visit_cursor = 0
         # io_queue_depth submits several calls at once and they may take
         # _lock out of order, so a later call's max index is not a safe
         # eviction point: an earlier, still-waiting call can need a block
@@ -1221,7 +1275,6 @@ class _TwoPhaseSplitReader:
         # Evict only behind _served_prefix, the first plan position not yet
         # returned by any call.
         self._served = np.zeros(self.num_rows, dtype=bool)
-        self._served_prefix = 0
         # Created last so a failed construction leaves no threads behind.
         self._executor = ThreadPoolExecutor(max_workers=self._prefetch_depth)
 
@@ -1232,8 +1285,23 @@ class _TwoPhaseSplitReader:
         # here pays that copy a single time per block instead of per call.
         return self._read_block_fn(block_id).combine_chunks()
 
+    def _last_block_position(self, block_pos: int) -> int:
+        if self._unshuffled_blocks is None:
+            return self._block_last_pos.get(block_pos, -1)
+        blocks = self._unshuffled_blocks
+        block_end = (blocks.ids[block_pos] + 1) * blocks.block_size
+        return min(block_end - self._unshuffled_start, self.num_rows) - 1
+
     def _advance_served_prefix(self, idx_arr: np.ndarray) -> int:
         """Mark ``idx_arr`` served; return the last position of the served prefix."""
+        if self._unshuffled_blocks is not None:
+            # The I/O pipeline submits consecutive batches of positions, but
+            # threads can acquire the reader lock out of order.
+            self._served_batches[int(idx_arr[0])] = int(idx_arr[-1]) + 1
+            while self._served_prefix in self._served_batches:
+                self._served_prefix = self._served_batches.pop(self._served_prefix)
+            return self._served_prefix - 1
+
         self._served[idx_arr] = True
         n = self.num_rows
         while self._served_prefix < n:
@@ -1246,13 +1314,20 @@ class _TwoPhaseSplitReader:
         return self._served_prefix - 1
 
     def __getitems__(self, indices) -> pa.RecordBatch:
-        # Fancy-indexed (not sliced) so this also supports non-contiguous
-        # index lists, not just the contiguous range(start, start + fetch)
-        # that the main I/O pipeline requests.
         idx_arr = np.asarray(indices, dtype=np.int64)
         with self._lock:
-            block_pos_slice = self._plan_block_pos[idx_arr]
-            local_off_slice = self._plan_local_offset[idx_arr]
+            if self._unshuffled_blocks is None:
+                block_pos_slice = self._plan_block_pos[idx_arr]
+                local_off_slice = self._plan_local_offset[idx_arr]
+            else:
+                blocks = self._unshuffled_blocks
+                block_pos_slice, local_off_slice = np.divmod(
+                    idx_arr + self._unshuffled_start, blocks.block_size
+                )
+                block_pos_slice -= blocks.ids.start
+                local_off_slice[block_pos_slice == 0] -= (
+                    blocks.rows.start % blocks.block_size
+                )
             for bp in np.unique(block_pos_slice).tolist():
                 if bp not in self._loaded:
                     if bp in self._pending:
@@ -1285,7 +1360,7 @@ class _TwoPhaseSplitReader:
 
             watermark = self._advance_served_prefix(idx_arr)
             for bp in list(self._loaded):
-                if self._block_last_pos.get(bp, -1) <= watermark:
+                if self._last_block_position(bp) <= watermark:
                     del self._loaded[bp]
 
             # Top up the prefetch queue: scan forward from this call's end
@@ -1298,7 +1373,7 @@ class _TwoPhaseSplitReader:
                 visit_order = self._block_visit_order
                 while (
                     self._visit_cursor < len(visit_order)
-                    and self._block_last_pos[visit_order[self._visit_cursor]]
+                    and self._last_block_position(visit_order[self._visit_cursor])
                     <= watermark
                 ):
                     self._visit_cursor += 1
@@ -1308,7 +1383,7 @@ class _TwoPhaseSplitReader:
                     bp = visit_order[i]
                     if bp in self._loaded or bp in self._pending:
                         continue
-                    if self._block_last_pos.get(bp, -1) <= watermark:
+                    if self._last_block_position(bp) <= watermark:
                         # Already read past: never needed again.
                         continue
                     self._pending[bp] = self._executor.submit(
@@ -1413,14 +1488,6 @@ class _RawBatch(NamedTuple):
     fetch_ms: float
     # Samples whose blob_columns bytes could not be fetched, by position in batch.
     blob_errors: dict[int, list[Exception]]
-
-
-class _BlockSlice(NamedTuple):
-    """Rows ``[start, stop)`` of one 2-phase block, by position within the block."""
-
-    block_id: int
-    start: int
-    stop: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -2130,6 +2197,11 @@ class StreamingDataset(IterableDataset):
         call per read batch in the I/O stage, so ``transform`` doesn't have to
         fetch blobs row by row.
 
+        Backticks can quote parts of a nested path, as in `` `photo data`.image ``.
+        The output keeps the spelling given in ``blob_columns``, as ``columns``
+        does for selected paths. Use the same spelling in ``columns`` to replace
+        that projection with bytes.
+
         A list fetches whole blobs. A dictionary maps each blob column to
         ``None`` for the whole blob, or to the names of two integer columns
         holding the byte offset and length to read for each row:
@@ -2172,10 +2244,10 @@ class StreamingDataset(IterableDataset):
         [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
         is raised in every mode.
 
-        For large blobs, lower ``io_queue_depth`` and ``read_batch_size``, which
-        limit only the batches waiting for ``transform``. Also set
-        ``transform_queue_depth``, which has no limit by default, to limit the
-        transformed rows, since those hold the bytes if ``transform`` returns them.
+        For large blobs, lower ``read_batch_size`` to fetch fewer blobs at a
+        time. Lower ``io_queue_depth`` to buffer fewer batches before the
+        transform and ``transform_queue_depth`` to buffer fewer results when
+        the transform returns blob bytes.
         There is no byte cap. For a blob column with a span of ``L`` positions,
         a read batch fetches at most ``read_batch_size * L`` values for that column
         (fewer if windows overlap). The window transform may materialize one
@@ -2194,8 +2266,8 @@ class StreamingDataset(IterableDataset):
     block_size:
         Enables 2-phase shuffled reads: rows are shuffled at the granularity
         of contiguous blocks of exactly this many live rows, and each split
-        reads a rolling window of ``window_blocks`` blocks at a time instead
-        of taking individual rows by row-id.  This trades some randomness
+        reads a rolling window of nearby blocks instead of taking individual
+        rows by row-id.  This trades some randomness
         for I/O that is mostly contiguous range scans (or, when ``filter``
         is set, sparse takes of just the live rows) rather than one row-id
         take per row, which is far cheaper on object storage.  ``None`` (the
@@ -2210,9 +2282,10 @@ class StreamingDataset(IterableDataset):
         a block; as in 1-phase, fewer than ``num_splits`` rows are dropped
         per epoch.
     window_blocks:
-        Number of blocks kept in RAM per split at once in 2-phase mode.
-        Larger windows shuffle across more rows at the cost of more memory;
-        must be at least 1.  Requires ``block_size``.  Defaults to
+        Sets the default shuffle distance in units of blocks in 2-phase mode.
+        Larger windows shuffle across more rows at the cost of more memory.
+        Each split may also hold blocks fetched ahead of its current window.
+        Must be at least 1.  Requires ``block_size``.  Defaults to
         ``DEFAULT_WINDOW_BLOCKS`` (8).
     max_shuffle_distance:
         Bounds how far, in rows, 2-phase shuffling may displace a row from
@@ -2220,9 +2293,8 @@ class StreamingDataset(IterableDataset):
         ``block_size``.  Smaller values shuffle less but let a block's RAM
         be reclaimed and refilled with the next block sooner; larger values
         shuffle more but hold blocks in RAM longer.  Defaults to
-        ``window_blocks * block_size``, so the default window actually
-        holds ``window_blocks`` blocks in RAM at once; pass this explicitly
-        to decouple the shuffle bound from ``window_blocks``.
+        ``window_blocks * block_size``. Pass this explicitly to set the
+        shuffle distance in rows.
     reshuffle_blocks_per_epoch:
         Whether ``epoch`` feeds into which blocks are assigned to which
         split, in addition to the row-level shuffle within each split's
@@ -2501,10 +2573,18 @@ class StreamingDataset(IterableDataset):
         stage.  When the combined count of in-flight transform futures and
         already-buffered rows for a split reaches
         ``transform_queue_depth * read_batch_size``, no new transforms are
-        submitted for that split until the consumer catches up.  Useful for
-        capping peak memory when the consumer (e.g. a GPU training step) is
-        slower than the transform stage.  Must be greater than zero.
-        ``None`` (the default) imposes no limit.
+        submitted for that split until there is room for another batch.
+        A small explicit value also limits how many transforms run at once.
+        If omitted, each DataLoader worker (or the main process without
+        workers) uses ``max(4, ceil(transform_parallelism / owned_splits) + 1)``,
+        where ``owned_splits`` is the number of splits it reads.  This lets every
+        transform thread stay busy, but buffers more on hosts with many cores:
+        with 32 transform threads and one split, up to 33 batches, or 2,112
+        samples at the default ``read_batch_size``.  Use a smaller positive value
+        for large rows or windows, or a larger value if training waits for data
+        and memory allows.  This limit counts samples per split.  With a window
+        plan, each window is one sample.  Pass ``None`` explicitly to allow
+        unlimited transform read-ahead.
     connection_factory:
         Optional picklable function that takes the table name and returns an
         open LanceDB table.  When set, pickling the dataset (as DataLoader
@@ -2597,7 +2677,7 @@ class StreamingDataset(IterableDataset):
         fill_value: Any = _UNSET,
         repair: Optional[Callable[[Exception, pa.RecordBatch], Any]] = None,
         stop_on_missing_file: bool = False,
-        transform_queue_depth: Optional[int] = None,
+        transform_queue_depth: Optional[int] = cast(Any, _UNSET),
         connection_factory: Optional[Callable[[str], Any]] = None,
         strict_snapshot: bool = False,
         worker_info_override=None,
@@ -2865,7 +2945,9 @@ class StreamingDataset(IterableDataset):
                     "table: the server does not report which reads failed because "
                     "of a missing file"
                 )
-        if transform_queue_depth is not None and transform_queue_depth <= 0:
+        if transform_queue_depth is _UNSET:
+            transform_queue_depth = cast(Any, "auto")
+        elif transform_queue_depth is not None and transform_queue_depth <= 0:
             raise ValueError("transform_queue_depth must be greater than 0")
         if policy_fingerprint is not None:
             if not isinstance(policy_fingerprint, str):
@@ -3137,11 +3219,7 @@ class StreamingDataset(IterableDataset):
                 if reshuffle_blocks_per_epoch is not None
                 else True
             )
-            # Kept as a plain Python list for simplicity, unlike the
-            # 1-phase row mapping below, which is Arrow-backed because it
-            # is built and consumed through the Arrow-based permutation
-            # table machinery; a block permutation has no such need.
-            self._block_perm: Optional[list[int]] = self._shuffled_block_order()
+            self._block_perm = self._shuffled_block_order()
             self._perm_table = None
             # Block mode has no PermutationBuilder output to fingerprint.
             # These fields still drive common checkpoint code.
@@ -3160,8 +3238,8 @@ class StreamingDataset(IterableDataset):
             # window_blocks is the primary residency knob: by default,
             # max_shuffle_distance (the displacement bound that actually
             # drives which blocks stay resident -- see
-            # _TwoPhaseSplitReader) is derived from it so that a split
-            # holds roughly window_blocks blocks in RAM at once. Passing
+            # _TwoPhaseSplitReader) is derived from it. A split can also hold
+            # blocks prefetched ahead of the window (io_queue_depth). Passing
             # max_shuffle_distance explicitly overrides that derivation.
             self._window_blocks = (
                 window_blocks if window_blocks is not None else DEFAULT_WINDOW_BLOCKS
@@ -3354,6 +3432,7 @@ class StreamingDataset(IterableDataset):
             if config["at_ends"] == "pad":
                 masks = [f"pad.time.{name}" for name in config["offsets"]]
                 columns = [*schema.names, *masks]
+        _check_blob_columns(schema, self._blob_columns)
         self._read_columns, self._batch_columns = _plan_blob_read(
             schema, columns, self._blob_columns
         )
@@ -3871,17 +3950,20 @@ class StreamingDataset(IterableDataset):
 
         return LOOP.run(read())
 
-    def _shuffled_block_order(self) -> list[int]:
+    def _shuffled_block_order(self) -> list[int] | range:
         """The epoch's block permutation, derived only from scalar config."""
+        if not self._shuffle:
+            return range(self._num_blocks)
         block_order = list(range(self._num_blocks))
-        if self._shuffle:
-            block_seed = self._shuffle_seed
-            if self._reshuffle_blocks_per_epoch:
-                block_seed += self._epoch * _EPOCH_PRIME
-            random.Random(block_seed).shuffle(block_order)
+        block_seed = self._shuffle_seed
+        if self._reshuffle_blocks_per_epoch:
+            block_seed += self._epoch * _EPOCH_PRIME
+        random.Random(block_seed).shuffle(block_order)
         return block_order
 
-    def _split_blocks(self, split_idx: int) -> list[_BlockSlice]:
+    def _split_blocks(
+        self, split_idx: int
+    ) -> list[_BlockSlice] | _UnshuffledBlockSlices:
         """Block slices assigned to one split, in the split's read order.
 
         The epoch's shuffled blocks, laid end to end, form one row stream;
@@ -3890,15 +3972,20 @@ class StreamingDataset(IterableDataset):
         blocks drops fewer than ``num_splits`` rows per epoch, like 1-phase,
         so a split's first and last blocks may be partial.
         """
+        rows_per_split = self._num_rows // self._num_splits
+        split_start = split_idx * rows_per_split
+        split_end = split_start + rows_per_split
+        if not self._shuffle:
+            return _UnshuffledBlockSlices(
+                range(split_start, split_end), self._block_size
+            )
+
         block_perm = np.asarray(self._block_perm, dtype=np.int64)
         block_rows = np.full(len(block_perm), self._block_size, dtype=np.int64)
         runt = self._num_rows - (self._num_blocks - 1) * self._block_size
         block_rows[block_perm == self._num_blocks - 1] = runt
         block_ends = np.cumsum(block_rows)
 
-        rows_per_split = self._num_rows // self._num_splits
-        split_start = split_idx * rows_per_split
-        split_end = split_start + rows_per_split
         first = int(np.searchsorted(block_ends, split_start, side="right"))
         last = int(np.searchsorted(block_ends, split_end, side="left"))
         blocks = []
@@ -3934,7 +4021,11 @@ class StreamingDataset(IterableDataset):
         )
         return _TwoPhaseSplitReader(
             block_ids=blocks,
-            block_live_counts=[block.stop - block.start for block in blocks],
+            block_live_counts=(
+                [block.stop - block.start for block in blocks]
+                if self._shuffle
+                else None
+            ),
             shuffle=self._shuffle,
             max_shuffle_distance=self._max_shuffle_distance,
             seed=sigma_seed,
@@ -4276,9 +4367,12 @@ class StreamingDataset(IterableDataset):
             )
         # None means no limit; otherwise cap rows per split to
         # transform_queue_depth batches worth (including in-flight transforms).
+        transform_queue_depth = self._transform_queue_depth
+        if transform_queue_depth == "auto":
+            transform_queue_depth = max(4, math.ceil(transform_workers / n) + 1)
         max_cooked_rows = (
-            self._transform_queue_depth * batch_size
-            if self._transform_queue_depth is not None
+            transform_queue_depth * batch_size
+            if transform_queue_depth is not None
             else None
         )
 

@@ -2423,6 +2423,10 @@ class Permutation:
         columns. If a null integer would promote the row to float64 and lose
         precision in a scalar integer column, use "arrow" for exact values.
 
+        PyTorch versions before 2.3 use the corresponding signed integer dtype
+        for uint16, uint32, or uint64 tensors when every value fits. Larger
+        values require PyTorch 2.3 or newer.
+
         ``lance.bfloat16`` values become ``torch.bfloat16`` tensors when the
         leaf field is ``fixed_size_binary[2]`` and carries the
         ``ARROW:extension:name`` metadata value ``lance.bfloat16``. Unmarked
