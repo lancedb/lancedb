@@ -49,6 +49,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from ._lancedb import _parse_field_path
 from .permutation import (
     Permutation,
     PermutationBuilder,
@@ -365,6 +366,8 @@ def _fetch_blob_column(
             lengths.filter(has_range).to_pylist(),
         )
     )
+    if not requests:
+        return pa.nulls(batch.num_rows, pa.large_binary())
     values = table.fetch_blob_ranges(column, requests)
     if len(requests) == batch.num_rows:
         return values
@@ -1366,8 +1369,8 @@ class _RawBatch(NamedTuple):
 
     batch: pa.RecordBatch | WindowBatch
     fetch_ms: float
-    # Rows whose blob_columns bytes could not be fetched, by position in batch.
-    blob_errors: dict[int, Exception]
+    # Samples whose blob_columns bytes could not be fetched, by position in batch.
+    blob_errors: dict[int, list[Exception]]
 
 
 class _BlockSlice(NamedTuple):
@@ -2104,6 +2107,14 @@ class StreamingDataset(IterableDataset):
         ``_rowid`` for another expression. Null blobs, and rows with a null offset
         or length, are null.
 
+        With windows, each column uses its own span or the anchor row. Each
+        distinct row's bytes are fetched once per column per read batch, even
+        when windows overlap. Padding for a blob is null and requests no bytes.
+        Select ``pad.time.<column>`` to distinguish it from a null blob. With
+        ``shared_rows=True``, the transform receives null for blobs outside that
+        column's requested positions, and padding is applied when assembling
+        the windows.
+
         Bytes come from the same table version as the rows. A
         ``permutation_table`` must therefore record its base version, as plans
         built with ``permutation_builder`` do. Rebuild an older or hand-made plan
@@ -2114,16 +2125,21 @@ class StreamingDataset(IterableDataset):
         ``"raise"`` the rows of a failed fetch are retried one at a time to find
         those rows, and ``repair`` receives null for the missing bytes. An outage
         fails every row it touches, so ``"skip"`` drops them; pass a callable to
-        re-raise such errors.
+        re-raise such errors. With windows, the policy applies to each window
+        that needs the failed bytes, and ``repair`` receives a one-window batch.
 
         For large blobs, lower ``io_queue_depth`` and ``read_batch_size``, which
         limit only the batches waiting for ``transform``. Also set
         ``transform_queue_depth``, which has no limit by default, to limit the
         transformed rows, since those hold the bytes if ``transform`` returns them.
+        There is no byte cap. For a blob column with a span of ``L`` positions,
+        a read batch fetches at most ``read_batch_size * L`` values for that column
+        (fewer if windows overlap). The window transform may materialize one
+        value per position. Shared-row transforms can process the distinct
+        bytes before that expansion.
 
         Checkpoints don't record this option; use ``policy_fingerprint`` to bind
-        them to it. Not compatible with ``pack_sequences`` or a permutation of
-        windows.
+        them to it. ``blob_columns`` requires unpacked samples.
     shuffle_clump_size:
         When set, rows are shuffled in contiguous groups of this size rather
         than individually.  Larger clumps improve I/O locality (important on
@@ -2760,6 +2776,7 @@ class StreamingDataset(IterableDataset):
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._blob_columns = normalized_blob_columns
+        self._blob_masks: dict[str, str] = {}
         # What the I/O stage reads, and the columns it hands to the transform.
         # They differ from `columns` only with blob_columns (set below).
         self._read_columns = self._columns
@@ -3104,12 +3121,6 @@ class StreamingDataset(IterableDataset):
                 "a window is already one fixed sample"
             )
         if self._blob_columns:
-            if self._perm_table is not None and _is_window_plan(
-                self._perm_table.schema
-            ):
-                raise ValueError(
-                    "blob_columns cannot be combined with a permutation of windows"
-                )
             if self._perm_table is not None and not base_only:
                 # Rows and blobs would be read from the live table, so a write
                 # between the two reads could pair a row with newer bytes.
@@ -3118,9 +3129,7 @@ class StreamingDataset(IterableDataset):
                     "base_version, and this plan has none. Rebuild the plan with "
                     "permutation_builder(table)."
                 )
-            self._read_columns, self._batch_columns = _plan_blob_read(
-                provenance_table.schema, self._columns, self._blob_columns
-            )
+            self._plan_blob_columns(provenance_table.schema)
             self._check_blob_range_types(provenance_table, base_only)
         if self._shared_rows and (
             self._perm_table is None or not _is_window_plan(self._perm_table.schema)
@@ -3203,6 +3212,26 @@ class StreamingDataset(IterableDataset):
                 "StreamingDataset was created"
             ) from error
 
+    def _plan_blob_columns(self, schema: pa.Schema) -> None:
+        columns = self._columns
+        if self._perm_table is not None:
+            _, shape = _plan_entries(self._perm_table.schema)
+            if "window_anchor" in self._perm_table.schema.names:
+                config = json.loads(shape)
+                if config["at_ends"] == "pad":
+                    masks = {name: f"pad.time.{name}" for name in config["offsets"]}
+                    if columns is None:
+                        columns = [*schema.names, *masks.values()]
+                    for name in self._blob_columns:
+                        root = (
+                            name if name in schema.names else _parse_field_path(name)[0]
+                        )
+                        if root in masks:
+                            self._blob_masks[name] = masks[root]
+        self._read_columns, self._batch_columns = _plan_blob_read(
+            schema, columns, self._blob_columns
+        )
+
     def _check_blob_range_types(self, table, base_only: bool) -> None:
         range_columns = {
             name: self._read_columns[name]
@@ -3225,9 +3254,33 @@ class StreamingDataset(IterableDataset):
                     f"{name!r} has type {schema.field(name).type}"
                 )
 
+    def _fetch_blob_values(
+        self, table, batch, name, byte_range, errors: dict[int, Exception]
+    ) -> pa.Array:
+        if not batch.num_rows:
+            return pa.nulls(0, pa.large_binary())
+        try:
+            return _fetch_blob_column(table, batch, name, byte_range)
+        except Exception:
+            if self._on_transform_error == "raise":
+                raise
+        # One bad row rejects the whole call, so find it row by row.
+        values = []
+        for j in range(batch.num_rows):
+            value = pa.nulls(1, pa.large_binary())
+            if j not in errors:
+                try:
+                    value = _fetch_blob_column(
+                        table, batch.slice(j, 1), name, byte_range
+                    )
+                except Exception as exc:
+                    errors[j] = exc
+            values.append(value)
+        return pa.concat_arrays(values)
+
     def _attach_blobs(
         self, table, batch: pa.RecordBatch
-    ) -> tuple[pa.RecordBatch, dict[int, Exception]]:
+    ) -> tuple[pa.RecordBatch, dict[int, list[Exception]]]:
         """Add the bytes of ``blob_columns`` to a batch read with row ids.
 
         Returns the batch and the error of each row whose bytes can't be fetched.
@@ -3235,31 +3288,18 @@ class StreamingDataset(IterableDataset):
         ``on_transform_error`` to them.
         """
         errors: dict[int, Exception] = {}
-        fetched: dict[str, pa.Array] = {}
-        for name, byte_range in self._blob_columns.items():
-            try:
-                fetched[name] = _fetch_blob_column(table, batch, name, byte_range)
-                continue
-            except Exception:
-                if self._on_transform_error == "raise":
-                    raise
-            # One bad row rejects the whole call, so find it row by row.
-            values = []
-            for j in range(batch.num_rows):
-                value = pa.nulls(1, pa.large_binary())
-                if j not in errors:
-                    try:
-                        value = _fetch_blob_column(
-                            table, batch.slice(j, 1), name, byte_range
-                        )
-                    except Exception as exc:
-                        errors[j] = exc
-                values.append(value)
-            fetched[name] = pa.concat_arrays(values)
+        fetched = {
+            name: self._fetch_blob_values(table, batch, name, byte_range, errors)
+            for name, byte_range in self._blob_columns.items()
+        }
+        return self._blob_batch(batch, fetched), {j: [exc] for j, exc in errors.items()}
 
+    def _blob_batch(self, batch, fetched, *, masks=()) -> pa.RecordBatch:
         arrays = []
         fields = []
         for name in cast(list[str], self._batch_columns):
+            if name in masks:
+                continue
             if name in fetched:
                 arrays.append(fetched[name])
                 fields.append(pa.field(name, pa.large_binary()))
@@ -3268,7 +3308,73 @@ class StreamingDataset(IterableDataset):
                 arrays.append(batch.column(index))
                 fields.append(batch.schema.field(index))
         schema = pa.schema(fields, metadata=batch.schema.metadata)
-        return pa.RecordBatch.from_arrays(arrays, schema=schema), errors
+        return pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+    def _read_window_blobs(self, perm, indices, table):
+        selection = perm.selection.copy()
+        names = cast(list[str], self._batch_columns)
+        fixed = "window_start" in perm.permutation_table.schema.names
+        if not fixed and "_rowid" not in names:
+            del selection["_rowid"]
+        mask_names = {}
+        for name, source in self._blob_masks.items():
+            alias = source
+            while alias in self._blob_columns or (
+                alias in selection and selection[alias] != source
+            ):
+                alias = "_" + alias
+            selection[alias] = source
+            mask_names[name] = alias
+
+        async def read():
+            return await perm.reader.take_window_rows(
+                indices, selection=selection, _positions=list(self._blob_columns)
+            )
+
+        rows, positions = LOOP.run(read())
+        windows = WindowBatch._from_arrow(rows, positions, fixed)
+        padding = {name: windows.masks[alias] for name, alias in mask_names.items()}
+        fetched = {}
+        errors: dict[int, list[Exception]] = {}
+        for name, byte_range in self._blob_columns.items():
+            at = windows.indices["_rowid"] if fixed else windows.indices[name]
+            windows.indices[name] = at
+            mask = padding.get(name)
+            # Some of the distinct rows only supply other columns, or stand in for
+            # padding. Fetch this column for the positions that use its bytes.
+            used = np.unique(at if mask is None else at[~mask])
+            column_errors: dict[int, Exception] = {}
+            if len(used) == rows.num_rows:
+                values = self._fetch_blob_values(
+                    table, rows, name, byte_range, column_errors
+                )
+            else:
+                values = self._fetch_blob_values(
+                    table, rows.take(used), name, byte_range, column_errors
+                )
+                ranks = np.zeros(rows.num_rows, dtype=np.int64)
+                ranks[used] = np.arange(len(used))
+                unused = np.ones(rows.num_rows, dtype=bool)
+                unused[used] = False
+                values = values.take(pa.array(ranks, mask=unused))
+            fetched[name] = values
+            if column_errors:
+                failed = {used[j]: exc for j, exc in column_errors.items()}
+                for j, wanted in enumerate(at.reshape(len(windows), -1)):
+                    if mask is not None:
+                        wanted = wanted[~mask[j]]
+                    for row in dict.fromkeys(wanted):
+                        if row in failed:
+                            errors.setdefault(j, []).append(failed[row])
+
+        masks = {name: windows.masks[name] for name in names if name in windows.masks}
+        return WindowBatch(
+            self._blob_batch(rows, fetched, masks=masks),
+            {name: windows.indices[name] for name in names if name not in masks},
+            masks,
+            tuple(names),
+            padding,
+        ), errors
 
     def _build_plan(self, table, split_strategy=None):
         """Build the 1-phase permutation table over ``table``'s current version."""
@@ -3867,6 +3973,11 @@ class StreamingDataset(IterableDataset):
             active_worker_info.id if active_worker_info is not None else 0
         )
 
+        window_blobs = (
+            self._blob_columns
+            and self._perm_table is not None
+            and _is_window_plan(self._perm_table.schema)
+        )
         if self._block_size is None:
             # 1-phase: set identity transform on each Permutation so
             # __getitems__ returns the raw RecordBatch.  Stage 2 applies the
@@ -4034,10 +4145,13 @@ class StreamingDataset(IterableDataset):
 
         def _io_call(perm, indices):
             t0 = time.perf_counter()
-            batch = perm.__getitems__(indices)
-            blob_errors: dict[int, Exception] = {}
-            if self._blob_columns:
-                batch, blob_errors = self._attach_blobs(blob_table, batch)
+            blob_errors: dict[int, list[Exception]] = {}
+            if window_blobs:
+                batch, blob_errors = self._read_window_blobs(perm, indices, blob_table)
+            else:
+                batch = perm.__getitems__(indices)
+                if self._blob_columns:
+                    batch, blob_errors = self._attach_blobs(blob_table, batch)
             fetch_dt = time.perf_counter() - t0
             rows = batch.rows if isinstance(batch, WindowBatch) else batch
             nbytes = rows.nbytes
@@ -4122,16 +4236,19 @@ class StreamingDataset(IterableDataset):
                     "shared_rows requires a transform that returns one dict per row"
                 )
 
-        def _row_outcomes(split_idx, abs_start, batch, blob_errors):
+        def _row_outcomes(split_idx, abs_start, batch, blob_errors, positions=None):
             """Transform one row at a time, yielding (input, output, errors).
 
             Rows in ``blob_errors`` have already failed and are not transformed.
             """
-            for j in range(batch.num_rows):
+            if positions is None:
+                positions = range(batch.num_rows)
+            for j in positions:
                 row_batch = batch.slice(j, 1)
+                if j in blob_errors:
+                    yield row_batch, None, blob_errors[j]
+                    continue
                 try:
-                    if j in blob_errors:
-                        raise blob_errors[j]
                     rows = _apply_transform(split_idx, abs_start + j, row_batch)
                 except Exception as exc:
                     yield row_batch, None, [exc]
@@ -4139,24 +4256,35 @@ class StreamingDataset(IterableDataset):
                 _check_rows(rows, 1)
                 yield row_batch, rows[0], []
 
-        def _window_outcomes(split_idx, abs_start, batch):
+        def _window_outcomes(split_idx, abs_start, batch, blob_errors):
             """Like _row_outcomes, for windows that share rows.
 
             Each distinct row is transformed once. A window fails with the errors of
             all of its rows that failed, or because its rows cannot be combined.
             """
-            rows = []
-            row_errors = []
-            for _, row, errors in _row_outcomes(split_idx, abs_start, batch.rows, {}):
-                rows.append(row)
-                row_errors.append(errors)
+            windows = [batch._window(j) for j in range(len(batch))]
+            used_rows = [window._used_rows() for window in windows]
+            positions = sorted(
+                {
+                    i
+                    for j, used in enumerate(used_rows)
+                    if j not in blob_errors
+                    for i in used
+                }
+            )
+            outcomes = _row_outcomes(split_idx, abs_start, batch.rows, {}, positions)
+            results = {
+                i: (row, errors) for i, (_, row, errors) in zip(positions, outcomes)
+            }
             for j in range(len(batch)):
-                window = batch._window(j)
-                used = window._used_rows()
-                errors = [exc for i in used for exc in row_errors[i]]
+                window = windows[j]
+                used = used_rows[j]
+                errors = blob_errors.get(j) or [
+                    exc for i in used for exc in results[i][1]
+                ]
                 row = None
                 if not errors:
-                    good = [rows[i] for i in used]
+                    good = [results[i][0] for i in used]
                     compact = window._map_indices(
                         lambda idx, used=used: np.searchsorted(used, idx)
                     )
@@ -4177,7 +4305,7 @@ class StreamingDataset(IterableDataset):
             filled = 0
             first_exc = None
             outcomes = (
-                _window_outcomes(split_idx, abs_start, batch)
+                _window_outcomes(split_idx, abs_start, batch, blob_errors)
                 if isinstance(batch, WindowBatch)
                 else _row_outcomes(split_idx, abs_start, batch, blob_errors)
             )
@@ -4215,6 +4343,8 @@ class StreamingDataset(IterableDataset):
 
         def _transform_batch(split_idx, abs_start, batch, blob_errors):
             """Apply the transform, returning ([(abs_pos, row), ...], skipped)."""
+            if isinstance(batch, WindowBatch) and not self._shared_rows:
+                batch = batch.assemble()
             if blob_errors:
                 return _transform_isolated(
                     split_idx, abs_start, batch, None, blob_errors
@@ -4920,6 +5050,7 @@ class StreamingDataset(IterableDataset):
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._blob_columns = getattr(self, "_blob_columns", {})
+        self._blob_masks = getattr(self, "_blob_masks", {})
         self._read_columns = getattr(self, "_read_columns", self._columns)
         self._pass_sample_info = getattr(self, "_pass_sample_info", False)
         self._shared_rows = getattr(self, "_shared_rows", False)

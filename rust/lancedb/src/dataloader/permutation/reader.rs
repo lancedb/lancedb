@@ -583,6 +583,18 @@ impl PermutationReader {
     ///
     /// This API is experimental and may change.
     pub async fn take_window_rows(&self, offsets: &[u64], selection: Select) -> Result<WindowRows> {
+        self.take_window_rows_with_positions(offsets, selection, &[])
+            .await
+    }
+
+    /// Read extra columns' window positions without loading their values.
+    #[doc(hidden)]
+    pub async fn take_window_rows_with_positions(
+        &self,
+        offsets: &[u64],
+        selection: Select,
+        positions: &[String],
+    ) -> Result<WindowRows> {
         let (Some(permutation_table), Some(windows)) = (&self.permutation_table, &self.windows)
         else {
             return Err(Error::InvalidInput {
@@ -599,7 +611,11 @@ impl PermutationReader {
                 load_fixed_rows(base_table, starts, *length, selection).await
             }
             Windows::Fields(fields) => {
-                let projection = fields.project(base_table.schema().await?, selection)?;
+                let projection = fields.project_with_positions(
+                    base_table.schema().await?,
+                    selection,
+                    positions,
+                )?;
                 projection.load_rows(base_table, &entries).await
             }
         }

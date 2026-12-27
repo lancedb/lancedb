@@ -250,7 +250,19 @@ impl WindowRows {
                 .project(&[self.rows.schema().index_of(field.name())?])?;
             let window = match column.as_fixed_size_list_opt() {
                 Some(lists) => {
-                    let parts = self.rows_at(&rows, column, lists.values())?;
+                    let positions = lists.values();
+                    let parts = if positions.null_count() == 0 {
+                        self.rows_at(&rows, column, positions)?
+                    } else {
+                        // A null position is padding whose value was not fetched.
+                        let options = arrow_select::take::TakeOptions { check_bounds: true };
+                        let padded = arrow_select::take::take(
+                            rows.column(0).as_ref(),
+                            positions,
+                            Some(options),
+                        )?;
+                        vec![RecordBatch::try_new(rows.schema(), vec![padded])?]
+                    };
                     let length = lists.value_length();
                     rows_to_windows(&rows.schema(), &parts, length, num_windows)?
                 }

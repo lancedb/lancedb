@@ -1887,7 +1887,11 @@ class PermutationReader:
     @staticmethod
     async def _restore_memory_row_ids(table: Any, row_ids: pa.Array) -> None: ...
     async def take_window_rows(
-        self, indices: List[int], *, selection: Optional[Dict[str, str]] = None
+        self,
+        indices: List[int],
+        *,
+        selection: Optional[Dict[str, str]] = None,
+        _positions: Optional[List[str]] = None,
     ) -> Tuple[pa.RecordBatch, pa.RecordBatch]: ...
     @staticmethod
     def _rows_to_windows(

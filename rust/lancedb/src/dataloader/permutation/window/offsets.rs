@@ -250,6 +250,16 @@ impl FieldWindows {
     }
 
     pub fn project(&self, base: SchemaRef, selection: Select) -> Result<Projection<'_>> {
+        self.project_with_positions(base, selection, &[])
+    }
+
+    /// Project extra window positions without reading the corresponding columns.
+    pub fn project_with_positions(
+        &self,
+        base: SchemaRef,
+        selection: Select,
+        positions: &[String],
+    ) -> Result<Projection<'_>> {
         let names = |names: Vec<String>| names.into_iter().map(|name| (name.clone(), name));
         let (columns, is_sql) = match selection {
             Select::All => {
@@ -284,12 +294,19 @@ impl FieldWindows {
         let mut all_columns = Vec::with_capacity(columns.len());
         let mut read_offsets: Vec<Option<&[i64]>> = Vec::new();
         let mut read_columns: Vec<Vec<(String, String)>> = Vec::new();
-        for (name, source) in columns {
-            if let Some(offsets) = self.mask(&source) {
-                outputs.push(Output::Mask { name, offsets });
-                continue;
-            }
-            let offsets = self.window(&planner, &base, &source)?;
+        let columns = columns
+            .into_iter()
+            .map(|(name, source)| (name, Some(source)));
+        for (name, source) in columns.chain(positions.iter().cloned().map(|name| (name, None))) {
+            let offsets = if let Some(source) = &source {
+                if let Some(offsets) = self.mask(source) {
+                    outputs.push(Output::Mask { name, offsets });
+                    continue;
+                }
+                self.window(&planner, &base, source)?
+            } else {
+                self.window(&planner, &base, &name)?
+            };
             let read = match read_offsets.iter().position(|other| *other == offsets) {
                 Some(read) => read,
                 None => {
@@ -298,9 +315,16 @@ impl FieldWindows {
                     read_offsets.len() - 1
                 }
             };
-            all_columns.push((name.clone(), source.clone()));
-            read_columns[read].push((name.clone(), source));
+            if let Some(source) = source {
+                all_columns.push((name.clone(), source.clone()));
+                read_columns[read].push((name.clone(), source));
+            }
             outputs.push(Output::Column { read, name });
+        }
+        // The blob reader needs row IDs for the union of the projected windows.
+        // Only an explicitly selected row ID needs its own anchor positions.
+        if !positions.is_empty() && !all_columns.iter().any(|(name, _)| name == "_rowid") {
+            all_columns.push(("_rowid".into(), "_rowid".into()));
         }
         let reads = read_offsets.into_iter().zip(read_columns);
         let reads = reads.map(|(offsets, columns)| Read {

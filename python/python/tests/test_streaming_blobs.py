@@ -191,16 +191,31 @@ def test_transform_receives_blob_as_large_binary(table, block_size, columns, exp
         assert schema.field("video").type == pa.large_binary()
 
 
-def test_nested_blob(tmp_path):
+@pytest.mark.parametrize("windowed", [False, True])
+def test_nested_blob(tmp_path, windowed):
     info = pa.struct([pa.field("name", pa.string()), lancedb.blob("raw")])
     table = lancedb.connect(tmp_path).create_table(
         "nested", schema=pa.schema([pa.field("id", pa.int64()), pa.field("info", info)])
     )
     table.add([{"id": i, "info": {"name": str(i), "raw": b"%d" % i}} for i in range(4)])
-    ds = StreamingDataset(table, columns=["id"], blob_columns=["info.raw"])
-    assert {row["id"]: row["info.raw"] for row in ds} == {
-        i: b"%d" % i for i in range(4)
-    }
+    plan = (
+        permutation_builder(table).windows(offsets={"info": [-1, 0]}).execute()
+        if windowed
+        else None
+    )
+    ds = StreamingDataset(
+        table, columns=["id"], blob_columns=["info.raw"], permutation_table=plan
+    )
+    got = {row["id"]: row["info.raw"] for row in ds}
+    if windowed:
+        assert got == {
+            0: [None, b"0"],
+            1: [b"0", b"1"],
+            2: [b"1", b"2"],
+            3: [b"2", b"3"],
+        }
+    else:
+        assert got == {i: b"%d" % i for i in range(4)}
 
 
 def test_bytes_loaded_counts_blob_bytes(table):
@@ -612,15 +627,201 @@ def test_plans_without_a_base_version_are_rejected(table, tmp_path):
 
 
 @pytest.mark.parametrize("shared_rows", [False, True])
-def test_window_plans_are_rejected(table, shared_rows):
-    plan = permutation_builder(table).windows(4).split_sequential(fixed=1).execute()
-    with pytest.raises(ValueError, match="blob_columns cannot be combined"):
-        StreamingDataset(
-            table,
-            permutation_table=plan,
-            blob_columns=["image"],
-            shared_rows=shared_rows,
+def test_overlapping_windows_fetch_each_row_once_per_batch(table, fetches, shared_rows):
+    plan = (
+        permutation_builder(table)
+        .windows(4, stride=2)
+        .split_sequential(fixed=1)
+        .execute()
+    )
+    ds = StreamingDataset(
+        table,
+        permutation_table=plan,
+        columns=["id", "start", "size"],
+        blob_columns={"image": None, **RANGE},
+        shared_rows=shared_rows,
+        read_batch_size=5,
+    )
+    starts = range(0, NUM_ROWS - 3, 2)
+    assert [(row["id"], row["image"], row["video"]) for row in ds] == [
+        ([*ids], [image(i) for i in ids], [clip(i) for i in ids])
+        for start in starts
+        for ids in [range(start, start + 4)]
+    ]
+    assert sorted(fetches) == sorted(
+        [
+            ("fetch_blobs", "image", 12),
+            ("fetch_blob_ranges", "video", 10),
+            ("fetch_blobs", "image", 12),
+            ("fetch_blob_ranges", "video", 12),
+            ("fetch_blobs", "image", 4),
+            ("fetch_blob_ranges", "video", 4),
+        ]
+    )
+
+
+@pytest.mark.parametrize("shared_rows", [False, True])
+@pytest.mark.parametrize(
+    "columns",
+    [
+        None,
+        {"id": "id", "mask": "pad.time.image", "start": "start + 0", "size": "size"},
+    ],
+)
+def test_window_columns_use_their_spans_and_skip_padding(
+    table, fetches, shared_rows, columns
+):
+    table.add_columns({"episode": "CAST(id / 12 AS BIGINT)"})
+    plan = (
+        permutation_builder(table)
+        .windows(offsets={"image": [-1, -1], "video": [2]}, stride=5, key="episode")
+        .split_sequential(fixed=1)
+        .execute()
+    )
+    ds = StreamingDataset(
+        table,
+        permutation_table=plan,
+        columns=columns,
+        blob_columns={"image": None, **RANGE},
+        shared_rows=shared_rows,
+        read_batch_size=1,
+    )
+    mask = "pad.time.image" if columns is None else "mask"
+    assert [(row["id"], row["image"], row[mask], row["video"]) for row in ds] == [
+        (
+            i,
+            [None if i % 12 == 0 else image(i - 1)] * 2,
+            [i % 12 == 0] * 2,
+            [None if i % 12 == 10 else clip(i + 2)],
         )
+        for i in (0, 5, 10, 12, 17, 22)
+    ]
+    assert sorted(fetches) == sorted(
+        [("fetch_blobs", "image", 1)] * 4 + [("fetch_blob_ranges", "video", 1)] * 4
+    )
+
+
+def test_shared_window_blob_transform_receives_no_implicit_anchor(table):
+    plan = (
+        permutation_builder(table)
+        .filter("id >= 12")
+        .windows(offsets={"image": [1]}, at_ends="drop")
+        .split_sequential(fixed=1)
+        .execute()
+    )
+
+    def decode(batch):
+        return [{"image": value.decode()} for value in batch["image"].to_pylist()]
+
+    ds = StreamingDataset(
+        table,
+        permutation_table=plan,
+        columns=["image"],
+        blob_columns=["image"],
+        shared_rows=True,
+        read_batch_size=1,
+        transform=decode,
+    )
+    assert list(ds) == [{"image": [image(i).decode()]} for i in range(13, NUM_ROWS)]
+
+
+@pytest.mark.parametrize("shared_rows", [False, True])
+@pytest.mark.parametrize("mode", ["raise", "skip", "warn", "fill", "callable"])
+def test_window_fetch_errors_only_affect_windows_using_bad_bytes(
+    bad_table, shared_rows, mode, caplog
+):
+    plan = (
+        permutation_builder(bad_table)
+        .windows(offsets={"video": [-1, 0]})
+        .split_sequential(fixed=1)
+        .execute()
+    )
+    bad = set(BAD_ROWS) | {i + 1 for i in BAD_ROWS}
+    seen = []
+
+    def handler(exc):
+        seen.append(exc)
+        return True
+
+    def repair(exc, window):
+        row = window.to_pylist()[0]
+        assert row["id"] in bad
+        assert row["video"] == [
+            None if i < 0 or i in BAD_ROWS else clip(i)
+            for i in (row["id"] - 1, row["id"])
+        ]
+        assert row["image"] == image(row["id"])
+        return {"id": row["id"], "video": "repaired"}
+
+    ds = StreamingDataset(
+        bad_table,
+        permutation_table=plan,
+        blob_columns={"image": None, **RANGE},
+        shared_rows=shared_rows,
+        read_batch_size=4,
+        on_transform_error=handler if mode == "callable" else mode,
+        repair=repair if mode == "fill" else None,
+    )
+    if mode == "raise":
+        with pytest.raises(Exception, match="do not exist|range|exceed"):
+            list(ds)
+        return
+    got = {row["id"]: row["video"] for row in ds}
+    expected = {
+        i: [clip(i - 1) if i else None, clip(i)]
+        for i in range(NUM_ROWS)
+        if i not in bad
+    }
+    if mode == "fill":
+        expected.update(dict.fromkeys(bad, "repaired"))
+        assert ds.rows_filled == len(bad)
+    else:
+        assert ds.rows_skipped == len(bad)
+    assert got == expected
+    if mode == "callable":
+        assert len(seen) == len(bad)
+    if mode == "warn":
+        assert "blob fetch or transform failed" in caplog.text
+
+
+def test_window_blob_checkpoint_with_persistent_workers(table):
+    plan = (
+        permutation_builder(table)
+        .windows(3, stride=1)
+        .split_sequential(fixed=2)
+        .execute()
+    )
+
+    ds = StreamingDataset(
+        table,
+        permutation_table=plan,
+        columns=["id"],
+        blob_columns=["image"],
+        read_batch_size=4,
+    )
+    loader = StreamingDataLoader(
+        ds,
+        batch_size=2,
+        num_workers=2,
+        persistent_workers=True,
+        multiprocessing_context="spawn",
+        collate_fn=list,
+    )
+    iterator = iter(loader)
+    first = [next(iterator), next(iterator)]
+    checkpoint = json.loads(json.dumps(ds.state_dict()))
+    tail = list(iterator)
+    pids = [worker.pid for worker in loader._iterator._workers]
+    loader.set_epoch(1)
+    assert list(loader) == [*first, *tail]
+    assert [worker.pid for worker in loader._iterator._workers] == pids
+
+    loader.set_epoch(0)
+    ds.load_state_dict(checkpoint)
+    assert list(loader) == tail
+    assert all(
+        row["image"] == [image(i) for i in row["id"]] for batch in tail for row in batch
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -765,3 +966,35 @@ def test_remote_table_resume(table):
     assert {row["id"]: row["video"] for row in consumed + rest} == {
         i: clip(i) for i in range(NUM_ROWS)
     }
+
+
+def test_remote_window_blobs_use_pinned_version_and_correct_row_ids(table):
+    plan = (
+        permutation_builder(table)
+        .windows(offsets={"video": [0, 1]})
+        .split_sequential(fixed=1)
+        .execute()
+    )
+    version = table.version
+    with remote(table) as (server, remote_table):
+        ds = StreamingDataset(
+            remote_table,
+            permutation_table=plan,
+            blob_columns={"image": None, **RANGE},
+            read_batch_size=NUM_ROWS,
+        )
+        table.delete("id < 12")
+        assert [(row["image"], row["video"]) for row in ds] == [
+            (image(i), [clip(i), clip(i + 1) if i + 1 < NUM_ROWS else None])
+            for i in range(NUM_ROWS)
+        ]
+    assert len(server.blob_requests) == 2
+    for route, body in server.blob_requests:
+        assert body["version"] == version
+        ids = (
+            body["row_ids"]
+            if route == "fetch_blobs"
+            else [request["row_id"] for request in body["ranges"]]
+        )
+        expected = NUM_ROWS if route == "fetch_blobs" else NUM_ROWS - 2
+        assert len(ids) == len(set(ids)) == expected
