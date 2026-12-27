@@ -1096,9 +1096,7 @@ class _UnshuffledBlockSlices(Sequence[_BlockSlice]):
     def __len__(self) -> int:
         return len(self.ids)
 
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return [self[i] for i in range(len(self))[index]]
+    def __getitem__(self, index: int) -> _BlockSlice:
         block_id = self.ids[index]
         start = block_id * self.block_size
         return _BlockSlice(
