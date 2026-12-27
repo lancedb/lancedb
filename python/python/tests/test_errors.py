@@ -18,6 +18,7 @@ from lancedb.remote.errors import (
     ResponseInterruptedError,
     RetryError,
     SecretNotFoundError,
+    SqlError,
     TableNotFoundError,
 )
 from lancedb.table import Table
@@ -232,6 +233,39 @@ def test_pickle_retry_error():
     assert restored.max_connect_failures == 3
     assert restored.max_read_failures == 3
     assert restored.status_code == 503
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        LanceDBClientError("failed", "req-1", 500),
+        HttpError("failed", "req-1", 500),
+        HttpError("missing", "req-1", 404, "table_not_found"),
+        ResponseInterruptedError("interrupted", "req-1", 2, 2048, 7),
+        RetryError("max retries exceeded", "req-1", 3, 1, 2, 5, 3, 3, 503),
+        SqlError("failed", "req-1", 13),
+        SqlError("missing", "req-1", 3, "column_not_found", "job-1", "worker-1"),
+    ],
+    ids=lambda err: type(err).__name__,
+)
+def test_pickle_keeps_notes_and_attributes(err):
+    # Like other exceptions, the errors keep notes and attributes added later.
+    err.add_note("while reading source 'images'")
+    err.add_note("")
+    err.attempt = 2
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(err, protocol=protocol))
+        assert type(restored) is type(err)
+        assert str(restored) == str(err)
+        assert restored.__notes__ == ["while reading source 'images'", ""]
+        assert restored.attempt == 2
+        assert vars(restored) == vars(err)
+
+
+def test_pickle_without_notes_adds_none():
+    restored = pickle.loads(pickle.dumps(HttpError("failed", "req-1", 500)))
+    assert not hasattr(restored, "__notes__")
+    assert restored.request_id == "req-1"
 
 
 @pytest.mark.parametrize(
