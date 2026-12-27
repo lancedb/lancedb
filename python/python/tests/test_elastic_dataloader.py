@@ -2655,6 +2655,38 @@ def test_columns_limits_output_columns(tmp_path):
     assert sorted(item["id"] for item in items) == list(range(NUM_ROWS))
 
 
+@pytest.mark.parametrize("block_size", [None, 3])
+def test_projected_schema_reads_are_independent_of_width(
+    tmp_path, monkeypatch, block_size
+):
+    columns = [f"f{i}" for i in range(64)]
+    table = lancedb.connect(tmp_path).create_table(
+        "data", pa.table({name: np.arange(12) for name in columns})
+    )
+    schema = type(table).schema
+    reads = 0
+
+    def count_schema(table):
+        nonlocal reads
+        reads += 1
+        return schema.fget(table)
+
+    monkeypatch.setattr(type(table), "schema", property(count_schema))
+    counts = []
+    for projection in (columns[:4], columns):
+        reads = 0
+        dataset = StreamingDataset(
+            table,
+            num_splits=1,
+            shuffle=False,
+            block_size=block_size,
+            columns=projection,
+        )
+        assert list(dataset) == [dict.fromkeys(projection, i) for i in range(12)]
+        counts.append(reads)
+    assert counts[0] == counts[1], counts
+
+
 @pytest.mark.parametrize("filter", [None, "id >= 0"])
 @pytest.mark.parametrize("block_size", [None, 8])
 def test_columns_selects_nested_fields(tmp_path, block_size, filter):

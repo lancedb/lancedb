@@ -251,8 +251,11 @@ def _resolve_output_schema(
     if columns is None:
         return table.schema
     if not isinstance(columns, dict):
+        if not columns:
+            return pa.schema([])
         try:
-            return pa.schema([table.schema.field(name) for name in columns])
+            schema = table.schema
+            return pa.schema([schema.field(name) for name in columns])
         except KeyError:
             pass
     query = table.search().select(columns).limit(1)
