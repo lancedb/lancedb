@@ -3138,8 +3138,8 @@ class StreamingDataset(IterableDataset):
             # window_blocks is the primary residency knob: by default,
             # max_shuffle_distance (the displacement bound that actually
             # drives which blocks stay resident -- see
-            # _TwoPhaseSplitReader) is derived from it so that a split
-            # holds roughly window_blocks blocks in RAM at once. Passing
+            # _TwoPhaseSplitReader) is derived from it. A split can also hold
+            # blocks prefetched ahead of the window (io_queue_depth). Passing
             # max_shuffle_distance explicitly overrides that derivation.
             self._window_blocks = (
                 window_blocks if window_blocks is not None else DEFAULT_WINDOW_BLOCKS
