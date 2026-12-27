@@ -497,8 +497,9 @@ job.wait_with_options(
 
 `events()` returns one retained event page. Pass its opaque continuation to
 the next call (`page_token` in Python/Rust, `pageToken` in TypeScript).
-`history()` follows those continuations, including empty pages. Python and
-TypeScript yield pages; Rust collects the retained batches. Event history
+`history()` follows those continuations, including empty pages. If a token
+repeats, the SDK raises an error before requesting the same page again.
+Python and TypeScript yield pages. Rust collects the retained batches. Event history
 requires a registry-backed handle and a supporting server.
 
 <CodeGroup>

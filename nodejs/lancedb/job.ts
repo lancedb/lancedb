@@ -408,20 +408,23 @@ export class Job<T = void> {
   /** Walk retained history one page at a time using the server's continuation. */
   async *history(options?: JobEventsOptions): AsyncGenerator<ArrowTable> {
     let pageToken = options?.pageToken;
+    const seenTokens = new Set<string>();
     for (;;) {
+      if (pageToken !== undefined) {
+        if (seenTokens.has(pageToken))
+          throw new Error("Job history repeated its page token");
+        seenTokens.add(pageToken);
+      }
       const page = await this.events({
         limit: options?.limit,
         filter: options?.filter,
         pageToken,
       });
       yield page;
-      const next = page.schema.metadata.get(
+      pageToken = page.schema.metadata.get(
         "lancedb.job_coordinator.page_token",
       );
-      if (next === undefined) return;
-      if (next === pageToken)
-        throw new Error("Job history repeated its page token");
-      pageToken = next;
+      if (pageToken === undefined) return;
     }
   }
 

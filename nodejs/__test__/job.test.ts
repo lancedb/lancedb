@@ -114,19 +114,38 @@ describe("Job attempt contract", () => {
     expect(events).toHaveBeenNthCalledWith(8, 0xffffffff, undefined, undefined);
   });
 
-  test("forwards prototype getters on history options and validates every page", async () => {
-    const page1Ipc = Buffer.from(
+  function eventPage(token: string): Buffer {
+    return Buffer.from(
       tableToIPC(
         new ArrowTable(
           new Schema(
             [new Field("state", new Utf8(), true)],
-            new Map([["lancedb.job_coordinator.page_token", "page-2"]]),
+            new Map([["lancedb.job_coordinator.page_token", token]]),
           ),
         ),
         "stream",
       ),
     );
-    const events = jest.fn().mockResolvedValue(page1Ipc);
+  }
+
+  test("rejects history cycles back to the initial page token", async () => {
+    const events = jest
+      .fn()
+      .mockResolvedValueOnce(eventPage("b"))
+      .mockResolvedValueOnce(eventPage("a"))
+      .mockResolvedValue(Buffer.alloc(0));
+    const job = new Job({ events } as unknown as NativeJob);
+    const history = job.history({ pageToken: "a" });
+    await history.next();
+    await history.next();
+    await expect(history.next()).rejects.toThrow(
+      "Job history repeated its page token",
+    );
+    expect(events).toHaveBeenCalledTimes(2);
+  });
+
+  test("forwards prototype getters on history options and validates every page", async () => {
+    const events = jest.fn().mockResolvedValue(eventPage("page-2"));
     const job = new Job({ events } as unknown as NativeJob);
 
     class DynamicEventsOptions implements JobEventsOptions {

@@ -206,6 +206,20 @@ async def test_history_follows_page_tokens():
     assert inner.events.call_args_list[1].kwargs["page_token"] == "next"
 
 
+@pytest.mark.parametrize("tokens", [(b"a", b"a"), (b"a", b"b", b"a")])
+def test_history_rejects_repeated_page_tokens(tokens):
+    pages = [
+        pa.table({"event_seq": []}).replace_schema_metadata(
+            {b"lancedb.job_coordinator.page_token": token}
+        )
+        for token in tokens
+    ]
+    inner = SimpleNamespace(events=AsyncMock(side_effect=[*pages, pa.table({})]))
+    with pytest.raises(RuntimeError, match="job history repeated its page token"):
+        list(Job(AsyncJob(inner)).history())
+    assert inner.events.await_count == len(tokens)
+
+
 @pytest.mark.parametrize("sync", [False, True])
 def test_job_repr_bounds_large_payloads_without_fetching(sync):
     spec = {"initialization": list(range(100000)), "source": "x" * 100000}
