@@ -376,39 +376,6 @@ dataloader = torch.utils.data.DataLoader(
 ```
 </CodeGroup>
 
-#### Keep workers running between epochs {#persistent-workers}
-
-By default, PyTorch stops the workers at the end of each epoch and starts new ones for the next. Each new worker imports
-your modules, opens the table and fills its caches again, which can take longer than reading the data when epochs are
-short. To keep the workers, use `StreamingDataLoader` with `persistent_workers=True` and call `set_epoch()` before each
-epoch:
-
-<CodeGroup>
-```py Python icon=Python
-from lancedb.streaming import StreamingDataLoader, StreamingDataset
-
-dataset = StreamingDataset(table, num_splits=8, shuffle_seed=42)
-loader = StreamingDataLoader(
-    dataset,
-    batch_size=32,
-    num_workers=4,
-    persistent_workers=True,
-)
-
-for epoch in range(num_epochs):
-    loader.set_epoch(epoch)
-    for batch in loader:
-        train_step(batch)
-```
-</CodeGroup>
-
-Each epoch yields the same batches as a new `StreamingDataset` with that `epoch`, and
-[checkpoints](/training/checkpointing#checkpointing-with-multiple-dataloader-workers) work the same way. All epochs read
-the table version from when the dataset was created. To include rows added since then, create a new dataset and loader.
-
-If you don't call `set_epoch()`, a finished epoch yields no more rows. PyTorch's own `DataLoader` can't move persistent
-workers to the next epoch, so don't use `persistent_workers=True` with it for a `StreamingDataset`.
-
 By default, `StreamingDataset` and `Permutation` pickle the native table's
 reopen state, including its connection, table identity, open options and
 explicit storage overrides. A standard-mode handle reopens at the latest
@@ -499,6 +466,39 @@ dataloader = torch.utils.data.DataLoader(
 )
 ```
 </CodeGroup>
+
+#### Keep workers running between epochs {#persistent-workers}
+
+By default, PyTorch stops the workers at the end of each epoch and starts new ones for the next. Each new worker imports
+your modules, opens the table and fills its caches again, which can take longer than reading the data when epochs are
+short. To keep the workers, use `StreamingDataLoader` with `persistent_workers=True` and call `set_epoch()` before each
+epoch:
+
+<CodeGroup>
+```py Python icon=Python
+from lancedb.streaming import StreamingDataLoader, StreamingDataset
+
+dataset = StreamingDataset(table, num_splits=8, shuffle_seed=42)
+loader = StreamingDataLoader(
+    dataset,
+    batch_size=32,
+    num_workers=4,
+    persistent_workers=True,
+)
+
+for epoch in range(num_epochs):
+    loader.set_epoch(epoch)
+    for batch in loader:
+        train_step(batch)
+```
+</CodeGroup>
+
+Each epoch yields the same batches as a new `StreamingDataset` with that `epoch`, and
+[checkpoints](/training/checkpointing#checkpointing-with-multiple-dataloader-workers) work the same way. All epochs read
+the table version from when the dataset was created. To include rows added since then, create a new dataset and loader.
+
+If you don't call `set_epoch()`, a finished epoch yields no more rows. PyTorch's own `DataLoader` can't move persistent
+workers to the next epoch, so don't use `persistent_workers=True` with it for a `StreamingDataset`.
 
 ## Next steps {#next}
 
