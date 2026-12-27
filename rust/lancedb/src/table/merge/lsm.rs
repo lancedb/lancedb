@@ -36,6 +36,7 @@ use lance::dataset::mem_wal::{
 };
 use lance::index::DatasetIndexExt;
 use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
+use lance_core::FenceReason;
 use lance_core::datatypes::{Schema as LanceSchema, SchemaCompareOptions};
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -537,6 +538,23 @@ impl ShardWriterEntry {
         self.inner.read().await.is_none()
     }
 
+    /// Whether a failed WAL write stopped the writer. It refuses reads and writes
+    /// from then on, and has to be reopened to replay the WAL.
+    async fn is_poisoned(&self) -> bool {
+        let guard = self.inner.read().await;
+        let Some(writer) = guard.as_ref() else {
+            return false;
+        };
+        writer
+            .active_memtable_ref()
+            .await
+            .is_err_and(|e| e.fence_reason() == Some(FenceReason::PersistenceFailure))
+    }
+
+    async fn is_usable(&self, dataset: &Dataset) -> bool {
+        !self.is_outdated(dataset) && !self.is_closed().await && !self.is_poisoned().await
+    }
+
     /// The writer's memtables (active and frozen but not flushed) and its latest
     /// manifest. `Ok(None)` if the writer was already closed.
     async fn snapshot(&self) -> Result<Option<(InMemoryMemTables, Option<ShardManifest>)>> {
@@ -571,7 +589,8 @@ impl ShardWriterCache {
     /// rows are no longer part of the table and its commits would be fenced.
     ///
     /// A cached writer opened before the table's columns changed is closed and
-    /// replaced too, because it would keep writing the old columns.
+    /// replaced too, because it would keep writing the old columns. So is one that
+    /// a failed WAL write has stopped.
     ///
     /// `handle` is the table handle that owns this cache. A new writer is opened
     /// on its current dataset if that has the same schema and MemWAL as `dataset`.
@@ -590,7 +609,7 @@ impl ShardWriterCache {
                 && entry.dir_id == dir_id
             {
                 check_shard_match(*cached, shard_id, op)?;
-                if !entry.is_outdated(dataset) && !entry.is_closed().await {
+                if entry.is_usable(dataset).await {
                     return Ok(entry.clone());
                 }
             }
@@ -601,7 +620,7 @@ impl ShardWriterCache {
             && entry.dir_id == dir_id
         {
             check_shard_match(*cached, shard_id, op)?;
-            if !entry.is_outdated(dataset) && !entry.is_closed().await {
+            if entry.is_usable(dataset).await {
                 return Ok(entry.clone());
             }
             // A caller that times out or is cancelled stops waiting, but the swap
@@ -611,6 +630,9 @@ impl ShardWriterCache {
             let entry = entry.clone();
             let dataset = dataset_to_open(handle, dataset, dir_id).await?;
             let op = op.to_string();
+            // With `durable_write`, every write that did not reach the WAL has
+            // already returned an error, so there is nothing more to report.
+            let already_reported = config.durable_write && entry.is_poisoned().await;
             let swap = tokio::spawn(async move {
                 // Close it before opening the next one, which would fence it off
                 // from the rows it still holds.
@@ -620,7 +642,9 @@ impl ShardWriterCache {
                 // the slot, and reads fail rather than leave out rows.
                 let opened = open_shard_writer(&dataset, shard_id, config, &op).await?;
                 *guard = Some((shard_id, opened.clone()));
-                closed?;
+                if !already_reported {
+                    closed?;
+                }
                 Ok(opened)
             });
             return swap.await.map_err(|error| Error::Runtime {
@@ -810,8 +834,8 @@ async fn check_replaced(entry: &ShardWriterEntry, op: &str) -> Result<()> {
     if entry.is_closed().await {
         return Err(Error::Runtime {
             message: format!(
-                "{op}: the RTE shard writer could not be reopened after a schema change, so \
-                 some rows may be only in the WAL; the next merge_insert or delete tries again"
+                "{op}: the RTE shard writer could not be reopened, so some rows may be only \
+                 in the WAL; the next merge_insert or delete tries again"
             ),
         });
     }
@@ -2131,6 +2155,37 @@ mod tests {
         upsert(&table, batch, None).await.unwrap();
         let expected = vec![(1, None), (2, None), (3, None), (4, None)];
         assert_eq!(rows(&table).await, expected);
+    }
+
+    /// A writer that fails to write to the WAL refuses everything from then on.
+    /// Once the storage works again, the next write must replace it.
+    #[rstest::rstest]
+    #[case::upsert(false)]
+    #[case::delete(true)]
+    #[tokio::test]
+    async fn writes_recover_after_a_storage_failure(#[case] delete: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        tagged_rte_table(uri, RTEWriteSpec::unsharded()).await;
+        let db = crate::connect(uri).execute().await.unwrap();
+        let storage = ManifestIoTracker::new(String::new(), Duration::ZERO);
+        let table = open_table_with_tracker(&db, storage.clone(), None).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        storage.fail_writes(true);
+        let error = upsert(&table, tagged(&[4], "old"), None).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("persistence failure"), "{error}");
+
+        storage.fail_writes(false);
+        let old = |id| (id, Some("old".to_string()));
+        if delete {
+            table.delete("id = 1").await.unwrap();
+            assert_eq!(rows(&table).await, [old(2), old(3)]);
+        } else {
+            upsert(&table, tagged(&[5], "old"), None).await.unwrap();
+            assert_eq!(rows(&table).await, [old(1), old(2), old(3), old(5)]);
+        }
     }
 
     /// On a table with several shards, a query reads the manifests from storage
