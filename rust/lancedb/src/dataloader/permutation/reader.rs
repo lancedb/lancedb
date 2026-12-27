@@ -216,8 +216,9 @@ impl PermutationReader {
     /// [`Error::SnapshotVerification`] once they reach a table that replaced it.
     /// Otherwise they follow the latest version.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
-        // A native handle keeps the manifest it opened, so only a server can
-        // start to answer from another table.
+        // A native handle keeps the manifest it opened, and checks the answers of
+        // a namespace that runs its queries. Other tables have to ask the server
+        // which snapshot it read.
         let base_table = match base_table.checked_out_version().await? {
             Some(_) if base_table.as_native().is_none() => base_table
                 .identified_snapshot(false)
@@ -2665,6 +2666,223 @@ mod tests {
             recorded_queries.lock().unwrap().is_empty(),
             "base_only=true permutation reader should stay on the direct gather fast path"
         );
+    }
+
+    /// Runs pushed-down reads, and can replace the table right before one.
+    struct ReplacingNamespace {
+        inner: Arc<dyn lance_namespace::LanceNamespace>,
+        db: crate::Connection,
+        requests: AtomicUsize,
+        /// The number of requests to answer before the table is replaced.
+        replace_after: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for ReplacingNamespace {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReplacingNamespace")
+        }
+    }
+
+    fn ids(ids: Vec<i32>) -> RecordBatch {
+        RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(arrow_array::Int32Array::from(ids)) as Arc<dyn Array>,
+        )])
+        .unwrap()
+    }
+
+    impl ReplacingNamespace {
+        async fn replace(&self) {
+            self.db.drop_table("reused", &[]).await.unwrap();
+            let table = self.db.create_table("reused", ids(vec![90, 99]));
+            assert_eq!(table.execute().await.unwrap().version().await.unwrap(), 1);
+        }
+
+        async fn before_answer(&self) {
+            let answered = self.requests.fetch_add(1, Ordering::SeqCst);
+            if answered == self.replace_after.load(Ordering::SeqCst) {
+                self.replace().await;
+            }
+        }
+
+        /// How many requests the reads in `read` sent.
+        async fn count_requests<T>(&self, read: impl Future<Output = T>) -> (T, usize) {
+            let before = self.requests.load(Ordering::SeqCst);
+            let result = read.await;
+            (result, self.requests.load(Ordering::SeqCst) - before)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance_namespace::LanceNamespace for ReplacingNamespace {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn count_table_rows(
+            &self,
+            request: lance_namespace::models::CountTableRowsRequest,
+        ) -> lance_core::Result<i64> {
+            self.before_answer().await;
+            self.inner.count_table_rows(request).await
+        }
+
+        async fn query_table(
+            &self,
+            request: lance_namespace::models::QueryTableRequest,
+        ) -> lance_core::Result<bytes::Bytes> {
+            self.before_answer().await;
+            self.inner.query_table(request).await
+        }
+    }
+
+    /// A table with ids 10 and 20 whose handle is checked out to version 1 of
+    /// main and sends its queries to the namespace.
+    async fn pushed_down_table(
+        dir: &tempfile::TempDir,
+    ) -> (Arc<ReplacingNamespace>, Arc<dyn BaseTable>) {
+        let root = dir.path().to_str().unwrap();
+        let db = crate::connect_namespace(
+            "dir",
+            HashMap::from([("root".to_string(), root.to_string())]),
+        );
+        let namespace = Arc::new(ReplacingNamespace {
+            inner: Arc::new(
+                lance_namespace_impls::DirectoryNamespaceBuilder::new(root)
+                    .build()
+                    .await
+                    .unwrap(),
+            ),
+            db: db.execute().await.unwrap(),
+            requests: AtomicUsize::new(0),
+            replace_after: AtomicUsize::new(usize::MAX),
+        });
+        let table = namespace.db.create_table("reused", ids(vec![10, 20]));
+        let table = table.execute().await.unwrap();
+        let mut native = table.as_native().unwrap().clone();
+        native.checkout(1).await.unwrap();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(crate::connection::NamespaceClientPushdownOperation::QueryTable);
+        (namespace, Arc::new(native))
+    }
+
+    async fn read_ids(reader: &PermutationReader) -> Result<Vec<i32>> {
+        let batches = reader
+            .read(Select::columns(&["id"]), QueryExecutionOptions::default())
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(batches
+            .iter()
+            .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values().to_vec())
+            .collect())
+    }
+
+    fn assert_replaced<T: std::fmt::Debug>(result: Result<T>) {
+        assert!(
+            matches!(result, Err(Error::SnapshotVerification { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A plan from before plans recorded the version of their base table.
+    async fn plan_without_version() -> Table {
+        let column = |ids: Vec<u64>| Arc::new(UInt64Array::from(ids)) as Arc<dyn Array>;
+        let plan = RecordBatch::try_from_iter([
+            (SRC_ROW_ID_COL, column(vec![0, 1])),
+            (SPLIT_ID_COLUMN, column(vec![0, 0])),
+        ]);
+        virtual_table("plan", &plan.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn pushed_down_identity_reads_of_a_replaced_table_fail() {
+        // Replaced before the reader counts the table.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        namespace.replace().await;
+        assert_replaced(PermutationReader::identity(table).await);
+
+        // Replaced between the count and the first read.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let (reader, requests) = namespace
+            .count_requests(PermutationReader::identity(table))
+            .await;
+        let reader = reader.unwrap();
+        assert!(requests > 0, "the count goes through the namespace");
+        let (rows, requests) = namespace.count_requests(read_ids(&reader)).await;
+        assert_eq!(rows.unwrap(), [10, 20]);
+        assert_eq!(requests, 2, "one for the row ids and one for the rows");
+        namespace.replace().await;
+        assert_replaced(read_ids(&reader).await);
+        // These never go through the namespace, and the old files are gone.
+        let select = || Select::columns(&["id"]);
+        let (range, requests) = namespace
+            .count_requests(reader.take_range(0, 2, select()))
+            .await;
+        assert!(range.is_err(), "{range:?}");
+        assert_eq!(requests, 0);
+        let (offsets, requests) = namespace
+            .count_requests(reader.take_offsets(&[0, 1], select()))
+            .await;
+        assert!(offsets.is_err(), "{offsets:?}");
+        assert_eq!(requests, 0);
+
+        // Replaced while the namespace runs one of two counts, the row id scan
+        // or the read of the rows.
+        for answered in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let (namespace, table) = pushed_down_table(&dir).await;
+            namespace.replace_after.store(answered, Ordering::SeqCst);
+            let rows = async { read_ids(&PermutationReader::identity(table).await?).await };
+            assert_replaced(rows.await);
+            assert_eq!(namespace.requests.load(Ordering::SeqCst), answered + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn pushed_down_reads_of_a_plan_and_a_replaced_table_fail() {
+        // The rows of a plan without a version come from the namespace.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let plan = plan_without_version().await;
+        let reader = PermutationReader::try_from_tables(table, plan.base_table().clone(), 0)
+            .await
+            .unwrap();
+        let (rows, requests) = namespace.count_requests(read_ids(&reader)).await;
+        assert_eq!(rows.unwrap(), [10, 20]);
+        assert_eq!(requests, 1);
+        namespace.replace().await;
+        assert_replaced(read_ids(&reader).await);
+
+        // Those of other plans are read directly, and their files are gone.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let plan = PermutationBuilder::new(Table::from(table.clone())).build();
+        let plan = plan.await.unwrap();
+        let reader = PermutationReader::try_from_tables(table, plan.base_table().clone(), 0)
+            .await
+            .unwrap();
+        namespace.replace().await;
+        let rows = read_ids(&reader).await;
+        assert!(rows.is_err(), "{rows:?}");
+        assert_eq!(namespace.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// Requiring a snapshot leaves the namespace in charge of who may read it.
+    #[tokio::test]
+    async fn required_snapshots_are_still_read_through_the_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let id = table.snapshot_id().await.unwrap().unwrap();
+        let required = table.require_snapshot(1, &id, true).await.unwrap();
+        let (rows, requests) = namespace.count_requests(required.count_rows(None)).await;
+        assert_eq!((rows.unwrap(), requests), (2, 1));
+        namespace.replace().await;
+        assert_replaced(required.count_rows(None).await);
     }
 
     #[tokio::test]

@@ -2433,8 +2433,8 @@ impl Table {
     /// Capture the outgoing namespace selectors and their branch
     /// identity from one native dataset-state sample, as
     /// `(branch, version, guard)`, where `guard` is
-    /// `(branch, identifier_json)` for a pinned branch snapshot and
-    /// `None` for main and live reads. Returns `None` for tables
+    /// `(branch, identifier_json)` for a pinned snapshot and
+    /// `None` for live reads. Returns `None` for tables
     /// without a local dataset (Enterprise), where the Python pin
     /// mirror remains the selector source.
     ///
@@ -2535,11 +2535,11 @@ impl Table {
         })
     }
 
-    /// Validate a branch identity captured by
+    /// Validate a snapshot identity captured by
     /// `_capture_snapshot_selectors` against fresh storage state.
-    /// Errors when the branch was deleted and recreated (or deleted)
-    /// after capture, so a namespace response produced by a
-    /// replacement branch is rejected instead of exposed.
+    /// Errors when the branch or table was deleted and recreated (or
+    /// deleted) after capture, so a namespace response produced by a
+    /// replacement is rejected instead of exposed.
     #[pyo3(signature = (branch, identifier_json))]
     pub fn _validate_snapshot_branch_guard(
         self_: PyRef<'_, Self>,

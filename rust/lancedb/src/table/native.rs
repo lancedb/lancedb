@@ -1603,12 +1603,9 @@ impl BaseTable for NativeTable {
             let branch = self.current_branch();
             return Err(replaced_error(&self.name, branch.as_deref(), version));
         }
-        // A namespace server would look the table up again by name.
-        let mut table = self.clone();
-        table
-            .pushdown_operations
-            .remove(&NamespaceClientPushdownOperation::QueryTable);
-        Ok(Arc::new(table))
+        // Queries sent to a namespace, which looks the table up again by name,
+        // check the snapshot after each response.
+        Ok(Arc::new(self.clone()))
     }
 
     async fn checked_out_version(&self) -> Result<Option<u64>> {

@@ -2132,9 +2132,9 @@ async fn execute_namespace_query_with_capture(
         message: format!("Failed to execute server-side query: {}", e),
     })?;
 
-    // The branch may have been deleted and recreated while the request
-    // was in flight, in which case the response describes the
-    // replacement branch at the same version number. Validate the
+    // The table or branch may have been deleted and recreated since it was
+    // checked out, in which case the response describes the
+    // replacement at the same version number. Validate the
     // identity captured with the selectors before parsing or exposing
     // any rows.
     if let Some(guard) = guard {
@@ -2253,7 +2253,7 @@ pub(crate) async fn count_rows_via_namespace(
     };
     match namespace_client.count_table_rows(request).await {
         Ok(count) => {
-            // A branch replacement during the request would make this
+            // A table or branch replacement would make this
             // the replacement's count at the same version number;
             // validate the captured identity before returning it.
             if let Some(guard) = guard {
@@ -2402,8 +2402,8 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 /// identity separately would let a checkout land between the samples
 /// and pair one snapshot's selectors with another snapshot's guard.
 ///
-/// A pinned version is forwarded by branch name, which can identify a
-/// replacement branch after deletion and recreation. The capture
+/// A pinned version is forwarded by table and branch name, which can identify
+/// a replacement after deletion and recreation. For a branch, the capture
 /// checks the snapshot's branch identity against storage (the same
 /// check Embedded scans apply) so dispatch fails clearly instead of
 /// silently reading replacement data. The captured guard travels with

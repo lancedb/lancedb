@@ -10263,7 +10263,7 @@ class LanceTable(Table):
         guard must be validated with `_validate_snapshot_branch_guard`
         after the namespace response returns, rejecting a replacement
         that lands mid-request before rows or a count are exposed.
-        The guard is None for live reads and for main. When native
+        The guard is None for live reads. When native
         bindings are absent (Enterprise), the Python pin mirror
         supplies the selectors and no local branch identity exists to
         guard.
@@ -10316,7 +10316,7 @@ class LanceTable(Table):
         return branch, version, None, _bounded_count_column(self.schema)
 
     def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
-        """Reject a branch replacement that landed during a request."""
+        """Reject a branch or table replacement that landed during a request."""
         if guard is None:
             return
         validate = getattr(self._table, "_validate_snapshot_branch_guard", None)
@@ -12004,7 +12004,7 @@ class AsyncTable:
         guard must be validated with `_validate_snapshot_branch_guard`
         after the namespace response returns, rejecting a replacement
         that lands mid-request before rows or a count are exposed.
-        The guard is None for live reads and for main. When native
+        The guard is None for live reads. When native
         bindings are absent (Enterprise), the Python pin mirror
         supplies the selectors and no local branch identity exists to
         guard.
@@ -12063,7 +12063,7 @@ class AsyncTable:
         return branch, version, None, _bounded_count_column(await self.schema())
 
     async def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
-        """Reject a branch replacement that landed during a request."""
+        """Reject a branch or table replacement that landed during a request."""
         if guard is None:
             return
         validate = getattr(self._inner, "_validate_snapshot_branch_guard", None)

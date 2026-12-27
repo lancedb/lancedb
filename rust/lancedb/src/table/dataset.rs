@@ -9,6 +9,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use lance::{Dataset, dataset::refs};
+use lance_table::io::manifest::read_manifest;
+use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
 use super::version_as_of;
@@ -529,8 +531,9 @@ impl DatasetConsistencyWrapper {
     /// callers validate it after the response arrives and before
     /// exposing rows or a scalar count. Capturing re-reads storage via
     /// `branch_identifier`, so an already-recreated branch fails here,
-    /// before dispatch. The guard is `None` for main, which has no
-    /// incarnation to guard, and for live reads, which forward no
+    /// before dispatch. On main the guard identifies the pinned version's
+    /// commit, since dropping and creating the table starts its versions
+    /// over. The guard is `None` for live reads, which forward no
     /// version and read the branch's latest.
     pub async fn capture_snapshot_selectors(
         &self,
@@ -549,16 +552,9 @@ impl DatasetConsistencyWrapper {
                 version,
             )
         };
-        let guard = match (&branch, version) {
-            (Some(branch), Some(_)) => {
-                let identifier = dataset.branch_identifier().await?;
-                Some(SnapshotBranchGuard {
-                    dataset,
-                    branch: branch.clone(),
-                    identifier,
-                })
-            }
-            _ => None,
+        let guard = match version {
+            Some(version) => SnapshotBranchGuard::capture(&dataset, version).await?,
+            None => None,
         };
         Ok((branch, version, guard))
     }
@@ -591,24 +587,20 @@ impl DatasetConsistencyWrapper {
             // namespace request would read at dispatch.
             refresh_latest(self.state.clone()).await?;
         }
-        let (dataset, branch) = {
+        let (dataset, branch, is_pinned) = {
             let state = self.state.lock()?;
             (
                 state.dataset.clone(),
                 state.dataset.manifest().branch.clone(),
+                state.pinned_version.is_some() && !state.query_snapshot,
             )
         };
         let version = dataset.version().version;
-        let guard = match &branch {
-            Some(branch) => {
-                let identifier = dataset.branch_identifier().await?;
-                Some(SnapshotBranchGuard {
-                    dataset: dataset.clone(),
-                    branch: branch.clone(),
-                    identifier,
-                })
-            }
-            None => None,
+        // A live handle on main has no version that the caller chose.
+        let guard = if branch.is_some() || is_pinned {
+            SnapshotBranchGuard::capture(&dataset, version).await?
+        } else {
+            None
         };
         Ok(PinnedSnapshotCapture {
             branch,
@@ -631,10 +623,10 @@ impl DatasetConsistencyWrapper {
     pub async fn validate_snapshot_branch_guard(
         &self,
         branch: &str,
-        identifier: &refs::BranchIdentifier,
+        identifier: &SnapshotGuardIdentifier,
     ) -> Result<()> {
         let dataset = { self.state.lock()?.dataset.clone() };
-        validate_captured_branch_identity(&dataset, branch, identifier).await
+        identifier.validate(&dataset, branch).await
     }
 
     /// The (branch, pinned version) selectors of the visible snapshot,
@@ -867,16 +859,30 @@ pub fn bounded_count_column(schema: &arrow_schema::Schema) -> Option<String> {
         .map(|(_, _, field)| field.name().clone())
 }
 
-/// The captured identity of a pinned snapshot's branch, retained across
-/// a namespace request so a mid-request branch replacement is rejected
-/// before its rows or scalar count are exposed.
+/// The captured identity of a pinned snapshot, retained across a namespace
+/// request so that rows or a scalar count of a table or branch that replaced
+/// it are rejected before they are exposed.
 ///
 /// See [`DatasetConsistencyWrapper::capture_snapshot_selectors`].
 #[derive(Debug, Clone)]
 pub struct SnapshotBranchGuard {
     dataset: Arc<Dataset>,
     branch: String,
-    identifier: refs::BranchIdentifier,
+    identifier: SnapshotGuardIdentifier,
+}
+
+/// What tells a pinned snapshot from the same version of a replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotGuardIdentifier {
+    /// A branch has an identifier of its own.
+    Branch(refs::BranchIdentifier),
+    /// Main has none, so this is the commit of the pinned version.
+    Main {
+        version: u64,
+        commit: String,
+        /// The generation of the manifest file, if the object store has one.
+        e_tag: Option<String>,
+    },
 }
 
 impl SnapshotBranchGuard {
@@ -885,12 +891,37 @@ impl SnapshotBranchGuard {
         &self.branch
     }
 
-    /// The branch identifier captured before dispatch.
-    pub fn identifier(&self) -> &refs::BranchIdentifier {
+    /// The identifier captured before dispatch.
+    pub fn identifier(&self) -> &SnapshotGuardIdentifier {
         &self.identifier
     }
 
-    /// Re-read the branch's current identifier from storage and error
+    /// Guard `version`, which `dataset` has checked out. `None` if a caller
+    /// overrides the version of a handle on main with one it did not open.
+    async fn capture(dataset: &Arc<Dataset>, version: u64) -> Result<Option<Self>> {
+        let (branch, identifier) = match &dataset.manifest().branch {
+            Some(branch) => {
+                let identifier = dataset.branch_identifier().await?;
+                (branch.clone(), SnapshotGuardIdentifier::Branch(identifier))
+            }
+            None if dataset.version().version == version => {
+                let identifier = SnapshotGuardIdentifier::Main {
+                    version,
+                    commit: commit_of(dataset.manifest()),
+                    e_tag: dataset.manifest_location().e_tag.clone(),
+                };
+                (refs::MAIN_BRANCH.to_string(), identifier)
+            }
+            None => return Ok(None),
+        };
+        Ok(Some(Self {
+            dataset: dataset.clone(),
+            branch,
+            identifier,
+        }))
+    }
+
+    /// Re-read the current identifier from storage and error
     /// clearly when it differs from the captured identifier.
     ///
     /// The comparison is against the captured identifier, not against
@@ -899,7 +930,64 @@ impl SnapshotBranchGuard {
     /// replacement. A branch deleted outright surfaces the storage
     /// lookup's not-found error.
     pub async fn validate(&self) -> Result<()> {
-        validate_captured_branch_identity(&self.dataset, &self.branch, &self.identifier).await
+        self.identifier.validate(&self.dataset, &self.branch).await
+    }
+}
+
+impl SnapshotGuardIdentifier {
+    async fn validate(&self, dataset: &Dataset, branch: &str) -> Result<()> {
+        match self {
+            Self::Branch(identifier) => {
+                validate_captured_branch_identity(dataset, branch, identifier).await
+            }
+            Self::Main {
+                version,
+                commit,
+                e_tag,
+            } => validate_captured_commit(dataset, *version, commit, e_tag.as_deref()).await,
+        }
+    }
+}
+
+/// Identifies the commit that wrote `manifest`: the transaction file has a
+/// UUID in its name. Older manifests may have only a timestamp.
+fn commit_of(manifest: &lance_table::format::Manifest) -> String {
+    let transaction = manifest.transaction_file.as_deref().unwrap_or_default();
+    format!("{transaction}@{}", manifest.timestamp_nanos)
+}
+
+/// Check that `version` of main in storage is still the one `commit` wrote.
+///
+/// This does not use the manifest cache, which could still have the old one.
+async fn validate_captured_commit(
+    dataset: &Dataset,
+    version: u64,
+    commit: &str,
+    e_tag: Option<&str>,
+) -> Result<()> {
+    let main = dataset.branch_location().find_main()?;
+    let storage = dataset.storage(None).await?;
+    let current = async {
+        let location = dataset
+            .commit_handler()
+            .resolve_version_location(&main.path, version, &storage)
+            .await?;
+        if e_tag.is_some() && location.e_tag.as_deref() == e_tag {
+            return Ok(true);
+        }
+        let manifest = read_manifest(&storage, &location.path, location.size).await?;
+        Ok::<_, lance::Error>(commit_of(&manifest) == commit)
+    };
+    match current.await {
+        Ok(true) => Ok(()),
+        Err(error) if !error.is_not_found() => Err(error.into()),
+        Ok(false) | Err(_) => Err(Error::SnapshotVerification {
+            message: format!(
+                "version {version} is not the snapshot that this table handle checked out, or \
+                 it no longer exists: the table was dropped or created again. Open the table \
+                 again, and rebuild permutations and datasets that read it"
+            ),
+        }),
     }
 }
 
@@ -1699,7 +1787,11 @@ mod tests {
                     assert_eq!(guard.branch(), "exp");
                     guard.validate().await.unwrap();
                 }
-                None => assert!(guard.is_none(), "main capture must not carry a guard"),
+                None => {
+                    let guard = guard.expect("pinned main capture must carry its guard");
+                    assert_eq!(guard.branch(), "main");
+                    guard.validate().await.unwrap();
+                }
                 other => panic!("unexpected branch {other:?}"),
             }
         }

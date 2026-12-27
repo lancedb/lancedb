@@ -35,6 +35,7 @@ from lancedb.namespace import (
     _normalize_count_table_rows_response,
     _query_to_namespace_request,
 )
+from lancedb.exceptions import SnapshotVerificationError
 from lancedb.query import ColumnOrdering, FullTextSearchQuery, Query
 from lancedb.table import AsyncTable, LanceTable
 
@@ -4931,12 +4932,12 @@ class _ReplacingDirectoryNamespace(_RecordingDirectoryNamespace):
         return super().count_table_rows(request)
 
 
-def _pinned_table_with_replacing_namespace(tmp_path, ns, route):
-    """Open a handle pinned to exp@2 ([10, 99]) through ``ns``."""
+def _pinned_table_with_replacing_namespace(tmp_path, ns, route, branch="exp"):
+    """Open a handle pinned to version 2 of ``branch`` ([10, 99]) through ``ns``."""
     db = LanceNamespaceDBConnection(
         ns, namespace_client_pushdown_operations=["QueryTable"]
     )
-    pinned = db.open_table("t", branch="exp", version=2)
+    pinned = db.open_table("t", branch=branch, version=2)
     if route == "native":
         # Route dispatch through Rust, which calls the same Python
         # namespace client through the language bridge.
@@ -4994,6 +4995,81 @@ def test_mid_request_branch_replacement_rejected_fallback_count(tmp_path, route)
     with pytest.raises(RuntimeError, match="deleted and recreated"):
         pinned.count_rows()
     assert ns.replaced, "the mid-request replacement must actually land"
+
+
+class _RecreatingDirectoryNamespace(_ReplacingDirectoryNamespace):
+    """Drops and recreates the whole table instead of branch ``exp``."""
+
+    def _replace_once(self):
+        if self.armed and not self.replaced:
+            self.replaced = True
+            db = lancedb.connect(self.root)
+            db.drop_table("t")
+            db.create_table("t", [{"id": 777}]).add([{"id": 888}])
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+@pytest.mark.parametrize("read", ["rows", "count", "fallback_count"])
+def test_mid_request_table_replacement_rejected(tmp_path, route, read):
+    """A pinned version of main must not be read from a recreated table."""
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.add([{"id": 99}])
+
+    ns = _RecreatingDirectoryNamespace(
+        tmp_path,
+        source,
+        replace_on_count=read == "count",
+        scalar_count=read != "fallback_count",
+    )
+    pinned = _pinned_table_with_replacing_namespace(tmp_path, ns, route, branch=None)
+
+    def run():
+        return len(pinned.to_arrow()) if read == "rows" else pinned.count_rows()
+
+    assert run() == 2
+    # Later writes do not replace the version that is checked out.
+    source.add([{"id": 100}])
+    assert run() == 2
+
+    ns.armed = True
+    with pytest.raises(SnapshotVerificationError, match="dropped or created again"):
+        run()
+    assert ns.replaced, "the mid-request replacement must actually land"
+    # The table stays replaced, so later reads fail too.
+    with pytest.raises(SnapshotVerificationError, match="dropped or created again"):
+        run()
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+@pytest.mark.parametrize("filter", [None, "id > 0"])
+def test_block_setup_of_a_replaced_table_fails(tmp_path, route, filter):
+    """The setup of block reads counts or filters rows through the namespace."""
+    pytest.importorskip("lance.namespace")
+    pytest.importorskip("torch")
+    from lancedb.streaming import StreamingDataset
+
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.add([{"id": 99}])
+    ns = _RecreatingDirectoryNamespace(
+        tmp_path, source, replace_on_count=filter is None
+    )
+    pinned = _pinned_table_with_replacing_namespace(tmp_path, ns, route, branch=None)
+
+    def build():
+        return StreamingDataset(
+            pinned,
+            block_size=2,
+            num_splits=1,
+            filter=filter,
+            connection_factory=lambda name: pinned,
+        )
+
+    assert len(list(build())) == 2
+    ns.armed = True
+    with pytest.raises(SnapshotVerificationError):
+        list(build())
+    assert ns.replaced, "the setup must go through the namespace"
 
 
 class _HookDirectoryNamespace(_RecordingDirectoryNamespace):
