@@ -20,7 +20,7 @@ from utils import TableServer, mock_remote_table
 
 torch = pytest.importorskip("torch")
 
-from lancedb.streaming import StreamingDataset  # noqa: E402
+from lancedb.streaming import StreamingDataLoader, StreamingDataset  # noqa: E402
 
 ROWS = 32
 # Ids in the replacement table start here, so its rows can be told apart.
@@ -201,7 +201,14 @@ def _worker_ids(dataset, num_workers=2):
     return [i for batch in loader for i in np.ravel(batch["id"]).tolist()]
 
 
-@pytest.mark.parametrize("make_plan", [_row_plan, _window_plan])
+def _offset_plan(table):
+    """Windows whose columns each have their own offsets."""
+    return (
+        permutation_builder(table).windows(offsets={"id": [0, 1]}, stride=2).execute()
+    )
+
+
+@pytest.mark.parametrize("make_plan", [_row_plan, _window_plan, _offset_plan])
 def test_plan_for_a_recreated_table_is_rejected(source, make_plan):
     plan = make_plan(source.open())
     assert _read(source.open(), plan) == list(range(ROWS))
@@ -247,6 +254,22 @@ def test_new_worker_process_rejects_a_recreated_table(source, mode):
         error = pytest.raises(SnapshotVerificationError, match=CREATED_AGAIN)
     with error:
         _worker_ids(dataset)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_next_epoch_of_a_recreated_table_is_rejected(source, mode):
+    """The rows are planned again for each epoch, and must be the same ones."""
+    dataset = _dataset(source.open(), mode)
+    loader = StreamingDataLoader(dataset, batch_size=4)
+
+    def read(epoch):
+        loader.set_epoch(epoch)
+        return sorted(i for batch in loader for i in batch["id"].tolist())
+
+    assert read(0) == read(1) == list(range(ROWS))
+    source.recreate()
+    with pytest.raises(SnapshotVerificationError, match=CREATED_AGAIN):
+        read(2)
 
 
 @pytest.mark.parametrize("mode", MODES)

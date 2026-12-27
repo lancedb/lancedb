@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -11,7 +11,7 @@ use crate::{
     arrow::RecordBatchStream, error::PythonErrorExt, runtime::future_into_py, table::Table,
 };
 use arrow::{
-    array::{Array, ArrayData, FixedSizeListArray, RecordBatch, UInt64Array},
+    array::{Array, ArrayData, RecordBatch, UInt64Array},
     datatypes::DataType,
     pyarrow::{PyArrowType, ToPyArrow},
 };
@@ -29,7 +29,7 @@ use lancedb::{
         },
         reader::PermutationReader,
         split::{SplitSizes, SplitStrategy},
-        window::{WindowRows, WindowSpec},
+        window::{WindowEnds, WindowRows, WindowSpec},
     },
     query::Select,
 };
@@ -259,17 +259,39 @@ impl PyAsyncPermutationBuilder {
         })
     }
 
-    #[pyo3(signature = (length, stride, key=None))]
+    /// Make each entry a window, of `length` rows or with `offsets` for each column.
+    #[pyo3(signature = (stride, *, length=None, offsets=None, pad=true, key=None, time_column=None))]
     pub fn windows(
         slf: PyRefMut<'_, Self>,
-        length: u64,
         stride: u64,
+        length: Option<u64>,
+        offsets: Option<HashMap<String, Vec<i64>>>,
+        pad: bool,
         key: Option<String>,
+        time_column: Option<String>,
     ) -> PyResult<Self> {
-        let windows = match key {
-            Some(key) => WindowSpec::fixed_by_key(length, stride, key),
-            None => WindowSpec::fixed(length, stride),
+        let mut windows = match (length, offsets) {
+            (Some(length), None) => WindowSpec::fixed(length, stride),
+            (None, Some(offsets)) => {
+                let at_ends = if pad {
+                    WindowEnds::Pad
+                } else {
+                    WindowEnds::Drop
+                };
+                WindowSpec::offsets(offsets, stride, at_ends)
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "windows need either a length or offsets",
+                ));
+            }
         };
+        if let Some(key) = key {
+            windows = windows.with_key(key);
+        }
+        if let Some(time_column) = time_column {
+            windows = windows.with_time_column(time_column);
+        }
         slf.modify(|builder| builder.with_windows(windows))
     }
 
@@ -574,8 +596,8 @@ impl PyPermutationReader {
         })
     }
 
-    /// The distinct rows of the windows at `indices`, and the positions of each
-    /// window's rows among them as a fixed-size list of uint64.
+    /// The distinct rows of the windows at `indices`, and a batch with one row per
+    /// window: for each column the positions of its rows among them, or a mask.
     #[pyo3(signature = (indices, *, selection=None))]
     pub fn take_window_rows<'py>(
         slf: PyRef<'py, Self>,
@@ -589,10 +611,7 @@ impl PyPermutationReader {
                 .take_window_rows(&indices, selection)
                 .await
                 .infer_error()?;
-            Ok((
-                PyArrowType(windows.rows),
-                PyArrowType(windows.indices.to_data()),
-            ))
+            Ok((PyArrowType(windows.rows), PyArrowType(windows.windows)))
         })
     }
 
@@ -601,16 +620,11 @@ impl PyPermutationReader {
     fn _rows_to_windows(
         py: Python<'_>,
         rows: PyArrowType<RecordBatch>,
-        indices: PyArrowType<ArrayData>,
+        windows: PyArrowType<RecordBatch>,
     ) -> PyResult<PyArrowType<RecordBatch>> {
-        if !matches!(indices.0.data_type(), DataType::FixedSizeList(_, _)) {
-            return Err(PyValueError::new_err(
-                "Expected window indices as a fixed-size list",
-            ));
-        }
         let windows = WindowRows {
             rows: rows.0,
-            indices: FixedSizeListArray::from(indices.0),
+            windows: windows.0,
         };
         let batch = py.detach(|| windows.to_windows()).infer_error()?;
         Ok(PyArrowType(batch))

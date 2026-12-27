@@ -1318,20 +1318,6 @@ def test_standard_dataloader_rejects_stale_parent_checkpoint(tmp_path):
         iterator._shutdown_workers()
 
 
-def test_streaming_dataloader_rejects_persistent_workers(tmp_path):
-    db = lancedb.connect(tmp_path)
-    table = db.create_table("persistent_workers", pa.table({"id": [1, 2]}))
-    dataset = StreamingDataset(table, num_splits=2, shuffle=False)
-
-    with pytest.raises(ValueError, match="persistent_workers=True"):
-        StreamingDataLoader(
-            dataset,
-            batch_size=1,
-            num_workers=2,
-            persistent_workers=True,
-        )
-
-
 def test_collate_failure_invalidates_consumer_checkpoint(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table(

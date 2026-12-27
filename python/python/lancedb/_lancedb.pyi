@@ -1865,7 +1865,14 @@ class AsyncPermutationBuilder:
         self, seed: Optional[int], clump_size: Optional[int]
     ) -> "AsyncPermutationBuilder": ...
     def windows(
-        self, length: int, stride: int, key: Optional[str] = None
+        self,
+        stride: int,
+        *,
+        length: Optional[int] = None,
+        offsets: Optional[Dict[str, List[int]]] = None,
+        pad: bool = True,
+        key: Optional[str] = None,
+        time_column: Optional[str] = None,
     ) -> "AsyncPermutationBuilder": ...
     def filter(self, filter: str) -> "AsyncPermutationBuilder": ...
     def use_scalar_index(self, enabled: bool) -> "AsyncPermutationBuilder": ...
@@ -1891,10 +1898,10 @@ class PermutationReader:
     async def _restore_memory_row_ids(table: Any, row_ids: pa.Array) -> None: ...
     async def take_window_rows(
         self, indices: List[int], *, selection: Optional[Dict[str, str]] = None
-    ) -> Tuple[pa.RecordBatch, pa.FixedSizeListArray]: ...
+    ) -> Tuple[pa.RecordBatch, pa.RecordBatch]: ...
     @staticmethod
     def _rows_to_windows(
-        rows: pa.RecordBatch, indices: pa.FixedSizeListArray
+        rows: pa.RecordBatch, windows: pa.RecordBatch
     ) -> pa.RecordBatch: ...
 
 class Catalog:

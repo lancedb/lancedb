@@ -152,7 +152,7 @@ pub enum SplitStrategy {
     /// with weight 0 is never drawn. Weights do not need to sum to 1. A null, negative, NaN or
     /// infinite weight is an error; use `coalesce(weight, 0)` to leave out rows without one.
     /// For a permutation of [windows](super::window), the expression can use the window key
-    /// and `window_start`.
+    /// and `window_start`, or `window_anchor` if columns have offsets.
     ///
     /// As with [`Self::Bootstrap`], `sizes` divides `num_samples` across the splits.
     ///

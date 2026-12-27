@@ -91,12 +91,17 @@ for step, batch in enumerate(dataloader):
 
 - `dataset` must be a `StreamingDataset` (subclasses that override `__iter__` are not supported).
 - `in_order = True` is required so that consumer-committed checkpoints stay deterministic.
-- `persistent_workers = True` is not supported, because prefetched worker copies cannot be restored from parent-committed state.
 - `drop_last = True` is not supported, because incomplete tails discarded by worker replicas cannot be checkpointed topology-independently.
 
 With more than one worker, call `state_dict()` at a complete logical step boundary where every split assigned to the
 rank has the same consumed-sample count. Calling it mid-step raises `RuntimeError` asking you to consume more batches
 first.
+
+To train for several epochs without restarting the workers, see
+[Keep workers running between epochs](/training/data-loading#persistent-workers). To resume such a run, create the
+dataset and loader, call `loader.set_epoch(state["epoch"])`, then `dataset.load_state_dict(state)`, and start the epoch
+loop at that epoch. This order works for every kind of dataset, including one with a `permutation_table`. Calling
+`set_epoch()` again with the same epoch keeps the loaded position.
 
 ## Checkpoint Provenance and Policy Fingerprints {#checkpoint-provenance}
 
