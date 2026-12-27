@@ -334,25 +334,36 @@ def test_dataset_with_connection_and_table_dataloader(tmp_path, start_method):
     assert sorted(seen) == list(range(20))
 
 
-def test_permutation_dataloader_multiprocessing(tmp_db):
-    """Using a Permutation with a PyTorch DataLoader that has num_workers > 0
-    must work end-to-end. Each worker process gets a pickled copy of the
-    dataset and reads batches from it."""
+@pytest.mark.parametrize(
+    "start_method",
+    [
+        "spawn",
+        pytest.param(
+            "fork",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="requires Linux"),
+        ),
+    ],
+)
+def test_permutation_dataloader_multiprocessing(tmp_db, start_method):
+    """Forked and spawned DataLoader workers both read the original snapshot."""
     table = tmp_db.create_table("test_table", pa.table({"a": range(1000)}))
     permutation = Permutation.identity(table)
+    table.delete("a < 50")
+    table.add(pa.table({"a": [1000]}))
 
     dataloader = torch.utils.data.DataLoader(
         permutation,
         batch_size=10,
         shuffle=True,
         num_workers=2,
-        multiprocessing_context="spawn",
+        multiprocessing_context=start_method,
+        timeout=30,
     )
-    seen = 0
+    seen = []
     for batch in dataloader:
         assert batch["a"].size(0) == 10
-        seen += batch["a"].size(0)
-    assert seen == 1000
+        seen.extend(batch["a"].tolist())
+    assert sorted(seen) == list(range(1000))
 
 
 def test_remote_table_dataloader_multiprocessing():
@@ -393,12 +404,13 @@ def test_permutation_pickle_with_connection_factory(tmp_path):
     through that factory rather than introspecting the connection URI. Useful
     for remote / cloud connections where the URI alone isn't reopenable."""
     db = lancedb.connect(tmp_path)
-    db.create_table("test_table", pa.table({"a": range(50)}))
+    table = db.create_table("test_table", pa.table({"a": range(50)}))
 
     factory = functools.partial(_open_native_table, str(tmp_path))
     permutation = Permutation.identity(factory("test_table")).with_connection_factory(
         factory
     )
+    table.delete("a < 3")
 
     restored = pickle.loads(pickle.dumps(permutation))
 

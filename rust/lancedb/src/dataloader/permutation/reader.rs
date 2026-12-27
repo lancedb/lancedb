@@ -90,7 +90,7 @@ impl PermutationReader {
         };
         let (base_table, base_only) = match &permutation_table {
             Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
-            None => (base_table, false),
+            None => (base_table.checkout_current().await?, false),
         };
         let mut slf = Self {
             base_table,
@@ -165,7 +165,7 @@ impl PermutationReader {
     }
 
     /// A reader over the base table in storage order, with no permutation.
-    /// Fallible because construction counts the base table.
+    /// Construction pins the selected version before counting its rows.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
         Self::inner_new(base_table, None, 0).await
     }
@@ -575,7 +575,7 @@ impl PermutationReader {
     ///
     /// `start` counts live rows in the reader's current skip/take window.
     /// A zero length returns an empty batch, and the whole span must fit in
-    /// that window. The read honors the table snapshot if it is pinned.
+    /// that window. The read uses the snapshot pinned by the identity reader.
     ///
     /// ```
     /// use lancedb::dataloader::permutation::reader::PermutationReader;
@@ -1942,6 +1942,13 @@ mod tests {
 
         async fn version(&self) -> Result<u64> {
             self.inner.version().await
+        }
+
+        async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
+            Ok(Arc::new(Self {
+                inner: self.inner.checkout_current().await?,
+                ..self.clone()
+            }))
         }
 
         async fn checkout(&self, version: u64) -> Result<()> {

@@ -2012,6 +2012,21 @@ def test_iter_single_row(mem_db):
     assert len(batches_skip) == 0
 
 
+def test_identity_permutation_keeps_rows_after_table_edits(tmp_db):
+    rows = [{"id": i, "value": i} for i in range(128)]
+    table = tmp_db.create_table("train", rows)
+    permutation = Permutation.identity(table)
+
+    table.delete("id < 50")
+    assert len(permutation) == 128
+    assert permutation.__getitems__(list(range(len(permutation)))) == rows
+
+    table.update(where="id >= 50", values={"value": -1})
+    table.add([{"id": 128, "value": 128}])
+    assert permutation.take_range(0, len(permutation)) == rows
+    assert len(Permutation.identity(table)) == 79
+
+
 def test_identity_iter_keeps_checked_out_rows_after_compaction(tmp_path):
     db = connect(tmp_path)
     writer = db.create_table("train", pa.table({"id": range(11)}))
@@ -2031,20 +2046,20 @@ def test_identity_iter_keeps_checked_out_rows_after_compaction(tmp_path):
         list(reader.with_take(0).iter(batch_size=5))
 
 
-def test_identity_iter_resolves_payload_after_shared_checkout(tmp_path):
+def test_identity_iter_keeps_selected_version_after_source_checkout(tmp_path):
     db = connect(tmp_path)
     writer = db.create_table("train", pa.table({"id": range(40)}))
     source = db.open_table("train")
     source.checkout(writer.version)
-    batches = Permutation.identity(source).with_format("arrow").iter(batch_size=4)
+    writer.add([{"id": 40}])
+    permutation = Permutation.identity(source).with_format("arrow")
+    assert len(permutation) == 40
+    batches = permutation.iter(batch_size=4)
     assert next(batches)["id"].to_pylist() == [0, 1, 2, 3]
 
-    # The ID stream has started on the old version. Each payload batch still
-    # comes from the source handle's visible version, not the opening scan.
     writer.delete("id >= 4")
     source.checkout_latest()
-    with pytest.raises(ValueError, match="Base table returned no batches"):
-        next(batches)
+    assert next(batches)["id"].to_pylist() == [4, 5, 6, 7]
 
 
 def test_identity_permutation(mem_db):
@@ -2688,15 +2703,13 @@ def test_take_range_pickled_workers_read_pinned_version(tmp_db):
     table = tmp_db.create_table("ranges", pa.table({"id": range(5), "value": range(5)}))
     table.add(pa.table({"id": range(5, 10), "value": range(5, 10)}))
     table.delete("id = 4")
-    table.checkout(table.version)
     permutation = (
         Permutation.identity(table).select_columns(["id"]).with_format("arrow")
     )
-    payload = pickle.dumps(permutation)
 
-    latest = tmp_db.open_table("ranges")
-    latest.delete("id IN (2, 5)")
-    latest.add(pa.table({"id": [10], "value": [10]}))
+    table.delete("id IN (2, 5)")
+    table.add(pa.table({"id": [10], "value": [10]}))
+    payload = pickle.dumps(permutation)
 
     with mp.get_context("spawn").Pool(2) as workers:
         reads = workers.map_async(
@@ -2715,6 +2728,25 @@ def test_take_range_remote_preserves_order_across_offset_reads(tmp_db):
         permutation = Permutation.identity(remote).with_skip(1).with_format("arrow")
         rows = permutation.take_range(0, 4097).column("id").to_pylist()
         assert rows == [1, 2, *range(4, 4099)]
+
+
+def test_identity_remote_pins_count_and_reads(tmp_db):
+    import pickle
+
+    table = tmp_db.create_table("train", pa.table({"id": range(12)}))
+    version = table.version
+    server = TableServer(table)
+    with mock_remote_table(server) as remote:
+        permutation = Permutation.identity(remote)
+        table.delete("id < 6")
+        table.add([{"id": 12}])
+
+        restored = pickle.loads(pickle.dumps(permutation))
+        for reader in (permutation, restored):
+            assert len(reader) == 12
+            assert reader.take_range(0, 12) == [{"id": i} for i in range(12)]
+        assert {body["version"] for body in server.count_bodies} == {version}
+        assert {body["version"] for body in server.query_bodies} == {version}
 
 
 def test_select_rowid(some_permutation: Permutation):
