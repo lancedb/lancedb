@@ -38,6 +38,8 @@ The `StreamingDataset` wraps a LanceDB `Table` and yields plain Python dictionar
 `StreamingDataset` is built on the [`Permutation`](/training/permutation) API and works with both LanceDB Embedded and LanceDB Enterprise. The underlying table data can live on local disk or object storage.
 </Note>
 
+If your training loop needs to choose which rows make up each batch, see [Use a custom sampler](/training/custom-samplers).
+
 ## Filtering {#filtering}
 
 The `StreamingDataset` object allows you to train models on only the subset of rows that satisfy a user-defined filter, specified using the `filter` parameter. This can be useful for removing large rows, badly-sourced data, and a wide range of other applications.

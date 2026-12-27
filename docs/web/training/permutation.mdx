@@ -29,6 +29,8 @@ In specific use cases, you may need the flexibility to shuffle, split, and selec
 functionality `StreamingDataset` is built on. A `Permutation` defines a customizable row ordering, and supports
 map-style access through `__getitem__()` and batched access through `__getitems__()`.
 
+To choose your own windows or batches at read time, see [Use a custom sampler](/training/custom-samplers).
+
 ## Reading a contiguous range {#take-range}
 
 Use `take_range(start, length)` on a Python identity permutation when each
