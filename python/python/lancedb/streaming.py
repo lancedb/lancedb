@@ -3236,6 +3236,7 @@ class StreamingDataset(IterableDataset):
         """
         errors: dict[int, Exception] = {}
         fetched: dict[str, pa.Array] = {}
+        repair_needs_inputs = self._repair is not None
         for name, byte_range in self._blob_columns.items():
             try:
                 fetched[name] = _fetch_blob_column(table, batch, name, byte_range)
@@ -3247,13 +3248,15 @@ class StreamingDataset(IterableDataset):
             values = []
             for j in range(batch.num_rows):
                 value = pa.nulls(1, pa.large_binary())
-                if j not in errors:
+                # A repair callback needs all readable inputs, even if a
+                # different blob has already failed for this row.
+                if repair_needs_inputs or j not in errors:
                     try:
                         value = _fetch_blob_column(
                             table, batch.slice(j, 1), name, byte_range
                         )
                     except Exception as exc:
-                        errors[j] = exc
+                        errors.setdefault(j, exc)
                 values.append(value)
             fetched[name] = pa.concat_arrays(values)
 
