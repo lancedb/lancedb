@@ -15,6 +15,7 @@ import {
   type TableLike,
   TimestampMillisecond,
   Utf8,
+  ipcBuffer,
   makeSignedTimestampVector,
   materializeViewColumns,
   prepareTableForIpc,
@@ -124,9 +125,9 @@ export async function toParameterBuffer(
       `Query parameters must contain exactly one row, got ${table.numRows}`,
     );
   }
-  return Buffer.from(
-    await RecordBatchFileWriter.writeAll(
+  return ipcBuffer(
+    RecordBatchFileWriter.writeAll(
       prepareTableForIpc(materializeViewColumns(table)),
-    ).toUint8Array(),
+    ),
   );
 }

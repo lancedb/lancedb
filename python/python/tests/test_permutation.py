@@ -6,7 +6,14 @@ import pyarrow as pa
 import math
 import pytest
 
-from lancedb import DBConnection, Session, Table, connect, connect_namespace
+from lancedb import (
+    DBConnection,
+    Session,
+    Table,
+    blob,
+    connect,
+    connect_namespace,
+)
 from lancedb.background_loop import LOOP
 from lancedb.index import BTree
 from lancedb.permutation import (
@@ -482,6 +489,91 @@ def test_in_memory_permutation_pickle_preserves_duplicate_plan_entries(mem_db):
     assert [row for batch in restored.iter(10) for row in batch] == expected
 
 
+def test_repeated_plan_entries_keep_their_positions(tmp_path):
+    db = connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": [10, 20, 30]}))
+    rows = base.search().with_row_id(True).to_arrow()
+    a, b, c = rows["_rowid"].to_pylist()
+    row_ids = pa.array([a, b, a, c, a], pa.uint64())
+    split_ids = pa.array([0] * 5, pa.uint64())
+    plan = db.create_table("plan", pa.table({"row_id": row_ids, "split_id": split_ids}))
+    permutation = Permutation.from_tables(base, plan).with_format("arrow")
+
+    expected = [10, 20, 10, 30, 10]
+    # Repeats within a batch, and across batches for every size.
+    for batch_size in range(1, 6):
+        batches = [batch["id"].to_pylist() for batch in permutation.iter(batch_size)]
+        assert batches == [
+            expected[start : start + batch_size] for start in range(0, 5, batch_size)
+        ]
+    taken = permutation.take_offsets([4, 1, 0, 0, 3])
+    assert taken["id"].to_pylist() == [10, 20, 10, 10, 30]
+
+
+def test_in_memory_permutations_pickle_keeps_planned_rows(mem_db):
+    import copy
+    import pickle
+
+    table = mem_db.create_table(
+        "base", pa.table({"id": [10, 20, 30, 40], "v": ["old"] * 4})
+    )
+    table.delete("id = 10")
+    plan = (
+        permutation_builder(table)
+        .split_sequential(counts=[2, 1], split_names=["train", "test"])
+        .execute()
+    )
+    permutations = Permutations(table, plan)
+    # The plan stays on the version it was made for.
+    table.update(where="id = 40", values={"v": "new"})
+    table.delete("id = 20")
+
+    restored = pickle.loads(pickle.dumps(permutations))
+    assert restored.split_names == ["train", "test"]
+    for source in (permutations, restored, pickle.loads(pickle.dumps(restored))):
+        assert source["train"].take_offsets([0, 1]) == [
+            {"id": 20, "v": "old"},
+            {"id": 30, "v": "old"},
+        ]
+        assert source["test"].take_offsets([0]) == [{"id": 40, "v": "old"}]
+
+    # A shallow copy shares the tables instead of rebuilding them.
+    assert copy.copy(permutations).base_table is table
+
+
+def test_in_memory_permutation_pickle_with_blobs(mem_db):
+    import pickle
+
+    schema = pa.schema([pa.field("id", pa.int64()), blob("image")])
+    rows = [{"id": i, "image": bytes([i])} for i in range(4)]
+    table = mem_db.create_table("base", rows, schema=schema)
+    table.delete("id = 0")
+    plan = permutation_builder(table).filter("id != 2").execute()
+    permutation = Permutation.from_tables(table, plan).select_columns(["id"])
+
+    for source in (permutation, Permutations(table, plan)):
+        restored = pickle.loads(pickle.dumps(source))
+        images = restored.base_table.to_arrow(blob_mode="bytes")
+        assert images.to_pylist() == rows[1:]
+        assert restored.base_table.schema == table.schema
+
+    restored = pickle.loads(pickle.dumps(permutation))
+    assert restored.take_offsets([0, 1]) == [{"id": 1}, {"id": 3}]
+
+
+def test_on_disk_permutations_pickle_reopens_tables(tmp_path):
+    import pickle
+
+    db = connect(tmp_path)
+    table = db.create_table("base", pa.table({"id": [10, 20, 30]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).persist(db, "plan").execute()
+    restored = pickle.loads(pickle.dumps(Permutations(table, plan)))
+
+    assert restored[0].take_offsets([0, 1]) == [{"id": 20}, {"id": 30}]
+    assert restored.base_table.uri == table.uri
+
+
 def test_in_memory_permutation_pickle_in_spawned_process(mem_db):
     import multiprocessing as mp
     import pickle
@@ -715,6 +807,80 @@ def test_bootstrap_sample_respects_filter(mem_db):
     data = permutation_tbl.search(None).to_arrow().to_pydict()
     assert len(data["row_id"]) == 100
     assert set(data["row_id"]).issubset(set(range(15, 20)))
+
+
+def _sampled_ids(table, builder):
+    plan = builder.execute()
+    rows = Permutation.from_tables(table, plan).take_offsets(range(plan.count_rows()))
+    return [row["id"] for row in rows]
+
+
+def test_weighted_sample_follows_the_weights(mem_db):
+    table = mem_db.create_table(
+        "base",
+        pa.table({"id": range(4), "w": pa.array([1.0, 0.0, 3.0, None], pa.float32())}),
+    )
+
+    def sample(seed):
+        builder = permutation_builder(table).filter("w IS NOT NULL")
+        return _sampled_ids(
+            table, builder.weighted_sample(20_000, "w", fixed=1, seed=seed)
+        )
+
+    ids = sample(42)
+    assert len(ids) == 20_000
+    assert set(ids) == {0, 2}
+    assert ids.count(2) / len(ids) == pytest.approx(0.75, abs=0.02)
+    assert sample(42) == ids
+    assert sample(43) != ids
+
+    with pytest.raises(ValueError, match="must not be null"):
+        permutation_builder(table).weighted_sample(10, "w", fixed=1).execute()
+    # An expression can stand in for the column.
+    builder = permutation_builder(table).weighted_sample(
+        100, "coalesce(w, 0) * CAST(id > 0 AS INT)", fixed=1, seed=1
+    )
+    assert set(_sampled_ids(table, builder)) == {2}
+
+
+def test_weighted_sample_without_replacement(mem_db):
+    table = mem_db.create_table("base", pa.table({"id": range(100)}))
+
+    # Row 0 has weight 0, so 99 rows can be drawn.
+    builder = permutation_builder(table).weighted_sample(
+        99, "id", replacement=False, fixed=1, seed=1
+    )
+    assert sorted(_sampled_ids(table, builder)) == list(range(1, 100))
+
+    plan = (
+        permutation_builder(table)
+        .weighted_sample(
+            30,
+            "id",
+            replacement=False,
+            counts=[20, 10],
+            seed=1,
+            split_names=["train", "validation"],
+        )
+        .execute()
+    )
+    splits = Permutations(table, plan)
+    train = {row["id"] for row in splits["train"].take_offsets(range(20))}
+    validation = {row["id"] for row in splits["validation"].take_offsets(range(10))}
+    assert len(train) == 20 and len(validation) == 10
+    assert not train & validation
+
+    with pytest.raises(ValueError, match="only 99 rows"):
+        permutation_builder(table).weighted_sample(
+            100, "id", replacement=False, fixed=1
+        ).execute()
+
+
+def test_weighted_sample_requires_exactly_one_size_arg(mem_db):
+    table = mem_db.create_table("base", pa.table({"id": range(10)}))
+    for sizes in ({}, {"fixed": 1, "counts": [10]}):
+        with pytest.raises(ValueError, match="Exactly one of"):
+            permutation_builder(table).weighted_sample(10, "id", **sizes)
 
 
 def test_bootstrap_sample_requires_exactly_one_size_arg(mem_db):
@@ -1448,6 +1614,128 @@ def test_select_columns(some_permutation: Permutation):
     # Empty selection is not allowed
     with pytest.raises(ValueError, match="select at least one column"):
         some_permutation.select_columns([])
+
+
+@pytest.fixture
+def struct_table(mem_db):
+    meta = [
+        {"a": 1, "camelCase": 10, "with-dash": 100, "b": {"c": "x"}},
+        None,
+        {"a": 3, "camelCase": 30, "with-dash": 300, "b": None},
+    ]
+    return mem_db.create_table(
+        "structs",
+        pa.table({"id": [0, 1, 2], "meta": meta, "tags": [[{"a": 1}]] * 3}),
+    )
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("meta.a", [1, None, 3]),
+        ("meta.camelCase", [10, None, 30]),
+        ("meta.with-dash", [100, None, 300]),
+        ("meta.`with-dash`", [100, None, 300]),
+        ("meta.b.c", ["x", None, None]),
+    ],
+)
+def test_select_nested_columns(struct_table, path, expected):
+    selected = Permutation.identity(struct_table).select_columns([path, "id"])
+
+    # Same names, types and values as a query on the table
+    query = struct_table.search().select([path, "id"])
+    assert selected.schema == query.to_arrow().schema
+    rows = [{path: value, "id": i} for i, value in enumerate(expected)]
+    assert selected.__getitems__([0, 1, 2]) == rows
+    assert [row for batch in selected.iter(3) for row in batch] == rows
+    # The path is a regular output name from here on
+    assert selected.select_columns([path]).column_names == [path]
+    assert selected.rename_column(path, "x").column_names == ["x", "id"]
+
+
+def test_select_nested_columns_follows_current_output(struct_table):
+    perm = Permutation.identity(struct_table)
+
+    renamed = perm.rename_column("meta", "info")
+    assert renamed.select_columns(["info.a"]).__getitems__([0, 1]) == [
+        {"info.a": 1},
+        {"info.a": None},
+    ]
+    computed = perm.select_columns({"s": "named_struct('x', id + 1)"})
+    assert computed.select_columns(["s.x"]).__getitems__([0, 2]) == [
+        {"s.x": 1},
+        {"s.x": 3},
+    ]
+    for source in (renamed, perm.remove_columns(["meta"])):
+        with pytest.raises(ValueError, match="`meta.a` because it does not exist"):
+            source.select_columns(["meta.a"])
+
+
+@pytest.mark.parametrize("stored", ["meta-data", "a b", "select", "tick`s", "Meta"])
+def test_select_nested_columns_of_aliased_stored_name(mem_db, stored):
+    table = mem_db.create_table("t", pa.table({stored: [{"x": 7}], "id": [1]}))
+    perm = Permutation.identity(table)
+
+    quoted = "`" + stored.replace("`", "``") + "`"
+    for aliased in (
+        perm.rename_column(stored, "info"),
+        perm.rename_columns({stored: "info"}),
+        perm.select_columns({"info": stored}),
+        perm.select_columns({"info": stored.upper()}),
+        perm.select_columns({"info": quoted}),
+    ):
+        assert aliased[0]["info"] == {"x": 7}
+        assert aliased.select_columns(["info.x"])[0] == {"info.x": 7}
+
+
+def test_select_nested_columns_of_expression_named_like_itself(struct_table):
+    perm = Permutation.identity(struct_table).select_columns({"meta.b": "meta.b"})
+    assert perm.select_columns(["`meta.b`.c"])[0] == {"`meta.b`.c": "x"}
+
+
+def test_select_nested_columns_of_dotted_output_name(struct_table):
+    perm = Permutation.identity(struct_table)
+    expected = perm.select_columns(["meta.b.c"])
+
+    nested = perm.select_columns(["id", "meta.b"])
+    assert nested.select_columns(["meta.b.c"])[0] == expected[0] == {"meta.b.c": "x"}
+    assert nested.select_columns(["meta.b.c"]).schema == expected.schema
+    renamed = perm.rename_column("meta", "my.meta")
+    assert renamed.select_columns(["my.meta.b.c"])[0] == {"my.meta.b.c": "x"}
+    assert renamed.select_columns(["my.meta.with-dash"])[0] == {
+        "my.meta.with-dash": 100
+    }
+    for path in ("meta.b.missing", "meta.b.c.d", "meta.b.", "meta.a"):
+        with pytest.raises(ValueError, match="does not exist"):
+            nested.select_columns([path])
+
+    # A path keeps its meaning when a longer name matches as well
+    both = perm.select_columns({"meta": "meta", "meta.b": "named_struct('c', id)"})
+    assert both.select_columns(["meta.b.c"])[0] == {"meta.b.c": "x"}
+    # The longest name wins, also when it has no such field
+    longest = perm.select_columns({"x.y": "named_struct('b', meta.b)", "x.y.b": "id"})
+    with pytest.raises(ValueError, match="does not exist"):
+        longest.select_columns(["x.y.b.c"])
+    # Backticks in a path are quotes, not a part of the name
+    quoted = perm.select_columns({"`meta`": "meta", "`x.y`": "meta"})
+    for path in ("`meta`.b", "`x.y`.b"):
+        with pytest.raises(ValueError, match="does not exist"):
+            quoted.select_columns([path])
+
+    # Shuffled rows are read through the same projection
+    rows = permutation_builder(struct_table).shuffle(seed=7).execute()
+    shuffled = Permutation.from_tables(struct_table, rows)
+    direct = shuffled.select_columns(["meta.b.c"])
+    nested = shuffled.select_columns(["meta.b"]).select_columns(["meta.b.c"])
+    assert list(nested) == list(direct)
+
+
+@pytest.mark.parametrize(
+    "path", ["meta.missing", "missing.a", "id.a", "tags.a", "meta..a", "meta.", ""]
+)
+def test_select_nested_columns_missing(struct_table, path):
+    with pytest.raises(ValueError, match="does not exist"):
+        Permutation.identity(struct_table).select_columns([path])
 
 
 @pytest.mark.parametrize("columns", ["id", "", b"id", bytearray(b"id")])

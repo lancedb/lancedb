@@ -1571,6 +1571,10 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.remote.errors.ResponseInterruptedError
 
+::: lancedb.exceptions.BlobSourceChangedError
+
+::: lancedb.exceptions.BlobSourceNotFoundError
+
 ::: lancedb.exceptions.MissingValueError
 
 ::: lancedb.exceptions.MissingColumnError
@@ -1615,6 +1619,8 @@ Install the integration with `pip install "lancedb[wandb]"`.
 
 ::: lancedb.pydantic.MultiVector
 
+::: lancedb.pydantic.Blob
+
 ::: lancedb.pydantic.LanceModel
 
 ## PyTorch
@@ -1644,6 +1650,10 @@ and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
 
+::: lancedb.streaming.SampleInfo
+
+::: lancedb.streaming.sample_seed
+
 ::: lancedb.streaming.BatchLatencyObservation
 
 ::: lancedb.streaming.LatencyDistribution
@@ -1661,6 +1671,14 @@ and sample positions.
 ::: lancedb.permutation.Permutation
     options:
       filters: ["!^_", "^__getitem__$", "^__getitems__$"]
+
+::: lancedb.permutation.MultiSource
+    options:
+      filters: ["!^_", "^__getitem__$", "^__getitems__$"]
+
+::: lancedb.permutation.SourceSample
+
+::: lancedb.permutation.WindowBatch
 
 ::: lancedb.permutation.Transforms
 

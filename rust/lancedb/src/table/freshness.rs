@@ -1286,6 +1286,75 @@ async fn step_at(dataset: &Dataset, version: u64) -> Result<Option<Step>> {
     }))
 }
 
+/// Whether `version` is a compaction that left every row at the same scan
+/// position. Anything that cannot be confirmed counts as a change.
+///
+/// Only `version` is read, so the one before it may already be cleaned up.
+pub(crate) async fn compaction_keeps_row_order(dataset: &Dataset, version: u64) -> Result<bool> {
+    let Some(Step::Compaction { after, groups }) = step_at(dataset, version).await? else {
+        return Ok(false);
+    };
+    // Only a version 1 fragment reuse index can record a stable partition,
+    // which moves rows between the fragments of one group.
+    let may_be_partitioned = after
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await?
+        .is_some_and(|index| index.index_version > 0);
+    if may_be_partitioned && groups.iter().any(|group| !group.ordered) {
+        return Ok(false);
+    }
+    let fragments: Vec<u32> = after
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect();
+    Ok(keeps_fragment_order(&fragments, &groups))
+}
+
+/// Whether each group's new fragments sit where its old ones were.
+///
+/// A manifest lists its fragments by ID and a rewritten fragment gets a new,
+/// higher ID, so rewriting a fragment moves its rows behind every later
+/// fragment that was left alone. Groups get their IDs in the order their tasks
+/// finish, so they can also swap places with each other.
+fn keeps_fragment_order(after: &[u32], groups: &[Rewrite]) -> bool {
+    let produced: HashSet<u32> = groups
+        .iter()
+        .flat_map(|group| group.produced.iter().copied())
+        .collect();
+    let mut before: Vec<u32> = after
+        .iter()
+        .copied()
+        .filter(|id| !produced.contains(id))
+        .chain(
+            groups
+                .iter()
+                .flat_map(|group| group.consumed.iter().copied()),
+        )
+        .collect();
+    before.sort_unstable();
+    let by_first_consumed: HashMap<u32, &Rewrite> = groups
+        .iter()
+        .filter_map(|group| Some((*group.consumed.first()?, group)))
+        .collect();
+
+    let mut same_order = Vec::with_capacity(after.len());
+    let mut rest = before.as_slice();
+    while let [first, others @ ..] = rest {
+        if let Some(group) = by_first_consumed.get(first) {
+            let Some(others) = rest.strip_prefix(group.consumed.as_slice()) else {
+                return false;
+            };
+            same_order.extend_from_slice(&group.produced);
+            rest = others;
+        } else {
+            same_order.push(*first);
+            rest = others;
+        }
+    }
+    same_order == after
+}
+
 fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
     match read {
         Ok(value) => Ok(Some(value)),
@@ -6617,5 +6686,92 @@ mod tests {
             sidecar_names(&dataset).await,
             vec![format!("{}.sig", mains.strip_prefix(SIDECAR_REF).unwrap())]
         );
+    }
+
+    /// Each group is `(old fragments, new fragments)`.
+    #[rstest::rstest]
+    #[case::nothing_rewritten(&[0, 1], vec![], true)]
+    #[case::all_into_one(&[3], vec![(vec![0, 1, 2], vec![3])], true)]
+    #[case::all_into_several(&[3, 4], vec![(vec![0, 1, 2], vec![3, 4])], true)]
+    #[case::last_fragments(&[0, 1, 4], vec![(vec![2, 3], vec![4])], true)]
+    #[case::groups_in_order(&[0, 5, 6], vec![(vec![1, 2], vec![5]), (vec![3, 4], vec![6])], true)]
+    #[case::groups_listed_backwards(&[5, 6], vec![(vec![2, 3], vec![6]), (vec![0, 1], vec![5])], true)]
+    #[case::group_without_rows_left(&[1, 2], vec![(vec![0], vec![])], true)]
+    #[case::first_fragment(&[1, 2], vec![(vec![0], vec![2])], false)]
+    #[case::middle_fragments(&[0, 3, 4], vec![(vec![1, 2], vec![4])], false)]
+    #[case::later_group_got_lower_id(&[4, 5], vec![(vec![0, 1], vec![5]), (vec![2, 3], vec![4])], false)]
+    #[case::fragment_between_groups_kept(&[2, 5, 6], vec![(vec![0, 1], vec![5]), (vec![3, 4], vec![6])], false)]
+    #[case::group_skips_a_fragment(&[1, 3], vec![(vec![0, 2], vec![3])], false)]
+    #[case::group_merged_backwards(&[2], vec![(vec![1, 0], vec![2])], false)]
+    #[case::new_fragments_backwards(&[1, 2], vec![(vec![0], vec![2, 1])], false)]
+    fn fragment_order_after_compaction(
+        #[case] after: &[u32],
+        #[case] groups: Vec<(Vec<u32>, Vec<u32>)>,
+        #[case] keeps_order: bool,
+    ) {
+        let groups: Vec<Rewrite> = groups
+            .into_iter()
+            .map(|(consumed, produced)| Rewrite {
+                consumed,
+                produced,
+                ordered: false,
+            })
+            .collect();
+        assert_eq!(keeps_fragment_order(after, &groups), keeps_order);
+    }
+
+    /// The answer matches what a scan returns.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn compaction_row_order_matches_scan(
+        #[values(false, true)] stable_row_ids: bool,
+        #[values(false, true)] defer_index_remap: bool,
+        #[values(0, 1)] rewritten: i32,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = arrow_array::record_batch!((
+            "id",
+            Int32,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        ))
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.path().to_str().unwrap(),
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Only the fragment that lost rows is worth rewriting.
+        let first = rewritten * 8;
+        dataset
+            .delete(&format!("id IN ({first}, {})", first + 1))
+            .await
+            .unwrap();
+        let keeps_order = compaction_keeps_row_order(&dataset, dataset.version_id())
+            .await
+            .unwrap();
+        assert!(!keeps_order, "a delete is not a compaction");
+
+        let before = dataset.scan().try_into_batch().await.unwrap();
+        let options = lance::dataset::optimize::CompactionOptions {
+            target_rows_per_fragment: 6,
+            defer_index_remap,
+            ..Default::default()
+        };
+        lance::dataset::optimize::compact_files(&mut dataset, options, None)
+            .await
+            .unwrap();
+        let after = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(before == after, rewritten == 1);
+        let keeps_order = compaction_keeps_row_order(&dataset, dataset.version_id())
+            .await
+            .unwrap();
+        assert_eq!(keeps_order, rewritten == 1);
     }
 }

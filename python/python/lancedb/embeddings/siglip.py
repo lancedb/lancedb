@@ -14,7 +14,7 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES, _file_uri_to_path
+from .utils import IMAGES, _file_uri_to_path, _outside_float32_range
 
 if TYPE_CHECKING:
     import PIL
@@ -164,12 +164,18 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         else:
             features = getattr(features, "pooler_output", features)
         vector = features.cpu().detach().numpy()
+        if np.ma.is_masked(vector) or vector.dtype.kind not in "iuf":
+            raise ValueError("SigLIP returned a non-numeric or masked feature vector")
         if self.normalize:
             vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]
         if not np.isfinite(vector).all():
             raise ValueError("SigLIP returned a non-finite feature vector")
+        if _outside_float32_range(vector):
+            raise ValueError(
+                "SigLIP returned a feature vector outside the float32 range"
+            )
         return vector
 
     def _to_pil(self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]):

@@ -27,6 +27,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -48,9 +49,10 @@ public class LanceDbRestClient implements Closeable {
   private final URI parsedBaseUri;
   private final String apiKey;
   private final String database;
+  private final Map<String, String> headers;
   private final CloseableHttpClient http;
 
-  LanceDbRestClient(String baseUri, String apiKey, String database) {
+  LanceDbRestClient(String baseUri, String apiKey, String database, Map<String, String> headers) {
     if (baseUri == null) {
       throw new IllegalArgumentException("Base URI cannot be null");
     }
@@ -67,6 +69,7 @@ public class LanceDbRestClient implements Closeable {
     this.parsedBaseUri = parsed;
     this.apiKey = apiKey;
     this.database = database;
+    this.headers = headers;
     // Automatic retries off, deliberately. The default strategy retries 429 and 503 —
     // exactly the two statuses LanceDbTableRTE.checkpointRTE() acts on — which would
     // silently double its explicit retry budget and would also retry compact_rte in
@@ -92,6 +95,7 @@ public class LanceDbRestClient implements Closeable {
    */
   public JsonNode post(String path, Object body) {
     HttpPost request = new HttpPost(resolveRequestUri(path));
+    headers.forEach(request::setHeader);
     request.setHeader("x-api-key", apiKey);
     request.setHeader("x-lancedb-database", database);
     try {
@@ -146,7 +150,7 @@ public class LanceDbRestClient implements Closeable {
     return resolved;
   }
 
-  private static String stripTrailingSlashes(String uri) {
+  static String stripTrailingSlashes(String uri) {
     int end = uri.length();
     while (end > 0 && uri.charAt(end - 1) == '/') {
       end--;

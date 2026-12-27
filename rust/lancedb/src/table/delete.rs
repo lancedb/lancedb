@@ -35,10 +35,12 @@ pub(crate) async fn execute_delete(
     table: &NativeTable,
     predicate: Predicate<'_>,
 ) -> Result<DeleteResult> {
-    table.dataset.ensure_mutable()?;
-    table.ensure_not_a_view("delete from").await?;
-
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
+    crate::materialized_view::ensure_not_a_view(
+        &table.name,
+        &dataset.schema().metadata,
+        "delete from",
+    )?;
     if let Some(details) = dataset.mem_wal_index_details().await? {
         return lsm::execute_lsm_delete(table, &dataset, details, predicate).await;
     }

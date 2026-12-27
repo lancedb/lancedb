@@ -855,3 +855,35 @@ def test_wrapper_rate_limits_retries(monkeypatch):
     start = clock.monotonic()
     assert wrapper(["a"]) == ["a"]
     assert [t - start for t in call_times] == [0, 5, 10]
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_rate_limiter_rejects_bool_arguments(value):
+    with pytest.raises(ValueError, match="bool"):
+        RateLimiter(max_calls=value)
+    with pytest.raises(ValueError, match="bool"):
+        RateLimiter(period=value)
+    limiter = RateLimiter()
+    limiter.period = value
+    with pytest.raises(ValueError, match="bool"):
+        limiter(lambda: None)()
+
+
+@pytest.mark.parametrize("max_calls", [float("nan"), float("inf"), float("-inf")])
+def test_rate_limiter_rejects_non_finite_max_calls(max_calls):
+    with pytest.raises(ValueError, match="finite"):
+        RateLimiter(max_calls=max_calls)
+
+
+def test_rate_limiter_rejects_numpy_bool_arguments():
+    import numpy as np
+
+    for value in (np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError, match="bool"):
+            RateLimiter(max_calls=value)
+        with pytest.raises(ValueError, match="bool"):
+            RateLimiter(period=value)
+        limiter = RateLimiter()
+        limiter.period = value
+        with pytest.raises(ValueError, match="bool"):
+            limiter(lambda: None)()

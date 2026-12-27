@@ -119,9 +119,10 @@ export abstract class EmbeddingFunction<
    * returned by {@link getSensitiveKeys}.
    */
   protected resolveVariables(config: Partial<M>): Partial<M> {
-    this.#config = config;
+    // The caller may edit or reuse its options object after this.
+    this.#config = copyPlain(config);
     return getVariableRegistry().resolveVariables(
-      config,
+      this.#config as FunctionOptions,
       this.getSensitiveKeys(),
     ) as Partial<M>;
   }
@@ -506,6 +507,21 @@ export function* batchTextsByTokenBudget(
 export interface FieldOptions<T extends DataType = DataType> {
   datatype: T;
   dims?: number;
+}
+
+/** Copy plain objects and arrays, also nested ones. Return any other value as is. */
+function copyPlain<T>(value: T, seen = new Map<unknown, unknown>()): T {
+  if (typeof value !== "object" || value === null) return value;
+  if (seen.has(value)) return seen.get(value) as T;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== Array.prototype) return value;
+  const copy = Array.isArray(value) ? [] : {};
+  seen.set(value, copy);
+  const properties = Object.getOwnPropertyDescriptors(value);
+  for (const property of Object.values(properties)) {
+    if ("value" in property) property.value = copyPlain(property.value, seen);
+  }
+  return Object.defineProperties(copy, properties) as T;
 }
 
 function isFieldOptions(

@@ -23,6 +23,7 @@ export type IntoSql =
 
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
+const UINT64_MAX = (1n << 64n) - 1n;
 
 /** Whether the update needs the destination type to serialize an extended date. */
 export function containsExtendedDate(value: unknown): boolean {
@@ -41,13 +42,11 @@ export function toSQL(
     return arrowVectorToSql(value as Vector);
   }
   if (typeof value === "bigint") {
-    if (value < INT64_MIN || value > INT64_MAX) {
-      throw new RangeError(
-        "bigint update value must fit in a signed 64-bit integer",
-      );
+    if (value < INT64_MIN || value > UINT64_MAX) {
+      throw new RangeError("bigint update value must fit in a 64-bit integer");
     }
     // Casting decimal text also keeps Int64's minimum out of the SQL float path.
-    return `CAST('${value}' AS BIGINT)`;
+    return `CAST('${value}' AS ${value > INT64_MAX ? "BIGINT UNSIGNED" : "BIGINT"})`;
   }
   if (isFloat32Array(value)) {
     const elements = Array.from(

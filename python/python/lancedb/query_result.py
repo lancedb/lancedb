@@ -138,24 +138,22 @@ class AsyncQueryResult:
                 TotalHits(*hits) if hits else None,
                 next_page_token=next_page_token,
             )
-        except asyncio.CancelledError:
+        except BaseException as error:
             if self._failure is None:
-                self._failure = MetadataCancelled("Query result was closed before EOF")
+                if isinstance(error, asyncio.CancelledError):
+                    self._failure = MetadataCancelled(
+                        "Query result was closed before EOF"
+                    )
+                else:
+                    self._failure = error
             self._reading = False
             try:
                 await self.close()
             except Exception:
                 pass
+            if isinstance(error, Exception):
+                raise self._failure
             raise
-        except Exception as error:
-            if self._failure is None:
-                self._failure = error
-            self._reading = False
-            try:
-                await self.close()
-            except Exception:
-                pass
-            raise self._failure
         finally:
             self._reading = False
         raise StopAsyncIteration
@@ -196,8 +194,14 @@ class AsyncQueryResult:
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *exc):
-        await self.close()
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            try:
+                await self.close()
+            except Exception:
+                pass
+        else:
+            await self.close()
 
 
 class QueryResult:
@@ -275,5 +279,11 @@ class QueryResult:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            try:
+                self.close()
+            except Exception:
+                pass
+        else:
+            self.close()

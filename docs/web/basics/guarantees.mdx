@@ -49,6 +49,13 @@ A committed table version is stored in the table’s configured storage. LanceDB
 Embedded uses your local filesystem or object store; LanceDB Enterprise uses the
 cluster’s configured storage.
 
+On a local filesystem, `local_fsync` defaults to `"false"`; set `local_fsync`
+to `"true"` in `storage_options` to sync written files and, on Unix, parent
+directories before writes return (standalone file deletes and native tag or
+branch deletes do not sync the parent directory). See
+[Local filesystem requirements](/basics/catalog#local-filesystem-requirements)
+for the required rename, hard-link, locking, and symlink behavior.
+
 Table version history does not replace backups. Configure storage redundancy
 and backups to meet your recovery requirements.
 

@@ -211,6 +211,9 @@ impl CreateTableBuilder {
     ///
     /// The `embedding_name` must match the name of an embedding function that
     /// was previously registered with the connection's [`EmbeddingRegistry`].
+    ///
+    /// If the data already has the embedding column, here or in a later
+    /// [`Table::add`], its vectors are kept and only its null rows are embedded.
     pub fn add_embedding(mut self, definition: EmbeddingDefinition) -> Result<Self> {
         // Early verification of the embedding name
         let embedding_func = self

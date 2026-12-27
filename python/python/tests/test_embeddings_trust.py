@@ -23,6 +23,7 @@ from pydantic import (
     AliasPath,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -703,6 +704,54 @@ def test_secret_variable_resolves_in_nested_credential(fresh_variables):
     func = restore("openai", {"default_headers": headers})
     assert func.default_headers == {"Authorization": "Bearer SECRET123"}
     assert func.safe_model_dump() == {"default_headers": headers}
+
+
+@pytest.mark.parametrize(
+    "name,settings",
+    [
+        ("openai", {"api_key": "$var:cred"}),
+        ("openai", {"default_headers": {"Authorization": "$var:cred"}}),
+        ("jina", {"api_key": "$var:cred"}),
+        ("watsonx", {"api_key": "$var:cred"}),
+        ("ollama", {"ollama_client_kwargs": {"headers": {"X-Api-Key": "$var:cred"}}}),
+    ],
+)
+def test_resolved_credential_is_not_printed(fresh_variables, name, settings):
+    fresh_variables.set_var("cred", "SECRET123")
+    func = get_registry().get(name).create(**settings)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+
+    for printed in (repr(func), str(func), repr(config), repr(func.SourceField())):
+        assert "SECRET123" not in printed
+
+    assert "SECRET123" in str(func.model_dump())
+    assert func.safe_model_dump() == settings
+
+
+def test_built_in_functions_do_not_print_their_sensitive_keys():
+    for name, cls in get_registry()._functions.items():
+        if cls.__module__.startswith("lancedb.embeddings."):
+            printed = [k for k in cls.sensitive_keys() if cls.model_fields[k].repr]
+            assert printed == [], name
+
+
+@pytest.mark.parametrize(
+    "name,settings",
+    [
+        # Rejected by a validator of the whole configuration.
+        ("cohere", {"api_key": "$var:cred"}),
+        ("nvidia", {"api_key": "$var:cred", "name": "self-hosted-model"}),
+        # Rejected because the function has no such setting.
+        ("gemini-multimodal", {"api_key": "SECRET123"}),
+    ],
+)
+def test_credential_is_not_shown_in_validation_error(fresh_variables, name, settings):
+    fresh_variables.set_var("cred", "SECRET123")
+    with pytest.raises(ValidationError) as exc_info:
+        get_registry().get(name).create(**settings)
+    assert "SECRET123" not in str(exc_info.value)
 
 
 def test_nested_credential_not_resolved_for_unapproved_config(fresh_variables):

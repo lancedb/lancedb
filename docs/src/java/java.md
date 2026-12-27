@@ -53,7 +53,7 @@ LanceNamespace namespaceClient = LanceDbNamespaceClientBuilder.newBuilder()
 | `database(String)` | Database name | Yes |
 | `endpoint(String)` | Custom endpoint URL for LanceDB Enterprise deployments | No |
 | `region(String)` | LanceDB Cloud (legacy) region (default: "us-east-1") | No |
-| `config(String, String)` | Additional configuration parameters | No |
+| `config(String, String)` | Additional configuration parameters. `header.<name>` adds an HTTP header to every request | No |
 
 The namespace client returned by `build()` retries typed namespace throttling
 (error code 21) on reads and writes. Reads also retry typed service unavailable
@@ -344,7 +344,7 @@ byte[] insertData = prepareArrowData();
 
 InsertIntoTableRequest request = new InsertIntoTableRequest();
 request.setId(Arrays.asList("my_namespace", "my_table"));
-request.setMode(InsertIntoTableRequest.ModeEnum.APPEND);
+request.setMode("append");
 
 InsertIntoTableResponse response = namespaceClient.insertIntoTable(request, insertData);
 System.out.println("New version: " + response.getVersion());
@@ -406,7 +406,7 @@ MergeInsertIntoTableRequest request = new MergeInsertIntoTableRequest();
 request.setId(Arrays.asList("my_namespace", "my_table"));
 
 // Match on the "id" column
-request.setOn("id");
+request.setOn(Arrays.asList("id"));
 
 // Update all columns when a matching row is found
 request.setWhenMatchedUpdateAll(true);
@@ -430,7 +430,7 @@ import org.lance.namespace.model.CountTableRowsRequest;
 CountTableRowsRequest request = new CountTableRowsRequest();
 request.setId(Arrays.asList("my_namespace", "my_table"));
 
-Long rowCount = namespaceClient.countTableRows(request);
+Long rowCount = namespaceClient.countTableRows(request).getCount();
 System.out.println("Row count: " + rowCount);
 ```
 
@@ -438,6 +438,7 @@ System.out.println("Row count: " + rowCount);
 
 ```java
 import org.lance.namespace.model.QueryTableRequest;
+import org.lance.namespace.model.QueryTableRequestColumns;
 import org.lance.namespace.model.QueryTableRequestVector;
 
 QueryTableRequest query = new QueryTableRequest();
@@ -454,16 +455,18 @@ vector.setSingleVector(queryVector);
 query.setVector(vector);
 
 // Specify columns to return
-query.setColumns(Arrays.asList("id", "name", "embedding"));
+query.setColumns(
+    new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name", "embedding")));
 
 // Execute query - returns Arrow IPC format
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ### Full Text Search
 
 ```java
 import org.lance.namespace.model.QueryTableRequest;
+import org.lance.namespace.model.QueryTableRequestColumns;
 import org.lance.namespace.model.QueryTableRequestFullTextQuery;
 import org.lance.namespace.model.StringFtsQuery;
 
@@ -481,9 +484,10 @@ fts.setStringQuery(stringQuery);
 query.setFullTextQuery(fts);
 
 // Specify columns to return
-query.setColumns(Arrays.asList("id", "text_column"));
+query.setColumns(
+    new QueryTableRequestColumns().columnNames(Arrays.asList("id", "text_column")));
 
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ### Query with Filter
@@ -493,9 +497,10 @@ QueryTableRequest query = new QueryTableRequest();
 query.setId(Arrays.asList("my_namespace", "my_table"));
 query.setK(10);
 query.setFilter("id > 50");
-query.setColumns(Arrays.asList("id", "name"));
+query.setColumns(
+    new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name")));
 
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ### Query with Prefilter
@@ -512,7 +517,7 @@ QueryTableRequestVector vector = new QueryTableRequestVector();
 vector.setSingleVector(queryVector);
 query.setVector(vector);
 
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ## Indexing

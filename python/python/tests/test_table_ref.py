@@ -553,6 +553,29 @@ def test_table_ref_rejects_legacy_plan_after_base_moves(tmp_path):
             },
             "Block shuffle options require block_size",
         ),
+        (
+            "streaming",
+            {
+                "streaming": {
+                    "num_splits": 1,
+                    "shuffle": True,
+                    "block_size": 2,
+                    "reshuffle_splits_per_epoch": False,
+                }
+            },
+            "cannot include reshuffle_splits_per_epoch",
+        ),
+        (
+            "streaming",
+            {
+                "streaming": {
+                    "num_splits": 1,
+                    "shuffle": False,
+                    "reshuffle_splits_per_epoch": False,
+                }
+            },
+            "Shuffle options require shuffle=True",
+        ),
     ],
 )
 def test_table_ref_rejects_fields_ignored_by_selected_kind(
@@ -564,6 +587,33 @@ def test_table_ref_rejects_fields_ignored_by_selected_kind(
     _redigest(wire)
     with pytest.raises(ValueError, match=message):
         TableRef.from_dict(wire)
+
+
+def test_table_ref_streaming_keeps_reshuffle_splits_per_epoch(tmp_db):
+    pytest.importorskip("torch")
+    from lancedb.streaming import StreamingDataset
+
+    table = tmp_db.create_table("training", pa.table({"id": range(32)}))
+
+    def capture(**kwargs):
+        source = StreamingDataset(
+            table, num_splits=4, shuffle_seed=7, epoch=2, **kwargs
+        )
+        return source, TableRef.from_source(source)
+
+    source, ref = capture(reshuffle_splits_per_epoch=False)
+    opened = TableRef.from_dict(ref.to_dict())._open_streaming(
+        db=tmp_db, permutation_db=None
+    )
+    assert ref.spec["streaming"]["reshuffle_splits_per_epoch"] is False
+    assert list(opened) == list(source)
+
+    # Refs of default datasets do not mention the option, so digests are stable.
+    _, default_ref = capture()
+    assert "reshuffle_splits_per_epoch" not in default_ref.spec["streaming"]
+    assert default_ref.digest != ref.digest
+    _, sequential_ref = capture(shuffle=False, reshuffle_splits_per_epoch=False)
+    assert "reshuffle_splits_per_epoch" not in sequential_ref.spec["streaming"]
 
 
 def test_table_ref_enterprise_capture_and_reopen_pinned_text_table():
