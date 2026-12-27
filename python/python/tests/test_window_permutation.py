@@ -268,6 +268,8 @@ def test_registered_extension_without_serialized_metadata(tmp_path):
         ):
             assert batch.num_rows == 1
             assert batch["tag"].type.value_type == Tag()
+        rows = Permutation.identity(table).with_format("arrow").take_range(0, 2)
+        assert rows.schema.field("tag").type == Tag()
         """
     )
     result = subprocess.run(

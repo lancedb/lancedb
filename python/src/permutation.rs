@@ -598,7 +598,7 @@ impl PyPermutationReader {
                 .take_range(start, length, selection)
                 .await
                 .infer_error()?;
-            Ok(PyArrowType(batch))
+            Python::attach(|py| batch_to_pyarrow(batch, py).map(Bound::unbind))
         })
     }
 
