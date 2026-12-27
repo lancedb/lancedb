@@ -2382,7 +2382,33 @@ def test_transform_queue_depth_matches_no_backpressure(lance_table):
     ], "transform_queue_depth must not affect the sample ordering or set"
 
 
-def test_default_transform_queue_depth_bounds_read_ahead(lance_table, monkeypatch):
+def _pickle_round_trip(dataset):
+    # The shared-memory counters only pickle while spawning a child process.
+    state = dataset.__getstate__()
+    shared = {
+        key: state.pop(key)
+        for key in ("_worker_stats", "_untracked_worker_iteration", "_filled_count")
+    }
+    restored = StreamingDataset.__new__(StreamingDataset)
+    restored.__setstate__({**pickle.loads(pickle.dumps(state)), **shared})
+    return restored
+
+
+def _peak_read_ahead(dataset):
+    peak = 0
+    for consumed, _ in enumerate(dataset, start=1):
+        peak = max(peak, NUM_ROWS - dataset.unscanned_rows - consumed)
+    return peak
+
+
+@pytest.mark.parametrize("pickled", [False, True])
+@pytest.mark.parametrize(
+    ("num_splits", "transform_parallelism", "depth"),
+    [(1, 1, 4), (1, 16, 17), (4, 16, 5), (4, 18, 6)],
+)
+def test_default_transform_queue_depth_bounds_read_ahead(
+    lance_table, monkeypatch, num_splits, transform_parallelism, depth, pickled
+):
     from concurrent.futures import Future
 
     def submit_immediately(executor, fn, *args, **kwargs):
@@ -2392,22 +2418,94 @@ def test_default_transform_queue_depth_bounds_read_ahead(lance_table, monkeypatc
         return future
 
     monkeypatch.setattr(streaming.ThreadPoolExecutor, "submit", submit_immediately)
-    read_batch_size = 4
+    read_batch_size = 2
     io_queue_depth = 2
-    ds = StreamingDataset(
-        lance_table,
-        num_splits=1,
-        shuffle_seed=SHUFFLE_SEED,
-        read_batch_size=read_batch_size,
-        io_queue_depth=io_queue_depth,
+
+    def make(**kwargs):
+        dataset = StreamingDataset(
+            lance_table,
+            num_splits=num_splits,
+            shuffle_seed=SHUFFLE_SEED,
+            read_batch_size=read_batch_size,
+            io_queue_depth=io_queue_depth,
+            transform_parallelism=transform_parallelism,
+            **kwargs,
+        )
+        return _pickle_round_trip(dataset) if pickled else dataset
+
+    limit = num_splits * (io_queue_depth + depth) * read_batch_size
+    assert _peak_read_ahead(make()) <= limit
+    assert _peak_read_ahead(make(transform_queue_depth=None)) > limit
+
+
+@pytest.mark.parametrize(
+    ("num_splits", "worker_info", "options", "expected"),
+    [
+        (1, None, {}, 32),
+        (4, None, {}, 32),
+        (4, FakeWorkerInfo(id=1, num_workers=4), {}, 32),
+        (1, None, {"transform_queue_depth": None}, 32),
+        # One of the two batches is finished and partly consumed.
+        (1, None, {"transform_queue_depth": 2}, 1),
+    ],
+)
+def test_transform_queue_depth_and_concurrent_transforms(
+    tmp_path, monkeypatch, num_splits, worker_info, options, expected
+):
+    transform_parallelism = 32
+    read_batch_size = 2
+    table = lancedb.connect(tmp_path).create_table(
+        "data", pa.table({"id": list(range(400))})
     )
 
-    peak = 0
-    for consumed, _ in enumerate(ds, start=1):
-        ahead = NUM_ROWS - ds.unscanned_rows - consumed
-        peak = max(peak, ahead)
+    class ImmediateIOExecutor(streaming.ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            super().__init__(max_workers=max_workers)
+            self.immediate = max_workers != transform_parallelism
 
-    assert peak <= (io_queue_depth + 4) * read_batch_size, f"Read {peak} rows ahead"
+        def submit(self, fn, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            if self.immediate:
+                future.exception()
+            return future
+
+    monkeypatch.setattr(streaming, "ThreadPoolExecutor", ImmediateIOExecutor)
+    lock = threading.Lock()
+    reached, release = threading.Event(), threading.Event()
+    running = 0
+
+    def transform(batch, samples):
+        nonlocal running
+        # Each split's first batch finishes, so the consumer can start.
+        if samples.positions[0] >= num_splits:
+            with lock:
+                running += 1
+                if running == expected:
+                    reached.set()
+            release.wait(30)
+        return batch.to_pylist()
+
+    dataset = StreamingDataset(
+        table,
+        num_splits=num_splits,
+        shuffle_seed=SHUFFLE_SEED,
+        read_batch_size=read_batch_size,
+        io_queue_depth=40,
+        transform=transform,
+        pass_sample_info=True,
+        transform_parallelism=transform_parallelism,
+        worker_info_override=worker_info,
+        **options,
+    )
+    with contextlib.closing(iter(dataset)) as samples:
+        try:
+            next(samples)
+            assert reached.wait(10), f"Only {running} transforms ran at once"
+            if options.get("transform_queue_depth") is not None:
+                assert not release.wait(0.2)
+                assert running == expected
+        finally:
+            release.set()
 
 
 def test_transform_queue_depth_bounds_cooked_rows(lance_table):

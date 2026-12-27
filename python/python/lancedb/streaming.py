@@ -24,6 +24,7 @@ import hashlib
 import heapq
 import json
 import logging
+import math
 import operator
 import os
 import pickle
@@ -2490,10 +2491,17 @@ class StreamingDataset(IterableDataset):
         already-buffered rows for a split reaches
         ``transform_queue_depth * read_batch_size``, no new transforms are
         submitted for that split until there is room for another batch.
-        Defaults to 4. Use a smaller positive value for large rows or windows,
-        or a larger value if training waits for data and memory allows. This
-        limit counts samples per split. With a window plan, each window is one
-        sample. Pass ``None`` explicitly to allow unlimited transform read-ahead.
+        A small explicit value also limits how many transforms run at once.
+        If omitted, each DataLoader worker (or the main process without
+        workers) uses ``max(4, ceil(transform_parallelism / owned_splits) + 1)``,
+        where ``owned_splits`` is the number of splits it reads.  This lets every
+        transform thread stay busy, but buffers more on hosts with many cores:
+        with 32 transform threads and one split, up to 33 batches, or 2,112
+        samples at the default ``read_batch_size``.  Use a smaller positive value
+        for large rows or windows, or a larger value if training waits for data
+        and memory allows.  This limit counts samples per split.  With a window
+        plan, each window is one sample.  Pass ``None`` explicitly to allow
+        unlimited transform read-ahead.
     connection_factory:
         Optional picklable function that takes the table name and returns an
         open LanceDB table.  When set, pickling the dataset (as DataLoader
@@ -2572,7 +2580,7 @@ class StreamingDataset(IterableDataset):
         fill_value: Any = _UNSET,
         repair: Optional[Callable[[Exception, pa.RecordBatch], Any]] = None,
         stop_on_missing_file: bool = False,
-        transform_queue_depth: Optional[int] = 4,
+        transform_queue_depth: Optional[int] = cast(Any, _UNSET),
         connection_factory: Optional[Callable[[str], Any]] = None,
         worker_info_override=None,
         policy_fingerprint: Optional[str] = None,
@@ -2839,7 +2847,9 @@ class StreamingDataset(IterableDataset):
                     "table: the server does not report which reads failed because "
                     "of a missing file"
                 )
-        if transform_queue_depth is not None and transform_queue_depth <= 0:
+        if transform_queue_depth is _UNSET:
+            transform_queue_depth = cast(Any, "auto")
+        elif transform_queue_depth is not None and transform_queue_depth <= 0:
             raise ValueError("transform_queue_depth must be greater than 0")
         if policy_fingerprint is not None:
             if not isinstance(policy_fingerprint, str):
@@ -4209,9 +4219,12 @@ class StreamingDataset(IterableDataset):
             )
         # None means no limit; otherwise cap rows per split to
         # transform_queue_depth batches worth (including in-flight transforms).
+        transform_queue_depth = self._transform_queue_depth
+        if transform_queue_depth == "auto":
+            transform_queue_depth = max(4, math.ceil(transform_workers / n) + 1)
         max_cooked_rows = (
-            self._transform_queue_depth * batch_size
-            if self._transform_queue_depth is not None
+            transform_queue_depth * batch_size
+            if transform_queue_depth is not None
             else None
         )
 

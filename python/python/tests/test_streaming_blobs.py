@@ -1206,6 +1206,7 @@ def test_window_blob_default_read_ahead_and_resume(tmp_path, monkeypatch, shared
         shared_rows=shared_rows,
         read_batch_size=read_batch_size,
         io_queue_depth=io_queue_depth,
+        transform_parallelism=1,
     )
     expected = [payloads[i : i + 4] for i in range(len(payloads) - 3)]
     checkpoint_after = 17
