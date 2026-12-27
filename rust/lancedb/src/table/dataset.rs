@@ -506,10 +506,10 @@ impl DatasetConsistencyWrapper {
             .flatten()
     }
 
-    /// Capture the outgoing namespace selectors and their branch identity
+    /// Capture the outgoing namespace selectors and their snapshot identity
     /// from one dataset-state sample, so a namespace request dispatched
-    /// by branch name and pinned version can reject a branch replacement
-    /// that lands while the request is in flight.
+    /// by branch name and pinned version can reject a table or branch
+    /// replacement that lands while the request is in flight.
     ///
     /// The dataset `Arc`, branch, and pinned version are cloned under a
     /// single state lock; the guard's identifier is then derived from
@@ -527,7 +527,7 @@ impl DatasetConsistencyWrapper {
     /// identity stay bound together.
     ///
     /// The returned guard retains the captured [`Arc<Dataset>`] and
-    /// [`refs::BranchIdentifier`] through completion of the request;
+    /// [`SnapshotGuardIdentifier`] through completion of the request;
     /// callers validate it after the response arrives and before
     /// exposing rows or a scalar count. Capturing re-reads storage via
     /// `branch_identifier`, so an already-recreated branch fails here,
@@ -560,7 +560,7 @@ impl DatasetConsistencyWrapper {
     }
 
     /// Capture one pinned snapshot for a multi-request operation or a
-    /// count: branch, resolved version, branch guard, and the sampled
+    /// count: branch, resolved version, snapshot guard, and the sampled
     /// dataset itself, all from one state sample.
     ///
     /// Unlike [`capture_snapshot_selectors`](Self::capture_snapshot_selectors),
@@ -610,16 +610,17 @@ impl DatasetConsistencyWrapper {
         })
     }
 
-    /// Validate a previously captured branch identity against fresh
+    /// Validate a previously captured snapshot identity against fresh
     /// storage state, independent of this handle's current snapshot.
     ///
     /// This is the post-response half of
     /// [`capture_snapshot_selectors`](Self::capture_snapshot_selectors)
     /// for callers that carry the captured `(branch, identifier)` pair
-    /// across a language boundary: the comparison reads the branch's
-    /// current identifier from storage and errors when it differs from
-    /// the captured one, so a replacement during the request is
-    /// rejected instead of exposing replacement data.
+    /// across a language boundary: the comparison reads the current
+    /// identifier of the branch, or of the pinned version's commit on
+    /// main, from storage and errors when it differs from the captured
+    /// one, so a replacement during the request is rejected instead of
+    /// exposing replacement data.
     pub async fn validate_snapshot_branch_guard(
         &self,
         branch: &str,
@@ -774,7 +775,7 @@ impl DatasetConsistencyWrapper {
 }
 
 /// One pinned snapshot captured for namespace dispatch: the selectors
-/// to forward, the branch guard to validate after each response, and
+/// to forward, the snapshot guard to validate after each response, and
 /// the sampled dataset whose schema the forwarded version executes
 /// against.
 ///
@@ -798,7 +799,7 @@ impl PinnedSnapshotCapture {
         self.version
     }
 
-    /// The branch guard captured with the selectors, if any.
+    /// The snapshot guard captured with the selectors, if any.
     pub fn guard(&self) -> Option<&SnapshotBranchGuard> {
         self.guard.as_ref()
     }

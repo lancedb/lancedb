@@ -1498,8 +1498,8 @@ class Permutation:
         self._plan_version = _plan_version
         self._plan_branch = _plan_branch
         self._strict_snapshot = _strict_snapshot
-        # What an identity permutation of a checked-out table reads. Permutation
-        # tables record it themselves.
+        # The snapshot that an identity permutation reads, if anything identifies
+        # it. Permutation tables record it themselves.
         self._base_snapshot = _base_snapshot
         if _reader is None:
             _reader = LOOP.run(self._build_reader())
