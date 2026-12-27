@@ -3318,16 +3318,17 @@ class StreamingDataset(IterableDataset):
             # One bad row rejects the whole call, so find it row by row.
             values = []
             for j in range(batch.num_rows):
-                value = pa.nulls(1, pa.large_binary())
-                if j not in errors:
-                    try:
-                        value = _fetch_blob_column(
-                            table, batch.slice(j, 1), name, byte_range
-                        )
-                    except Exception as exc:
-                        if self._always_stops(exc):
-                            raise
-                        errors[j] = exc
+                # Also fetch rows that failed in an earlier column: this column can
+                # have an error that always stops.
+                try:
+                    value = _fetch_blob_column(
+                        table, batch.slice(j, 1), name, byte_range
+                    )
+                except Exception as exc:
+                    if self._always_stops(exc):
+                        raise
+                    errors.setdefault(j, exc)
+                    value = pa.nulls(1, pa.large_binary())
                 values.append(value)
             fetched[name] = pa.concat_arrays(values)
 

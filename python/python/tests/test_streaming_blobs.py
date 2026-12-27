@@ -527,6 +527,24 @@ def test_changed_file_found_row_by_row_stops(table, monkeypatch):
     assert calls == [4, 1, 1]
 
 
+def test_changed_file_stops_if_another_column_failed_first(table, monkeypatch):
+    def fetch(self, column, requests):
+        if column == "image" and len(requests) == 1:
+            raise BlobSourceChangedError(CHANGED)
+        raise ValueError("bad range")
+
+    monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch)
+    ds = StreamingDataset(
+        table,
+        num_splits=1,
+        columns=["id", "start", "size"],
+        blob_columns={"video": ("start", "size"), "image": ("start", "size")},
+        on_transform_error="skip",
+    )
+    with pytest.raises(BlobSourceChangedError):
+        list(ds)
+
+
 @pytest.mark.parametrize("mode", ALL_MODES)
 def test_changed_file_stops_dataloader_workers(table, mode):
     ds = StreamingDataset(
