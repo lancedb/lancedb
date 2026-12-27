@@ -94,6 +94,42 @@ class JobNotFoundError(ValueError):
     pass
 
 
+class BlobSourceChangedError(IOError):
+    """The file that a blob points to is not the file the table was built from.
+
+    Raise it from a ``StreamingDataset`` transform that checks its bytes, for
+    example against a digest stored in the table. The dataset then stops
+    whatever ``on_transform_error`` says, because every row that uses the file
+    is out of date.
+
+    Name the file, column and row in the message. It is all that survives when
+    PyTorch passes the error from a worker process to the training process.
+
+    Examples
+    --------
+    ```python
+    def decode(batch):
+        for row in batch.to_pylist():
+            if hashlib.sha256(row["video"]).hexdigest() != row["digest"]:
+                raise BlobSourceChangedError(
+                    f"{row['uri']} changed after it was recorded in this table "
+                    f'(column "video", row {row["id"]})'
+                )
+        ...
+    ```
+    """
+
+
+class BlobSourceNotFoundError(RuntimeError):
+    """The file that holds a blob's bytes does not exist.
+
+    On ``db://`` tables, the fetch methods raise an HTTP error for a missing file
+    instead. A ``StreamingDataset`` transform that reads from such a table must
+    raise this error or ``FileNotFoundError`` itself for ``stop_on_missing_file``
+    to apply.
+    """
+
+
 class UnsupportedMetadata(NotImplementedError):
     """This execution cannot produce the requested metadata."""
 

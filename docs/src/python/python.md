@@ -1571,6 +1571,10 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.remote.errors.ResponseInterruptedError
 
+::: lancedb.exceptions.BlobSourceChangedError
+
+::: lancedb.exceptions.BlobSourceNotFoundError
+
 ::: lancedb.exceptions.MissingValueError
 
 ::: lancedb.exceptions.MissingColumnError
