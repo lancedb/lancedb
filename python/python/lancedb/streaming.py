@@ -67,12 +67,9 @@ from .arrow import AsyncRecordBatchReader
 from .background_loop import LOOP
 from .exceptions import BlobSourceChangedError, BlobSourceNotFoundError
 from .query import _U32_MAX
-from .schema import (
-    _quote_field_path_segment,
-    row_addressable_blob_paths,
-    schema_has_blob_field,
-)
+from .schema import row_addressable_blob_paths, schema_has_blob_field
 from .table import LanceTable, Table
+from .util import _format_field_path
 
 logger = logging.getLogger(__name__)
 
@@ -311,10 +308,10 @@ def _resolve_blob_sources(
 ) -> dict[str, str]:
     """Map output names to the paths passed to the blob fetch APIs."""
     fetchable = row_addressable_blob_paths(schema, quote_paths=True)
-    names_by_path: dict[str, str] = {}
-    for name, byte_range in blob_columns.items():
+    sources: dict[str, str] = {}
+    for name in blob_columns:
         try:
-            path = ".".join(map(_quote_field_path_segment, _parse_field_path(name)))
+            path = _format_field_path(_parse_field_path(name))
         except ValueError:
             path = None
         if path is None or path not in fetchable:
@@ -322,13 +319,8 @@ def _resolve_blob_sources(
                 f"blob_columns: {name!r} is not a blob column that can be fetched "
                 f"by row; this table has {fetchable}"
             )
-        first_name = names_by_path.setdefault(path, name)
-        if byte_range != blob_columns[first_name]:
-            raise ValueError(
-                f"blob_columns: {first_name!r} and {name!r} request different "
-                "ranges for the same blob column"
-            )
-    return {name: path for path, name in names_by_path.items()}
+        sources[name] = path
+    return sources
 
 
 def _plan_blob_read(
@@ -2149,9 +2141,7 @@ class StreamingDataset(IterableDataset):
         Backticks can quote parts of a nested path, as in `` `photo data`.image ``.
         The output keeps the spelling given in ``blob_columns``, as ``columns``
         does for selected paths. Use the same spelling in ``columns`` to replace
-        that projection with bytes. If two spellings refer to the same blob
-        column with the same range, the first supplies its output name. Different
-        ranges for the same blob column raise an error.
+        that projection with bytes.
 
         A list fetches whole blobs. A dictionary maps each blob column to
         ``None`` for the whole blob, or to the names of two integer columns
@@ -3353,9 +3343,6 @@ class StreamingDataset(IterableDataset):
                 masks = [f"pad.time.{name}" for name in config["offsets"]]
                 columns = [*schema.names, *masks]
         self._blob_sources = _resolve_blob_sources(schema, self._blob_columns)
-        self._blob_columns = {
-            name: self._blob_columns[name] for name in self._blob_sources
-        }
         self._read_columns, self._batch_columns = _plan_blob_read(
             schema, columns, self._blob_columns
         )

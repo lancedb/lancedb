@@ -14,6 +14,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.ipc
 
+from .util import _format_field_path
+
 if TYPE_CHECKING:
     from lance.blob import BlobType as BlobType
 
@@ -224,12 +226,6 @@ _BLOB_PATHS_CACHE_SIZE = 32
 _BLOB_PATHS_EQUALITY_PROBES = 4
 
 
-def _quote_field_path_segment(name: str) -> str:
-    if "." in name or "`" in name:
-        return "`" + name.replace("`", "``") + "`"
-    return name
-
-
 def _walk_blob_paths(
     schema: Iterable[pa.Field], *, quote_paths: bool = False
 ) -> _SchemaBlobPaths:
@@ -244,7 +240,7 @@ def _walk_blob_paths(
 
     def walk(fields, prefix, has_list_ancestor, want_like, want_v2, want_unrestored):
         for field in fields:
-            name = _quote_field_path_segment(field.name) if quote_paths else field.name
+            name = _format_field_path([field.name]) if quote_paths else field.name
             path = f"{prefix}.{name}" if prefix else name
             field_type = field.type
             metadata = field.metadata
@@ -350,7 +346,8 @@ def row_addressable_blob_paths(
 ) -> list[str]:
     """Blob v1 and v2 paths with one blob addressable by table row id.
 
-    Set ``quote_paths`` to escape dots and backticks within field names.
+    Set ``quote_paths`` to quote field names that contain anything other than
+    letters, digits and underscores.
     """
     paths = (
         _walk_blob_paths(schema, quote_paths=True)
