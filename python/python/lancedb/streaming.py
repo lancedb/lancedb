@@ -303,12 +303,9 @@ def _normalize_blob_columns(
     return normalized
 
 
-def _resolve_blob_sources(
-    schema: pa.Schema, blob_columns: _BlobColumns
-) -> dict[str, str]:
-    """Map output names to the paths passed to the blob fetch APIs."""
+def _check_blob_columns(schema: pa.Schema, blob_columns: _BlobColumns) -> None:
+    """Raise unless each name, quoted or not, is a blob fetchable by row id."""
     fetchable = row_addressable_blob_paths(schema, quote_paths=True)
-    sources: dict[str, str] = {}
     for name in blob_columns:
         try:
             path = _format_field_path(_parse_field_path(name))
@@ -319,8 +316,6 @@ def _resolve_blob_sources(
                 f"blob_columns: {name!r} is not a blob column that can be fetched "
                 f"by row; this table has {fetchable}"
             )
-        sources[name] = path
-    return sources
 
 
 def _plan_blob_read(
@@ -2894,7 +2889,6 @@ class StreamingDataset(IterableDataset):
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._blob_columns = normalized_blob_columns
-        self._blob_sources: dict[str, str] = {}
         # What the I/O stage reads, and the columns it hands to the transform.
         # They differ from `columns` only with blob_columns (set below).
         self._read_columns = self._columns
@@ -3342,7 +3336,7 @@ class StreamingDataset(IterableDataset):
             if config["at_ends"] == "pad":
                 masks = [f"pad.time.{name}" for name in config["offsets"]]
                 columns = [*schema.names, *masks]
-        self._blob_sources = _resolve_blob_sources(schema, self._blob_columns)
+        _check_blob_columns(schema, self._blob_columns)
         self._read_columns, self._batch_columns = _plan_blob_read(
             schema, columns, self._blob_columns
         )
@@ -3380,9 +3374,8 @@ class StreamingDataset(IterableDataset):
     def _fetch_blob_values(
         self, table, batch, name, byte_range, errors: dict[int, Exception]
     ) -> pa.Array:
-        path = self._blob_sources.get(name, name)
         try:
-            return _fetch_blob_column(table, batch, path, byte_range)
+            return _fetch_blob_column(table, batch, name, byte_range)
         except Exception as exc:
             if self._on_transform_error == "raise" or self._always_stops(exc):
                 raise
@@ -3391,7 +3384,7 @@ class StreamingDataset(IterableDataset):
         for j in range(batch.num_rows):
             # A row that failed in another column can still have a fatal error here.
             try:
-                value = _fetch_blob_column(table, batch.slice(j, 1), path, byte_range)
+                value = _fetch_blob_column(table, batch.slice(j, 1), name, byte_range)
             except Exception as exc:
                 if self._always_stops(exc):
                     raise
@@ -5158,7 +5151,6 @@ class StreamingDataset(IterableDataset):
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._blob_columns = getattr(self, "_blob_columns", {})
-        self._blob_sources = getattr(self, "_blob_sources", {})
         self._read_columns = getattr(self, "_read_columns", self._columns)
         self._pass_sample_info = getattr(self, "_pass_sample_info", False)
         self._shared_rows = getattr(self, "_shared_rows", False)

@@ -231,6 +231,7 @@ def test_nested_blob(tmp_path, windowed, struct):
     "struct, field, quoted_path",
     [
         ("photo data", "image", "`photo data`.image"),
+        ("camera-front", "raw", "`camera-front`.raw"),
         ("photo", "image.data", "photo.`image.data`"),
         ("photo", "image`data", "photo.`image``data`"),
     ],
@@ -1571,7 +1572,7 @@ def test_remote_table_nested_blob(tmp_path, block_size, byte_range, path):
             for i in range(4)
         ]
     )
-    with remote(table, structs=["camera-front"]) as (_, remote_table):
+    with remote(table, structs=["camera-front"]) as (server, remote_table):
         ds = StreamingDataset(
             remote_table,
             block_size=block_size,
@@ -1580,6 +1581,8 @@ def test_remote_table_nested_blob(tmp_path, block_size, byte_range, path):
         )
         got = {row["id"]: row[path] for row in ds}
     assert got == {i: b"bc" if byte_range else b"abc%d" % i for i in range(4)}
+    route = "fetch_blob_ranges" if byte_range else "fetch_blobs"
+    assert {(r, body["column"]) for r, body in server.blob_requests} == {(route, path)}
 
 
 @pytest.mark.parametrize("mode", ["raise", "skip"])
