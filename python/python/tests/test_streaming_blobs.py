@@ -129,7 +129,14 @@ def test_byte_ranges_match_their_rows(table, block_size):
 
 
 @pytest.mark.parametrize("block_size", [None, 4])
-def test_each_column_is_fetched_once_per_read_batch(table, fetches, block_size):
+@pytest.mark.parametrize("with_repair", [False, True])
+def test_each_column_is_fetched_once_per_read_batch(
+    table, fetches, block_size, with_repair
+):
+    def repair(exc, row_batch):
+        pytest.fail(f"unexpected repair: {exc}")
+
+    kwargs = {"on_transform_error": "fill", "repair": repair} if with_repair else {}
     ds = StreamingDataset(
         table,
         num_splits=2,
@@ -137,6 +144,7 @@ def test_each_column_is_fetched_once_per_read_batch(table, fetches, block_size):
         block_size=block_size,
         read_batch_size=4,
         blob_columns={"image": None, **RANGE},
+        **kwargs,
     )
     assert len(list(ds)) == NUM_ROWS
     assert sorted(fetches) == sorted(
@@ -344,6 +352,154 @@ def test_failed_fetch_repair_receives_null_bytes(bad_table):
     for batch in batches:
         assert batch.schema.field("video").type == pa.large_binary()
         assert batch["video"].to_pylist() == [None]
+
+
+@pytest.fixture
+def multi_blob_table(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("left_at", pa.int64()),
+            pa.field("right_at", pa.int64()),
+            pa.field("size", pa.int64()),
+            lancedb.blob("left"),
+            lancedb.blob("right"),
+        ]
+    )
+    rows = [
+        {
+            "id": i,
+            "left_at": left_at,
+            "right_at": right_at,
+            "size": size,
+            "left": f"L{i}".encode(),
+            "right": f"R{i}".encode(),
+        }
+        for i, (left_at, right_at, size) in enumerate(
+            [(99, 0, 2), (0, 101, 2), (0, None, 0), (99, 101, 2)]
+        )
+    ]
+    return lancedb.connect(tmp_path).create_table("stereo", rows, schema=schema)
+
+
+@pytest.mark.parametrize("read_batch_size", [1, 2])
+@pytest.mark.parametrize("block_size", [None, 4])
+@pytest.mark.parametrize("blob_order", [("left", "right"), ("right", "left")])
+def test_multi_blob_repair_preserves_readable_bytes(
+    multi_blob_table, read_batch_size, block_size, blob_order
+):
+    # The two cameras can fail independently, and the unaffected camera
+    # must reach repair even when a different row failed to read it.
+    repaired = {}
+    transformed = []
+
+    def repair(exc, row_batch):
+        row = row_batch.to_pylist()[0]
+        i = row["id"]
+        assert i not in repaired
+        repaired[i] = exc
+        return row
+
+    def transform(batch):
+        transformed.extend(batch["id"].to_pylist())
+        return batch.to_pylist()
+
+    ds = StreamingDataset(
+        multi_blob_table,
+        columns=["id", "left_at", "right_at", "size"],
+        blob_columns={name: (f"{name}_at", "size") for name in blob_order},
+        read_batch_size=read_batch_size,
+        block_size=block_size,
+        num_splits=1,
+        shuffle=False,
+        on_transform_error="fill",
+        repair=repair,
+        transform=transform,
+    )
+    expected = {0: (None, b"R0"), 1: (b"L1", None), 2: (b"", None), 3: (None, None)}
+    got = {row["id"]: (row["left"], row["right"]) for row in ds}
+    assert got == expected
+    assert set(repaired) == {0, 1, 3}
+    assert transformed == [2]
+    assert ds.rows_filled == 3
+    assert ds.rows_skipped == 0
+
+    # When both fetches fail, keep the exception from the first column.
+    row_id = (
+        multi_blob_table.search()
+        .where("id = 3")
+        .with_row_id(True)
+        .to_arrow()["_rowid"][0]
+        .as_py()
+    )
+    first = blob_order[0]
+    at = 99 if first == "left" else 101
+    with pytest.raises(Exception) as expected_error:
+        multi_blob_table.fetch_blob_ranges(first, [(row_id, at, 2)])
+    assert type(repaired[3]) is type(expected_error.value)
+    assert str(repaired[3]) == str(expected_error.value)
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_multi_blob_repair_resume_preserves_readable_bytes(
+    multi_blob_table, block_size
+):
+    def repair(exc, row_batch):
+        return row_batch.to_pylist()[0]
+
+    def dataset():
+        return StreamingDataset(
+            multi_blob_table,
+            columns=["id", "left_at", "right_at", "size"],
+            blob_columns={"right": ("right_at", "size"), "left": ("left_at", "size")},
+            num_splits=1,
+            shuffle=False,
+            read_batch_size=2,
+            block_size=block_size,
+            on_transform_error="fill",
+            repair=repair,
+        )
+
+    ds = dataset()
+    iterator = iter(ds)
+    assert next(iterator)["id"] == 0
+    checkpoint = json.loads(json.dumps(ds.state_dict()))
+    rest = list(iterator)
+
+    resumed = dataset()
+    resumed.load_state_dict(checkpoint)
+    assert list(resumed) == rest
+    assert rest[0]["id"] == 1
+    assert rest[0]["left"] == b"L1"
+    assert rest[0]["right"] is None
+
+
+@pytest.mark.parametrize("mode", ["skip", "fill", "warn", lambda exc: True])
+def test_multi_blob_without_repair_skips_unneeded_reads(
+    multi_blob_table, fetches, mode
+):
+    kwargs = {"fill_value": {"id": -1}} if mode == "fill" else {}
+    ds = StreamingDataset(
+        multi_blob_table,
+        columns=["id", "left_at", "right_at", "size"],
+        blob_columns={"left": ("left_at", "size"), "right": ("right_at", "size")},
+        filter="id < 2",
+        read_batch_size=2,
+        num_splits=1,
+        shuffle=False,
+        on_transform_error=mode,
+        **kwargs,
+    )
+    assert list(ds) == ([{"id": -1}, {"id": -1}] if mode == "fill" else [])
+    # The two bulk reads fail; only the first column needs both single-row
+    # retries because the first row is already known to require replacement.
+    assert fetches == [
+        ("fetch_blob_ranges", "left", 2),
+        ("fetch_blob_ranges", "left", 1),
+        ("fetch_blob_ranges", "left", 1),
+        ("fetch_blob_ranges", "right", 2),
+        ("fetch_blob_ranges", "right", 1),
+    ]
 
 
 @pytest.mark.parametrize("block_size", [None, 4])
