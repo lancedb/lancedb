@@ -1153,13 +1153,18 @@ def test_streaming_dataloader_default_context_runs_real_worker(lance_table):
 # ── Resumability with num_workers ─────────────────────────────────────────────
 
 
-def test_streaming_dataloader_commits_only_consumed_worker_batches(tmp_path):
+@pytest.mark.parametrize("block_size", [None, 2, 3])
+def test_streaming_dataloader_commits_only_consumed_worker_batches(
+    tmp_path, block_size
+):
     """Prefetched worker state is committed only as the trainer receives it."""
     db = lancedb.connect(tmp_path)
     table = db.create_table(
-        "worker_commit", pa.table({"id": [1, 2, 3, 4, 10, 20, 30, 40]})
+        "worker_commit", pa.table({"id": [1, 2, 3, 4, 10, 20, 30, 40, 50]})
     )
-    dataset = StreamingDataset(table, num_splits=2, shuffle=False)
+    dataset = StreamingDataset(
+        table, num_splits=2, shuffle=False, block_size=block_size
+    )
     loader = StreamingDataLoader(
         dataset,
         batch_size=2,
@@ -1184,7 +1189,9 @@ def test_streaming_dataloader_commits_only_consumed_worker_batches(tmp_path):
     finally:
         iterator._shutdown_workers()
 
-    resumed = StreamingDataset(table, num_splits=2, shuffle=False)
+    resumed = StreamingDataset(
+        table, num_splits=2, shuffle=False, block_size=block_size
+    )
     resumed.load_state_dict(checkpoint)
     resumed_loader = StreamingDataLoader(
         resumed,
@@ -5000,6 +5007,66 @@ def test_two_phase_no_shuffle_preserves_order(lance_table):
     assert ids == list(range(NUM_ROWS)), (
         "shuffle=False must preserve original row order block-by-block"
     )
+
+
+def test_two_phase_unshuffled_allocates_only_requested_block_slices(
+    tmp_path, monkeypatch
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "data", pa.table({"id": np.arange(65_536)})
+    )
+    block_slice = streaming._BlockSlice
+    allocations = 0
+
+    def count_slice(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        return block_slice(*args, **kwargs)
+
+    monkeypatch.setattr(streaming, "_BlockSlice", count_slice)
+    dataset = StreamingDataset(
+        table,
+        num_splits=1,
+        block_size=2,
+        shuffle=False,
+        read_batch_size=4,
+        io_queue_depth=1,
+        transform_queue_depth=1,
+    )
+    with contextlib.closing(iter(dataset)) as rows:
+        assert next(rows) == {"id": 0}
+    assert allocations <= 12
+
+
+def test_two_phase_unshuffled_reads_out_of_order_batches_after_skip():
+    reads = []
+
+    def read_block(block):
+        reads.append(block.block_id)
+        start = block.block_id * 4
+        return pa.table({"id": range(start + block.start, start + block.stop)})
+
+    with contextlib.closing(
+        streaming._TwoPhaseSplitReader(
+            block_ids=streaming._UnshuffledBlockSlices(range(3, 14), 4),
+            block_live_counts=None,
+            shuffle=False,
+            max_shuffle_distance=1,
+            seed=SHUFFLE_SEED,
+            read_block_fn=read_block,
+            columns=None,
+            skip=2,
+        )
+    ) as reader:
+        assert reader.__getitems__([2, 3, 4]).column("id").to_pylist() == [7, 8, 9]
+        assert reader.__getitems__([0, 1]).column("id").to_pylist() == [5, 6]
+        assert reader.__getitems__([5, 6, 7, 8]).column("id").to_pylist() == [
+            10,
+            11,
+            12,
+            13,
+        ]
+    assert sorted(reads) == [1, 2, 3]
 
 
 def test_two_phase_respects_max_shuffle_distance(lance_table):
