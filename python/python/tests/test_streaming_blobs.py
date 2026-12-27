@@ -439,12 +439,16 @@ def in_workers(ds, loader):
 
 
 def worker_error(ds, loader):
+    return iteration_error(in_workers(ds, loader))
+
+
+def iteration_error(iterable):
     """Return the type and message of the error that iterating in workers raises.
 
     Keeping the error itself keeps the loader alive, which delays its shutdown.
     """
     try:
-        rows = list(in_workers(ds, loader))
+        rows = list(iterable)
     except Exception as exc:
         return type(exc), str(exc)
     pytest.fail(f"expected an error, got {rows}")
@@ -464,6 +468,30 @@ def test_changed_file_in_transform_always_stops(table, mode, block_size):
     with pytest.raises(BlobSourceChangedError) as raised:
         list(ds)
     assert str(raised.value) == CHANGED
+    assert ds.rows_skipped == ds.rows_filled == 0
+
+
+def raise_two_errors(batch):
+    """Row 12 fails in the ordinary way, and the file of row 13 changed."""
+    if 12 in batch["id"].to_pylist():
+        raise ValueError("bad image")
+    return raise_changed(batch)
+
+
+@pytest.mark.parametrize("mode", ALL_MODES[1:])
+def test_changed_file_stops_with_shared_rows(table, mode):
+    """The error counts even if another row of the same window failed first."""
+    plan = permutation_builder(table).windows(4, stride=4).execute()
+    ds = StreamingDataset(
+        table,
+        permutation_table=plan,
+        columns=["id"],
+        transform=raise_two_errors,
+        shared_rows=True,
+        **mode,
+    )
+    with pytest.raises(BlobSourceChangedError, match="13.mp4"):
+        list(ds)
     assert ds.rows_skipped == ds.rows_filled == 0
 
 
@@ -633,6 +661,33 @@ def test_shortened_file_stops_dataloader_workers(shortened_table):
     error, message = worker_error(ds, torch.utils.data.DataLoader)
     assert error is type(expected)
     assert str(expected) in message
+
+
+@pytest.mark.parametrize("mode", ["skip", skip_bad_clips], ids=["skip", "callable"])
+def test_file_changed_between_epochs_stops_persistent_workers(tmp_path, mode):
+    table, paths = make_external_table(tmp_path)
+    ds = external_dataset(
+        table, num_splits=2, transform=decode_checked, on_transform_error=mode
+    )
+    loader = StreamingDataLoader(
+        ds,
+        batch_size=None,
+        num_workers=2,
+        persistent_workers=True,
+        multiprocessing_context="spawn",
+    )
+    overwritten = 3
+    assert overwritten in [int(row["id"]) for row in loader]
+
+    paths[overwritten].write_bytes(bytes(len(video(overwritten))))
+    # The first error stops the workers, so the second epoch starts new ones.
+    for epoch in (1, 2):
+        loader.set_epoch(epoch)
+        iterator = iter(loader)
+        error, message = iteration_error(iterator)
+        iterator._shutdown_workers()
+        assert error is BlobSourceChangedError
+        assert "3.mp4 changed" in message
 
 
 def test_decode_errors_are_skipped_in_dataloader_workers(tmp_path):
