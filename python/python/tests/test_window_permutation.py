@@ -7,9 +7,15 @@ import contextlib
 import pickle
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
-from lancedb.permutation import Permutation, Permutations, permutation_builder
+from lancedb.permutation import (
+    Permutation,
+    Permutations,
+    WindowBatch,
+    permutation_builder,
+)
 
 from utils import TableServer, mock_remote_table
 
@@ -552,3 +558,459 @@ def test_streaming_block_reads_use_ranges(tmp_path, monkeypatch):
         server.missing = {9}
         with pytest.raises(ValueError, match="offset 9"):
             list(StreamingDataset(remote, num_splits=1, shuffle=False, block_size=7))
+
+
+def _assert_same(actual, expected):
+    """Equal in type, shape and value, for anything a format returns."""
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_same(actual[key], expected[key])
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for pair in zip(actual, expected):
+            _assert_same(*pair)
+    elif isinstance(expected, pa.RecordBatch):
+        assert actual.schema.equals(expected.schema, check_metadata=True)
+        assert actual.equals(expected)
+    elif hasattr(expected, "dtype"):
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        assert (actual == expected).all()
+    else:
+        assert actual == expected
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_shared_rows_are_read_and_transformed_once(tmp_path, remote, shuffle):
+    """Windows of 16 rows, one row apart, in batches of 8, over two episodes."""
+    data = pa.table({"episode": [0] * 24 + [1] * 40, "id": range(64)})
+    table = lancedb.connect(tmp_path).create_table("frames", data)
+    server = TableServer(table)
+    with mock_remote_table(server) as remote_table:
+        frames = remote_table if remote else table
+        builder = permutation_builder(frames).windows(16, stride=1, key="episode")
+        plan = (builder.shuffle(seed=1) if shuffle else builder).execute()
+        windows = _windows(frames, plan)
+        expected = list(windows.iter(8))
+        assert sum(len(batch) for batch in expected) == 9 + 25
+
+        transformed = []
+
+        def transform(rows):
+            transformed.append(rows.column("id").to_pylist())
+            return rows
+
+        def rows_requested():
+            filters = [body.get("filter") or "" for body in server.query_bodies]
+            return [f.count(",") + 1 for f in filters if " IN " in f.upper()]
+
+        server.query_bodies.clear()
+        shared = windows.with_shared_rows().with_transform(transform)
+        batches = list(shared.iter(8))
+
+    distinct = [sorted({i for w in _ids(batch) for i in w}) for batch in expected]
+    assert transformed == distinct
+    assert [batch.rows.num_rows for batch in batches] == [len(ids) for ids in distinct]
+    if remote:
+        assert rows_requested() == [len(ids) for ids in distinct]
+    if not shuffle:
+        # Two episodes meet in the second batch: 1 window of one, 7 of the other.
+        assert [len(ids) for ids in distinct] == [23, 16 + 22, 23, 23, 17]
+    for batch, windows_of_batch in zip(batches, expected):
+        _assert_same(batch.assemble(), windows_of_batch)
+
+
+@pytest.mark.parametrize(
+    "format", ["arrow", "python", "python_col", "torch", "torch_dict", "map"]
+)
+def test_shared_rows_assemble_into_the_usual_batch(tmp_path, format):
+    if format.startswith("torch"):
+        pytest.importorskip("torch")
+    vectors = pa.array(np.arange(80, dtype=np.float32))
+    data = pa.table(
+        {
+            "id": range(40),
+            "valid": [i % 3 != 0 for i in range(40)],
+            "state": pa.FixedSizeListArray.from_arrays(vectors, 2),
+            "text": [None if i % 5 == 0 else f"frame {i}" for i in range(40)],
+            "image": [bytes([i]) * i for i in range(40)],
+            "boxes": [None if i % 7 == 0 else [i] * (i % 4) for i in range(40)],
+            "pose": [{"x": i, "name": f"pose {i}"} for i in range(40)],
+        }
+    )
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(4, stride=1).shuffle(seed=2).execute()
+    windows = Permutation.from_tables(frames, plan)
+    if format == "map":
+        windows = windows.map(lambda row: {**row, "copy": row["id"]})
+    else:
+        if format.startswith("torch"):
+            windows = windows.select_columns(["id", "valid", "state"])
+        windows = windows.with_format(format)
+    shared = windows.with_shared_rows()
+    assert shared.schema == windows.schema
+    assert len(shared) == len(windows) == 37
+    for offsets in ([3, 0, 1, 3], [5], list(range(37))):
+        batch = shared.take_offsets(offsets)
+        assert len(batch) == len(offsets)
+        assert batch.indices["id"].shape == (len(offsets), 4)
+        _assert_same(batch.assemble(), windows.take_offsets(offsets))
+    _assert_same(shared[-1].assemble(), windows.take_offsets([36]))
+    assert [len(batch) for batch in shared.iter(10)] == [10, 10, 10, 7]
+    assert [len(batch) for batch in shared.with_batch_size(10)] == [10, 10, 10]
+    assert isinstance(
+        shared.with_shared_rows(False).take_offsets([0]), type(batch.rows)
+    )
+
+
+def test_shared_rows_of_no_windows(frames):
+    plan = permutation_builder(frames).windows(3, key="episode").execute()
+    windows = _windows(frames, plan)
+    batch = windows.with_shared_rows().take_offsets([])
+    assert len(batch) == 0
+    _assert_same(batch.assemble(), windows.take_offsets([]))
+
+
+def test_shared_rows_survive_pickle(tmp_path):
+    frames = lancedb.connect(tmp_path).create_table("frames", _frames())
+    plan = permutation_builder(frames).windows(4, stride=1, key="episode").execute()
+    shared = _windows(frames, plan).with_shared_rows()
+    batch = pickle.loads(pickle.dumps(shared)).take_offsets([0, 1])
+    assert batch.rows["id"].to_pylist() == [0, 1, 2, 3, 4]
+    assert pickle.loads(pickle.dumps(batch)).assemble() == batch.assemble()
+
+
+def test_shared_rows_in_a_dataloader(tmp_path):
+    torch = pytest.importorskip("torch")
+    frames = lancedb.connect(tmp_path).create_table("frames", _frames())
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    windows = Permutation.from_tables(frames, plan).with_format("torch_dict")
+    seen = []
+    for batch in torch.utils.data.DataLoader(
+        windows.with_shared_rows(), batch_size=4, collate_fn=WindowBatch.assemble
+    ):
+        seen += batch["id"].tolist()
+    assert seen == [[start, start + 1, start + 2] for start in _expected_starts(3, 1)]
+
+
+def test_shared_rows_reject_what_they_cannot_assemble(frames):
+    with pytest.raises(ValueError, match="windows"):
+        Permutation.identity(frames).with_shared_rows()
+    rows = permutation_builder(frames).execute()
+    with pytest.raises(ValueError, match="windows"):
+        Permutation.from_tables(frames, rows).with_shared_rows()
+
+    plan = permutation_builder(frames).windows(3, key="episode").execute()
+    shared = _windows(frames, plan).with_shared_rows()
+    batch = shared.with_transform(lambda rows: rows["id"].to_numpy()).take_offsets([0])
+    assert batch.rows[batch.indices["id"]].tolist() == [[0, 1, 2]]
+    with pytest.raises(TypeError, match="indices"):
+        batch.assemble()
+    with pytest.raises(ValueError, match="positions"):
+        rows = shared.take_offsets([0]).rows
+        past_the_end = dict.fromkeys(rows.schema.names, np.array([[3]]))
+        WindowBatch(rows, past_the_end).assemble()
+
+
+def _decode(rows: pa.RecordBatch) -> list[dict]:
+    """A transform of rows that renames what it decodes."""
+    return [{"pixels": np.full((2, 2), i)} for i in rows["id"].to_pylist()]
+
+
+def test_streaming_shared_rows_give_the_same_samples(frames):
+    plan = _streaming_plan(frames)
+    usual = _streaming(frames, plan, transform=None)
+    shared = _streaming(frames, plan, transform=None, shared_rows=True)
+    assert list(shared) == list(usual)
+    assert 0 < shared.bytes_loaded < usual.bytes_loaded
+
+    decoded = []
+
+    def decode(rows):
+        decoded.append(rows["id"].to_pylist())
+        return _decode(rows)
+
+    dataset = _streaming(frames, plan, transform=decode, shared_rows=True)
+    samples = [sample["pixels"] for sample in dataset]
+    assert all(sample.shape == (3, 2, 2) for sample in samples)
+    ids = [sample[:, 0, 0].tolist() for sample in samples]
+    assert ids == list(_streaming(frames, plan))
+    assert all(rows == sorted(set(rows)) for rows in decoded)
+
+    rows_plan = permutation_builder(frames).split_random(fixed=2, seed=1).execute()
+    with pytest.raises(ValueError, match="shared_rows"):
+        _streaming(frames, rows_plan, shared_rows=True)
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_streaming_shared_rows_do_not_change_checkpoints(frames, before):
+    """A checkpoint can be resumed with or without shared rows."""
+    plan = _streaming_plan(frames)
+    expected = list(_streaming(frames, plan, transform=None))
+    for stop in (1, 6, 7):
+        states = []
+        for shared_rows in (before, not before):
+            dataset = _streaming(frames, plan, transform=None, shared_rows=shared_rows)
+            iterator = iter(dataset)
+            head = [next(iterator) for _ in range(stop)]
+            states.append(dataset.state_dict())
+            iterator.close()
+            assert head == expected[:stop]
+        assert states[0] == states[1]
+        resumed = _streaming(frames, plan, transform=None, shared_rows=not before)
+        resumed.load_state_dict(states[0])
+        assert head + list(resumed) == expected
+
+
+@pytest.mark.parametrize("mode", ["fill", "skip"])
+def test_streaming_shared_rows_fail_every_window_of_a_bad_row(frames, mode):
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    calls = []
+
+    def transform(rows):
+        ids = rows["id"].to_pylist()
+        calls.append(ids)
+        if 4 in ids:
+            raise RuntimeError("bad row")
+        return [{"id": i} for i in ids]
+
+    options = {}
+    if mode == "fill":
+        options["repair"] = lambda error, window: {"repaired": _ids(window)[0]}
+    dataset = _streaming(
+        frames,
+        plan,
+        transform=transform,
+        shared_rows=True,
+        on_transform_error=mode,
+        **options,
+    )
+    samples = list(dataset)
+    bad = [2, 3, 4]
+    expected = [
+        {"repaired": [s, s + 1, s + 2]} if s in bad else {"id": [s, s + 1, s + 2]}
+        for s in _expected_starts(3, 1)
+        if mode == "fill" or s not in bad
+    ]
+    assert samples == expected
+    assert (dataset.rows_filled, dataset.rows_skipped) == (
+        (3, 0) if mode == "fill" else (0, 3)
+    )
+    # The first two fetches, of windows 0-2 and 3-5, fail and are retried by row.
+    assert calls.count([4]) == 2
+
+    with pytest.raises(RuntimeError, match="bad row"):
+        list(_streaming(frames, plan, transform=transform, shared_rows=True))
+
+
+def test_shared_rows_indices_use_output_names(frames):
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    shared = _windows(frames, plan).select_columns(["id"]).with_shared_rows()
+    expected = [[0, 1, 2], [1, 2, 3]]
+
+    renamed = shared.rename_column("id", "frame").take_offsets([0, 1])
+    assert list(renamed.indices) == ["frame"]
+    assert renamed.indices["frame"].tolist() == expected
+
+    def add_column(rows):
+        ids = rows["id"].to_numpy()
+        return {"id": ids, "double": ids * 2}
+
+    added = shared.with_transform(add_column).take_offsets([0, 1])
+    assert list(added.indices) == ["id", "double"]
+    double = added.rows["double"][added.indices["double"]]
+    assert double.tolist() == [[0, 2, 4], [2, 4, 6]]
+
+    decoded = shared.with_transform(_decode).take_offsets([0, 1])
+    assert list(decoded.indices) == ["pixels"]
+    assert decoded.assemble()[1]["pixels"][:, 0, 0].tolist() == expected[1]
+
+
+@pytest.mark.parametrize("labeled", [0, 1])
+def test_shared_rows_reject_rows_with_different_keys(frames, labeled):
+    """Whether or not the first row has the extra key."""
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    shared = Permutation.from_tables(frames, plan).with_shared_rows()
+    batch = shared.map(
+        lambda row: {**row, "label": 1} if row["id"] % 2 == labeled else row
+    ).take_offsets([0, 1])
+    with pytest.raises(ValueError, match="same keys"):
+        batch.assemble()
+
+
+@pytest.mark.parametrize("mode", ["fill", "skip"])
+@pytest.mark.parametrize("problem", ["shapes", "keys"])
+def test_streaming_shared_rows_isolate_windows_that_cannot_be_built(
+    frames, mode, problem
+):
+    """Row 4 does not fit with its neighbors, so only its windows fail."""
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+
+    def transform(rows):
+        out = []
+        for i in rows["id"].to_pylist():
+            size = 3 if i == 4 and problem == "shapes" else 2
+            row = {"pixels": np.full(size, i)}
+            if i == 4 and problem == "keys":
+                row["label"] = 1
+            out.append(row)
+        return out
+
+    options = {"repair": lambda _, window: _ids(window)[0]} if mode == "fill" else {}
+    dataset = _streaming(
+        frames,
+        plan,
+        transform=transform,
+        shared_rows=True,
+        on_transform_error=mode,
+        **options,
+    )
+    samples = [
+        ("repaired", sample)
+        if isinstance(sample, list)
+        else ("built", sample["pixels"][:, 0].tolist())
+        for sample in dataset
+    ]
+    bad = [2, 3, 4]
+    assert samples == [
+        ("repaired" if s in bad else "built", [s, s + 1, s + 2])
+        for s in _expected_starts(3, 1)
+        if mode == "fill" or s not in bad
+    ]
+    assert (dataset.rows_filled, dataset.rows_skipped) == (
+        (3, 0) if mode == "fill" else (0, 3)
+    )
+
+    with pytest.raises(ValueError):
+        list(_streaming(frames, plan, transform=transform, shared_rows=True))
+
+
+def test_streaming_shared_rows_do_not_skip_a_wrong_return_type(frames):
+    dataset = _streaming(
+        frames,
+        _streaming_plan(frames),
+        transform=lambda rows: rows["id"].to_pylist(),
+        shared_rows=True,
+        on_transform_error="skip",
+    )
+    with pytest.raises(TypeError, match="one dict per row"):
+        list(dataset)
+
+
+def test_streaming_shared_rows_allow_other_keys_in_other_windows(frames):
+    """Only frames of episode 12 have a label, and no window spans two episodes."""
+    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
+    calls = []
+
+    def transform(rows):
+        calls.append(rows["id"].to_pylist())
+        return [
+            {"id": row["id"], **({"label": 1} if row["episode"] == 12 else {})}
+            for row in rows.to_pylist()
+        ]
+
+    samples = list(_streaming(frames, plan, transform=transform, shared_rows=True))
+    assert samples == [
+        {"id": [s, s + 1, s + 2], **({"label": [1, 1, 1]} if 12 <= s < 24 else {})}
+        for s in _expected_starts(3, 1)
+    ]
+    # One fetch holds frames of both episode 11 and episode 12.
+    assert any(11 in ids and 12 in ids for ids in calls)
+
+
+@pytest.mark.parametrize("kind", ["numpy", "torch"])
+def test_shared_rows_stack_only_windows_without_missing_values(tmp_path, kind):
+    """Row 2 has no image. It is last, in the middle and first in windows 0 to 2."""
+    if kind == "torch":
+        full = pytest.importorskip("torch").full
+    else:
+        full = np.full
+    data = pa.table({"id": range(6)})
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(3, stride=1).execute()
+    windows = Permutation.from_tables(frames, plan).with_shared_rows()
+    batch = windows.map(
+        lambda row: {"pixels": None if row["id"] == 2 else full((2,), row["id"])}
+    ).take_offsets([0, 1, 2, 3])
+    *with_missing, complete = [window["pixels"] for window in batch.assemble()]
+    assert [
+        [None if value is None else value.tolist() for value in pixels]
+        for pixels in with_missing
+    ] == [
+        [[0, 0], [1, 1], None],
+        [[1, 1], None, [3, 3]],
+        [None, [3, 3], [4, 4]],
+    ]
+    assert all(isinstance(pixels, list) for pixels in with_missing)
+    assert complete.shape == (3, 2)
+    assert complete.tolist() == [[3, 3], [4, 4], [5, 5]]
+
+
+@pytest.mark.parametrize("columns", [False, True])
+@pytest.mark.parametrize("kind", ["numpy", "torch"])
+def test_shared_rows_copy_arrays_that_are_not_stacked(tmp_path, kind, columns):
+    """Changing a window in place does not change windows that share its rows."""
+    if kind == "torch":
+        full = pytest.importorskip("torch").full
+    else:
+        full = np.full
+    data = pa.table({"id": range(4)})
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(3, stride=1).execute()
+
+    def decode(rows):
+        # Without an image for row 2, no window can be one stacked array.
+        ids = rows["id"].to_pylist()
+        pixels = [None if i == 2 else full((2,), i) for i in ids]
+        return {"pixels": pixels} if columns else [{"pixels": p} for p in pixels]
+
+    windows = Permutation.from_tables(frames, plan).with_transform(decode)
+    batch = windows.with_shared_rows().take_offsets([0, 1])
+
+    def assemble():
+        windows = batch.assemble()
+        return windows["pixels"] if columns else [w["pixels"] for w in windows]
+
+    first, second = assemble()
+    assert first[1].tolist() == second[0].tolist() == [1, 1]
+    first[1] += 10
+    assert first[1].tolist() == [11, 11]
+    assert second[0].tolist() == [1, 1]
+    assert assemble()[0][1].tolist() == [1, 1]
+
+
+def test_streaming_shared_rows_pass_every_error_of_a_window_to_the_handler(tmp_path):
+    """Rows 3 and 4 fail in different ways, and only window [2, 3, 4] has row 4."""
+    data = pa.table({"id": range(5)})
+    frames = lancedb.connect(tmp_path).create_table("frames", data)
+    plan = permutation_builder(frames).windows(3, stride=1).execute()
+
+    def transform(rows):
+        ids = rows["id"].to_pylist()
+        if 3 in ids:
+            raise ValueError("row 3")
+        if 4 in ids:
+            raise RuntimeError("row 4")
+        return [{"id": i} for i in ids]
+
+    def stream(handler):
+        return _streaming(
+            frames,
+            plan,
+            transform=transform,
+            shared_rows=True,
+            on_transform_error=handler,
+        )
+
+    with pytest.raises(RuntimeError, match="row 4"):
+        list(stream(lambda error: isinstance(error, ValueError)))
+
+    seen = []
+    dataset = stream(lambda error: seen.append(str(error)) or True)
+    assert list(dataset) == [{"id": [0, 1, 2]}]
+    assert dataset.rows_skipped == 2
+    # The whole fetch, then window [1, 2, 3], then both errors of window [2, 3, 4].
+    assert seen == ["row 3", "row 3", "row 3", "row 4"]
