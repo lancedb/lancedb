@@ -2368,8 +2368,9 @@ class StreamingDataset(IterableDataset):
         ```
 
         Define the callable at module level, so that DataLoader workers can
-        unpickle it.  Every other failure then stops iteration, including a
-        temporary read failure.
+        unpickle it.  Every other failure then stops iteration.  A failed read is
+        retried once per row, and iteration stops if the retry fails too, even
+        when the failure is temporary.
 
         Skipping weakens the elastic-determinism guarantee at the end of the
         epoch: splits that lose more rows than others run dry earlier, and

@@ -495,7 +495,8 @@ ds = StreamingDataset(
 
 Clips that don't decode are skipped. Every other failure stops training: a changed
 digest, a clip past the end of a shortened file, a deleted file, or a server error.
-A temporary read failure stops training too. This also works on `db://` tables.
+A failed read is retried once per row, and training stops if the retry fails too,
+even when the failure is temporary. This also works on `db://` tables.
 
 Define the callable, the error and the transform at the top level of a module, not
 as a lambda or a nested function. DataLoader workers that start with `spawn` or

@@ -603,25 +603,52 @@ def external_dataset(table, blob_columns=RANGE, num_splits=1, **kwargs):
     )
 
 
+def shortened_read_error(table):
+    """Return the error of reading the shortened file's range from the table."""
+    hits = table.search().where(f"id = {SHORTENED}").with_row_id(True).to_list()
+    with pytest.raises(Exception) as raised:
+        table.fetch_blob_ranges("video", [(hits[0]["_rowid"], 1, 10)])
+    return raised.value
+
+
 def test_shortened_file_stops_with_a_decode_error_callable(shortened_table):
+    expected = shortened_read_error(shortened_table)
     ds = external_dataset(
         shortened_table, transform=decode_checked, on_transform_error=skip_bad_clips
     )
-    with pytest.raises(Exception) as raised:
+    # The read fails, so the digest check never sees this row.
+    with pytest.raises(type(expected)) as raised:
         list(ds)
-    # The fetch fails, so the digest check never sees this row.
-    assert not isinstance(raised.value, (BlobSourceChangedError, ClipDecodeError))
+    assert str(raised.value) == str(expected)
 
 
 def test_shortened_file_stops_dataloader_workers(shortened_table):
+    expected = shortened_read_error(shortened_table)
     ds = external_dataset(
         shortened_table,
         num_splits=2,
         transform=decode_checked,
         on_transform_error=skip_bad_clips,
     )
-    error, _ = worker_error(ds, torch.utils.data.DataLoader)
-    assert not issubclass(error, (BlobSourceChangedError, ClipDecodeError))
+    error, message = worker_error(ds, torch.utils.data.DataLoader)
+    assert error is type(expected)
+    assert str(expected) in message
+
+
+def test_decode_errors_are_skipped_in_dataloader_workers(tmp_path):
+    table, _ = make_external_table(tmp_path)
+    ds = external_dataset(
+        table,
+        num_splits=2,
+        transform=decode_checked,
+        on_transform_error=skip_bad_clips,
+    )
+    got = [int(row["id"]) for row in in_workers(ds, torch.utils.data.DataLoader)]
+    assert len(got) == len(set(got))
+    assert UNDECODABLE not in got
+    # The splits are rows 0-2 and 3-5. A skipped row can end the epoch one cycle
+    # early, so only the first two good rows of each split are certain.
+    assert {0, 2, 3, 4} <= set(got)
 
 
 def test_decode_errors_are_skipped_with_a_decode_error_callable(tmp_path):
