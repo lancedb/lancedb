@@ -175,6 +175,7 @@ from .query import (
     _filter_to_sql,
     _needs_read_snapshot,
     _normalize_ranked_batch_size,
+    _search_embedding_configs,
     _validate_u32_query_option,
 )
 from .util import (
@@ -13510,12 +13511,11 @@ class AsyncTable:
             if vector_column_name is None and query_type == "auto":
                 return None, None
 
-            metadata = schema.metadata
-            configs = {
-                obj["vector_column"]: obj
-                for obj in _parse_embedding_function_metadata(metadata)
-            }
+            configs = _search_embedding_configs(schema)
             matched = _embedding_for_column(configs, vector_column_name)
+            if operator is not None and matched is not None:
+                # Both automatic vector and hybrid searches require an embedding.
+                raise ValueError("operator requires a string full-text query")
 
             def resolve_embedding() -> Optional[EmbeddingFunctionConfig]:
                 self._embedding_function_cache.retain(configs)
@@ -13616,8 +13616,6 @@ class AsyncTable:
                 )
                 vector_query = await make_embedding(embedding_conf, query)
 
-        if operator is not None and query_type != "fts":
-            raise ValueError("operator requires a string full-text query")
         if query_type == "vector":
             builder = self.query().nearest_to(vector_query)
             if isinstance(query, str):

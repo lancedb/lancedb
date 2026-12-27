@@ -54,7 +54,10 @@ from lancedb.background_loop import LOOP
 from . import __version__
 from .arrow import AsyncRecordBatchReader, _empty_table_for_schema
 from .dependencies import pandas as pd
-from .embeddings.registry import _embedding_for_column
+from .embeddings.registry import (
+    _embedding_for_column,
+    _parse_embedding_function_metadata,
+)
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
@@ -2855,6 +2858,14 @@ def _cap_namespace_batches(
     return pa.RecordBatchReader.from_batches(reader.schema, batches())
 
 
+def _search_embedding_configs(schema: pa.Schema):
+    """Look up stored configurations without initializing embedding models."""
+    return {
+        obj["vector_column"]: obj
+        for obj in _parse_embedding_function_metadata(schema.metadata)
+    }
+
+
 def _table_embedding_functions(
     table: "Table", schema: Optional[pa.Schema]
 ) -> Dict[str, "EmbeddingFunctionConfig"]:
@@ -2951,6 +2962,18 @@ class LanceQueryBuilder(ABC):
             operator = FullTextOperator(operator)
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
+            if query_type == "auto" and vector_column_name is not None:
+                # A matching embedding makes this a vector search. Decide before
+                # restoring a model or sending the query to a provider.
+                if _uses_builtin_embedding_functions(table):
+                    configs = _search_embedding_configs(
+                        schema if schema is not None else table.schema
+                    )
+                else:
+                    configs = table.embedding_functions
+                if _embedding_for_column(configs, vector_column_name) is not None:
+                    raise ValueError("operator requires a string full-text query")
+                query_type = "fts"
         if query_type != "fts":
             _validate_query_vector(query)
 
@@ -2987,9 +3010,6 @@ class LanceQueryBuilder(ABC):
         query, query_type = cls._resolve_query(
             table, query, query_type, vector_column_name, schema=schema
         )
-
-        if operator is not None and query_type != "fts":
-            raise ValueError("operator requires a string full-text query")
 
         if query_type == "hybrid":
             return LanceHybridQueryBuilder(

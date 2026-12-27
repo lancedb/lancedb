@@ -2816,6 +2816,62 @@ async def test_query_with_f16(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("select_column", [False, True])
+async def test_auto_search_rejects_fts_operator_before_embedding(
+    tmp_path, monkeypatch, async_api, indexed, select_column
+):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vec-1",
+        function=MockTextEmbeddingFunction.create(),
+    )
+    data = pa.table({"text": ["apple juice", "apple cider"]})
+    if select_column:
+        data = data.append_column(
+            "plain", pa.array([[1.0, 0.0], [0.0, 1.0]], pa.list_(pa.float32(), 2))
+        )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("docs", data, embedding_functions=[config])
+    if indexed:
+        table.create_index("text", config=FTS())
+
+    # Reopen without a cached model. Even a provider that fails on startup
+    # must not mask the operator validation error.
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("docs")
+    else:
+        table = db.open_table("docs")
+
+    def unexpected_embedding(*args, **kwargs):
+        pytest.fail("a full-text operator must not invoke the embedding model")
+
+    monkeypatch.setattr(MockTextEmbeddingFunction, "__init__", unexpected_embedding)
+    monkeypatch.setattr(
+        MockTextEmbeddingFunction, "compute_query_embeddings", unexpected_embedding
+    )
+
+    async def search(**kwargs):
+        query = table.search(
+            "apple juice", operator="AND", fts_columns="text", **kwargs
+        )
+        return await query if async_api else query
+
+    with pytest.raises(ValueError, match="operator requires a string full-text query"):
+        await search(vector_column_name="`vec-1`" if select_column else None)
+
+    # A different column without an embedding still allows automatic FTS.
+    if select_column:
+        query = await search(vector_column_name="plain")
+    else:
+        query = await search(query_type="fts")
+    rows = await query.to_list() if async_api else query.to_list()
+    assert [row["text"] for row in rows] == ["apple juice"]
+
+
+@pytest.mark.asyncio
 async def test_query_search_auto(mem_db_async: AsyncConnection):
     nrows = 1000
     data = pa.table(
