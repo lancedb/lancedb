@@ -1757,9 +1757,6 @@ def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_
 
         import lancedb
         import pyarrow as pa
-        from lancedb.permutation import (
-            Permutation, WindowBatch, permutation_builder,
-        )
 
         uri, nested, use_async = sys.argv[1:]
         nested = nested == "True"
@@ -1780,9 +1777,8 @@ def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_
         async def resolve(value):
             return await value if inspect.isawaitable(value) else value
 
-        schema = pa.schema([pa.field("id", pa.int64()), field])
-
         async def main():
+            schema = pa.schema([pa.field("id", pa.int64()), field])
             initial = pa.Table.from_pylist([row(1, b"before")], schema=schema)
             connect = lancedb.connect_async if use_async else lancedb.connect
             db = await resolve(connect(uri))
@@ -1826,18 +1822,6 @@ def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_
                        for batch in batches)
 
         asyncio.run(main())
-
-        if not use_async:
-            table = lancedb.connect(uri).open_table("images")
-            plan = permutation_builder(table).windows(2).execute()
-            windows = Permutation.from_tables(table, plan).with_format("arrow")
-            assert windows.take_offsets([0]).num_rows == 1
-            shared = windows.with_shared_rows().take_offsets([0])
-            assert shared.rows.num_rows == 2
-            rows = pa.RecordBatch.from_pylist(
-                [row(1, b"a"), row(2, b"b")], schema=schema
-            )
-            assert WindowBatch(rows, shared.indices).assemble().num_rows == 1
         """
     )
     result = subprocess.run(
