@@ -409,6 +409,41 @@ def _copy_pack_buffer(buffer: dict, *, labeled: bool) -> dict[str, list[int]]:
     return copied
 
 
+def _owned_split_progress(
+    states: list[dict],
+    num_splits: int,
+    get_progress: Callable[[dict, int], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return each split's progress from its owners, which must all agree."""
+    owners: dict[int, tuple[dict[str, Any], int]] = {}
+    for state in states:
+        rank = state["rank"]
+        for split in state["owned_splits"]:
+            if not 0 <= split < num_splits:
+                raise ValueError(f"invalid owned split {split} for rank {rank}")
+            progress = get_progress(state, split)
+            previous, previous_rank = owners.setdefault(split, (progress, rank))
+            if progress != previous:
+                differences = ", ".join(
+                    name
+                    if name == "pack buffer"
+                    else f"{name} {previous[name]} != {progress[name]}"
+                    for name in progress
+                    if progress[name] != previous[name]
+                )
+                raise ValueError(
+                    f"checkpoint progress disagrees for split {split} "
+                    f"between ranks {previous_rank} and {rank}: {differences}"
+                )
+    for split in range(num_splits):
+        if split not in owners:
+            ranks = [state["rank"] for state in states]
+            raise ValueError(
+                f"no owner for split {split} in checkpoints from ranks {ranks}"
+            )
+    return [owners[split][0] for split in range(num_splits)]
+
+
 class _PackedTokenBuffer:
     """A queue of immutable token slices; only emitted blocks are materialized.
 
@@ -2408,6 +2443,9 @@ class StreamingDataset(IterableDataset):
         deterministically; in multi-rank training each rank must save its
         own ``state_dict`` and the states must be combined with
         ``merge_state_dicts`` before resuming on a different topology.
+        When ranks read the same data, use ``"raise"`` or ``"fill"``.
+        With ``"skip"``, ``"warn"``, or a callable that skips, those ranks
+        can train on different samples even when their saved cursors agree.
         Prefer the ``filter`` parameter when bad rows can be expressed as a
         SQL predicate (e.g. ``"col IS NOT NULL"``) — filtering happens before
         splits are built, so every guarantee is fully preserved.
@@ -5144,14 +5182,21 @@ class StreamingDataset(IterableDataset):
         boundary, so calling this method after one has started raises
         ``RuntimeError`` instead of returning stale producer state.
 
-        In row mode, the returned dict is topology-independent at global step
-        boundaries. ``positions_consumed_per_split`` records how far each
-        split's permutation has advanced, which can differ from the sample
-        count when ``on_transform_error`` skips rows. ``StreamingDataLoader``
-        combines worker state in its parent process. Combine state dicts from
-        every rank with
-        [merge_state_dicts][lancedb.streaming.StreamingDataset.merge_state_dicts]
-        before resuming on a different topology.
+        The dict records this reader's ``rank`` and ``owned_splits``
+        (including splits with no progress). In row mode,
+        ``positions_consumed_per_split`` records how far each split's
+        permutation has advanced, which can differ from the sample count
+        when ``on_transform_error`` skips rows.
+
+        Entries for unowned splits are estimates, not recorded progress. One
+        rank's state can be right for the other ranks only if all ranks have taken
+        the same number of steps. The estimates can also lag behind after
+        ``load_state_dict`` or when using
+        [StreamingDataLoader][lancedb.streaming.StreamingDataLoader], which
+        replays rows on the other ranks. The safe way to resume is to combine the
+        state dicts from every rank with
+        [merge_state_dicts][lancedb.streaming.StreamingDataset.merge_state_dicts],
+        which takes each split only from its owners.
 
         Packed state includes partial token buffers and emitted block counts
         for every logical split. When packing is sharded, merge every rank
@@ -5169,6 +5214,8 @@ class StreamingDataset(IterableDataset):
                 f"{self._checkpoint_invalid_reason}. Load the last valid "
                 "checkpoint into a fresh dataset before continuing."
             )
+        if not self._consumer_iterator_active:
+            self._refresh_rank()
         state = self._checkpoint_snapshot()
         if self._pack_sequences is not None:
             rank_blocks = [
@@ -5191,7 +5238,11 @@ class StreamingDataset(IterableDataset):
                     "split assigned to this rank has the same consumed-sample "
                     "count. Consume more batches before calling state_dict()."
                 )
-        return state
+        return dict(
+            state,
+            rank=self._rank,
+            owned_splits=list(self._rank_splits),
+        )
 
     @property
     def _perm_fingerprint(self) -> str:
@@ -5872,25 +5923,29 @@ class StreamingDataset(IterableDataset):
 
     @staticmethod
     def merge_state_dicts(states: list[dict]) -> dict:
-        """Merge state dicts saved by different ranks into one exact state.
+        """Combine per-rank checkpoints for resuming on any supported topology.
 
-        In row mode, each rank records exact consumer-committed progress for
-        its own splits and lower bounds for the rest, so elementwise maxima
-        recover both sample counts and permutation positions. In packed mode,
-        the state that emitted the most blocks for each logical split supplies
-        that split's permutation position and partial token buffer. Packed
-        states must cover every rank at the same global step.
+        Take each split's progress from its owners. Every split must have an
+        owner, and readers that share a split must agree on its progress. Save
+        the dataset states at the same trainer checkpoint as the model and
+        optimizer. The merge compares data cursors and cannot verify the
+        trainer step.
 
-        Raises ``ValueError`` if the states are empty, were not produced by
-        the same run, or do not represent the same global step.
+        In row mode, progress is the sample count and permutation position.
+        Distinct splits can have different progress. In packed mode, progress
+        is the emitted-block count, consumed-sample count, and partial token
+        buffer. The emitted-block counts must also agree across splits.
 
-        The merge is always all-to-all and topology-agnostic: collect the
-        ``state_dict()`` from every rank of the *previous* run into
-        one list, merge that whole list, and hand the identical merged result
-        to every rank of the *next* run — regardless of whether the
-        topology grew, shrank, or stayed the same. There is no pairwise or
-        subset merging step, because each split's exact state is only known to
-        whichever iterator owned that split.
+        Raises ``ValueError`` for empty input, incompatible checkpoints,
+        missing split coverage, or conflicting progress. Merging only legacy
+        checkpoints without ownership keeps the furthest progress for each
+        split, with a warning. Mixing legacy and ownership-aware checkpoints
+        raises ``ValueError``.
+
+        Collect the ``state_dict()`` from every rank of the previous run in
+        one list, then pass the result to ``load_state_dict()`` on every rank
+        of the resumed run. An ownership-aware result represents the entire
+        checkpoint and carries no individual rank assignment.
 
         Examples
         --------
@@ -5904,19 +5959,18 @@ class StreamingDataset(IterableDataset):
             ds.load_state_dict(merged)  # same dict on every rank
         ```
 
-        The rank count on either side never affects the merge itself, since
-        ``merge_state_dicts`` only cares about the list of states it is
-        given.  Each split's position is recovered by elementwise maximum;
-        here rank 0 owned split 0 (and skipped two rows there) while rank 1
+        Here rank 0 owned split 0 (and skipped two rows there) while rank 1
         owned split 1 (and skipped one row):
 
         >>> rank0 = {
         ...     "shuffle_seed": 0, "num_splits": 2, "epoch": 0,
+        ...     "rank": 0, "owned_splits": [0],
         ...     "samples_consumed_per_split": [3, 3],
         ...     "positions_consumed_per_split": [5, 3],
         ... }
         >>> rank1 = {
         ...     "shuffle_seed": 0, "num_splits": 2, "epoch": 0,
+        ...     "rank": 1, "owned_splits": [1],
         ...     "samples_consumed_per_split": [3, 3],
         ...     "positions_consumed_per_split": [3, 4],
         ... }
@@ -5988,6 +6042,26 @@ class StreamingDataset(IterableDataset):
                         f"{state.get(key)!r} != {first.get(key)!r}"
                     )
 
+        ownership_aware = "owned_splits" in first
+        if any(("owned_splits" in state) != ownership_aware for state in states):
+            raise ValueError(
+                "cannot merge legacy checkpoints with ownership-aware checkpoints"
+            )
+        merged = dict(first)
+        if ownership_aware:
+            if any(state["owned_splits"] is None for state in states):
+                if len(states) == 1:
+                    return merged
+                raise ValueError("an already merged checkpoint must be loaded directly")
+            merged.pop("rank", None)
+            merged["owned_splits"] = None
+        else:
+            warnings.warn(
+                "Merging legacy StreamingDataset checkpoints without split "
+                "ownership using the legacy merge rules. Ownership cannot be verified.",
+                stacklevel=2,
+            )
+
         if packed:
             num_splits = first["num_splits"]
             for state in states:
@@ -6000,28 +6074,37 @@ class StreamingDataset(IterableDataset):
                             f"{key} must contain one entry per logical split"
                         )
 
+            def packed_progress(state: dict, split: int) -> dict[str, Any]:
+                buffers = state["pack_buffers"]
+                return {
+                    "blocks emitted": state["blocks_emitted_per_split"][split],
+                    "samples consumed": state["samples_consumed_per_split"][split],
+                    "pack buffer": buffers.get(split, buffers.get(str(split))),
+                }
+
+            if ownership_aware:
+                progress_by_split = _owned_split_progress(
+                    states, num_splits, packed_progress
+                )
+            else:
+                progress_by_split = [
+                    max(
+                        (packed_progress(state, split) for state in states),
+                        key=lambda progress: (
+                            progress["blocks emitted"],
+                            progress["samples consumed"],
+                        ),
+                    )
+                    for split in range(num_splits)
+                ]
+
             merged_consumed = []
             merged_emitted = []
             merged_buffers = {}
-            for split in range(num_splits):
-                owner = states[0]
-                owner_progress = (
-                    owner["blocks_emitted_per_split"][split],
-                    owner["samples_consumed_per_split"][split],
-                )
-                for state in states[1:]:
-                    progress = (
-                        state["blocks_emitted_per_split"][split],
-                        state["samples_consumed_per_split"][split],
-                    )
-                    if progress > owner_progress:
-                        owner = state
-                        owner_progress = progress
-                merged_consumed.append(owner["samples_consumed_per_split"][split])
-                merged_emitted.append(owner["blocks_emitted_per_split"][split])
-                buffer = owner["pack_buffers"].get(
-                    split, owner["pack_buffers"].get(str(split))
-                )
+            for split, progress in enumerate(progress_by_split):
+                merged_consumed.append(progress["samples consumed"])
+                merged_emitted.append(progress["blocks emitted"])
+                buffer = progress["pack buffer"]
                 if buffer is not None:
                     merged_buffers[split] = deepcopy(buffer)
 
@@ -6031,7 +6114,6 @@ class StreamingDataset(IterableDataset):
                     "step or do not cover every rank"
                 )
 
-            merged = dict(first)
             merged["samples_consumed_per_split"] = merged_consumed
             merged["blocks_emitted_per_split"] = merged_emitted
             merged["pack_buffers"] = merged_buffers
@@ -6051,18 +6133,36 @@ class StreamingDataset(IterableDataset):
                     "per logical split"
                 )
 
-        merged = dict(first)
-        merged["samples_consumed_per_split"] = [
-            max(per_split)
-            for per_split in zip(
-                *(state["samples_consumed_per_split"] for state in states)
-            )
-        ]
+        if ownership_aware:
+
+            def row_progress(state: dict, split: int) -> dict[str, Any]:
+                samples = state["samples_consumed_per_split"]
+                positions = state.get("positions_consumed_per_split", samples)
+                return {
+                    "samples consumed": samples[split],
+                    "position": positions[split],
+                }
+
+            progress_by_split = _owned_split_progress(states, num_splits, row_progress)
+            merged["samples_consumed_per_split"] = [
+                progress["samples consumed"] for progress in progress_by_split
+            ]
+            merged["positions_consumed_per_split"] = [
+                progress["position"] for progress in progress_by_split
+            ]
+            return merged
+
         all_positions = [
             state.get(
                 "positions_consumed_per_split", state["samples_consumed_per_split"]
             )
             for state in states
+        ]
+        merged["samples_consumed_per_split"] = [
+            max(per_split)
+            for per_split in zip(
+                *(state["samples_consumed_per_split"] for state in states)
+            )
         ]
         merged["positions_consumed_per_split"] = [
             max(per_split) for per_split in zip(*all_positions)
