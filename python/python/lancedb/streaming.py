@@ -3303,7 +3303,8 @@ class StreamingDataset(IterableDataset):
 
         Returns the batch and the error of each row whose bytes can't be fetched.
         Those rows hold null, and the transform stage applies
-        ``on_transform_error`` to them.
+        ``on_transform_error`` to them. Errors that always stop iteration are
+        raised instead.
         """
         errors: dict[int, Exception] = {}
         fetched: dict[str, pa.Array] = {}
