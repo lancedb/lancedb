@@ -192,8 +192,9 @@ class DropRouterEmbeddings(TextEmbeddingFunction):
         """Split `texts` by row count and by encoded size."""
         bounds, start, size = [], 0, 0
         for index, text in enumerate(texts):
-            # The comma or bracket next to each string counts too.
-            encoded = len(json.dumps(text, ensure_ascii=False).encode()) + 1
+            # Count escaped JSON and a ", " separator. Older HTTPX versions send
+            # both, and newer ones send less.
+            encoded = len(json.dumps(text)) + 2
             full = index - start == self.batch_size or size + encoded > MAX_INPUT_BYTES
             if full and index > start:
                 bounds.append((start, index))

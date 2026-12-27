@@ -154,10 +154,11 @@ def test_default_batch_is_32(droprouter_api):
 def test_requests_stay_under_the_size_limit(droprouter_api):
     requests, _ = droprouter_api
     func = DropRouterEmbeddings.create()
-    # Multi-byte text and escaped newlines are measured as sent, not as characters.
-    texts = ["\u6771\n" * 5_000 for _ in range(6)]
+    # Non-ASCII text and newlines are measured as escaped JSON, the largest form
+    # that a supported HTTPX version sends.
+    texts = ["\u6771\n" * 2_500 for _ in range(6)]
     assert len(func.compute_source_embeddings(texts)) == 6
-    assert [len(json.loads(r.content)["input"]) for r in requests] == [2, 2, 2]
+    assert [len(json.loads(r.content)["input"]) for r in requests] == [3, 3]
     assert all(len(r.content) <= 64 * 1024 for r in requests)
 
     # A text over the limit is sent alone, so the API reports it.
