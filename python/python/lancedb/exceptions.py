@@ -108,6 +108,10 @@ class SnapshotVerificationError(NotImplementedError):
     Plan the read again, for example by building a new permutation from the current
     table.
 
+    Building a permutation through a server also raises this if the server counts
+    another number of rows than it then returns, as can happen with a filter that
+    uses ``now()`` or ``random()``. Use a filter that always selects the same rows.
+
     This is a ``NotImplementedError`` because blob reads raised that before this
     type existed.
     """

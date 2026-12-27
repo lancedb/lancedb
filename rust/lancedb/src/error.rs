@@ -550,6 +550,10 @@ pub enum Error {
     /// snapshot that the read reached could not be compared, for example because
     /// the server did not report it. None of the rows or bytes that the read
     /// reached are returned.
+    ///
+    /// Building a permutation through a server also fails with this if the server
+    /// counts another number of rows than it then returns, as can happen with a
+    /// filter that uses `now()` or `random()`.
     #[snafu(display("LanceDBError: snapshot not verified: {message}"))]
     SnapshotVerification { message: String },
     /// External error pass through from user code.

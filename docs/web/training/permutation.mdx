@@ -333,6 +333,9 @@ snapshot it was built from. Reads raise `SnapshotVerificationError` instead of r
 A server's snapshot also depends on where the table is stored, so the same error is raised if you read through a server
 and the database was moved or copied to a different location after the permutation was built. Rebuild the permutation in both cases.
 
+Building a permutation through a server can also raise `SnapshotVerificationError` if its filter does not select the same
+rows each time, as with `now()` or `random()`. Use a fixed value instead, such as a timestamp computed once in your code.
+
 By default, a read is pinned by version only when the snapshot cannot be compared: the server does not report it, the
 table is in memory, the permutation was built by an earlier release, or the permutation was built from a table opened directly
 and is read through a server, or the other way round. In Python, make those cases an error too with
