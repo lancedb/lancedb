@@ -489,6 +489,27 @@ def test_in_memory_permutation_pickle_preserves_duplicate_plan_entries(mem_db):
     assert [row for batch in restored.iter(10) for row in batch] == expected
 
 
+def test_repeated_plan_entries_keep_their_positions(tmp_path):
+    db = connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": [10, 20, 30]}))
+    rows = base.search().with_row_id(True).to_arrow()
+    a, b, c = rows["_rowid"].to_pylist()
+    row_ids = pa.array([a, b, a, c, a], pa.uint64())
+    split_ids = pa.array([0] * 5, pa.uint64())
+    plan = db.create_table("plan", pa.table({"row_id": row_ids, "split_id": split_ids}))
+    permutation = Permutation.from_tables(base, plan).with_format("arrow")
+
+    expected = [10, 20, 10, 30, 10]
+    # Repeats within a batch, and across batches for every size.
+    for batch_size in range(1, 6):
+        batches = [batch["id"].to_pylist() for batch in permutation.iter(batch_size)]
+        assert batches == [
+            expected[start : start + batch_size] for start in range(0, 5, batch_size)
+        ]
+    taken = permutation.take_offsets([4, 1, 0, 0, 3])
+    assert taken["id"].to_pylist() == [10, 20, 10, 10, 30]
+
+
 def test_in_memory_permutations_pickle_keeps_planned_rows(mem_db):
     import copy
     import pickle
@@ -786,6 +807,80 @@ def test_bootstrap_sample_respects_filter(mem_db):
     data = permutation_tbl.search(None).to_arrow().to_pydict()
     assert len(data["row_id"]) == 100
     assert set(data["row_id"]).issubset(set(range(15, 20)))
+
+
+def _sampled_ids(table, builder):
+    plan = builder.execute()
+    rows = Permutation.from_tables(table, plan).take_offsets(range(plan.count_rows()))
+    return [row["id"] for row in rows]
+
+
+def test_weighted_sample_follows_the_weights(mem_db):
+    table = mem_db.create_table(
+        "base",
+        pa.table({"id": range(4), "w": pa.array([1.0, 0.0, 3.0, None], pa.float32())}),
+    )
+
+    def sample(seed):
+        builder = permutation_builder(table).filter("w IS NOT NULL")
+        return _sampled_ids(
+            table, builder.weighted_sample(20_000, "w", fixed=1, seed=seed)
+        )
+
+    ids = sample(42)
+    assert len(ids) == 20_000
+    assert set(ids) == {0, 2}
+    assert ids.count(2) / len(ids) == pytest.approx(0.75, abs=0.02)
+    assert sample(42) == ids
+    assert sample(43) != ids
+
+    with pytest.raises(ValueError, match="must not be null"):
+        permutation_builder(table).weighted_sample(10, "w", fixed=1).execute()
+    # An expression can stand in for the column.
+    builder = permutation_builder(table).weighted_sample(
+        100, "coalesce(w, 0) * CAST(id > 0 AS INT)", fixed=1, seed=1
+    )
+    assert set(_sampled_ids(table, builder)) == {2}
+
+
+def test_weighted_sample_without_replacement(mem_db):
+    table = mem_db.create_table("base", pa.table({"id": range(100)}))
+
+    # Row 0 has weight 0, so 99 rows can be drawn.
+    builder = permutation_builder(table).weighted_sample(
+        99, "id", replacement=False, fixed=1, seed=1
+    )
+    assert sorted(_sampled_ids(table, builder)) == list(range(1, 100))
+
+    plan = (
+        permutation_builder(table)
+        .weighted_sample(
+            30,
+            "id",
+            replacement=False,
+            counts=[20, 10],
+            seed=1,
+            split_names=["train", "validation"],
+        )
+        .execute()
+    )
+    splits = Permutations(table, plan)
+    train = {row["id"] for row in splits["train"].take_offsets(range(20))}
+    validation = {row["id"] for row in splits["validation"].take_offsets(range(10))}
+    assert len(train) == 20 and len(validation) == 10
+    assert not train & validation
+
+    with pytest.raises(ValueError, match="only 99 rows"):
+        permutation_builder(table).weighted_sample(
+            100, "id", replacement=False, fixed=1
+        ).execute()
+
+
+def test_weighted_sample_requires_exactly_one_size_arg(mem_db):
+    table = mem_db.create_table("base", pa.table({"id": range(10)}))
+    for sizes in ({}, {"fixed": 1, "counts": [10]}):
+        with pytest.raises(ValueError, match="Exactly one of"):
+            permutation_builder(table).weighted_sample(10, "id", **sizes)
 
 
 def test_bootstrap_sample_requires_exactly_one_size_arg(mem_db):

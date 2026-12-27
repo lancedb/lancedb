@@ -29,7 +29,7 @@ use lance_core::{ROW_ID, ROW_OFFSET};
 use lance_datafusion::planner::Planner;
 
 use super::sort::sort_by_column_chunked;
-use super::split::{SPLIT_ID_COLUMN, SplitStrategy};
+use super::split::{SAMPLE_WEIGHT_COLUMN, SPLIT_ID_COLUMN, SplitStrategy};
 use super::util::TemporaryDirectory;
 use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use crate::query::{ExecutableQuery, Query, QueryBase, Select};
@@ -362,6 +362,7 @@ impl FixedWindows {
     /// One row per window, with the columns `strategy` needs to split them.
     pub fn stream(self: &Arc<Self>, strategy: &SplitStrategy) -> Result<SendableRecordBatchStream> {
         let key_name = self.key.as_ref().map(|(name, _)| name.as_str());
+        // An expression to evaluate for every window, and the column it goes in.
         let mut calculation = None;
         let mut with_key = false;
         match strategy {
@@ -375,26 +376,31 @@ impl FixedWindows {
                 }
                 with_key = true;
             }
-            SplitStrategy::Calculated { calculation: sql } => {
+            SplitStrategy::Calculated { calculation: sql }
+            | SplitStrategy::Weighted { weight: sql, .. } => {
+                let column = match strategy {
+                    SplitStrategy::Weighted { .. } => SAMPLE_WEIGHT_COLUMN,
+                    _ => SPLIT_ID_COLUMN,
+                };
                 let schema = self.batch(0..0, WINDOW_START_COL, true)?.schema();
                 let planner = Planner::new(schema);
                 let expr = planner.optimize_expr(planner.parse_expr(sql)?)?;
-                calculation = Some(planner.create_physical_expr(&expr)?);
+                calculation = Some((column, planner.create_physical_expr(&expr)?));
             }
             _ => {}
         }
 
         let windows = self.clone();
         let make_batch = move |range: Range<u64>| -> Result<RecordBatch> {
-            let Some(calculation) = &calculation else {
+            let Some((column, calculation)) = &calculation else {
                 return windows.batch(range, ROW_ID, with_key);
             };
             let entries = windows.batch(range, WINDOW_START_COL, true)?;
-            let splits = calculation
+            let values = calculation
                 .evaluate(&entries)?
                 .into_array(entries.num_rows())?;
             Ok(RecordBatch::try_from_iter_with_nullable([
-                (SPLIT_ID_COLUMN, splits, true),
+                (*column, values, true),
                 (ROW_ID, entries[WINDOW_START_COL].clone(), false),
             ])?)
         };
@@ -752,6 +758,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sampled.count_rows(None).await.unwrap(), 200);
+
+        // A weight can use the key and the start of each window.
+        let weighted = builder()
+            .with_split_strategy(
+                SplitStrategy::Weighted {
+                    weight: "CASE WHEN episode = 'ep3' AND window_start > 28 THEN 2 ELSE 0 END"
+                        .into(),
+                    num_samples: 50,
+                    replacement: true,
+                    sizes: SplitSizes::Fixed(1),
+                    seed: Some(3),
+                },
+                None,
+            )
+            .build()
+            .await
+            .unwrap();
+        let starts = entries(&weighted).await;
+        assert_eq!(starts.len(), 50);
+        let starts = starts.into_iter().map(|(start, _)| start);
+        assert_eq!(
+            starts.collect::<HashSet<_>>(),
+            HashSet::from([29, 30, 31, 32])
+        );
     }
 
     async fn reader(table: &Table, plan: &Table) -> PermutationReader {
