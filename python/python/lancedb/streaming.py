@@ -50,6 +50,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from ._lancedb import _parse_field_path
 from .permutation import (
     Permutation,
     PermutationBuilder,
@@ -69,6 +70,7 @@ from .exceptions import BlobSourceChangedError, BlobSourceNotFoundError
 from .query import _U32_MAX
 from .schema import row_addressable_blob_paths, schema_has_blob_field
 from .table import LanceTable, Table
+from .util import _format_field_path
 
 logger = logging.getLogger(__name__)
 
@@ -303,6 +305,21 @@ def _normalize_blob_columns(
     return normalized
 
 
+def _check_blob_columns(schema: pa.Schema, blob_columns: _BlobColumns) -> None:
+    """Raise unless each name, quoted or not, is a blob fetchable by row id."""
+    fetchable = row_addressable_blob_paths(schema, quote_paths=True)
+    for name in blob_columns:
+        try:
+            path = _format_field_path(_parse_field_path(name))
+        except ValueError:
+            path = None
+        if path is None or path not in fetchable:
+            raise ValueError(
+                f"blob_columns: {name!r} is not a blob column that can be fetched "
+                f"by row; this table has {fetchable}"
+            )
+
+
 def _plan_blob_read(
     schema: pa.Schema,
     columns: Optional[list[str] | dict[str, str]],
@@ -314,13 +331,6 @@ def _plan_blob_read(
     fetched bytes take the place of a selected blob column, and are appended
     when the blob column is not selected.
     """
-    fetchable = row_addressable_blob_paths(schema)
-    for name in blob_columns:
-        if name not in fetchable:
-            raise ValueError(
-                f"blob_columns: {name!r} is not a blob column that can be fetched "
-                f"by row; this table has {fetchable}"
-            )
     selected = schema.names if columns is None else list(columns)
     if isinstance(columns, dict):
         for name in blob_columns:
@@ -2180,6 +2190,11 @@ class StreamingDataset(IterableDataset):
         call per read batch in the I/O stage, so ``transform`` doesn't have to
         fetch blobs row by row.
 
+        Backticks can quote parts of a nested path, as in `` `photo data`.image ``.
+        The output keeps the spelling given in ``blob_columns``, as ``columns``
+        does for selected paths. Use the same spelling in ``columns`` to replace
+        that projection with bytes.
+
         A list fetches whole blobs. A dictionary maps each blob column to
         ``None`` for the whole blob, or to the names of two integer columns
         holding the byte offset and length to read for each row:
@@ -3384,6 +3399,7 @@ class StreamingDataset(IterableDataset):
             if config["at_ends"] == "pad":
                 masks = [f"pad.time.{name}" for name in config["offsets"]]
                 columns = [*schema.names, *masks]
+        _check_blob_columns(schema, self._blob_columns)
         self._read_columns, self._batch_columns = _plan_blob_read(
             schema, columns, self._blob_columns
         )
