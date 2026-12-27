@@ -133,6 +133,48 @@ To read one long window at a position you choose, see
 To stream windows with resumable, distributed training, split the plan with `split_random(fixed=...)` and pass it to
 [`StreamingDataset`](/training/data-loading) as `permutation_table`. Each sample is then one window.
 
+## Weighted sampling {#weighted-sampling}
+
+Call `weighted_sample` on the builder to show the model some rows more often than others, for example to balance
+classes or to favor high-quality samples. Each row is drawn in proportion to its weight: a row with weight 2 is twice
+as likely to be drawn as a row with weight 1, and a row with weight 0 is never drawn. Weights do not need to sum to 1.
+
+<CodeGroup>
+```py Python icon=Python
+import lancedb
+import pyarrow as pa
+from lancedb.permutation import Permutation, permutation_builder
+
+db = lancedb.connect("memory://")
+images = db.create_table(
+    "images",
+    pa.table({"label": ["cat", "dog", "blurry"], "sample_weight": [1.0, 3.0, 0.0]}),
+)
+
+plan = (
+    permutation_builder(images)
+    .weighted_sample(1000, "sample_weight", fixed=1, seed=42)
+    .execute()
+)
+samples = Permutation.from_tables(images, plan).select_columns(["label"])
+print(len(samples))  # 1000: about 250 cats, 750 dogs and no blurry images
+```
+</CodeGroup>
+
+- **Weight**: a numeric column or a SQL expression, such as `"CASE WHEN label = 'cat' THEN 3 ELSE 1 END"`. A null,
+  negative, NaN or infinite weight is an error. Use `coalesce(sample_weight, 0)` to leave out rows without a weight.
+- **Replacement**: by default a row can be drawn many times, and you can draw more samples than the table has rows. Pass
+  `replacement=False` to draw each row at most once across all splits.
+- **Splits**: pass one of `ratios`, `counts` or `fixed` to divide the samples into splits.
+- **Seed**: the same table version, builder settings and seed always produce the same rows in the same order.
+
+A plan can contain a row many times. Every occurrence is returned at its own position, and each fetch reads a repeated
+row from storage only once.
+
+To stream the samples with resumable, distributed training, draw them inside
+[`StreamingDataset`](/training/data-loading):
+`StreamingDataset(images, num_splits=4, split_strategy=lambda b: b.weighted_sample(1000, "sample_weight", fixed=4, seed=42))`.
+
 ## Persisting a permutation {#persisting}
 
 By default a permutation table is stored in memory. Call `persist` before `execute` to write it to an embedded
@@ -190,7 +232,8 @@ read as they did before.
 
 The permutation sort runs on the SDK client for both Embedded and Enterprise tables. Its memory pool defaults to
 100 MiB. If a permutation sort runs out of memory, set `LANCEDB_PERM_BUILDER_MEMORY_LIMIT` to a byte count in the
-client environment. Shuffle buffers and the materialized permutation can use additional client memory.
+client environment. Shuffle buffers, the row weights of a [weighted sample](#weighted-sampling), and the materialized
+permutation can use additional client memory.
 
 ## Output formats {#output-formats}
 
