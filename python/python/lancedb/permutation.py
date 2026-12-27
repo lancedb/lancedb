@@ -1104,9 +1104,6 @@ class WindowBatch:
     masks: dict[str, np.ndarray] = dataclass_field(default_factory=dict)
     # The names of the selected columns and masks, in order
     _selected: tuple[str, ...] = dataclass_field(default=(), repr=False)
-    _null_padding: dict[str, np.ndarray] = dataclass_field(
-        default_factory=dict, repr=False
-    )
 
     @classmethod
     def _from_arrow(
@@ -1171,10 +1168,7 @@ class WindowBatch:
         """One window, as a batch with the same rows."""
         one = slice(window, window + 1)
         masks = {name: mask[one] for name, mask in self.masks.items()}
-        padding = {name: mask[one] for name, mask in self._null_padding.items()}
-        return replace(
-            self._map_indices(lambda idx: idx[one]), masks=masks, _null_padding=padding
-        )
+        return replace(self._map_indices(lambda idx: idx[one]), masks=masks)
 
     def _used_rows(self) -> list[int]:
         """The positions of the rows that any window uses, in ascending order."""
@@ -1224,16 +1218,7 @@ class WindowBatch:
                         "return the same keys for each of its rows"
                     )
                 columns = {
-                    name: _stack(
-                        [
-                            None if pad else rows[i][name]
-                            for i, pad in zip(
-                                at[name], self._null_padding[name][window]
-                            )
-                        ]
-                        if name in self._null_padding
-                        else [rows[i][name] for i in at[name]]
-                    )
+                    name: _stack([rows[i][name] for i in at[name]])
                     if isinstance(at[name], list)
                     else _copy(rows[at[name]][name])
                     for name in names
@@ -1259,14 +1244,9 @@ class WindowBatch:
         for name in names:
             is_mask = name in self.masks
             values = self.masks[name] if is_mask else self.indices[name]
-            padding = self._null_padding.get(name) if not is_mask else None
-            column = pa.array(
-                values.ravel(),
-                pa.bool_() if is_mask else pa.uint64(),
-                mask=None if padding is None else padding.ravel(),
-            )
+            column = pa.array(values.ravel(), pa.bool_() if is_mask else pa.uint64())
             if values.ndim == 2:
-                item = pa.field("item", column.type, nullable=padding is not None)
+                item = pa.field("item", column.type, nullable=False)
                 list_type = pa.list_(item, values.shape[1])
                 column = pa.FixedSizeListArray.from_arrays(column, type=list_type)
             fields.append(pa.field(name, column.type, nullable=False))

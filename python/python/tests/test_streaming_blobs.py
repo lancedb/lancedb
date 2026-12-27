@@ -209,7 +209,7 @@ def test_nested_blob(tmp_path, windowed):
     got = {row["id"]: row["info.raw"] for row in ds}
     if windowed:
         assert got == {
-            0: [None, b"0"],
+            0: [b"0", b"0"],
             1: [b"0", b"1"],
             2: [b"1", b"2"],
             3: [b"2", b"3"],
@@ -668,7 +668,7 @@ def test_overlapping_windows_fetch_each_row_once_per_batch(table, fetches, share
         {"id": "id", "mask": "pad.time.image", "start": "start + 0", "size": "size"},
     ],
 )
-def test_window_columns_use_their_spans_and_skip_padding(
+def test_window_columns_use_their_spans_and_repeat_boundary_rows(
     table, fetches, shared_rows, columns
 ):
     table.add_columns({"episode": "CAST(id / 12 AS BIGINT)"})
@@ -690,14 +690,21 @@ def test_window_columns_use_their_spans_and_skip_padding(
     assert [(row["id"], row["image"], row[mask], row["video"]) for row in ds] == [
         (
             i,
-            [None if i % 12 == 0 else image(i - 1)] * 2,
-            [i % 12 == 0] * 2,
-            [None if i % 12 == 10 else clip(i + 2)],
+            [image(before)] * 2,
+            [i == before] * 2,
+            [clip(after)],
         )
-        for i in (0, 5, 10, 12, 17, 22)
+        for i, before, after in [
+            (0, 0, 2),
+            (5, 4, 7),
+            (10, 9, 11),
+            (12, 12, 14),
+            (17, 16, 19),
+            (22, 21, 23),
+        ]
     ]
     assert sorted(fetches) == sorted(
-        [("fetch_blobs", "image", 1)] * 4 + [("fetch_blob_ranges", "video", 1)] * 4
+        [("fetch_blobs", "image", 1)] * 6 + [("fetch_blob_ranges", "video", 1)] * 6
     )
 
 
@@ -725,6 +732,46 @@ def test_shared_window_blob_transform_receives_no_implicit_anchor(table):
     assert list(ds) == [{"image": [image(i).decode()]} for i in range(13, NUM_ROWS)]
 
 
+@pytest.mark.parametrize("output", ["image", "pixels"])
+@pytest.mark.parametrize("read_batch_size", [1, 12])
+def test_shared_padded_windows_stack_like_full_ones(
+    table, fetches, output, read_batch_size
+):
+    plan = (
+        permutation_builder(table)
+        .filter("id >= 12")
+        .windows(offsets={"image": [-4, 0]})
+        .split_sequential(fixed=1)
+        .execute()
+    )
+
+    def decode(batch):
+        return [
+            {output: torch.tensor([int(value.removeprefix(b"image-"))])}
+            for value in batch["image"].to_pylist()
+        ]
+
+    ds = StreamingDataset(
+        table,
+        permutation_table=plan,
+        columns=["image", "pad.time.image"],
+        blob_columns=["image"],
+        shared_rows=True,
+        read_batch_size=read_batch_size,
+        transform=decode,
+    )
+    (batch,) = torch.utils.data.DataLoader(ds, batch_size=12)
+    assert batch[output].tolist() == [
+        [[max(i - 4, 12)], [i]] for i in range(12, NUM_ROWS)
+    ]
+    assert batch["pad.time.image"].tolist() == [
+        [i < 16, False] for i in range(12, NUM_ROWS)
+    ]
+    # The first window's two positions are both row 12.
+    expected = [12] if read_batch_size == 12 else [1] + [2] * 11
+    assert sorted(count for _, _, count in fetches) == expected
+
+
 @pytest.mark.parametrize("shared_rows", [False, True])
 @pytest.mark.parametrize("mode", ["raise", "skip", "warn", "fill", "callable"])
 def test_window_fetch_errors_only_affect_windows_using_bad_bytes(
@@ -747,8 +794,7 @@ def test_window_fetch_errors_only_affect_windows_using_bad_bytes(
         row = window.to_pylist()[0]
         assert row["id"] in bad
         assert row["video"] == [
-            None if i < 0 or i in BAD_ROWS else clip(i)
-            for i in (row["id"] - 1, row["id"])
+            None if i in BAD_ROWS else clip(i) for i in (row["id"] - 1, row["id"])
         ]
         assert row["image"] == image(row["id"])
         return {"id": row["id"], "video": "repaired"}
@@ -768,9 +814,7 @@ def test_window_fetch_errors_only_affect_windows_using_bad_bytes(
         return
     got = {row["id"]: row["video"] for row in ds}
     expected = {
-        i: [clip(i - 1) if i else None, clip(i)]
-        for i in range(NUM_ROWS)
-        if i not in bad
+        i: [clip(max(i - 1, 0)), clip(i)] for i in range(NUM_ROWS) if i not in bad
     }
     if mode == "fill":
         expected.update(dict.fromkeys(bad, "repaired"))
@@ -985,7 +1029,7 @@ def test_remote_window_blobs_use_pinned_version_and_correct_row_ids(table):
         )
         table.delete("id < 12")
         assert [(row["image"], row["video"]) for row in ds] == [
-            (image(i), [clip(i), clip(i + 1) if i + 1 < NUM_ROWS else None])
+            (image(i), [clip(i), clip(min(i + 1, NUM_ROWS - 1))])
             for i in range(NUM_ROWS)
         ]
     assert len(server.blob_requests) == 2

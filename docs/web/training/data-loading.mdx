@@ -291,13 +291,13 @@ ds = StreamingDataset(
 
 A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them.
 
-With a [window plan](/training/permutation#windows), each blob column follows its own span or uses the anchor row. Overlapping windows share the fetch for each distinct row within a read batch. Padding gives null and fetches no bytes. Select `pad.time.<column>` to tell padding from a null blob. If a blob fetch fails, the error policy applies to every window that needs those bytes.
+With a [window plan](/training/permutation#windows), each blob column follows its own span or uses the anchor row. Overlapping windows share the fetch for each distinct row within a read batch. At the ends of a run, the first or last row stands in for each missing row, as for other columns, and `pad.time.<column>` marks those places. If a blob fetch fails, the error policy applies to every window that needs those bytes.
 
 The bytes come from the same table version as the rows. If you pass a `permutation_table`, it must record that version, as plans built with `permutation_builder` do. Rebuild an older or hand-made plan that doesn't.
 
 For large blobs, lower `io_queue_depth` and `read_batch_size`, which limit only the batches waiting for the transform. Also set `transform_queue_depth`, which has no limit by default, to limit the transformed rows, since those hold the bytes if the transform returns them. Alternatively, open file handles in the transform to read only parts of each file, as in the video example below.
 
-For windows, `read_batch_size` counts windows. A batch fetches at most `read_batch_size * span_length` values per blob column, with no fixed byte cap. With `shared_rows=True`, the transform receives the distinct rows before window assembly, so it can decode the fetched bytes before they are repeated across windows.
+For windows, `read_batch_size` counts windows. A batch fetches at most `read_batch_size * span_length` values per blob column, with no fixed byte cap. With `shared_rows=True`, the transform receives the distinct rows before window assembly, so it can decode the fetched bytes before they are repeated across windows. If columns have different windows, a row that only other columns use has a null blob there.
 
 ## Transforming {#transforming}
 

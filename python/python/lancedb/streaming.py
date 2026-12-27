@@ -49,7 +49,6 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from ._lancedb import _parse_field_path
 from .permutation import (
     Permutation,
     PermutationBuilder,
@@ -2109,11 +2108,10 @@ class StreamingDataset(IterableDataset):
 
         With windows, each column uses its own span or the anchor row. Each
         distinct row's bytes are fetched once per column per read batch, even
-        when windows overlap. Padding for a blob is null and requests no bytes.
-        Select ``pad.time.<column>`` to distinguish it from a null blob. With
-        ``shared_rows=True``, the transform receives null for blobs outside that
-        column's requested positions, and padding is applied when assembling
-        the windows.
+        when windows overlap. At the ends of a run, the first or last row stands in
+        for each missing row, as for other columns. Select ``pad.time.<column>`` to
+        get the mask of those places. With ``shared_rows=True``, a row that only
+        other columns' windows use has a null blob in the transform's input.
 
         Bytes come from the same table version as the rows. A
         ``permutation_table`` must therefore record its base version, as plans
@@ -2776,7 +2774,6 @@ class StreamingDataset(IterableDataset):
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._blob_columns = normalized_blob_columns
-        self._blob_masks: dict[str, str] = {}
         # What the I/O stage reads, and the columns it hands to the transform.
         # They differ from `columns` only with blob_columns (set below).
         self._read_columns = self._columns
@@ -3214,20 +3211,15 @@ class StreamingDataset(IterableDataset):
 
     def _plan_blob_columns(self, schema: pa.Schema) -> None:
         columns = self._columns
-        if self._perm_table is not None:
-            _, shape = _plan_entries(self._perm_table.schema)
-            if "window_anchor" in self._perm_table.schema.names:
-                config = json.loads(shape)
-                if config["at_ends"] == "pad":
-                    masks = {name: f"pad.time.{name}" for name in config["offsets"]}
-                    if columns is None:
-                        columns = [*schema.names, *masks.values()]
-                    for name in self._blob_columns:
-                        root = (
-                            name if name in schema.names else _parse_field_path(name)[0]
-                        )
-                        if root in masks:
-                            self._blob_masks[name] = masks[root]
+        if (
+            columns is None
+            and self._perm_table is not None
+            and "window_anchor" in self._perm_table.schema.names
+        ):
+            config = json.loads(_plan_entries(self._perm_table.schema)[1])
+            if config["at_ends"] == "pad":
+                masks = [f"pad.time.{name}" for name in config["offsets"]]
+                columns = [*schema.names, *masks]
         self._read_columns, self._batch_columns = _plan_blob_read(
             schema, columns, self._blob_columns
         )
@@ -3257,8 +3249,6 @@ class StreamingDataset(IterableDataset):
     def _fetch_blob_values(
         self, table, batch, name, byte_range, errors: dict[int, Exception]
     ) -> pa.Array:
-        if not batch.num_rows:
-            return pa.nulls(0, pa.large_binary())
         try:
             return _fetch_blob_column(table, batch, name, byte_range)
         except Exception:
@@ -3316,15 +3306,6 @@ class StreamingDataset(IterableDataset):
         fixed = "window_start" in perm.permutation_table.schema.names
         if not fixed and "_rowid" not in names:
             del selection["_rowid"]
-        mask_names = {}
-        for name, source in self._blob_masks.items():
-            alias = source
-            while alias in self._blob_columns or (
-                alias in selection and selection[alias] != source
-            ):
-                alias = "_" + alias
-            selection[alias] = source
-            mask_names[name] = alias
 
         async def read():
             return await perm.reader.take_window_rows(
@@ -3333,16 +3314,13 @@ class StreamingDataset(IterableDataset):
 
         rows, positions = LOOP.run(read())
         windows = WindowBatch._from_arrow(rows, positions, fixed)
-        padding = {name: windows.masks[alias] for name, alias in mask_names.items()}
         fetched = {}
         errors: dict[int, list[Exception]] = {}
         for name, byte_range in self._blob_columns.items():
             at = windows.indices["_rowid"] if fixed else windows.indices[name]
             windows.indices[name] = at
-            mask = padding.get(name)
-            # Some of the distinct rows only supply other columns, or stand in for
-            # padding. Fetch this column for the positions that use its bytes.
-            used = np.unique(at if mask is None else at[~mask])
+            # Some of the distinct rows only supply other columns.
+            used = np.unique(at)
             column_errors: dict[int, Exception] = {}
             if len(used) == rows.num_rows:
                 values = self._fetch_blob_values(
@@ -3361,19 +3339,16 @@ class StreamingDataset(IterableDataset):
             if column_errors:
                 failed = {used[j]: exc for j, exc in column_errors.items()}
                 for j, wanted in enumerate(at.reshape(len(windows), -1)):
-                    if mask is not None:
-                        wanted = wanted[~mask[j]]
                     for row in dict.fromkeys(wanted):
                         if row in failed:
                             errors.setdefault(j, []).append(failed[row])
 
-        masks = {name: windows.masks[name] for name in names if name in windows.masks}
+        masks = windows.masks
         return WindowBatch(
             self._blob_batch(rows, fetched, masks=masks),
             {name: windows.indices[name] for name in names if name not in masks},
             masks,
             tuple(names),
-            padding,
         ), errors
 
     def _build_plan(self, table, split_strategy=None):
@@ -5050,7 +5025,6 @@ class StreamingDataset(IterableDataset):
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._blob_columns = getattr(self, "_blob_columns", {})
-        self._blob_masks = getattr(self, "_blob_masks", {})
         self._read_columns = getattr(self, "_read_columns", self._columns)
         self._pass_sample_info = getattr(self, "_pass_sample_info", False)
         self._shared_rows = getattr(self, "_shared_rows", False)
