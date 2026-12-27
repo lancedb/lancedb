@@ -4414,7 +4414,7 @@ class StreamingDataset(IterableDataset):
 
     @property
     def rows_filled(self) -> int:
-        """Number of failed transform rows replaced by fill mode.
+        """Number of rows replaced by fill mode after a failed transform or blob fetch.
 
         Accumulates across iterations of the same dataset instance and is
         never reset automatically.
