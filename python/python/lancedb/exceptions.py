@@ -145,9 +145,11 @@ class SnapshotVerificationError(NotImplementedError):
     table.
 
     If a namespace runs the queries (``QueryTable`` pushdown), this is also raised
-    if the version no longer exists, for example because it was cleaned up. If a
-    branch was deleted and recreated, the read raises a plain ``RuntimeError``
-    instead. It does not return rows of the new branch either.
+    if the version disappears or changes after the namespace has answered. If the
+    version was already cleaned up before the request, the namespace usually fails
+    first, and its own not-found error is raised instead. If a branch was deleted
+    and recreated, the read raises a plain ``RuntimeError``. In every case the read
+    is refused and no rows are returned.
 
     Building a permutation through a server also raises this if the server counts
     another number of rows than it then returns, as can happen with a filter that

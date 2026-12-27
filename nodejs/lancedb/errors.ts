@@ -320,9 +320,11 @@ export class NotSupportedError extends LanceError {
  * that the read reached could not be compared, for example because the server did
  * not report it. None of the rows or bytes that the read reached are returned.
  *
- * If a namespace runs the queries, this is also thrown if the version no longer
- * exists, for example because it was cleaned up. If a branch was deleted and
- * recreated, the read throws another error instead, and returns no rows either.
+ * If a namespace runs the queries, this is also thrown if the version disappears
+ * or changes after the namespace has answered. If the version was already cleaned
+ * up before the request, the namespace usually fails first, and its own not-found
+ * error is thrown instead. If a branch was deleted and recreated, the read throws
+ * another error. In every case the read is refused and no rows are returned.
  *
  * Building a permutation through a server also throws this if the server counts
  * another number of rows than it then returns, as can happen with a filter that

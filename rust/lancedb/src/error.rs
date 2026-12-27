@@ -552,8 +552,11 @@ pub enum Error {
     /// reached are returned.
     ///
     /// If a namespace runs the queries, reads also fail with this if the version
-    /// no longer exists, for example because it was cleaned up. If a branch was
-    /// deleted and recreated, they fail with [`Error::Lance`] instead.
+    /// disappears or changes after the namespace has answered. If the version was
+    /// already cleaned up before the request, the namespace usually fails first,
+    /// and its own not-found error is returned instead. If a branch was deleted
+    /// and recreated, reads fail with [`Error::Lance`]. In every case the read is
+    /// refused and no rows are returned.
     ///
     /// Building a permutation through a server also fails with this if the server
     /// counts another number of rows than it then returns, as can happen with a

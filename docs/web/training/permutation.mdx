@@ -363,8 +363,10 @@ Version numbers start over when a table or branch is dropped and created again, 
 snapshot it was built from. Reads raise `SnapshotVerificationError` instead of returning rows of the replacement table.
 A server's snapshot also depends on where the table is stored, so the same error is raised if you read through a server
 and the database was moved or copied to a different location after the permutation was built. Rebuild the permutation in both cases.
-If a namespace runs the queries (`QueryTable` pushdown), the same error is raised if the version was cleaned up. If a
-branch was deleted and recreated, the read raises a `RuntimeError` instead, and also returns no rows of the new branch.
+If a namespace runs the queries (`QueryTable` pushdown), the same error is also raised if the version disappears or
+changes after the namespace has answered. If the version was already cleaned up before the request, the namespace usually
+fails first, and its own not-found error is raised instead. If a branch was deleted and recreated, the read raises a
+`RuntimeError`. In every case the read is refused and no rows are returned.
 
 Building a permutation through a server can also raise `SnapshotVerificationError` if its filter does not select the same
 rows each time, as with `now()` or `random()`. Use a fixed value instead, such as a timestamp computed once in your code.
