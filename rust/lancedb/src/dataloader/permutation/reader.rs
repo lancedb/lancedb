@@ -214,7 +214,9 @@ impl PermutationReader {
     ///
     /// If the table is checked out to a version, reads fail with
     /// [`Error::SnapshotVerification`] once they reach a table that replaced it.
-    /// Otherwise they follow the latest version.
+    /// If a namespace runs the queries and a branch was deleted and recreated,
+    /// they fail with [`Error::Lance`] instead. Tables that are not checked out
+    /// are read at their latest version.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
         // A native handle keeps the manifest it opened, and checks the answers of
         // a namespace that runs its queries. Other tables have to ask the server
@@ -2841,6 +2843,40 @@ mod tests {
             assert_replaced(rows.await);
             assert_eq!(namespace.requests.load(Ordering::SeqCst), answered + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn pushed_down_identity_reads_of_a_replaced_branch_fail() {
+        async fn add_branch(main: &Arc<dyn BaseTable>, id: i32) {
+            let branch = main.create_branch("exp", 1u64.into()).await.unwrap();
+            let branch = Table::from(branch);
+            branch.add(ids(vec![id])).execute().await.unwrap();
+            assert_eq!(branch.version().await.unwrap(), 2);
+        }
+        fn assert_branch_replaced<T: std::fmt::Debug>(result: Result<T>) {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Lance { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("deleted and recreated"),
+                "{error}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let main = namespace.db.open_table("reused").execute().await.unwrap();
+        let main = main.base_table();
+        add_branch(main, 30).await;
+        let pinned = table.checkout_branch_version("exp", Some(2)).await.unwrap();
+        let reader = PermutationReader::identity(pinned.clone()).await.unwrap();
+        let (rows, requests) = namespace.count_requests(read_ids(&reader)).await;
+        assert_eq!(rows.unwrap(), [10, 20, 30]);
+        assert!(requests > 0, "the rows come from the namespace");
+
+        main.delete_branch("exp").await.unwrap();
+        add_branch(main, 99).await;
+        assert_branch_replaced(read_ids(&reader).await);
+        assert_branch_replaced(PermutationReader::identity(pinned).await);
     }
 
     #[tokio::test]

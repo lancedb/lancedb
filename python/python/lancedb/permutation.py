@@ -1692,8 +1692,10 @@ class Permutation:
         If the table is checked out to a version, reads raise
         [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
         if it is found to have been dropped and created again since, also in
-        DataLoader workers. A table that is not checked out is read at its latest
-        version, whatever that is.
+        DataLoader workers. If a namespace runs the queries (``QueryTable``
+        pushdown) and a branch was deleted and recreated, the read raises a
+        ``RuntimeError`` instead. A table that is not checked out is read at its
+        latest version, whatever that is.
         """
         return Permutation.from_tables(table, None, None)
 

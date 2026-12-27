@@ -978,17 +978,23 @@ async fn validate_captured_commit(
         let manifest = read_manifest(&storage, &location.path, location.size).await?;
         Ok::<_, lance::Error>(commit_of(&manifest) == commit)
     };
-    match current.await {
-        Ok(true) => Ok(()),
-        Err(error) if !error.is_not_found() => Err(error.into()),
-        Ok(false) | Err(_) => Err(Error::SnapshotVerification {
-            message: format!(
-                "version {version} is not the snapshot that this table handle checked out, or \
-                 it no longer exists: the table was dropped or created again. Open the table \
-                 again, and rebuild permutations and datasets that read it"
-            ),
-        }),
-    }
+    let reason = match current.await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {
+            "is not the snapshot that this table handle checked out: the table was dropped or \
+             created again"
+        }
+        Err(error) if error.is_not_found() => {
+            "no longer exists: it was cleaned up, or the table was dropped"
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Err(Error::SnapshotVerification {
+        message: format!(
+            "version {version} {reason}. Open the table again, and rebuild permutations and \
+             datasets that read it"
+        ),
+    })
 }
 
 async fn validate_captured_branch_identity(
@@ -1254,6 +1260,54 @@ mod tests {
 
         wrapper.as_time_travel(1u64).await.unwrap();
         assert_eq!(wrapper.time_travel_version(), Some(1));
+    }
+
+    async fn guard_of_version_1(uri: &str) -> SnapshotBranchGuard {
+        let ds = create_test_dataset(uri).await;
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        wrapper.as_time_travel(1u64).await.unwrap();
+        let (_, version, guard) = wrapper.capture_snapshot_selectors(None).await.unwrap();
+        assert_eq!(version, Some(1));
+        guard.unwrap()
+    }
+
+    async fn snapshot_error(guard: &SnapshotBranchGuard) -> String {
+        match guard.validate().await {
+            Err(Error::SnapshotVerification { message }) => message,
+            other => panic!("expected a snapshot verification error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_guard_reports_a_recreated_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let guard = guard_of_version_1(uri).await;
+        guard.validate().await.unwrap();
+
+        std::fs::remove_dir_all(uri).unwrap();
+        create_test_dataset(uri).await;
+        let message = snapshot_error(&guard).await;
+        assert!(message.contains("dropped or created again"), "{message}");
+        assert!(!message.contains("no longer exists"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_guard_does_not_report_a_cleaned_up_version_as_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let guard = guard_of_version_1(uri).await;
+        let latest = append_to_dataset(uri).await;
+        guard.validate().await.unwrap();
+
+        latest
+            .cleanup_old_versions(chrono::Duration::zero(), Some(true), None)
+            .await
+            .unwrap();
+        let message = snapshot_error(&guard).await;
+        assert!(message.contains("no longer exists"), "{message}");
+        assert!(message.contains("cleaned up"), "{message}");
+        assert!(!message.contains("created again"), "{message}");
     }
 
     #[tokio::test]

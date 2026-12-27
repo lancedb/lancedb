@@ -144,6 +144,10 @@ class SnapshotVerificationError(NotImplementedError):
     Plan the read again, for example by building a new permutation from the current
     table.
 
+    If a namespace runs the queries (``QueryTable`` pushdown) and a branch was
+    deleted and recreated, the read raises a plain ``RuntimeError`` instead. It
+    does not return rows of the new branch either.
+
     Building a permutation through a server also raises this if the server counts
     another number of rows than it then returns, as can happen with a filter that
     uses ``now()`` or ``random()``. Use a filter that always selects the same rows.
