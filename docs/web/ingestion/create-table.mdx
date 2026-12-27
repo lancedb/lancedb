@@ -176,6 +176,14 @@ You can also create LanceDB tables directly from Arrow tables.
 Rust uses an Arrow `RecordBatchReader` for the same Arrow-native ingest flow.
 In Python, you can also pass a DuckDB relation (`duckdb.DuckDBPyRelation`); it is read fully into memory as a PyArrow Table before ingestion.
 
+In Python, when creating or overwriting a table without an explicit schema, LanceDB stores a
+`large_list` of fixed-size vectors as a `list` of those vectors so vector search and indexing work.
+Overwriting with `table.add(data, mode="overwrite")` keeps `large_list` for a field the table already
+stores as a `large_list` of vectors. An explicit `schema=` that declares such a column as `large_list`
+also keeps the type, but vector search cannot use that column. If an inferred multivector and a
+floating-point vector column have the same dimension as your query, pass `vector_column_name` to
+`search`.
+
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {CreateTableFromArrow}
