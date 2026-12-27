@@ -242,6 +242,25 @@ async def test_dictionaries_of_several_fragments(tmp_path, index_type):
         assert frame["point"].to_list() == [{"y": i % 100} for i in range(200)]
 
 
+def test_null_values_in_dictionaries_of_several_fragments(tmp_path):
+    """Tables with data storage version 2.0 can keep nulls in their dictionaries."""
+
+    def rows(values):
+        column = pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 2]), values)
+        lists = pa.ListArray.from_arrays(pa.array([0, 1, 2, 3, 4]), column)
+        return pa.table(
+            {"list": lists, "struct": pa.StructArray.from_arrays([column], ["x"])}
+        )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", rows(["a", None, "b"]), data_storage_version="2.0")
+    table.add(rows([None, "c", "a"]))
+    values = ["a", None, None, "b", None, "c", None, "a"]
+    frame = table.search().to_polars()
+    assert frame["list"].to_list() == [[value] for value in values]
+    assert frame["struct"].to_list() == [{"x": value} for value in values]
+
+
 @pytest.mark.parametrize("nulls", [False, True])
 def test_sliced_fixed_size_lists_keep_their_values(nulls):
     """Polars gets only the list values that belong to the rows of a slice."""

@@ -1227,8 +1227,8 @@ def _contains_dictionary(data_type: pa.DataType) -> bool:
 def _plain_dictionaries(array: pa.Array) -> pa.Array:
     """Replace dictionaries of views, and null values in dictionaries.
 
-    PyArrow can't take views out of a dictionary, and older versions of Polars read
-    null values in a dictionary as empty strings.
+    PyArrow can't take views out of a dictionary or join dictionaries with null
+    values, and older versions of Polars read those as empty strings.
     """
     from .table import _is_list_like, _with_list_values
 
@@ -1245,8 +1245,12 @@ def _plain_dictionaries(array: pa.Array) -> pa.Array:
             # PyArrow 16 can't cast views either.
             values = pa.array(values.to_pylist(), value_type)
         if values.null_count:
-            missing = values.is_null().take(indices)
-            indices = pc.if_else(missing, pa.scalar(None, indices.type), indices)
+            # Leave the nulls out, and number the other values again.
+            valid = values.is_valid()
+            numbers = pc.subtract(pc.cumulative_sum(valid.cast(pa.int64())), 1)
+            numbers = pc.if_else(valid, numbers, pa.scalar(None, pa.int64()))
+            indices = numbers.cast(indices.type).take(indices)
+            values = values.drop_null()
         return pa.DictionaryArray.from_arrays(
             indices, values, ordered=data_type.ordered
         )
