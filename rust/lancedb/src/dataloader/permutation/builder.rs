@@ -20,7 +20,7 @@ use crate::{
         window::{FixedWindows, ScanOptions, WindowSpec},
     },
     query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
-    table::snapshot::replaced_error,
+    table::snapshot::count_mismatch_error,
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -333,6 +333,7 @@ impl PermutationBuilder {
         let schema = rows.schema();
         let table = self.base_table.name().to_string();
         let branch = self.base_table.current_branch();
+        let is_filtered = self.config.filter.is_some();
         let mut scanned = 0;
         let end = stream::once(std::future::ready(None));
         let stream = rows.map(Some).chain(end).filter_map(move |batch| {
@@ -343,7 +344,14 @@ impl PermutationBuilder {
                 }
                 Some(error) => Some(error),
                 None if scanned == counted => None,
-                None => Some(Err(replaced_error(&table, branch.as_deref(), version))),
+                None => Some(Err(count_mismatch_error(
+                    &table,
+                    branch.as_deref(),
+                    version,
+                    counted,
+                    scanned,
+                    is_filtered,
+                ))),
             })
         });
         Box::pin(SimpleRecordBatchStream { schema, stream })

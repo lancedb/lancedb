@@ -405,6 +405,28 @@ mod remote {
         }
     }
 
+    fn assert_count_mismatch<T: std::fmt::Debug>(
+        result: Result<T>,
+        counted: i32,
+        read: &str,
+        is_filtered: bool,
+    ) {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::SnapshotVerification { .. }),
+            "{error}"
+        );
+        let error = error.to_string();
+        for part in [
+            format!("counted {counted} rows in version {VERSION} "),
+            format!("returned {read},"),
+        ] {
+            assert!(error.contains(&part), "{error}");
+        }
+        assert_eq!(error.contains("now() or random()"), is_filtered, "{error}");
+        assert!(!error.contains("created again"), "{error}");
+    }
+
     fn identity(table: Hosted) -> String {
         format!("v1:{}", String::from(table.identity.unwrap()).repeat(64))
     }
@@ -590,22 +612,26 @@ mod remote {
             }
         }
 
-        // The scan does not say what it read, but the number of rows does not fit.
+        // The number of rows does not fit. The scan either read the planned snapshot,
+        // as with a filter on the current time, or does not say what it read.
         for rows in [ROWS - 1, ROWS + 1] {
             *server.table.lock().unwrap() = ORIGINAL;
-            server.replace_after(
-                requests.len() - 1,
-                Hosted {
-                    identity: None,
-                    rows,
-                    ..RECREATED
-                },
-            );
-            let error = build().await.unwrap_err();
-            assert!(
-                matches!(error, Error::SnapshotVerification { .. }),
-                "{error}"
-            );
+            server.replace_after(requests.len() - 1, Hosted { rows, ..ORIGINAL });
+            assert_count_mismatch(build().await, ROWS, &rows.to_string(), true);
+
+            *server.table.lock().unwrap() = ORIGINAL;
+            let silent = Hosted {
+                identity: None,
+                rows,
+                ..RECREATED
+            };
+            server.replace_after(requests.len() - 1, silent);
+            let result = build().await;
+            if strict {
+                assert!(result.unwrap_err().to_string().contains("did not say"));
+            } else {
+                assert_count_mismatch(result, ROWS, &rows.to_string(), true);
+            }
         }
     }
 
@@ -696,6 +722,21 @@ mod remote {
         assert_eq!(pinned.count_rows(None).await.unwrap(), rows as usize);
         let filter = || Some("id >= 0".to_string());
         assert_eq!(pinned.count_rows(filter()).await.unwrap(), rows as usize);
+
+        for (other, bound) in [(rows - 1, "fewer"), (rows + 1, "more")] {
+            if other < 0 {
+                continue;
+            }
+            *server.table.lock().unwrap() = original;
+            let other = Hosted {
+                rows: other,
+                ..original
+            };
+            server.replace_after(1, other);
+            let read = format!("{bound} than {rows}");
+            assert_count_mismatch(pinned.count_rows(None).await, rows, &read, false);
+        }
+
         server.replace_after(0, RECREATED);
         assert_replaced(pinned.count_rows(filter()).await);
         assert_replaced(pinned.count_rows(None).await);

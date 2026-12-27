@@ -57,7 +57,7 @@ use crate::table::merge::MergeFilter;
 use crate::table::primary_key;
 use crate::table::query::create_multi_vector_plan;
 use crate::table::rte_stats::GetRTEStatsResponse;
-use crate::table::snapshot::{SnapshotId, replaced_error, unverified_error};
+use crate::table::snapshot::{SnapshotId, count_mismatch_error, replaced_error, unverified_error};
 use crate::table::take_ranges::{TakeRangesRequest, take_offsets, take_ranges_by_offset};
 use crate::table::write_progress::FinishOnDrop;
 use crate::table::{
@@ -1461,7 +1461,19 @@ impl<S: HttpSend> RemoteTable<S> {
         let found = found.column(0).as_primitive::<UInt64Type>().values();
         if found.iter().copied().ne(last) {
             let version = self.version.read().await.unwrap_or_default();
-            return Err(replaced_error(&self.name, self.branch.as_deref(), version));
+            let bound = if found.contains(&end) {
+                "more"
+            } else {
+                "fewer"
+            };
+            return Err(count_mismatch_error(
+                &self.name,
+                self.branch.as_deref(),
+                version,
+                end,
+                format_args!("{bound} than {end}"),
+                false,
+            ));
         }
         Ok(count)
     }

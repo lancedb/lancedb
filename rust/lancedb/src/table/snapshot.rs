@@ -9,6 +9,7 @@
 //! workers, records a [`SnapshotId`] too and checks it before using any rows.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 
 use lance::Dataset;
 use lance::dataset::SnapshotIdentity;
@@ -102,6 +103,33 @@ pub fn replaced_error(table: &str, branch: Option<&str>, version: u64) -> Error 
             "version {version} of table '{table}'{branch} is not the snapshot this read was \
              planned for: the table or branch was dropped and created again, or is now stored \
              at a different location. Rebuild the permutation or dataset from the current table"
+        ),
+    }
+}
+
+/// The error for a read that found another number of rows than the server counted.
+///
+/// This does not show that the table was replaced: `now()` and `random()` can make
+/// a filter select other rows of the same snapshot.
+pub fn count_mismatch_error(
+    table: &str,
+    branch: Option<&str>,
+    version: u64,
+    counted: u64,
+    read: impl Display,
+    is_filtered: bool,
+) -> Error {
+    let branch = branch.map_or(String::new(), |branch| format!(" on branch '{branch}'"));
+    let filter_cause = if is_filtered {
+        ", or the filter does not select the same rows each time, as with now() or random()"
+    } else {
+        ""
+    };
+    Error::SnapshotVerification {
+        message: format!(
+            "the server counted {counted} rows in version {version} of table '{table}'{branch}, \
+             but a read of the same version returned {read}, so a plan made from them cannot \
+             be trusted. The two requests may have read different snapshots{filter_cause}"
         ),
     }
 }
