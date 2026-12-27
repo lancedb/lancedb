@@ -19,7 +19,7 @@ A **sampler** chooses which items PyTorch reads and in what order. A **batch sam
 | A fixed row order you can build and share ahead of time, with batches formed by the loader | [StreamingDataset with a saved permutation](/training/data-loading#reusing-a-persisted-plan) |
 | Windows chosen as training runs, or control over exactly which rows go in a batch | `Permutation` with a PyTorch `DataLoader` and your own `sampler` or `batch_sampler` |
 
-Both examples were tested on CPU with LanceDB Embedded 0.42.1, PyTorch 2.9.1, and Python 3.12. Save each example as a Python script so the data loader can import it in worker processes.
+Both examples were tested only on LanceDB Embedded tables, on CPU with LanceDB 0.42.1, PyTorch 2.9.1, and Python 3.12. Save each example as a Python script so the data loader can import it in worker processes.
 
 ```bash
 python -m pip install "lancedb==0.42.1" "torch==2.9.1"
@@ -44,7 +44,7 @@ python online_windows.py window-run 12 --workers 0
 
 ## Group audio clips of similar length across GPUs {#length-batches}
 
-Padding takes each clip up to the longest clip in its batch. To cut down on padding, read just the clip lengths to build batches of similar-length clips. Each GPU process, or **rank**, builds the same ordered list of global batches from the pinned snapshot, seed, and epoch. Each rank's batch sampler yields an equal, disjoint slice of each global batch. Drop incomplete batches within each length group so every rank has the same number of examples per step.
+Padding takes each clip up to the longest clip in its batch. To cut down on padding, read just the clip lengths to build batches of similar-length clips. The example reads them with `take_offsets`, so each length stays matched to its row position; the order of rows returned by a table scan is not guaranteed on every table. Each GPU process, or **rank**, builds the same ordered list of global batches from the pinned snapshot, seed, and epoch. Each rank's batch sampler yields an equal, disjoint slice of each global batch. Drop incomplete batches within each length group so every rank has the same number of examples per step.
 
 Pass the epoch number to `make_loader` to get a new shuffle each epoch. Clips left over from a length group are skipped for that epoch only, because each epoch's shuffle picks its own leftovers. A length group with fewer clips than one global batch never fills a batch, so use wider groups if that happens.
 

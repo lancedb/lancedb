@@ -15,9 +15,11 @@ import unittest
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import lancedb
 import pytest
+from lancedb.permutation import Permutation
 
 torch = pytest.importorskip("torch")
 import length_batches  # noqa: E402
@@ -239,6 +241,35 @@ class TestCustomSamplers(unittest.TestCase):
             self.assertEqual(len(batch), 4)
             lengths = [8 + int(clip.removeprefix("clip-")) % 12 for clip in batch]
             self.assertLessEqual(max(lengths) - min(lengths), 3)
+
+    def test_length_batches_ignore_scan_order(self):
+        table = length_batches.create_clips(str(self.directory / "scan-order"))
+        table.checkout(table.version)
+        scan = Permutation.iter
+
+        def reversed_scan(rows, *args, **kwargs):
+            for batch in reversed(list(scan(rows, *args, **kwargs))):
+                yield batch.take(list(reversed(range(batch.num_rows))))
+
+        with (
+            mock.patch.object(Permutation, "iter", reversed_scan),
+            mock.patch.object(length_batches, "LENGTH_READ_SIZE", 16),
+        ):
+            rows = Permutation.identity(table).with_format("arrow")
+            scanned = [
+                clip
+                for batch in rows.iter(batch_size=16)
+                for clip in batch.column("clip_id").to_pylist()
+            ]
+            self.assertEqual(scanned, [f"clip-{i}" for i in reversed(range(50))])
+            batches = list(
+                length_batches.make_loader(table, rank=0, world_size=1, workers=0)
+            )
+
+        self.assertEqual(len(batches), 12)
+        self.assertEqual(len({clip for clips, _, _ in batches for clip in clips}), 48)
+        for _, _, lengths in batches:
+            self.assertEqual(len({length // 4 for length in lengths.tolist()}), 1)
 
 
 if __name__ == "__main__":

@@ -14,17 +14,19 @@ from torch.utils.data import DataLoader
 
 GLOBAL_BATCH_SIZE = 4
 SAMPLER_SEED = 42
+LENGTH_READ_SIZE = 1024
 
 
 def global_batches(rows, epoch=0):
-    # Only the length column is read during planning, in permutation order.
+    # Only the length column is read during planning, by row offset.
     lengths = rows.select_columns(["num_frames"]).with_format("arrow")
     groups = defaultdict(list)
-    offset = 0
-    for batch in lengths.iter(batch_size=128):
-        for length in batch.column(0).to_pylist():
+    row_count = len(rows)
+    for start in range(0, row_count, LENGTH_READ_SIZE):
+        offsets = range(start, min(start + LENGTH_READ_SIZE, row_count))
+        chunk = lengths.take_offsets(list(offsets)).column(0).to_pylist()
+        for offset, length in zip(offsets, chunk, strict=True):
             groups[length // 4].append(offset)
-            offset += 1
 
     rng = random.Random(SAMPLER_SEED + epoch)
     batches = []
