@@ -1479,6 +1479,8 @@ class Permutation:
         """
         assert base_table is not None, "base_table is required"
         assert selection is not None, "selection is required"
+        if _reader is None and permutation_table is None:
+            base_table = base_table._pin_current_snapshot()
         self.base_table = base_table
         self.permutation_table = permutation_table
         self.split = split
@@ -1687,15 +1689,14 @@ class Permutation:
     @classmethod
     def identity(cls, table: Table) -> "Permutation":
         """
-        Creates an identity permutation for the given table.
+        Reads the table's selected version in storage order.
 
-        If the table is checked out to a version, reads raise
+        The permutation pins that version at construction and keeps it across
+        table writes and worker restarts. Reads raise
         [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
-        if it is found to have been dropped and created again since, also in
-        DataLoader workers. If a namespace runs the queries (``QueryTable``
-        pushdown) and a branch was deleted and recreated, the read raises a
-        ``RuntimeError`` instead. A table that is not checked out is read at its
-        latest version, whatever that is.
+        if the table is found to have been dropped and created again since. If a
+        namespace runs the queries (``QueryTable`` pushdown) and a branch was
+        deleted and recreated, they raise a ``RuntimeError`` instead.
         """
         return Permutation.from_tables(table, None, None)
 
@@ -1716,8 +1717,8 @@ class Permutation:
         class.
 
         If no permutation table is provided, then the identity permutation will be
-        created.  An identity permutation is a permutation that reads all rows in the
-        base table in the order they are stored.
+        created. It reads all rows in the base table's selected version in storage
+        order and pins that version at construction.
 
         The split parameter identifies which split to use.  If no split is provided
         then the first split will be used.
@@ -1787,6 +1788,8 @@ class Permutation:
             plan_version = permutation_table.version
             plan_branch = permutation_table.current_branch()
 
+        if permutation_table is None:
+            base_table = base_table._pin_current_snapshot()
         _ensure_tables_open(base_table, permutation_table)
 
         async def do_from_tables():
@@ -1861,7 +1864,7 @@ class Permutation:
 
         base_snapshot = self._base_snapshot
         if self.reader is not None and self._pid == os.getpid():
-            # The caller may have moved the table handle that the reader shares.
+            # A reader that was built on first use identified the snapshot then.
             async def do_identity_snapshot():
                 return await self.reader._identity_snapshot()
 
@@ -1887,6 +1890,14 @@ class Permutation:
             common["permutation_data"] = permutation_data
         if base_table_state is not None:
             common["base_table_state"] = base_table_state
+        elif self.permutation_table is None:
+            # The factory reopens by name, so its state needs the identity pin.
+            version = self.base_table._checkout_version
+            if version is not None:
+                common["identity_snapshot"] = (
+                    self.base_table.current_branch(),
+                    version,
+                )
         return common
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -1896,6 +1907,9 @@ class Permutation:
         rebuilt_base = False
         if connection_factory is not None:
             base_table = connection_factory(state["base_table_name"])
+            if (snapshot := state.get("identity_snapshot")) is not None:
+                branch, version = snapshot
+                base_table = base_table.branches.checkout(branch or "main", version)
         elif "base_table_state" in state:
             base_state = state["base_table_state"]
             rebuilt_base = base_state["kind"] == "memory"
@@ -2023,6 +2037,9 @@ class Permutation:
         # The reader owns Rust-side table handles. Rebuild it after unpickle or
         # fork even though the Python table wrappers reopen themselves.
         _ensure_tables_open(self.base_table, self.permutation_table)
+        if self.permutation_table is None and self.base_table._checkout_version is None:
+            # Older pickles and rebuilt in-memory tables may have no version pin.
+            self.base_table = self.base_table._pin_current_snapshot()
         self.reader = LOOP.run(self._build_reader())
         self._pid = pid
 
@@ -2649,9 +2666,9 @@ class Permutation:
         empty span. Negative values, spans outside the current permutation,
         and calls on a permutation backed by a plan raise an error.
 
-        The read honors a table version selected by `checkout`. Pin that
-        version before creating the permutation when reads must stay stable
-        across table writes or worker restarts.
+        The read uses the version pinned when the permutation was created.
+        Call `checkout(version)` on the table before construction to select a
+        specific retained version.
 
         Examples
         --------

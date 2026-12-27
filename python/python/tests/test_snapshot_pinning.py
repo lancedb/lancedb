@@ -35,8 +35,11 @@ def _rows(first=0):
 
 class _Embedded:
     def __init__(self, path):
-        self._db = lancedb.connect(path)
+        self._db = self._connect(path)
         self._db.create_table("t", _rows())
+
+    def _connect(self, path):
+        return lancedb.connect(path)
 
     def open(self):
         return self._db.open_table("t")
@@ -44,6 +47,17 @@ class _Embedded:
     def recreate(self):
         self._db.drop_table("t")
         self._db.create_table("t", _rows(REPLACEMENT))
+
+
+class _Namespace(_Embedded):
+    """A namespace opens the table and also runs its queries."""
+
+    def _connect(self, path):
+        return lancedb.connect_namespace(
+            "dir",
+            {"root": str(path)},
+            namespace_client_pushdown_operations=["QueryTable"],
+        )
 
 
 class _Remote:
@@ -345,6 +359,15 @@ def test_strict_dataset_needs_a_snapshot(remote, mode):
             _dataset(table, mode, strict_snapshot=True)
 
 
+@pytest.fixture(params=["embedded", "namespace", "remote"])
+def identity_source(request, tmp_path):
+    if request.param == "namespace":
+        return _Namespace(tmp_path)
+    if request.param == "embedded":
+        return _Embedded(tmp_path)
+    return request.getfixturevalue("remote")
+
+
 IDENTITY_READS = {
     "take_range": lambda p: p.take_range(0, 4),
     "take_offsets": lambda p: p.take_offsets([0, 1, 2, 3]),
@@ -352,17 +375,22 @@ IDENTITY_READS = {
 }
 
 
-def _checked_out(source):
+def _identity(source, checkout=False):
     table = source.open()
-    table.checkout(table.version)
+    if checkout:
+        table.checkout(table.version)
     return Permutation.identity(table).with_format("arrow")
 
 
 @pytest.mark.parametrize("read", IDENTITY_READS.values(), ids=IDENTITY_READS)
+@pytest.mark.parametrize("checkout", [False, True])
 @pytest.mark.parametrize("bounds", [False, True])
-def test_identity_of_a_recreated_table_is_rejected_after_pickling(source, read, bounds):
+def test_identity_of_a_recreated_table_is_rejected_after_pickling(
+    identity_source, read, checkout, bounds
+):
     """As in a DataLoader worker that starts after the table was replaced."""
-    permutation = _checked_out(source)
+    source = identity_source
+    permutation = _identity(source, checkout)
     if bounds:
         permutation = permutation.with_skip(2).with_take(8)
     payload = pickle.dumps(permutation)
@@ -374,13 +402,48 @@ def test_identity_of_a_recreated_table_is_rejected_after_pickling(source, read, 
         read(pickle.loads(payload))
 
 
-@pytest.mark.parametrize("read", IDENTITY_READS.values(), ids=IDENTITY_READS)
-def test_replacement_between_identity_reads_is_rejected(remote, read):
-    permutation = _checked_out(remote)
-    assert max(read(permutation).column("id").to_pylist()) < ROWS
-    remote.recreate()
+def test_identity_of_a_recreated_table_is_rejected_in_workers(identity_source):
+    loader = torch.utils.data.DataLoader(
+        Permutation.identity(identity_source.open()),
+        batch_size=4,
+        num_workers=2,
+        multiprocessing_context="spawn",
+    )
+
+    def read():
+        return [i for batch in loader for i in batch["id"].tolist()]
+
+    assert sorted(read()) == list(range(ROWS))
+    identity_source.recreate()
     with pytest.raises(SnapshotVerificationError, match=CREATED_AGAIN):
+        read()
+
+
+@pytest.mark.parametrize("read", IDENTITY_READS.values(), ids=IDENTITY_READS)
+@pytest.mark.parametrize("checkout", [False, True])
+def test_replacement_between_identity_reads_is_rejected(
+    identity_source, read, checkout
+):
+    permutation = _identity(identity_source, checkout)
+    assert max(read(permutation).column("id").to_pylist()) < ROWS
+    identity_source.recreate()
+    # The files that an open embedded table reads were deleted with the old table.
+    error = SnapshotVerificationError
+    if not isinstance(identity_source, _Remote):
+        error = (SnapshotVerificationError, RuntimeError)
+    with pytest.raises(error):
         read(permutation)
+
+
+def test_identity_keeps_its_rows_after_the_table_grows(identity_source):
+    table = identity_source.open()
+    permutation = Permutation.identity(table).with_format("arrow")
+    if isinstance(identity_source, _Remote):
+        table = identity_source.server.table
+    table.add(_rows(ROWS))
+    for reader in (permutation, pickle.loads(pickle.dumps(permutation))):
+        assert len(reader) == ROWS
+        assert sorted(_ids(reader)) == list(range(ROWS))
 
 
 def test_replacement_during_a_range_read_is_rejected(tmp_path):
@@ -393,7 +456,6 @@ def test_replacement_during_a_range_read_is_rejected(tmp_path):
     )
     server = TableServer(old)
     with mock_remote_table(server) as table:
-        table.checkout(table.version)
         permutation = Permutation.identity(table).with_format("arrow")
         assert permutation.take_range(0, 5000).num_rows == 5000
         server.replace_after(1, new)
@@ -418,20 +480,13 @@ def test_identity_pickled_after_the_table_handle_moved(tmp_path):
     permutation = Permutation.identity(table)
     table.checkout_latest()
     table.add(_rows(ROWS))
-    assert _ids(pickle.loads(pickle.dumps(permutation))) == list(range(2 * ROWS))
+    assert _ids(pickle.loads(pickle.dumps(permutation))) == list(range(ROWS))
 
 
 def test_identity_without_a_reported_snapshot(remote):
     remote.server.reports_snapshot = False
-    permutation = _checked_out(remote)
+    permutation = _identity(remote)
     assert permutation.take_range(0, 4).column("id").to_pylist() == [0, 1, 2, 3]
-
-
-def test_identity_that_is_not_checked_out_follows_the_table(source):
-    payload = pickle.dumps(Permutation.identity(source.open()).with_format("arrow"))
-    source.recreate()
-    batch = pickle.loads(payload).take_range(0, 2)
-    assert batch.column("id").to_pylist() == [REPLACEMENT, REPLACEMENT + 1]
 
 
 def test_strict_reads_need_a_permutation_table(source):

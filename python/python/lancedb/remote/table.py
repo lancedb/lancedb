@@ -259,6 +259,11 @@ class RemoteTable(Table):
         """The branch this table handle is scoped to, or ``None`` for ``main``."""
         return self._table.current_branch()
 
+    def _pin_current_snapshot(self) -> "RemoteTable":
+        """Return an independent handle pinned to this table's current snapshot."""
+        pinned = LOOP.run(self._table._checkout_current())
+        return self._wrap_branch_handle(pinned, pinned._checkout_version)
+
     def _wrap_branch_handle(
         self, async_table: AsyncTable, version: Optional[int] = None
     ) -> "RemoteTable":

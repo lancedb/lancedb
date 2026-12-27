@@ -102,7 +102,7 @@ impl PermutationReader {
             Some(permutation_table) => {
                 Self::pin_base_table(base_table, permutation_table, strict).await?
             }
-            None => (base_table, false),
+            None => (base_table.checkout_current().await?, false),
         };
         let mut slf = Self {
             base_table,
@@ -210,23 +210,21 @@ impl PermutationReader {
     }
 
     /// A reader over the base table in storage order, with no permutation.
-    /// Fallible because construction counts the base table.
+    /// Construction pins the selected version before counting its rows.
     ///
-    /// If the table is checked out to a version, reads fail with
-    /// [`Error::SnapshotVerification`] once they reach a table that replaced it.
-    /// If a namespace runs the queries and a branch was deleted and recreated,
-    /// they fail with [`Error::Lance`] instead. Tables that are not checked out
-    /// are read at their latest version.
+    /// Reads fail with [`Error::SnapshotVerification`] once they reach a table
+    /// that replaced it. If a namespace runs the queries and a branch was deleted
+    /// and recreated, they fail with [`Error::Lance`] instead.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
-        // A native handle keeps the manifest it opened, and checks the answers of
-        // a namespace that runs its queries. Other tables have to ask the server
-        // which snapshot it read.
-        let base_table = match base_table.checked_out_version().await? {
-            Some(_) if base_table.as_native().is_none() => base_table
+        // A pinned native handle keeps the manifest it opened, and checks the
+        // answers of a namespace that runs its queries. Other tables have to ask
+        // the server which snapshot it read.
+        let base_table = match base_table.as_native() {
+            Some(_) => base_table,
+            None => base_table
                 .identified_snapshot(false)
                 .await?
                 .unwrap_or(base_table),
-            _ => base_table,
         };
         Self::inner_new(base_table, None, 0).await
     }
@@ -250,8 +248,8 @@ impl PermutationReader {
 
     /// The version, branch and commit that this reader's offsets count rows of.
     ///
-    /// `None` for a permutation, which records them itself, for a table that is
-    /// not checked out, and if nothing identifies the commit.
+    /// `None` for a permutation, which records them itself, and if nothing
+    /// identifies the commit.
     #[doc(hidden)]
     pub async fn identity_snapshot(&self) -> Result<Option<(u64, Option<String>, SnapshotId)>> {
         if self.permutation_table.is_some() {
@@ -669,7 +667,7 @@ impl PermutationReader {
     ///
     /// `start` counts live rows in the reader's current skip/take window.
     /// A zero length returns an empty batch, and the whole span must fit in
-    /// that window. The read honors the table snapshot if it is pinned.
+    /// that window. The read uses the snapshot pinned by the identity reader.
     ///
     /// ```
     /// use lancedb::dataloader::permutation::reader::PermutationReader;
@@ -2038,6 +2036,13 @@ mod tests {
             self.inner.version().await
         }
 
+        async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
+            Ok(Arc::new(Self {
+                inner: self.inner.checkout_current().await?,
+                ..self.clone()
+            }))
+        }
+
         async fn checkout(&self, version: u64) -> Result<()> {
             self.inner.checkout(version).await
         }
@@ -2835,9 +2840,13 @@ mod tests {
 
         // Replaced while the namespace runs one of two counts, the row id scan
         // or the read of the rows.
-        for answered in 0..4 {
+        for (answered, checked_out) in (0..4).flat_map(|n| [(n, true), (n, false)]) {
             let dir = tempfile::tempdir().unwrap();
             let (namespace, table) = pushed_down_table(&dir).await;
+            if !checked_out {
+                // The reader pins the version itself.
+                table.checkout_latest().await.unwrap();
+            }
             namespace.replace_after.store(answered, Ordering::SeqCst);
             let rows = async { read_ids(&PermutationReader::identity(table).await?).await };
             assert_replaced(rows.await);

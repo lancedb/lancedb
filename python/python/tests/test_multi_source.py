@@ -188,7 +188,10 @@ def _as_list(samples):
 def test_multi_source_dataloader(tmp_path, num_workers):
     """The sampler alone decides the order, with and without workers."""
     torch = pytest.importorskip("torch")
-    reader = _reader(_tables(tmp_path))
+    kitchen, droid = _tables(tmp_path)
+    reader = _reader((kitchen, droid))
+    kitchen.delete("id = 0")
+    droid.delete("id = 100")
     order = [("droid", 9), ("kitchen", 5), ("kitchen", 5), ("droid", 0), ("droid", 2)]
     loader = torch.utils.data.DataLoader(
         reader,
@@ -201,6 +204,7 @@ def test_multi_source_dataloader(tmp_path, num_workers):
     batches = list(loader)
     assert [len(batch) for batch in batches] == [2, 2, 1]
     assert [(s.source, s.index) for batch in batches for s in batch] == order
+    assert [s.data["id"] for batch in batches for s in batch] == [109, 5, 5, 100, 102]
 
     copy = pickle.loads(pickle.dumps(reader))
     assert copy.__getitems__(order) == reader.__getitems__(order)

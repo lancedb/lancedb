@@ -43,7 +43,6 @@ rows in order until `take_range` supports these tables.
 
 ```python
 frames = db.open_table("frames")
-frames.checkout(frames.version)
 permutation = (
     Permutation.identity(frames)
     .select_columns(["state", "action"])
@@ -52,12 +51,13 @@ permutation = (
 batch = permutation.take_range(start=8192, length=4096)
 ```
 
-Checkout keeps these offsets tied to the selected table version across reads
-and worker restarts. If the table is found to have been dropped and created again,
-later reads raise `SnapshotVerificationError` instead of returning rows of the new
-table. If the snapshot cannot be compared, reads are [pinned by version
-only](#version-pinning). Use `take_offsets` for individual positions, and for any
-permutation backed by a plan.
+The identity permutation pins the table version when it is created and keeps
+that version across reads and worker restarts. If the table is found to have been
+dropped and created again, later reads raise `SnapshotVerificationError` instead of
+returning rows of the new table. If the snapshot cannot be compared, reads are
+[pinned by version only](#version-pinning). Use `checkout(version)` before
+construction to select a specific retained version. Use `take_offsets` for
+individual positions and for any permutation backed by a plan.
 
 ## Training on windows of rows {#windows}
 
