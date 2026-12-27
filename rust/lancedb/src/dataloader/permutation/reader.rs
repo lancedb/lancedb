@@ -1098,6 +1098,98 @@ mod tests {
         assert_eq!(idx_values, vec![3, 1, 3, 2]);
     }
 
+    /// A plan's repeated rows come back in plan order from a server that returns each
+    /// requested row once, and each request names each row once.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_reads_preserve_repeated_rows() {
+        use arrow_array::{ArrayRef, Int32Array};
+        use std::sync::Mutex;
+
+        let requests = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+        let seen = requests.clone();
+        let base = Table::new_with_handler("base", move |request| {
+            assert_eq!(request.url().path(), "/v1/table/base/query/");
+            let body = request.body().unwrap().as_bytes().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let filter = body["filter"].as_str().unwrap();
+            let list = &filter[filter.rfind('(').unwrap() + 1..filter.rfind(')').unwrap()];
+            let mut rows = list
+                .split(',')
+                .map(|id| id.trim().parse().unwrap())
+                .collect::<Vec<u64>>();
+            seen.lock().unwrap().push(rows.clone());
+            rows.sort_unstable();
+            rows.dedup();
+
+            let ids = Int32Array::from_iter_values(rows.iter().map(|row| *row as i32 * 10));
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(ids) as ArrayRef),
+                (ROW_ID, Arc::new(UInt64Array::from(rows)) as ArrayRef),
+            ])
+            .unwrap();
+            let mut bytes = Vec::new();
+            {
+                let mut writer =
+                    arrow_ipc::writer::FileWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+                writer.write(&batch).unwrap();
+                writer.finish().unwrap();
+            }
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/vnd.apache.arrow.file")
+                .body(bytes)
+                .unwrap()
+        });
+
+        // Row 5 repeats inside the first batch and again in the second.
+        let plan = [5u64, 2, 5, 9, 5, 2, 7, 7];
+        let plan_batch = RecordBatch::try_from_iter([
+            (
+                SRC_ROW_ID_COL,
+                Arc::new(UInt64Array::from(plan.to_vec())) as ArrayRef,
+            ),
+            (
+                SPLIT_ID_COLUMN,
+                Arc::new(UInt64Array::from(vec![0; plan.len()])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let plan_table = virtual_table("plan", &plan_batch).await;
+        let reader = PermutationReader::try_from_tables(
+            base.base_table().clone(),
+            plan_table.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let options = QueryExecutionOptions {
+            max_batch_length: 4,
+            ..Default::default()
+        };
+        let stream = reader
+            .read(Select::columns(&["id"]), options)
+            .await
+            .unwrap();
+        let ids = collect_from_stream::<Int32Type>(stream, "id").await;
+        assert_eq!(ids, plan.map(|row| row as i32 * 10));
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [vec![5, 2, 9], vec![5, 2, 7]]
+        );
+
+        let batch = reader
+            .take_offsets(&[4, 1, 0, 4], Select::columns(&["id"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values(),
+            &[50, 20, 50, 50]
+        );
+        assert_eq!(*requests.lock().unwrap(), [vec![5, 2]]);
+    }
+
     #[tokio::test]
     async fn test_take_offsets_with_column_selection() {
         let (base_table, row_ids_table, row_ids) = setup_permutation_tables(10).await;

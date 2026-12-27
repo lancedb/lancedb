@@ -509,6 +509,30 @@ def test_window_offsets_stride_split_and_shuffle(frames):
         assert steps == list(range(0, EPISODES[episode], 4))
 
 
+def test_window_offsets_weighted_sample(frames):
+    """A weight picks anchors, which can repeat, and padding follows the episode."""
+    plan = (
+        _offset_plan(frames)
+        .weighted_sample(
+            40,
+            "CASE WHEN episode = 11 THEN 1 WHEN window_anchor = 0 THEN 1 ELSE 0 END",
+            fixed=1,
+            seed=4,
+        )
+        .execute()
+    )
+    # Row 0, and the three rows of episode 11.
+    expected = {sample["id"][2]: sample for sample in _lerobot_samples()}
+    windows = Permutation.from_tables(frames, plan)
+    samples = windows.__getitems__(range(40))
+    anchors = [sample["id"][2] for sample in samples]
+    assert set(anchors) == {0, 9, 10, 11}
+    assert samples == [expected[anchor] for anchor in anchors]
+
+    batch = windows.with_shared_rows().take_offsets(list(range(40)))
+    assert batch.assemble() == samples
+
+
 def test_window_offsets_select_columns(frames):
     windows = Permutation.from_tables(frames, _offset_plan(frames).execute())
     expected = _lerobot_samples()[0]
