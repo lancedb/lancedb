@@ -1834,6 +1834,22 @@ def test_blob_field_without_serialized_extension_metadata(tmp_path, nested, use_
     assert result.returncode == 0, result.stderr
 
 
+def test_unregistered_extension_without_serialized_metadata_stays_writable(tmp_path):
+    tag = pa.field(
+        "tag", pa.int32(), metadata={"ARROW:extension:name": "example.unregistered"}
+    )
+    schema = pa.schema([("id", pa.int64()), tag, ("info", pa.struct([tag]))])
+    rows = [{"id": 1, "tag": 7, "info": {"tag": 7}}]
+    initial = pa.Table.from_pylist(rows, schema=schema)
+    table = lancedb.connect(tmp_path).create_table("items", initial)
+    assert table.schema.field("tag").equals(tag, check_metadata=True)
+
+    updated = [{"id": 1, "tag": 8, "info": {"tag": 8}}]
+    table.merge_insert("id").when_matched_update_all().execute(updated)
+    table.add(table.to_arrow())
+    assert table.to_arrow().to_pylist() == updated * 2
+
+
 def test_merge_insert_bytes_after_reopen_without_touching_blob_type(tmp_path):
     db = lancedb.connect(tmp_path)
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])

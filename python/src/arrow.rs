@@ -26,23 +26,26 @@ use pyo3::{
     types::PyAnyMethods,
 };
 
-fn with_extension_metadata(fields: &Fields) -> Option<Fields> {
+fn with_extension_metadata(fields: &Fields, registered: &dyn Fn(&str) -> bool) -> Option<Fields> {
     let mut updated = None;
     for (index, field) in fields.iter().enumerate() {
-        if let Some(field) = field_with_extension_metadata(field) {
+        if let Some(field) = field_with_extension_metadata(field, registered) {
             updated.get_or_insert_with(|| fields.to_vec())[index] = field;
         }
     }
     updated.map(Fields::from)
 }
 
-fn field_with_extension_metadata(field: &Field) -> Option<FieldRef> {
-    let data_type = type_with_extension_metadata(field.data_type());
-    let needs_metadata = field
-        .metadata()
-        .get(ARROW_EXT_NAME_KEY)
-        .is_some_and(|name| !name.is_empty())
-        && !field.metadata().contains_key(ARROW_EXT_META_KEY);
+fn field_with_extension_metadata(
+    field: &Field,
+    registered: &dyn Fn(&str) -> bool,
+) -> Option<FieldRef> {
+    let data_type = type_with_extension_metadata(field.data_type(), registered);
+    let needs_metadata = !field.metadata().contains_key(ARROW_EXT_META_KEY)
+        && field
+            .metadata()
+            .get(ARROW_EXT_NAME_KEY)
+            .is_some_and(|name| !name.is_empty() && registered(name));
     if data_type.is_none() && !needs_metadata {
         return None;
     }
@@ -59,31 +62,61 @@ fn field_with_extension_metadata(field: &Field) -> Option<FieldRef> {
     Some(Arc::new(field))
 }
 
-fn type_with_extension_metadata(data_type: &DataType) -> Option<DataType> {
+fn type_with_extension_metadata(
+    data_type: &DataType,
+    registered: &dyn Fn(&str) -> bool,
+) -> Option<DataType> {
     Some(match data_type {
-        DataType::Struct(fields) => DataType::Struct(with_extension_metadata(fields)?),
-        DataType::List(field) => DataType::List(field_with_extension_metadata(field)?),
-        DataType::LargeList(field) => DataType::LargeList(field_with_extension_metadata(field)?),
-        DataType::ListView(field) => DataType::ListView(field_with_extension_metadata(field)?),
+        DataType::Struct(fields) => DataType::Struct(with_extension_metadata(fields, registered)?),
+        DataType::List(field) => DataType::List(field_with_extension_metadata(field, registered)?),
+        DataType::LargeList(field) => {
+            DataType::LargeList(field_with_extension_metadata(field, registered)?)
+        }
+        DataType::ListView(field) => {
+            DataType::ListView(field_with_extension_metadata(field, registered)?)
+        }
         DataType::LargeListView(field) => {
-            DataType::LargeListView(field_with_extension_metadata(field)?)
+            DataType::LargeListView(field_with_extension_metadata(field, registered)?)
         }
         DataType::FixedSizeList(field, size) => {
-            DataType::FixedSizeList(field_with_extension_metadata(field)?, *size)
+            DataType::FixedSizeList(field_with_extension_metadata(field, registered)?, *size)
         }
         DataType::Map(field, sorted) => {
-            DataType::Map(field_with_extension_metadata(field)?, *sorted)
+            DataType::Map(field_with_extension_metadata(field, registered)?, *sorted)
         }
-        DataType::Dictionary(key, value) => {
-            DataType::Dictionary(key.clone(), Box::new(type_with_extension_metadata(value)?))
-        }
+        DataType::Dictionary(key, value) => DataType::Dictionary(
+            key.clone(),
+            Box::new(type_with_extension_metadata(value, registered)?),
+        ),
         _ => return None,
     })
 }
 
-fn schema_with_extension_metadata(schema: &Schema) -> Option<SchemaRef> {
-    with_extension_metadata(schema.fields())
+fn schema_with_extension_metadata(
+    schema: &Schema,
+    registered: &dyn Fn(&str) -> bool,
+) -> Option<SchemaRef> {
+    with_extension_metadata(schema.fields(), registered)
         .map(|fields| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+}
+
+/// Whether PyArrow has a type registered under this extension name.
+fn is_registered_extension(name: &str, py: Python<'_>) -> bool {
+    let probe = Field::new("", DataType::Null, true).with_metadata(
+        [
+            (ARROW_EXT_NAME_KEY.to_owned(), name.to_owned()),
+            (ARROW_EXT_META_KEY.to_owned(), String::new()),
+        ]
+        .into(),
+    );
+    // PyArrow has no lookup, but it keeps the name in the field's metadata only
+    // if no type is registered. A registered type can also reject null storage.
+    let kept_name = probe.to_pyarrow(py).and_then(|field| {
+        field
+            .getattr("metadata")?
+            .contains(ARROW_EXT_NAME_KEY.as_bytes())
+    });
+    !matches!(kept_name, Ok(true))
 }
 
 fn pyarrow_export_schema(py: Python<'_>, schema: &Schema) -> PyResult<Option<SchemaRef>> {
@@ -96,9 +129,11 @@ fn pyarrow_export_schema(py: Python<'_>, schema: &Schema) -> PyResult<Option<Sch
             .extract()?;
         PyResult::Ok(major == 16)
     })?;
-    // PyArrow 16's C importer deletes the missing metadata key at index -1.
+    // PyArrow 16's C importer deletes the missing metadata key of a registered
+    // type at index -1. Other types keep their stored metadata, which writes
+    // must match.
     Ok(if *needs_metadata {
-        schema_with_extension_metadata(schema)
+        schema_with_extension_metadata(schema, &|name| is_registered_extension(name, py))
     } else {
         None
     })
@@ -340,9 +375,10 @@ mod tests {
         metadata.insert(ARROW_EXT_META_KEY.to_owned(), String::new());
         let expected = schema(metadata);
 
-        let exported = schema_with_extension_metadata(&original).unwrap();
+        let exported = schema_with_extension_metadata(&original, &|_| true).unwrap();
         assert_eq!(exported.as_ref(), &expected);
-        assert!(schema_with_extension_metadata(&expected).is_none());
+        assert!(schema_with_extension_metadata(&expected, &|_| true).is_none());
+        assert!(schema_with_extension_metadata(&original, &|_| false).is_none());
 
         let batch = RecordBatch::new_empty(original);
         let updated = batch.clone().with_schema(exported).unwrap();
