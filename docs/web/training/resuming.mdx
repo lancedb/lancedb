@@ -97,6 +97,14 @@ resume on a different `world_size`, collect the `state_dict()` from every rank o
 pass the full list of per-rank states in, and hand the identical merged dict to every rank of the resumed job,
 regardless of whether the topology grew, shrank, or stayed the same.
 
+In row mode, the merge takes each split's sample count and read position from its owners. It raises `ValueError`
+if a split has no owner or if readers sharing a split disagree. Different splits can have different progress.
+Save these states alongside the model and optimizer at the same training checkpoint. The cursor comparison
+cannot verify a trainer step.
+
+When ranks read the same data, use `on_transform_error="raise"` or `"fill"`. With `"skip"`, `"warn"`, or a callable
+that skips errors, ranks can train on different samples even when their saved cursors agree.
+
 <CodeGroup>
 ```py Python icon=Python
 # On each rank of the previous run:

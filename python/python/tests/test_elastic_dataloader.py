@@ -3330,21 +3330,146 @@ def test_merge_state_dicts_validates_consistency(lance_table):
         StreamingDataset.merge_state_dicts([])
 
 
-def test_merge_state_dicts_combines_nonuniform_consumer_progress(lance_table):
+@pytest.mark.parametrize(
+    ("use_loader", "rank1_rows", "split_ranks"),
+    [(False, 4, None), (True, 0, None), (False, 4, [1, 0])],
+)
+def test_merge_state_dicts_preserves_each_ranks_resume(
+    lance_table, use_loader, rank1_rows, split_ranks
+):
+    def reader(rank):
+        return StreamingDataset(
+            lance_table,
+            num_splits=2,
+            rank=rank,
+            world_size=2,
+            split_ranks=split_ranks,
+            shuffle_seed=SHUFFLE_SEED,
+        )
+
+    datasets = [reader(0), reader(1)]
+    if use_loader:
+        batches = [iter(StreamingDataLoader(ds, batch_size=8)) for ds in datasets]
+        try:
+            next(batches[0])
+            states = [ds.state_dict() for ds in datasets]
+        finally:
+            for it in batches:
+                it._shutdown_workers()
+    else:
+        states = [
+            _checkpoint_after(datasets[0], 8),
+            _checkpoint_after(datasets[1], rank1_rows),
+        ]
+    merged = StreamingDataset.merge_state_dicts(states)
+
+    for rank, rows in enumerate((8, rank1_rows)):
+        expected = _samples(reader(rank))[rows:]
+        resumed = reader(rank)
+        resumed.load_state_dict(merged)
+        assert _samples(resumed) == expected
+    for rank, state in enumerate(states):
+        owned = (split_ranks or [0, 1]).index(rank)
+        assert state["rank"] == rank
+        assert state["world_size"] == 2
+        assert state["owned_splits"] == [owned]
+        assert state["samples_consumed_per_split"][1 - owned] == 0
+        assert state["positions_consumed_per_split"][1 - owned] == 0
+
+
+@pytest.mark.parametrize("num_workers", [None, 0, 1, 2])
+def test_merge_state_dicts_rejects_out_of_step_shared_readers(lance_table, num_workers):
+    def checkpoint(rounds):
+        splits_per_rank = max(1, num_workers or 0)
+        dataset = StreamingDataset(
+            lance_table,
+            rank=0,
+            world_size=2,
+            num_splits=2 * splits_per_rank,
+            shuffle_seed=SHUFFLE_SEED,
+        )
+        if num_workers is None:
+            return _checkpoint_after(dataset, rounds * 4)
+
+        loader = StreamingDataLoader(
+            dataset,
+            batch_size=4,
+            num_workers=num_workers,
+            multiprocessing_context="spawn" if num_workers else None,
+        )
+        batches = iter(loader)
+        try:
+            for _ in range(rounds * splits_per_rank):
+                next(batches)
+            return dataset.state_dict()
+        finally:
+            batches._shutdown_workers()
+
+    states = [checkpoint(2), checkpoint(1)]
+    with pytest.raises(ValueError, match=r"split 0.*ranks 0 and 0"):
+        StreamingDataset.merge_state_dicts(states)
+
+
+def test_merge_state_dicts_ignores_loaded_progress_on_unowned_splits(lance_table):
+    kwargs = dict(num_splits=2, shuffle=False, shuffle_seed=SHUFFLE_SEED)
+    baseline = _checkpoint_after(StreamingDataset(lance_table, **kwargs), 12)
+    rank0 = StreamingDataset(lance_table, rank=0, world_size=2, **kwargs)
+    rank1 = StreamingDataset(lance_table, rank=1, world_size=2, **kwargs)
+    rank0.load_state_dict(baseline)
+    state0 = _checkpoint_after(rank0, 2)
+    state1 = _checkpoint_after(rank1, 4)
+    assert state0["samples_consumed_per_split"] == [8, 6]
+    assert state0["positions_consumed_per_split"] == [8, 6]
+
+    with pytest.raises(ValueError, match=r"no owner for split 1.*ranks \[0\]"):
+        StreamingDataset.merge_state_dicts([state0])
+
+    merged = StreamingDataset.merge_state_dicts([state0, state1])
+    assert merged["samples_consumed_per_split"] == [8, 4]
+    assert merged["positions_consumed_per_split"] == [8, 4]
+    assert merged["owned_splits"] is None
+    assert "rank" not in merged and "world_size" not in merged
+    with pytest.raises(ValueError, match="already merged"):
+        StreamingDataset.merge_state_dicts([merged, state1])
+
+
+def test_merge_state_dicts_compares_replica_positions_when_counts_match(lance_table):
+    dataset = StreamingDataset(
+        lance_table, num_splits=1, shuffle=False, shuffle_seed=SHUFFLE_SEED
+    )
+    state = _checkpoint_after(dataset, 4)
+    assert StreamingDataset.merge_state_dicts([state, state])[
+        "positions_consumed_per_split"
+    ] == [4]
+    replica = dict(state, positions_consumed_per_split=[5])
+    with pytest.raises(ValueError, match=r"split 0.*ranks 0 and 0"):
+        StreamingDataset.merge_state_dicts([state, replica])
+
+
+def test_merge_state_dicts_keeps_legacy_maxima_with_warning(lance_table):
     dataset = StreamingDataset(
         lance_table, num_splits=2, shuffle=False, shuffle_seed=SHUFFLE_SEED
     )
-    rank0 = dataset.state_dict()
-    rank0["samples_consumed_per_split"] = [2, 0]
-    rank0["positions_consumed_per_split"] = [2, 0]
-    rank1 = dataset.state_dict()
-    rank1["samples_consumed_per_split"] = [0, 2]
-    rank1["positions_consumed_per_split"] = [0, 2]
+    state = dataset.state_dict()
+    legacy = {
+        key: value
+        for key, value in state.items()
+        if key not in {"rank", "world_size", "owned_splits"}
+    }
+    rank0 = dict(legacy, samples_consumed_per_split=[2, 0])
+    del rank0["positions_consumed_per_split"]
+    rank1 = dict(
+        legacy, samples_consumed_per_split=[0, 2], positions_consumed_per_split=[0, 3]
+    )
 
-    merged = StreamingDataset.merge_state_dicts([rank0, rank1])
+    with pytest.warns(UserWarning, match="legacy.*without split ownership"):
+        merged = StreamingDataset.merge_state_dicts([rank0, rank1])
 
     assert merged["samples_consumed_per_split"] == [2, 2]
-    assert merged["positions_consumed_per_split"] == [2, 2]
+    assert merged["positions_consumed_per_split"] == [2, 3]
+    for states in ([rank0, state], [state, rank0]):
+        with pytest.raises(ValueError, match="legacy.*ownership-aware"):
+            StreamingDataset.merge_state_dicts(states)
 
 
 def test_load_state_dict_without_positions_key(lance_table):
@@ -3694,11 +3819,16 @@ def test_packed_labels_align_and_resume_after_rank_change(
     expected_ids = reference(documents, 9, 0)
     expected_labels = reference(labels, -100, -100)
     ranks = [StreamingDataset(table, world_size=2, rank=i, **kwargs) for i in range(2)]
+    stale = ranks[0].state_dict()
     iters = [iter(ds) for ds in ranks]
     blocks = [next(it) for it in iters]
-    state = StreamingDataset.merge_state_dicts([ds.state_dict() for ds in ranks])
+    state = StreamingDataset.merge_state_dicts(
+        [stale, *(ds.state_dict() for ds in ranks)]
+    )
     for it in iters:
         it.close()
+    assert state["blocks_emitted_per_split"] == [1, 1]
+    assert state["owned_splits"] is None
     assert state["pack_buffers"][0]["labels"] == [4, 5, -100]
     resumed = StreamingDataset(table, **kwargs)
     resumed.load_state_dict(state)
