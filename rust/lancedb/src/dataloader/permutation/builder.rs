@@ -17,9 +17,7 @@ use crate::{
         sort::{sort_by_column_chunked, sort_by_split_id},
         split::{SplitStrategy, Splitter},
         util::{TemporaryDirectory, rename_column},
-        window::{
-            FixedWindows, ScanOptions, WINDOW_LENGTH_CONFIG_KEY, WINDOW_START_COL, WindowSpec,
-        },
+        window::{FixedWindows, ScanOptions, WindowSpec},
     },
     query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
 };
@@ -131,7 +129,7 @@ pub enum ShuffleStrategy {
 /// The permutation table is not a materialized copy of the underlying data and can be very lightweight.
 /// It is not a view of the underlying data and is not a copy of the data.  It is a separate table that
 /// stores just row id and split id, or, for [windows](PermutationBuilder::with_windows), each
-/// window's start and split id.
+/// window's position and split id.
 pub struct PermutationBuilder {
     config: PermutationConfig,
     base_table: Table,
@@ -183,7 +181,8 @@ impl PermutationBuilder {
     /// part of a time series or a robot episode. Splitting and shuffling then
     /// apply to whole windows. A [`PermutationReader`](super::reader::PermutationReader)
     /// returns one row per window, whose columns are fixed-size lists of the
-    /// window's values.
+    /// window's values. With [`WindowSpec::offsets`], each column can have a window
+    /// of its own.
     ///
     /// Overlapping windows share rows, so a random split can put the same row in
     /// two splits. To keep a run of rows in one split, use
@@ -445,19 +444,17 @@ impl PermutationBuilder {
             shuffled
         };
 
-        let entry_column = match &windows {
-            Some(_) => WINDOW_START_COL,
-            None => SRC_ROW_ID_COL,
+        let entries = match &windows {
+            Some(windows) => windows.entries(sorted)?,
+            None => rename_column(sorted, ROW_ID, SRC_ROW_ID_COL)?,
         };
-        let entries = rename_column(sorted, ROW_ID, entry_column)?;
 
         let mut metadata = HashMap::from([(
             BASE_VERSION_CONFIG_KEY.to_string(),
             base_version.to_string(),
         )]);
         if let Some(windows) = &windows {
-            let length = windows.length.to_string();
-            metadata.insert(WINDOW_LENGTH_CONFIG_KEY.to_string(), length);
+            metadata.extend([windows.config()?]);
         }
         // Version numbers are per-branch, so the branch is part of the coordinate.
         if let Some(branch) = &base_branch {

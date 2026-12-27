@@ -822,11 +822,15 @@ def _is_compaction_only_version_advance(
     return True
 
 
-def _plan_entries(schema: pa.Schema) -> tuple[str, bytes]:
-    """The column that says what each entry of a plan reads, and the window length."""
+def _plan_entries(schema: pa.Schema) -> tuple[list[str], bytes]:
+    """The columns that say what each entry of a plan reads, and the windows' shape."""
+    metadata = schema.metadata or {}
+    if "window_anchor" in schema.names:
+        columns = ["window_anchor", "run_start", "run_end"]
+        return columns, metadata.get(b"window_offsets", b"")
     if _is_window_plan(schema):
-        return "window_start", (schema.metadata or {}).get(b"window_length", b"")
-    return "row_id", b""
+        return ["window_start"], metadata.get(b"window_length", b"")
+    return ["row_id"], b""
 
 
 def _validate_external_plan(
@@ -838,8 +842,8 @@ def _validate_external_plan(
     Reads only the permutation table (never the base table) in a single
     streaming pass over its entries and ``split_id``, verifying:
 
-    - Required columns ``row_id`` or ``window_start`` (``uint64``, non-null) and
-      ``split_id`` (integer, non-null) are present.
+    - Required columns ``row_id``, or those that locate a window (``uint64``,
+      non-null), and ``split_id`` (integer, non-null) are present.
     - Optional ``base_version``, ``base_branch``, and ``split_names`` schema
       metadata entries are well-formed when present.
     - The plan is non-empty, contains exactly contiguous split IDs
@@ -848,18 +852,19 @@ def _validate_external_plan(
     Returns ``(num_splits, fingerprint, base_version, base_branch)``.
     """
     schema = plan_table.schema
-    entry_column, window_length = _plan_entries(schema)
-    columns = [entry_column, "split_id"]
+    entry_columns, window_shape = _plan_entries(schema)
+    columns = [*entry_columns, "split_id"]
     for name in columns:
         if name not in schema.names:
             raise ValueError(f"permutation_table must contain a '{name}' column")
 
-    entry_type = schema.field(entry_column).type
-    if not pa.types.is_uint64(entry_type):
-        raise ValueError(
-            f"permutation_table '{entry_column}' column must have type uint64, "
-            f"got {entry_type}"
-        )
+    for entry_column in entry_columns:
+        entry_type = schema.field(entry_column).type
+        if not pa.types.is_uint64(entry_type):
+            raise ValueError(
+                f"permutation_table '{entry_column}' column must have type uint64, "
+                f"got {entry_type}"
+            )
     split_id_type = schema.field("split_id").type
     if not pa.types.is_integer(split_id_type):
         raise ValueError(
@@ -977,7 +982,7 @@ def _validate_external_plan(
     hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
     for column_hasher in hashers.values():
         hasher.update(column_hasher.digest())
-    hasher.update(window_length)
+    hasher.update(window_shape)
     return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
 
@@ -1842,7 +1847,8 @@ class StreamingDataset(IterableDataset):
         Arrow data.  The plan must contain non-null ``row_id`` (``uint64``) and
         ``split_id`` (integer) columns with contiguous split IDs
         ``0..num_splits - 1`` and equal row counts across all splits.  A plan
-        of windows has a ``window_start`` column in place of ``row_id``.  Cannot be
+        of windows has a ``window_start`` column in place of ``row_id``, or
+        ``window_anchor``, ``run_start`` and ``run_end`` columns.  Cannot be
         combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
         ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
         ``split_strategy``, or ``block_size``; passing any of those alongside
@@ -1864,7 +1870,8 @@ class StreamingDataset(IterableDataset):
         or robot episodes (see
         [PermutationBuilder.windows][lancedb.permutation.PermutationBuilder.windows]).
         Each sample is then one window: a row whose columns are lists of the
-        window's values. Every count (``read_batch_size``, checkpoints, metrics) is
+        window's values. In windows built with ``offsets``, only the columns with
+        offsets are lists. Every count (``read_batch_size``, checkpoints, metrics) is
         in windows. Lower ``read_batch_size`` for long windows, since a fetch holds
         that many windows in memory. Not compatible with ``pack_sequences``.
 
@@ -2172,7 +2179,10 @@ class StreamingDataset(IterableDataset):
         dataset then builds each window from those dicts.  It stacks a column if
         its values in the window are all tensors or all NumPy arrays, and collects
         them in a list otherwise, so the samples are the ones that an equivalent
-        transform of whole windows returns.  Tensors and
+        transform of whole windows returns.  Columns with windows of their own, their
+        ``pad.time`` masks and what ``transform`` must return for them work as in
+        [Permutation.with_shared_rows][lancedb.permutation.Permutation.with_shared_rows].
+        Tensors and
         arrays are copied.  Other Python objects are not, including any tensors and
         arrays in them, so windows that share a row share its objects.  A window
         fails if the transform of any of its rows fails, or if its rows cannot be
@@ -3057,9 +3067,7 @@ class StreamingDataset(IterableDataset):
         )
         self._output_schema_fingerprint: Optional[str] = None
         try:
-            output_schema = _resolve_output_schema(
-                provenance_table, self._columns, base_only=base_only
-            )
+            output_schema = self._projected_schema(provenance_table, base_only)
             fingerprint = _schema_fingerprint(output_schema)
         except Exception:
             if pack_sequences is not None and (
@@ -3984,23 +3992,22 @@ class StreamingDataset(IterableDataset):
                 rows.append(row)
                 row_errors.append(errors)
             for j in range(len(batch)):
-                indices = {name: idx[j : j + 1] for name, idx in batch.indices.items()}
-                used = sorted({i for idx in indices.values() for i in idx[0].tolist()})
+                window = batch._window(j)
+                used = window._used_rows()
                 errors = [exc for i in used for exc in row_errors[i]]
                 row = None
                 if not errors:
                     good = [rows[i] for i in used]
-                    positions = {
-                        name: np.searchsorted(used, idx)
-                        for name, idx in indices.items()
-                    }
-                    window = WindowBatch(batch.rows, positions)._with_rows(good)
+                    compact = window._map_indices(
+                        lambda idx, used=used: np.searchsorted(used, idx)
+                    )
+                    compact = compact._with_rows(good)
                     try:
-                        row = window.assemble()[0]
+                        row = compact.assemble()[0]
                     except Exception as exc:
                         errors = [exc]
                 if errors:
-                    yield WindowBatch(batch.rows, indices).assemble(), None, errors
+                    yield window.assemble(), None, errors
                 else:
                     yield None, row, []
 
@@ -4063,8 +4070,10 @@ class StreamingDataset(IterableDataset):
                 return _transform_isolated(split_idx, abs_start, batch, exc, {})
             _check_rows(rows, source.num_rows)
             if shared:
+                # Not an error of these rows if it fails: the names are wrong.
+                windows = batch._with_rows(rows)
                 try:
-                    rows = batch._with_rows(rows).assemble()
+                    rows = windows.assemble()
                 except Exception as exc:
                     if not _should_continue(exc):
                         raise
@@ -4877,9 +4886,9 @@ class StreamingDataset(IterableDataset):
             arrow_tbl = self._perm_table.to_arrow()
             hasher = hashlib.sha256()
             hasher.update(str(arrow_tbl.num_rows).encode())
-            entry_column, window_length = _plan_entries(arrow_tbl.schema)
-            hasher.update(window_length)
-            for name in (entry_column, "split_id"):
+            entry_columns, window_shape = _plan_entries(arrow_tbl.schema)
+            hasher.update(window_shape)
+            for name in (*entry_columns, "split_id"):
                 column = arrow_tbl.column(name).combine_chunks()
                 hasher.update(column.to_numpy(zero_copy_only=False).tobytes())
             self._perm_fingerprint_cache = hasher.hexdigest()
@@ -4986,6 +4995,24 @@ class StreamingDataset(IterableDataset):
                 "rows."
             )
 
+    def _projected_schema(self, provenance_table, base_only: bool) -> pa.Schema:
+        """The schema that identifies this dataset's columns in a checkpoint.
+
+        Windows with offsets have mask columns that the base table does not, so
+        their schema comes from the permutation. Other plans use the base table's.
+        """
+        if (
+            self._perm_table is None
+            or "window_anchor" not in self._perm_table.schema.names
+        ):
+            return _resolve_output_schema(
+                provenance_table, self._columns, base_only=base_only
+            )
+        windows = Permutation.from_tables(self._table, self._perm_table)
+        if self._columns is not None:
+            windows = windows.select_columns(self._columns)
+        return windows.schema
+
     def _ensure_output_schema_fingerprint(self) -> str:
         if self._output_schema_fingerprint is None:
             base_version, _ = _extract_plan_base_pin(self._perm_table)
@@ -4994,9 +5021,7 @@ class StreamingDataset(IterableDataset):
                 self._table, self._table_version, self._table_branch, strict=base_only
             )
             self._output_schema_fingerprint = _schema_fingerprint(
-                _resolve_output_schema(
-                    provenance_table, self._columns, base_only=base_only
-                )
+                self._projected_schema(provenance_table, base_only)
             )
         return self._output_schema_fingerprint
 
