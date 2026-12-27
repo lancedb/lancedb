@@ -772,35 +772,53 @@ def _array_element_to_sql(value) -> str:
     return _nested_value_to_sql(value)
 
 
-def _struct_time_fields(value, path=(), in_list=False):
-    """Yield the SQL time unit at each field path across list elements."""
-    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
-        if value.is_valid:
-            yield from _struct_time_fields(value.value, path, in_list)
-    elif isinstance(value, (time, pa.Time32Scalar, pa.Time64Scalar)):
+def _prepare_struct_element(value, units, path=(), in_list=False):
+    """Expand wrappers once and record the time units that survive SQL rendering."""
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    if isinstance(value, pa.Scalar) and not value.is_valid:
+        return None
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar, Enum)):
+        return _prepare_struct_element(value.value, units, path, in_list)
+    if isinstance(value, pydantic.BaseModel):
+        from .pydantic import model_to_dict
+
+        value = model_to_dict(value)
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return _prepare_struct_element(value.tolist(), units, path, in_list)
+    if isinstance(value, (set, frozenset)):
+        value = _set_to_list(value)
+    if isinstance(value, (time, pa.Time32Scalar, pa.Time64Scalar)):
         if path:
             # Python lists render time elements as nanoseconds.
             unit = "us" if isinstance(value, time) else value.type.unit
-            yield path, "ns" if in_list else unit
-    elif isinstance(value, dict) or (
-        isinstance(value, pa.StructScalar) and value.is_valid
-    ):
-        for key in value.keys():
-            yield from _struct_time_fields(value[key], (*path, key))
+            units.setdefault(path, set()).add("ns" if in_list else unit)
+    elif isinstance(value, (dict, pa.StructScalar)):
+        return {
+            key: _prepare_struct_element(value[key], units, (*path, key))
+            for key in value.keys()
+        }
     elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _struct_time_fields(item, path, True)
+        return [_prepare_struct_element(item, units, path, True) for item in value]
     elif _is_struct_list(value):
         for item in value.values:
-            yield from _struct_time_fields(item, path)
+            _prepare_struct_element(item, units, path)
     elif (
         path
         and isinstance(
             value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar)
         )
         and _list_of_times(value.type)
+        and len(value.values) > 0
     ):
-        yield path, _list_leaf_type(value.type).unit
+        child_type = value.type.value_type
+        if pa.types.is_time(child_type):
+            # Even a null child of a non-empty time list gets a typed SQL cast.
+            units.setdefault(path, set()).add("ns" if in_list else child_type.unit)
+        else:
+            for item in value.values:
+                _prepare_struct_element(item, units, path, in_list)
+    return value
 
 
 def _struct_element_to_sql(value, mixed_fields, path=()) -> str:
@@ -836,10 +854,7 @@ def _(value: Union[list, tuple]):
     # make_array requires matching time units at each field path. Filters
     # also require the original unit wherever the values already agree.
     units = {}
-    for v in value:
-        if isinstance(v, (dict, list, tuple, pa.Scalar)):
-            for path, unit in _struct_time_fields(v):
-                units.setdefault(path, set()).add(unit)
+    value = _prepare_struct_element(value, units)
     mixed_fields = {
         path: "ns" if "ns" in seen else "us"
         for path, seen in units.items()
@@ -879,16 +894,19 @@ def _array_to_sql(elements) -> str:
     return "make_array(" + ", ".join(elements) + ")"
 
 
-@value_to_sql.register(set)
-@value_to_sql.register(frozenset)
-def _(value: Union[set, frozenset]):
+def _set_to_list(value: Union[set, frozenset]):
     # Written as a list, sorted when the elements allow, as model_to_dict does
     # for a LanceModel set field.
     try:
-        elements = sorted(value)
+        return sorted(value)
     except TypeError:
-        elements = list(value)
-    return value_to_sql(elements)
+        return list(value)
+
+
+@value_to_sql.register(set)
+@value_to_sql.register(frozenset)
+def _(value: Union[set, frozenset]):
+    return value_to_sql(_set_to_list(value))
 
 
 @value_to_sql.register(dict)

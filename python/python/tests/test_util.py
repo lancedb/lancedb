@@ -818,6 +818,79 @@ def test_filter_mixed_struct_times_with_python_time(mem_db):
     assert table.count_rows(f"events = {value_to_sql([first, second])}") == 1
 
 
+@pytest.mark.parametrize("empty", [None, []])
+def test_filter_struct_times_ignores_untyped_values(mem_db, empty):
+    event = pa.struct([("at", pa.time32("s")), ("times", pa.list_(pa.time32("s")))])
+    rows = [{"at": 1, "times": [1]}, {"at": None, "times": empty}]
+    events = pa.array([rows], pa.list_(event))
+    table = mem_db.create_table("appointments", pa.table({"events": events}))
+    literal = [
+        events[0].values[0],
+        {
+            "at": pa.scalar(None, pa.time64("us")),
+            "times": pa.scalar(empty, pa.list_(pa.time64("us"))),
+        },
+    ]
+    assert table.count_rows(f"events = {value_to_sql(literal)}") == 1
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        pa.list_(pa.time64("us")),
+        pa.large_list(pa.time32("s")),
+        pa.list_(pa.time32("ms"), 1),
+    ],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_update_nested_time_list_in_struct(mem_db, times):
+    event = pa.struct([("ats", pa.list_(times))])
+    table = mem_db.create_table(
+        "appointments", pa.table({"events": pa.array([None], pa.list_(event))})
+    )
+    first = pa.scalar([1], times)
+    second = pa.scalar({"ats": [[2]]}, event)
+    table.update(values={"events": [{"ats": [first]}, second]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        {"ats": [first.as_py()]},
+        second.as_py(),
+    ]
+
+
+@pytest.mark.parametrize("wrapper", ["model", "enum", "set", "frozenset", "array"])
+def test_update_struct_times_in_wrappers(mem_db, wrapper):
+    from enum import Enum
+
+    from pydantic import BaseModel
+
+    class Event(BaseModel):
+        at: time
+
+    class Start(Enum):
+        AT = time(0, 0, 2)
+
+    at = Start.AT.value
+    values = {
+        "model": Event(at=at),
+        "enum": {"at": Start.AT},
+        "set": {"at": {at}},
+        "frozenset": {"at": frozenset([at])},
+        "array": {"at": np.array([at], dtype=object)},
+    }
+    is_list = wrapper in ("set", "frozenset", "array")
+    dtype = pa.time32("s")
+    event = pa.struct([("at", pa.list_(dtype) if is_list else dtype)])
+    table = mem_db.create_table(
+        "appointments", pa.table({"events": pa.array([None], pa.list_(event))})
+    )
+    first = pa.scalar({"at": [1] if is_list else 1}, event)
+    table.update(values={"events": [first, values[wrapper]]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        first.as_py(),
+        {"at": [at] if is_list else at},
+    ]
+
+
 def test_filter_only_widens_mixed_struct_times(mem_db):
     event = pa.struct([("start", pa.time32("s")), ("end", pa.time64("ns"))])
     events = pa.array(
