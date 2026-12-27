@@ -57,5 +57,5 @@ upgrade the serving path before enabling the feature in clients.
 If the payload response does not confirm the snapshot, for example because the
 table was recreated, the error is `SnapshotVerificationError`, a subclass of
 `NotImplementedError`. If the version was deleted or the table was recreated,
-repeat the query to select a current snapshot. To finish reading the original selection, retain
-its table version until the last batch has been read.
+repeat the query to select a current snapshot. To finish reading the original
+selection, retain its table version until the last batch has been read.

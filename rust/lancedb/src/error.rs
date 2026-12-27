@@ -551,6 +551,10 @@ pub enum Error {
     /// the server did not report it. None of the rows or bytes that the read
     /// reached are returned.
     ///
+    /// If a namespace runs the queries, reads also fail with this if the version
+    /// no longer exists, for example because it was cleaned up. If a branch was
+    /// deleted and recreated, they fail with [`Error::Lance`] instead.
+    ///
     /// Building a permutation through a server also fails with this if the server
     /// counts another number of rows than it then returns, as can happen with a
     /// filter that uses `now()` or `random()`.
