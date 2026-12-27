@@ -11,7 +11,7 @@ use crate::{
     arrow::RecordBatchStream, error::PythonErrorExt, runtime::future_into_py, table::Table,
 };
 use arrow::{
-    array::{Array, ArrayData, UInt64Array},
+    array::{Array, ArrayData, FixedSizeListArray, RecordBatch, UInt64Array},
     datatypes::DataType,
     pyarrow::{PyArrowType, ToPyArrow},
 };
@@ -29,7 +29,7 @@ use lancedb::{
         },
         reader::PermutationReader,
         split::{SplitSizes, SplitStrategy},
-        window::WindowSpec,
+        window::{WindowRows, WindowSpec},
     },
     query::Select,
 };
@@ -572,5 +572,47 @@ impl PyPermutationReader {
                 .infer_error()?;
             Ok(PyArrowType(batch))
         })
+    }
+
+    /// The distinct rows of the windows at `indices`, and the positions of each
+    /// window's rows among them as a fixed-size list of uint64.
+    #[pyo3(signature = (indices, *, selection=None))]
+    pub fn take_window_rows<'py>(
+        slf: PyRef<'py, Self>,
+        indices: Vec<u64>,
+        selection: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let selection = Self::parse_selection(selection)?;
+        let reader = slf.reader.clone();
+        future_into_py(slf.py(), async move {
+            let windows = reader
+                .take_window_rows(&indices, selection)
+                .await
+                .infer_error()?;
+            Ok((
+                PyArrowType(windows.rows),
+                PyArrowType(windows.indices.to_data()),
+            ))
+        })
+    }
+
+    /// One row per window, from what `take_window_rows` returns.
+    #[staticmethod]
+    fn _rows_to_windows(
+        py: Python<'_>,
+        rows: PyArrowType<RecordBatch>,
+        indices: PyArrowType<ArrayData>,
+    ) -> PyResult<PyArrowType<RecordBatch>> {
+        if !matches!(indices.0.data_type(), DataType::FixedSizeList(_, _)) {
+            return Err(PyValueError::new_err(
+                "Expected window indices as a fixed-size list",
+            ));
+        }
+        let windows = WindowRows {
+            rows: rows.0,
+            indices: FixedSizeListArray::from(indices.0),
+        };
+        let batch = py.detach(|| windows.to_windows()).infer_error()?;
+        Ok(PyArrowType(batch))
     }
 }
