@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -438,7 +439,7 @@ def test_dataset_adapter_batch_size_validation(tmp_path):
     table = lancedb.connect(tmp_path).create_table("test", data)
     adapter = PyarrowDatasetAdapter(table)
 
-    for bad_non_positive in (0, -1, False):
+    for bad_non_positive in (0, -1, False, np.int64(-1), np.uint32(0)):
         with pytest.raises(ValueError, match="batch_size must be positive"):
             adapter.scanner(batch_size=bad_non_positive)
         with pytest.raises(ValueError, match="batch_size must be positive"):
@@ -448,6 +449,13 @@ def test_dataset_adapter_batch_size_validation(tmp_path):
         with pytest.raises(TypeError, match="batch_size must be an integer"):
             adapter.scanner(batch_size=bad_type)
 
-    batches = list(adapter.to_batches(batch_size=2))
+
+@pytest.mark.parametrize("batch_size", [2, np.int64(2), np.uint32(2)])
+def test_dataset_adapter_integer_batch_size(tmp_path, batch_size):
+    data = pa.table({"x": [1, 2, 3, 4, 5]})
+    table = lancedb.connect(tmp_path).create_table("test", data)
+    adapter = PyarrowDatasetAdapter(table)
+
+    batches = list(adapter.to_batches(batch_size=batch_size))
     assert [b.num_rows for b in batches] == [2, 2, 1]
-    assert adapter.to_table(batch_size=2) == data
+    assert adapter.to_table(batch_size=batch_size) == data

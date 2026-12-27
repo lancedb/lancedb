@@ -3,6 +3,7 @@
 
 import contextlib
 import logging
+import operator
 import warnings
 from typing import Any, List, Optional, Tuple, Union, Literal
 
@@ -68,8 +69,10 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         self.columns = columns
         self.filter = filter
         if batch_size is not None:
-            if not isinstance(batch_size, int):
-                raise TypeError("batch_size must be an integer or None")
+            try:
+                batch_size = operator.index(batch_size)
+            except TypeError:
+                raise TypeError("batch_size must be an integer or None") from None
             if batch_size <= 0:
                 raise ValueError("batch_size must be positive")
         self.batch_size = batch_size
