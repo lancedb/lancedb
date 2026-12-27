@@ -2358,7 +2358,8 @@ class StreamingDataset(IterableDataset):
         the callable or ``repair``. It means that a file changed after the table
         was built, so all rows that use the file are out of date. A
         [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
-        does the same, because it means that the table was replaced.
+        does the same, because no later row could be trusted to come from the
+        table that the dataset was planned for.
 
         A changed file needs a check in ``transform`` that raises the error, and it runs
         only on bytes that could be read.  If a file was overwritten by a shorter
