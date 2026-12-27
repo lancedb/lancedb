@@ -49,6 +49,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from ._lancedb import _parse_field_path
 from .permutation import (
     Permutation,
     PermutationBuilder,
@@ -66,7 +67,11 @@ from .arrow import AsyncRecordBatchReader
 from .background_loop import LOOP
 from .exceptions import BlobSourceChangedError, BlobSourceNotFoundError
 from .query import _U32_MAX
-from .schema import row_addressable_blob_paths, schema_has_blob_field
+from .schema import (
+    _quote_field_path_segment,
+    row_addressable_blob_paths,
+    schema_has_blob_field,
+)
 from .table import LanceTable, Table
 
 logger = logging.getLogger(__name__)
@@ -301,6 +306,31 @@ def _normalize_blob_columns(
     return normalized
 
 
+def _resolve_blob_sources(
+    schema: pa.Schema, blob_columns: _BlobColumns
+) -> dict[str, str]:
+    """Map output names to the paths passed to the blob fetch APIs."""
+    fetchable = row_addressable_blob_paths(schema, quote_paths=True)
+    names_by_path: dict[str, str] = {}
+    for name, byte_range in blob_columns.items():
+        try:
+            path = ".".join(map(_quote_field_path_segment, _parse_field_path(name)))
+        except ValueError:
+            path = None
+        if path is None or path not in fetchable:
+            raise ValueError(
+                f"blob_columns: {name!r} is not a blob column that can be fetched "
+                f"by row; this table has {fetchable}"
+            )
+        first_name = names_by_path.setdefault(path, name)
+        if byte_range != blob_columns[first_name]:
+            raise ValueError(
+                f"blob_columns: {first_name!r} and {name!r} request different "
+                "ranges for the same blob column"
+            )
+    return {name: path for path, name in names_by_path.items()}
+
+
 def _plan_blob_read(
     schema: pa.Schema,
     columns: Optional[list[str] | dict[str, str]],
@@ -312,13 +342,6 @@ def _plan_blob_read(
     fetched bytes take the place of a selected blob column, and are appended
     when the blob column is not selected.
     """
-    fetchable = row_addressable_blob_paths(schema)
-    for name in blob_columns:
-        if name not in fetchable:
-            raise ValueError(
-                f"blob_columns: {name!r} is not a blob column that can be fetched "
-                f"by row; this table has {fetchable}"
-            )
     selected = schema.names if columns is None else list(columns)
     if isinstance(columns, dict):
         for name in blob_columns:
@@ -2123,6 +2146,13 @@ class StreamingDataset(IterableDataset):
         call per read batch in the I/O stage, so ``transform`` doesn't have to
         fetch blobs row by row.
 
+        Backticks can quote parts of a nested path, as in `` `photo data`.image ``.
+        The output keeps the spelling given in ``blob_columns``, as ``columns``
+        does for selected paths. Use the same spelling in ``columns`` to replace
+        that projection with bytes. If two spellings refer to the same blob
+        column with the same range, the first supplies its output name. Different
+        ranges for the same blob column raise an error.
+
         A list fetches whole blobs. A dictionary maps each blob column to
         ``None`` for the whole blob, or to the names of two integer columns
         holding the byte offset and length to read for each row:
@@ -2874,6 +2904,7 @@ class StreamingDataset(IterableDataset):
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._blob_columns = normalized_blob_columns
+        self._blob_sources: dict[str, str] = {}
         # What the I/O stage reads, and the columns it hands to the transform.
         # They differ from `columns` only with blob_columns (set below).
         self._read_columns = self._columns
@@ -3321,6 +3352,10 @@ class StreamingDataset(IterableDataset):
             if config["at_ends"] == "pad":
                 masks = [f"pad.time.{name}" for name in config["offsets"]]
                 columns = [*schema.names, *masks]
+        self._blob_sources = _resolve_blob_sources(schema, self._blob_columns)
+        self._blob_columns = {
+            name: self._blob_columns[name] for name in self._blob_sources
+        }
         self._read_columns, self._batch_columns = _plan_blob_read(
             schema, columns, self._blob_columns
         )
@@ -3358,8 +3393,9 @@ class StreamingDataset(IterableDataset):
     def _fetch_blob_values(
         self, table, batch, name, byte_range, errors: dict[int, Exception]
     ) -> pa.Array:
+        path = self._blob_sources.get(name, name)
         try:
-            return _fetch_blob_column(table, batch, name, byte_range)
+            return _fetch_blob_column(table, batch, path, byte_range)
         except Exception as exc:
             if self._on_transform_error == "raise" or self._always_stops(exc):
                 raise
@@ -3368,7 +3404,7 @@ class StreamingDataset(IterableDataset):
         for j in range(batch.num_rows):
             # A row that failed in another column can still have a fatal error here.
             try:
-                value = _fetch_blob_column(table, batch.slice(j, 1), name, byte_range)
+                value = _fetch_blob_column(table, batch.slice(j, 1), path, byte_range)
             except Exception as exc:
                 if self._always_stops(exc):
                     raise
@@ -5135,6 +5171,7 @@ class StreamingDataset(IterableDataset):
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._blob_columns = getattr(self, "_blob_columns", {})
+        self._blob_sources = getattr(self, "_blob_sources", {})
         self._read_columns = getattr(self, "_read_columns", self._columns)
         self._pass_sample_info = getattr(self, "_pass_sample_info", False)
         self._shared_rows = getattr(self, "_shared_rows", False)

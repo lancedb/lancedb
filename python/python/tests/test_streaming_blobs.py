@@ -123,11 +123,15 @@ def test_whole_blobs_match_their_rows(tmp_path, storage, filter, block_size):
 
 
 @pytest.mark.parametrize("block_size", [None, 4])
-def test_byte_ranges_match_their_rows(table, block_size):
+@pytest.mark.parametrize("column", ["video", "`video`"])
+def test_byte_ranges_match_their_rows(table, block_size, column):
     ds = StreamingDataset(
-        table, block_size=block_size, read_batch_size=5, blob_columns=RANGE
+        table,
+        block_size=block_size,
+        read_batch_size=5,
+        blob_columns={column: ("start", "size")},
     )
-    got = {row["id"]: row["video"] for row in ds}
+    got = {row["id"]: row[column] for row in ds}
     assert got == {i: clip(i) for i in range(NUM_ROWS)}
 
 
@@ -220,6 +224,62 @@ def test_nested_blob(tmp_path, windowed, struct):
         }
     else:
         assert got == {i: b"%d" % i for i in range(4)}
+
+
+@pytest.mark.parametrize("block_size", [None, 2])
+@pytest.mark.parametrize(
+    "struct, field, quoted_path",
+    [
+        ("photo data", "image", "`photo data`.image"),
+        ("photo", "image.data", "photo.`image.data`"),
+        ("photo", "image`data", "photo.`image``data`"),
+    ],
+)
+def test_quoted_nested_blob(tmp_path, block_size, struct, field, quoted_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "photos",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field(struct, pa.struct([lancedb.blob(field)])),
+            ]
+        ),
+    )
+    table.add([{"id": i, struct: {field: bytes([i])}} for i in range(4)])
+    ds = StreamingDataset(
+        table, block_size=block_size, columns=["id"], blob_columns=[quoted_path]
+    )
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        {"id": i, quoted_path: bytes([i])} for i in range(4)
+    ]
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_equivalent_blob_column_spellings(table, fetches, block_size):
+    ds = StreamingDataset(
+        table,
+        block_size=block_size,
+        shuffle=False,
+        num_splits=1,
+        read_batch_size=4,
+        columns=["`image`", "id"],
+        blob_columns=["`image`", "image"],
+    )
+    assert list(ds) == [{"`image`": image(i), "id": i} for i in range(NUM_ROWS)]
+    assert fetches == [("fetch_blobs", "image", 4)] * 6
+
+
+def test_equivalent_blob_column_spellings_with_different_ranges(table):
+    with pytest.raises(ValueError, match="different ranges for the same blob column"):
+        StreamingDataset(table, blob_columns={"`video`": None, **RANGE})
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_unknown_quoted_blob_column_lists_available_paths(table, block_size):
+    with pytest.raises(
+        ValueError, match=r"'`missing`'.*table has \['image', 'video'\]"
+    ):
+        StreamingDataset(table, block_size=block_size, blob_columns=["`missing`"])
 
 
 def test_bytes_loaded_counts_blob_bytes(table):

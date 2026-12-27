@@ -263,6 +263,8 @@ against a fixed table version.
 
 A [Blob column](/management/table#managed-blobs) normally reaches your transform as small descriptors. Name it in `blob_columns` to get its bytes instead. Each read batch fetches the column with one call, in the background along with the rest of the batch, so the transform doesn't have to fetch blobs one row at a time.
 
+Use backticks to quote individual field names in a nested path, as in `` `photo data`.image ``. The output keeps the spelling given in `blob_columns`. Use the same spelling in `columns` to replace that projection with bytes. If two spellings refer to the same blob column with the same range, the first supplies its output name. Different ranges for the same blob column raise an error.
+
 Pass a list to fetch whole blobs. Pass a dictionary to read a byte range of each blob, giving the names of the integer columns that hold each row's offset and length:
 
 <CodeGroup>
