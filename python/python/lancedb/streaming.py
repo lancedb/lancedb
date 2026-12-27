@@ -5373,6 +5373,9 @@ class StreamingDataLoader(DataLoader):
         before every epoch, including the one it resumes from a checkpoint.
         Rows left over from the previous epoch are skipped.
 
+        To resume from a checkpoint, call ``set_epoch(state["epoch"])`` before
+        ``dataset.load_state_dict(state)``, then start the loop at that epoch.
+
         Raises ``RuntimeError`` if an iterator is still running.
 
         Parameters

@@ -319,8 +319,21 @@ def test_custom_plans_have_one_order(table, kind):
     else:
         options = {kind: split, "num_splits": 4}
     options["columns"] = ["id"]
-    loader = _loader(StreamingDataset(table, **options))
+    dataset = StreamingDataset(table, **options)
+    loader = _loader(dataset)
     expected = _new_workers(table, **options)
+    states = []
     for epoch in range(3):
         loader.set_epoch(epoch)
-        assert _read(loader) == expected
+        iterator = iter(loader)
+        batches = [_values(next(iterator)) for _ in range(NUM_WORKERS)]
+        states.append(dataset.state_dict())
+        assert batches + _read(iterator) == expected
+
+    resumed = StreamingDataset(table, **options)
+    resumed_loader = _loader(resumed)
+    resumed_loader.set_epoch(states[1]["epoch"])
+    resumed.load_state_dict(states[1])
+    for epoch, remaining in ((1, expected[NUM_WORKERS:]), (2, expected)):
+        resumed_loader.set_epoch(epoch)
+        assert _read(resumed_loader) == remaining

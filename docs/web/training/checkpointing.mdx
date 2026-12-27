@@ -99,8 +99,9 @@ first.
 
 To train for several epochs without restarting the workers, see
 [Keep workers running between epochs](/training/data-loading#persistent-workers). To resume such a run, create the
-dataset with the saved `epoch`, load the state, and start the epoch loop there. Calling `set_epoch()` with the saved
-epoch keeps the loaded position.
+dataset and loader, call `loader.set_epoch(state["epoch"])`, then `dataset.load_state_dict(state)`, and start the epoch
+loop at that epoch. This order works for every kind of dataset, including one with a `permutation_table`. Calling
+`set_epoch()` again with the same epoch keeps the loaded position.
 
 ## Checkpoint Provenance and Policy Fingerprints {#checkpoint-provenance}
 
