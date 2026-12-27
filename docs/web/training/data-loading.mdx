@@ -324,6 +324,82 @@ drops only the rows that raise, and counts them in `dataset.rows_skipped`.
 When the bad rows match a SQL predicate, prefer `filter=` instead: it runs
 before the splits are built, so every split keeps the same length.
 
+### Random augmentations {#random-augmentations}
+
+Random crops, flips and noise normally differ each time a sample is read, so a run resumed from a checkpoint
+would not see the same data as an uninterrupted one. Set `pass_sample_info=True` to make them repeatable.
+`StreamingDataset` then calls `transform(batch, samples)`, where `samples.seeds` has one random seed per row and
+`samples.positions` has each row's position in the epoch.
+
+Torchvision's random transforms draw from PyTorch's global random state, so seed that state before each sample:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+
+import pyarrow as pa
+import torch
+from lancedb.streaming import SampleInfo, StreamingDataLoader, StreamingDataset
+from PIL import Image
+from torchvision.transforms import v2
+
+augment = v2.Compose(
+    [
+        v2.RandomResizedCrop(224),
+        v2.RandomHorizontalFlip(),
+        v2.ToImage(),
+        v2.ToDtype(torch.float32, scale=True),
+    ]
+)
+
+def augment_images(batch: pa.RecordBatch, samples: SampleInfo) -> list[torch.Tensor]:
+    images = []
+    for data, seed in zip(batch["image"].to_pylist(), samples.seeds):
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        torch.manual_seed(seed)
+        images.append(augment(image))
+    return images
+
+# `images` is a table with a binary column "image" of encoded images
+ds = StreamingDataset(
+    images,
+    columns=["image"],
+    num_splits=4,
+    shuffle_seed=42,
+    epoch=epoch,
+    transform=augment_images,
+    pass_sample_info=True,
+    transform_parallelism=1,  # threads would share the global random state
+)
+loader = StreamingDataLoader(ds, batch_size=32, num_workers=4)
+```
+</CodeGroup>
+
+Two settings keep other code from drawing on the same random state: `transform_parallelism=1` runs one transform at
+a time in each process, and `num_workers` of at least 1 keeps the transform out of the training process.
+
+To run transforms in several threads, or with `num_workers=0`, give each sample its own generator instead:
+
+<CodeGroup>
+```py Python icon=Python
+def random_flip(batch: pa.RecordBatch, samples: SampleInfo) -> list[torch.Tensor]:
+    images = []
+    for data, seed in zip(batch["image"].to_pylist(), samples.seeds):
+        image = v2.functional.pil_to_tensor(Image.open(io.BytesIO(data)).convert("RGB"))
+        rng = torch.Generator().manual_seed(seed)
+        if torch.rand(1, generator=rng) < 0.5:
+            image = v2.functional.horizontal_flip(image)
+        images.append(image)
+    return images
+```
+</CodeGroup>
+
+A seed depends only on `shuffle_seed`, `epoch` and the sample's position. It stays the same when you resume, and when
+you change the number of ranks or workers but keep `num_splits`. Pass a new `epoch` each epoch to get new
+augmentations. A dataset with a `permutation_table` accepts neither a seed nor an epoch, so every epoch that reuses the
+plan gets the same seeds. To vary them, call `lancedb.streaming.sample_seed(seed, epoch, position)` in the transform
+with each position in `samples.positions`.
+
 ### Share Arrow buffers with PyTorch {#zero-copy-tensors}
 
 If your model consumes one vector at a time, you can convert Arrow values to

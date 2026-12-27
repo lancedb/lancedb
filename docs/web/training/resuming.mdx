@@ -80,6 +80,9 @@ Compaction can also change the row order. If it did, `load_state_dict()` makes t
 To reproduce the same ordered batches on each rank, keep `world_size`, `split_ranks`, the loader type,
 `num_workers`, the batch size, and collation the same as in the run that saved the checkpoint (or pin them explicitly via `policy_fingerprint`).
 
+A random transform repeats its augmentations after a resume only if it is seeded per sample; see
+[Random augmentations](/training/data-loading#random-augmentations).
+
 Changing `num_workers` changes how splits are grouped. A resumed run can recover the same remaining rows
 but group or order them differently, even when the
 [divisibility constraints](/training/distributed-training#parallelism-and-elasticity) hold.
