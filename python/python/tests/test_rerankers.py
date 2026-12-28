@@ -2131,6 +2131,51 @@ def test_hybrid_rerankers_preserve_disjoint_dictionaries(reranker_type, return_s
     assert scores == sorted(scores, reverse=True)
 
 
+def test_rrf_deduplicates_binary_views_across_vector_searches():
+    def results(ids, values):
+        return pa.table(
+            {"_rowid": ids, "data": pa.array(values, type=pa.binary_view())}
+        )
+
+    ranked = RRFReranker().rerank_multivector(
+        [results([2, 1], [b"b", b"a"]), results([1, 3], [b"a", b"c"])]
+    )
+
+    assert ranked["_rowid"].to_pylist() == [1, 2, 3]
+    assert ranked["data"].type == pa.binary_view()
+    assert ranked["data"].to_pylist() == [b"a", b"b", b"c"]
+
+
+@pytest.mark.parametrize("reranker_type", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_arrow_views(reranker_type, return_score):
+    def results(ids, text, data):
+        return pa.table(
+            {
+                "_rowid": ids,
+                "text": pa.array(text, type=pa.string_view()),
+                "data": pa.array(data, type=pa.binary_view()),
+            },
+            metadata={b"source": b"documents"},
+        )
+
+    vector = results([1, 2], ["a long document", None], [b"a", b"\xff"])
+    fts = results([3, 4], ["third", "fourth"], [None, b"d"])
+    ranked = reranker_type(return_score=return_score).rerank_hybrid(
+        "q",
+        vector.append_column("_distance", pa.array([0.25, 0.9])),
+        fts.append_column("_score", pa.array([0.75, 0.1])),
+    )
+
+    payload = ranked.select(vector.column_names)
+    assert payload.schema.equals(vector.schema, check_metadata=True)
+    assert payload.to_pydict() == {
+        "_rowid": [1, 3, 2, 4],
+        "text": ["a long document", "third", None, "fourth"],
+        "data": [b"a", None, b"\xff", b"d"],
+    }
+
+
 @pytest.mark.parametrize(
     "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
 )
