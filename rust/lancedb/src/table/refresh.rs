@@ -208,6 +208,11 @@ impl FunctionRefreshPlanningConfig {
 /// Serializes to the Enterprise backfill request body, one key per set
 /// option; the SQL `REFRESH COLUMN ... WHERE ... WITH (...)` form takes the
 /// same names.
+///
+/// If set, `retry_job_id`, `retry_error_type`, and `function_version` must
+/// each contain a non-whitespace character. To leave a retry option unset,
+/// omit it or pass `None` in Python (sync or async) or `undefined` in
+/// TypeScript. An explicit Function upgrade requires a version.
 #[derive(Debug, Clone, Default, Serialize)]
 #[non_exhaustive]
 pub struct RefreshColumnOptions {
