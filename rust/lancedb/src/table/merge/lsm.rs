@@ -467,7 +467,7 @@ const MAX_FRESHNESS_PROBE_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Outcome of sampling a cached [`ShardWriterEntry`] for an RTE read.
 enum EntrySnapshot {
-    Live(InMemoryMemTables, Option<ShardManifest>),
+    Live(InMemoryMemTables, Option<Box<ShardManifest>>),
     PeerFenced,
     Closed,
 }
@@ -872,7 +872,7 @@ impl ShardWriterEntry {
         // Final poison observation on both successful probe paths (`HEAD -> NotFound`
         // and slow-path `check_fenced() -> Ok(())`) before returning `Live`.
         match observe_terminal_poison(writer).await {
-            Ok(()) => Ok(EntrySnapshot::Live(memtables, manifest)),
+            Ok(()) => Ok(EntrySnapshot::Live(memtables, manifest.map(Box::new))),
             Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
                 self.peer_fenced.store(true, Ordering::SeqCst);
                 self.validate_peer_fallback(writer).await?;
@@ -1168,7 +1168,7 @@ impl ShardWriterCache {
             };
             match entry.snapshot().await? {
                 EntrySnapshot::Live(memtables, manifest) => {
-                    return Ok(Some((shard_id, manifest, Some(memtables))));
+                    return Ok(Some((shard_id, manifest.map(|m| *m), Some(memtables))));
                 }
                 EntrySnapshot::PeerFenced => return Ok(None),
                 EntrySnapshot::Closed => {
