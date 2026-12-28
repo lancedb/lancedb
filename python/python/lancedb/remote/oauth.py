@@ -81,6 +81,13 @@ class TokenCacheOptions:
         How long to wait for the cross-process refresh lock before failing
         (default: 30 seconds).
 
+    Raises
+    ------
+    ValueError
+        At construction, if a supplied ``cache_dir`` is not a nonblank string
+        or ``lock_timeout_secs`` is outside the integer range 0 to ``2**64 - 1``,
+        inclusive. Boolean values are invalid timeouts.
+
     Examples
     --------
     >>> opts = TokenCacheOptions(cache_dir="/tmp/my-app/oauth-cache")
@@ -157,6 +164,15 @@ class OAuthConfig:
         Opt in to the persistent token cache so short-lived processes reuse
         one session. Only supported by AUTHORIZATION_CODE and DEVICE_CODE;
         azure managed identity is rejected. Default: None (memory only).
+
+    Raises
+    ------
+    ValueError
+        At construction, if ``issuer_url`` or ``client_id`` is not a nonblank
+        string, or ``scopes`` is not a nonempty list of nonblank strings.
+        When supplied, ``callback_port`` must be an integer from 1 to 65535
+        and ``refresh_buffer_secs`` an integer from 0 to ``2**64 - 1``, inclusive.
+        Both fields reject booleans.
 
     Examples
     --------
