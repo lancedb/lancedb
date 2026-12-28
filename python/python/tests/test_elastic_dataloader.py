@@ -6132,6 +6132,56 @@ def test_split_strategy_is_reproducible_across_instances(lance_table):
     assert [row["id"] for row in ds1] == [row["id"] for row in ds2]
 
 
+@pytest.mark.parametrize("persisted", [False, True], ids=["memory", "persisted"])
+def test_split_strategy_validation_streams_split_ids(
+    lance_table, tmp_path, monkeypatch, persisted
+):
+    plan_db = lancedb.connect(tmp_path / "plans") if persisted else None
+
+    def strategy(builder):
+        builder = builder.split_sequential(fixed=NUM_SPLITS)
+        if plan_db is not None:
+            builder = builder.persist(plan_db, "plan")
+        return builder
+
+    table_type = type(lance_table)
+    query_type = type(lance_table.search())
+    to_arrow = table_type.to_arrow
+    to_batches = query_type.to_batches
+    batch_sizes = []
+
+    def check_to_arrow(table, *args, **kwargs):
+        if table.name != lance_table.name:
+            pytest.fail("split_strategy validation must not export the plan to Arrow")
+        return to_arrow(table, *args, **kwargs)
+
+    def track_batches(query, *args, **kwargs):
+        if query._table.name == lance_table.name:
+            return to_batches(query, *args, **kwargs)
+        # Split spans cross batch boundaries, so later batches must add to
+        # the counts from earlier ones.
+        reader = to_batches(query, batch_size=17)
+        assert reader.schema.names == ["split_id"]
+
+        def batches():
+            for batch in reader:
+                batch_sizes.append(batch.num_rows)
+                yield batch
+
+        return batches()
+
+    with monkeypatch.context() as patches:
+        patches.setattr(table_type, "to_arrow", check_to_arrow)
+        patches.setattr(query_type, "to_batches", track_batches)
+        dataset = StreamingDataset(
+            lance_table, split_strategy=strategy, num_splits=NUM_SPLITS
+        )
+
+    assert len(batch_sizes) > 1
+    assert sum(batch_sizes) == NUM_ROWS
+    assert sorted(row["id"] for row in dataset) == list(range(NUM_ROWS))
+
+
 def test_split_strategy_num_splits_mismatch_raises(lance_table):
     """StreamingDataset(split_strategy=...) must reject a strategy whose split
     count doesn't match num_splits. `_rank_splits` assumes split ids are exactly
