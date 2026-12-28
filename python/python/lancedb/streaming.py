@@ -2608,7 +2608,9 @@ class StreamingDataset(IterableDataset):
         identify its snapshot, such as a table in memory or a permutation built
         by an earlier release, or a plan made from a table opened directly and
         read through a server, or the other way round.  Workers use the same
-        setting.
+        setting.  Neither setting notices when a namespace that runs the queries
+        points the table name at different storage while the old files are kept.
+        After such a change, reopen the table and rebuild the dataset.
     worker_info_override:
         If set, used in place of ``torch.utils.data.get_worker_info()`` to
         determine the DataLoader worker assignment.  Intended for unit tests

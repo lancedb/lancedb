@@ -377,6 +377,10 @@ and is read through a server, or the other way round. In Python, make those case
 `strict_snapshot=True` on `Permutation.from_tables` or `StreamingDataset`, and `strict_snapshot()` on the permutation
 builder.
 
+When a namespace runs the queries, strict mode does not notice if the namespace points the table name at different storage
+while the old files are kept: reads can then return rows of the other table. After such a change, reopen the table and
+rebuild the permutation or dataset.
+
 To include newly appended rows, build a new `Permutation` (and any `StreamingDataset` that depends on it)
 against the updated table. Permutations written before this behavior shipped continue to
 read as they did before.
