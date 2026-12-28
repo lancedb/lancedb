@@ -6,7 +6,11 @@
 
 # Interface: CleanupOptions
 
-Per-run retention; omission inherits selected table/branch then deployment policy.
+Retention for one cleanup run. If omitted, the selected table or branch
+policy applies, falling back to the deployment policy.
+
+Pass a plain object to `cleanupAsync` and `explainCleanup`. If your settings
+come from a class instance, pass `{ minAgeSeconds: config.minAgeSeconds }`.
 
 ## Properties
 
