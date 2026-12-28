@@ -11370,6 +11370,12 @@ def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
                 )
                 or vector_field.type
             )
+        elif (
+            vector_column["expected_value_type"] is not None
+            and vector_column["expected_value_type"] != vector_field.type.value_type
+            and pa.types.is_boolean(vector_field.type.value_type)
+        ):
+            vector_type = pa.list_(vector_column["expected_value_type"])
         else:
             vector_type = _vector_output_type(
                 vector_field, {**vector_column, "multivector": False}
@@ -11613,21 +11619,22 @@ def _handle_bad_multivector_column(
         and (
             pa.types.is_null(vector_value_type)
             or pa.types.is_integer(vector_value_type)
+            or pa.types.is_boolean(vector_value_type)
         )
     ):
-        vectors = _rebuild_as_list_vectors(vectors, expected_value_type)
+        if pa.types.is_boolean(vector_value_type) and pa.types.is_float16(
+            expected_value_type
+        ):
+            # PyArrow 16 and 26 lack a direct bool-to-float16 cast.
+            vectors = _cast_vector_array(vectors, pa.list_(pa.float32()))
+        vectors = _cast_vector_array(vectors, pa.list_(expected_value_type))
     dim = expected_dim if expected_dim is not None else _infer_vector_dim(vectors)
     if dim is None:
         return data
     if pa.types.is_fixed_size_list(vectors.type) and vectors.type.list_size != dim:
         vectors = _rebuild_as_list_vectors(vectors, vectors.type.value_type)
 
-    if pa.types.is_floating(vectors.type.value_type) or pa.types.is_integer(
-        vectors.type.value_type
-    ):
-        has_nan = has_nan_values(vectors)
-    else:
-        has_nan = pa.array([False] * len(vectors))
+    has_nan = has_nan_values(vectors)
     lengths = pc.list_value_length(vectors)
     has_wrong_dim = pc.fill_null(pc.not_equal(lengths, dim), False)
     is_bad = pc.or_(has_nan, has_wrong_dim)

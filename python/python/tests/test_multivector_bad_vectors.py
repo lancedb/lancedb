@@ -574,3 +574,63 @@ def test_multivector_fixed_size_outer_list_target_schema(operation):
         )
         assert kept.schema.field("vector").type == target_type
         assert _rows(kept) == {0: [None], 1: None, 2: [None]}, policy
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("value_type", [pa.float32(), pa.float16()])
+def test_multivector_boolean_and_float16_integer_inputs(operation, value_type):
+    """Boolean rows (including empty/null) and integer->float16 inputs work."""
+    target_type = pa.list_(pa.list_(value_type, 2))
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("vector", target_type)])
+
+    empty_bool = pa.table(
+        {
+            "id": pa.array([0, 1], pa.int64()),
+            "vector": pa.array([None, []], type=pa.list_(pa.list_(pa.bool_()))),
+        }
+    )
+    for policy in ("error", *POLICIES):
+        table = _write_with_schema(
+            operation, schema, empty_bool, on_bad_vectors=policy, fill_value=7.0
+        )
+        assert table.schema.field("vector").type == target_type
+        assert _rows(table) == {0: None, 1: []}, policy
+
+    bad_bool = pa.table(
+        {
+            "id": pa.array([0, 1, 2], pa.int64()),
+            "vector": pa.array(
+                [[[True, False]], [[True, None]], [[True]]],
+                type=pa.list_(pa.list_(pa.bool_())),
+            ),
+        }
+    )
+    filled_bool = _write_with_schema(
+        operation, schema, bad_bool, on_bad_vectors="fill", fill_value=7.0
+    )
+    assert _rows(filled_bool) == {
+        0: [[1.0, 0.0]],
+        1: [[1.0, 7.0]],
+        2: [[1.0, 7.0]],
+    }
+
+    int_data = pa.table(
+        {
+            "id": pa.array([0, 1], pa.int64()),
+            "vector": pa.array(
+                [[[1, 2]], [[3, None]]], type=pa.list_(pa.list_(pa.int64()))
+            ),
+        }
+    )
+    with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
+        _write_with_schema(operation, schema, int_data)
+    expected = {
+        "drop": {0: [[1.0, 2.0]]},
+        "fill": {0: [[1.0, 2.0]], 1: [[3.0, 7.0]]},
+        "null": {0: [[1.0, 2.0]], 1: None},
+    }
+    for policy, rows in expected.items():
+        table = _write_with_schema(
+            operation, schema, int_data, on_bad_vectors=policy, fill_value=7.0
+        )
+        assert _rows(table) == rows, policy
