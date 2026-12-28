@@ -701,6 +701,32 @@ impl ShardWriterCache {
         }
     }
 
+    /// Return the shard id of the currently cached open writer for `dir_id`, or
+    /// `None` if no writer is cached, the cached writer belongs to another
+    /// `dir_id`, or the cached entry is already closed (preserving any
+    /// `check_replaced` error for [`Self::read_snapshot`]).
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn cached_shard_id(&self, dir_id: &str) -> Option<Uuid> {
+        let (shard_id, entry) = {
+            let guard = self.slot.read().await;
+            let (shard_id, entry) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id)?;
+            (*shard_id, entry.clone())
+        };
+        if entry.is_closed().await {
+            return None;
+        }
+        Some(shard_id)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn evict_slot_without_closing(&self) -> Option<(Uuid, EvictedShardWriter)> {
+        let mut guard = self.slot.write().await;
+        guard
+            .take()
+            .map(|(shard_id, entry)| (shard_id, EvictedShardWriter(entry)))
+    }
+
     /// Snapshot the cached writer's shard for the RTE read path: its shard id,
     /// authoritative in-memory manifest, and active + frozen memtable refs.
     /// Returns `None` when no writer is currently cached (e.g. nothing has been
@@ -745,6 +771,16 @@ impl ShardWriterCache {
             entry.close().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct EvictedShardWriter(Arc<ShardWriterEntry>);
+
+#[cfg(test)]
+impl EvictedShardWriter {
+    pub(crate) async fn close(self) -> Result<()> {
+        self.0.close().await
     }
 }
 
@@ -1312,7 +1348,7 @@ fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
 }
 
 /// Deterministic shard id for a bucket index.
-fn bucket_shard_id(bucket: u32) -> Uuid {
+pub(crate) fn bucket_shard_id(bucket: u32) -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, format!("bucket-{}", bucket).as_bytes())
 }
 
@@ -1340,7 +1376,9 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
 /// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
-fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
+pub(crate) fn shard_writer_config_from_defaults(
+    defaults: &HashMap<String, String>,
+) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
     let usize_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<usize>().ok());
