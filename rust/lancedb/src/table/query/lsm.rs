@@ -36,7 +36,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::scanner::{InMemoryMemTableRef, InMemoryMemTables};
 use lance::dataset::mem_wal::{
-    DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardSnapshot, ShardWriterConfig,
+    DatasetMemWalExt, LsmScanner, ReadOnlyRecoveryOptions, ShardManifestStore, ShardSnapshot,
+    ShardWriterConfig,
 };
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest};
 use uuid::Uuid;
@@ -46,6 +47,7 @@ use crate::DistanceType;
 use crate::error::{Error, Result};
 use crate::expr::resolve_filter_expr;
 use crate::query::{DEFAULT_TOP_K, QueryFilter, QueryRequest, Select, VectorQueryRequest};
+use crate::table::merge::lsm::shard_writer_config_from_defaults;
 use crate::utils::default_vector_column;
 
 /// Over-fetch factor for the LSM vector/FTS arms. With the default of `1.0` a
@@ -367,62 +369,144 @@ async fn build_read_context(
         ));
     }
 
-    let mut snapshots: Vec<ShardSnapshot> = if shard_ids.is_empty() {
-        Vec::new()
-    } else {
-        // Use the dataset's own object store (not `ObjectStore::from_uri`, which
-        // builds a fresh registry and would miss `memory://` and custom-registered
-        // stores). The base path matches `list_mem_wal_latest_shard_ids`.
-        let store = dataset.storage(None).await?;
-        let base_path = dataset.branch_location().path;
-        let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
-        let io_parallelism = store.io_parallelism();
+    if wal_only {
+        let snapshots: Vec<ShardSnapshot> = if shard_ids.is_empty() {
+            Vec::new()
+        } else {
+            // Use the dataset's own object store (not `ObjectStore::from_uri`, which
+            // builds a fresh registry and would miss `memory://` and custom-registered
+            // stores). The base path matches `list_mem_wal_latest_shard_ids`.
+            let store = dataset.storage(None).await?;
+            let base_path = dataset.branch_location().path;
+            let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+            let io_parallelism = store.io_parallelism();
 
-        // `.buffered` keeps snapshot order and first-error order aligned with
-        // the sorted shard ID list while bounding concurrent shard fetches.
-        stream::iter(shard_ids)
-            .map(|shard_id| {
-                let store = store.clone();
-                let base_path = &base_path;
-                let dir_id = &details.dir_id;
-                let exclude = &exclude;
-                async move {
-                    let manifest_store = ShardManifestStore::new(
-                        store,
-                        base_path,
-                        dir_id,
-                        shard_id,
-                        scan_batch_size,
-                    );
-                    let manifest = manifest_store.latest().await?;
-                    Ok::<_, Error>(manifest.map(|m| snapshot_from_manifest(shard_id, &m, exclude)))
-                }
-            })
-            .buffered(io_parallelism)
-            .try_collect::<Vec<_>>()
-            .await?
-            .into_iter()
-            .flatten()
-            .collect()
-    };
+            // `.buffered` keeps snapshot order and first-error order aligned with
+            // the sorted shard ID list while bounding concurrent shard fetches.
+            stream::iter(shard_ids)
+                .map(|shard_id| {
+                    let store = store.clone();
+                    let base_path = &base_path;
+                    let dir_id = &details.dir_id;
+                    let exclude = &exclude;
+                    async move {
+                        let manifest_store = ShardManifestStore::new(
+                            store,
+                            base_path,
+                            dir_id,
+                            shard_id,
+                            scan_batch_size,
+                        );
+                        let manifest = manifest_store.latest().await?;
+                        Ok::<_, Error>(
+                            manifest.map(|m| snapshot_from_manifest(shard_id, &m, exclude)),
+                        )
+                    }
+                })
+                .buffered(io_parallelism)
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        return Ok((snapshots, in_memory));
+    }
 
-    // Overlay the live writer only after the on-disk reads have finished.
-    if !wal_only
-        && let Some((id, manifest, memtables)) = writer.read_snapshot(&details.dir_id).await?
-    {
-        if let Some(manifest) = manifest {
-            let snapshot = snapshot_from_manifest(id, &manifest, &exclude);
-            match snapshots.binary_search_by_key(&id, |s| s.shard_id) {
-                Ok(i) => snapshots[i] = snapshot,
-                Err(i) => snapshots.insert(i, snapshot),
+    let writer_config = shard_writer_config_from_defaults(&details.writer_config_defaults);
+    let table_budget = writer_config.max_unflushed_memtable_bytes;
+    let recovery_options = ReadOnlyRecoveryOptions::default()
+        .with_mem_index_registry(table.mem_index_registry())
+        .with_writer_options(writer_config.into())
+        .with_max_resident_bytes(table_budget);
+
+    // Peek which shard (if any) is currently owned by a live cached writer so
+    // we skip redundant storage WAL replay for it; verify after sampling the
+    // writer below that the live writer actually supplied that exact shard's
+    // manifest, falling back to storage recovery if the writer closed or
+    // switched to another shard while the other shards were being recovered.
+    let skipped_live_shard = writer
+        .cached_shard_id(&details.dir_id)
+        .await
+        .filter(|id| shard_ids.binary_search(id).is_ok());
+
+    let shards_to_recover: Vec<Uuid> = shard_ids
+        .iter()
+        .copied()
+        .filter(|id| skipped_live_shard != Some(*id))
+        .collect();
+
+    let mut snapshots: Vec<ShardSnapshot> = Vec::with_capacity(shard_ids.len());
+    let mut used_bytes: usize = 0;
+    if !shards_to_recover.is_empty() {
+        let recovered = dataset
+            .recover_mem_wal_shards_read_only(&shards_to_recover, recovery_options.clone())
+            .await?;
+        for rec in recovered {
+            used_bytes = used_bytes.saturating_add(rec.resident_bytes());
+            let shard_id = rec.manifest.shard_id;
+            upsert_snapshot(
+                &mut snapshots,
+                snapshot_from_manifest(shard_id, &rec.manifest, &exclude),
+            );
+            if let Some(mem) = rec.in_memory {
+                in_memory.insert(shard_id, mem);
             }
         }
-        if let Some(memtables) = memtables {
-            in_memory.insert(id, memtables);
+    }
+
+    // Always sample the cached writer after storage recovery so any
+    // `check_replaced` error surfaces and a newer live state wins over disk.
+    let mut live_supplied_skipped_manifest = false;
+    if let Some((id, manifest, memtables)) = writer.read_snapshot(&details.dir_id).await? {
+        if let Some(manifest) = manifest {
+            if skipped_live_shard == Some(id) {
+                live_supplied_skipped_manifest = true;
+            }
+            upsert_snapshot(
+                &mut snapshots,
+                snapshot_from_manifest(id, &manifest, &exclude),
+            );
+        }
+        match memtables {
+            Some(memtables) => {
+                in_memory.insert(id, memtables);
+            }
+            None => {
+                in_memory.remove(&id);
+            }
+        }
+    }
+
+    // If we skipped a shard expecting the live writer to supply it, and that
+    // writer closed or switched to a different shard before `read_snapshot`,
+    // recover the skipped shard read-only under the remaining table budget.
+    if let Some(skipped_id) = skipped_live_shard
+        && !live_supplied_skipped_manifest
+        && let Some(rec) = dataset
+            .recover_mem_wal_shard_read_only(
+                skipped_id,
+                recovery_options.with_max_resident_bytes(table_budget.saturating_sub(used_bytes)),
+            )
+            .await?
+    {
+        upsert_snapshot(
+            &mut snapshots,
+            snapshot_from_manifest(skipped_id, &rec.manifest, &exclude),
+        );
+        if let Some(mem) = rec.in_memory {
+            in_memory.entry(skipped_id).or_insert(mem);
         }
     }
 
     Ok((snapshots, in_memory))
+}
+
+fn upsert_snapshot(snapshots: &mut Vec<ShardSnapshot>, snapshot: ShardSnapshot) {
+    match snapshots.binary_search_by_key(&snapshot.shard_id, |s| s.shard_id) {
+        Ok(i) => snapshots[i] = snapshot,
+        Err(i) => snapshots.insert(i, snapshot),
+    }
 }
 
 /// Convert a shard manifest into a read snapshot (current + not-yet-compacted
