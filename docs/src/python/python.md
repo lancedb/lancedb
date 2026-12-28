@@ -852,10 +852,9 @@ on the same version. Omitting the ID clears it. An unknown commit reads as
 Use `@lancedb.function(source="module")` to declare a Function in the Python
 module the worker imports. To register a plain callable from a module that
 uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
-Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
-Blob v2 outputs during computed-column refresh, and `Table` to annotate a
-generator that yields rows for a SQL table-returning Function. All three are
-available from `lancedb.worker`.
+Import `BlobReader` for streaming Blob v2 inputs and `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh. Both are available from
+`lancedb.worker`.
 
 This mode requires an Enterprise deployment with module Function support.
 The worker provides these imports when its environment has no LanceDB SDK.
@@ -931,8 +930,6 @@ initialization after the Function version has been published.
 ::: lancedb.functions.FunctionBinding
 
 ::: lancedb.functions.RefreshColumnResult
-
-::: lancedb.functions.Table
 
 ::: lancedb.functions.FunctionErrorGroup
 
