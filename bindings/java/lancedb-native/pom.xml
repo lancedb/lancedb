@@ -9,7 +9,7 @@
         <version>0.43.0-beta.16</version>
     </parent>
     <artifactId>lancedb-native</artifactId>
-    <packaging>pom</packaging>
+    <packaging>jar</packaging>
     <name>LanceDB Native (linux-x86_64)</name>
 
     <build>
@@ -35,18 +35,23 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <!-- The default (unclassified) jar is only a marker; the .so lives in the classified jar. -->
+                    <excludes><exclude>**/*.so</exclude></excludes>
+                </configuration>
                 <executions>
-                    <execution>
-                        <id>native-main</id>
-                        <phase>package</phase>
-                        <goals><goal>jar</goal></goals>
-                        <configuration><classesDirectory>${project.build.directory}/native-classes</classesDirectory><skipIfEmpty>false</skipIfEmpty></configuration>
-                    </execution>
                     <execution>
                         <id>native-classified</id>
                         <phase>package</phase>
                         <goals><goal>jar</goal></goals>
-                        <configuration><classesDirectory>${project.build.directory}/native-classes</classesDirectory><classifier>linux-x86_64</classifier></configuration>
+                        <configuration>
+                            <classesDirectory>${project.build.directory}/native-classes</classesDirectory>
+                            <classifier>linux-x86_64</classifier>
+                            <!-- Override the parent exclude so the .so is packaged here. -->
+                            <excludes>
+                                <exclude>**/META-INF/maven/**</exclude>
+                            </excludes>
+                        </configuration>
                     </execution>
                 </executions>
             </plugin>

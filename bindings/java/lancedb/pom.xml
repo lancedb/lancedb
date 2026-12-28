@@ -11,11 +11,12 @@
     <artifactId>lancedb</artifactId>
     <packaging>jar</packaging>
     <name>LanceDB Java Bindings</name>
-    <build>
-        <resources>
-            <resource>
-                <directory>../lancedb-native/src/main/resources</directory>
-            </resource>
-        </resources>
-    </build>
+    <dependencies>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>lancedb-native</artifactId>
+            <version>${project.version}</version>
+            <classifier>linux-x86_64</classifier>
+        </dependency>
+    </dependencies>
 </project>
