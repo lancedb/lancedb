@@ -1607,13 +1607,14 @@ impl BaseTable for NativeTable {
         if let lance::dataset::refs::Ref::Version(Some(from_branch), _) = &from {
             Self::validate_branch_name(from_branch, "from_ref")?;
         }
-        let mut ds = (*self.dataset.get().await?).clone();
+        let mut source = self.dataset.get().await?.checkout_version(from).await?;
         // A branch starts with an empty MemWAL, so it would lack unmerged rows.
-        let source = ds.checkout_version(from.clone()).await?;
         if let Some(details) = source.mem_wal_index_details().await? {
             merge::lsm::ensure_mem_wal_merged(&source, &details).await?;
         }
-        let branch_ds = ds.create_branch(name, from, None).await?;
+        // Do not resolve `from` again: a tag may have moved since the check.
+        let version = source.version().version;
+        let branch_ds = source.create_branch(name, version, None).await?;
         self.bump_freshness();
         let dataset = dataset::DatasetConsistencyWrapper::new_latest(
             branch_ds,

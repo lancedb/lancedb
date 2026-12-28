@@ -63,7 +63,10 @@ Branches are supported on local and namespace-backed tables in LanceDB Embedded,
 as well as on LanceDB Enterprise tables.
 On an Embedded table with [RTE](/ingestion/realtime-write) enabled, creating a
 branch fails while the RTE holds rows that have not been merged into the base
-table, because the branch would lack them.
+table, because the branch would lack them. The check is best effort: it can miss
+a write that lands while the branch is created, or rows written with
+`durable_write=false` that are still only in memory. To branch such a table,
+start from a version before RTE was enabled.
 </Note>
 
 ## Connect to a table {#connect-to-a-table}
