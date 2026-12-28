@@ -1427,6 +1427,8 @@ class Permutation:
         """
         assert base_table is not None, "base_table is required"
         assert selection is not None, "selection is required"
+        if _reader is None and permutation_table is None:
+            base_table = base_table._pin_current_snapshot()
         self.base_table = base_table
         self.permutation_table = permutation_table
         self.split = split
@@ -1627,7 +1629,10 @@ class Permutation:
     @classmethod
     def identity(cls, table: Table) -> "Permutation":
         """
-        Creates an identity permutation for the given table.
+        Reads the table's selected version in storage order.
+
+        The permutation pins that version at construction and keeps it across
+        table writes and worker restarts.
         """
         return Permutation.from_tables(table, None, None)
 
@@ -1696,8 +1701,8 @@ class Permutation:
         class.
 
         If no permutation table is provided, then the identity permutation will be
-        created.  An identity permutation is a permutation that reads all rows in the
-        base table in the order they are stored.
+        created. It reads all rows in the base table's selected version in storage
+        order and pins that version at construction.
 
         The split parameter identifies which split to use.  If no split is provided
         then the first split will be used.
@@ -1753,6 +1758,8 @@ class Permutation:
             plan_version = permutation_table.version
             plan_branch = permutation_table.current_branch()
 
+        if permutation_table is None:
+            base_table = base_table._pin_current_snapshot()
         _ensure_tables_open(base_table, permutation_table)
 
         async def do_from_tables():
@@ -1838,6 +1845,14 @@ class Permutation:
             common["permutation_data"] = permutation_data
         if base_table_state is not None:
             common["base_table_state"] = base_table_state
+        elif self.permutation_table is None:
+            # The factory reopens by name, so its state needs the identity pin.
+            version = self.base_table._checkout_version
+            if version is not None:
+                common["identity_snapshot"] = (
+                    self.base_table.current_branch(),
+                    version,
+                )
         return common
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -1847,6 +1862,9 @@ class Permutation:
         rebuilt_base = False
         if connection_factory is not None:
             base_table = connection_factory(state["base_table_name"])
+            if (snapshot := state.get("identity_snapshot")) is not None:
+                branch, version = snapshot
+                base_table = base_table.branches.checkout(branch or "main", version)
         elif "base_table_state" in state:
             base_state = state["base_table_state"]
             rebuilt_base = base_state["kind"] == "memory"
@@ -1971,6 +1989,9 @@ class Permutation:
         # The reader owns Rust-side table handles. Rebuild it after unpickle or
         # fork even though the Python table wrappers reopen themselves.
         _ensure_tables_open(self.base_table, self.permutation_table)
+        if self.permutation_table is None and self.base_table._checkout_version is None:
+            # Older pickles and rebuilt in-memory tables may have no version pin.
+            self.base_table = self.base_table._pin_current_snapshot()
         self.reader = LOOP.run(self._build_reader())
         self._pid = pid
 
@@ -2373,6 +2394,10 @@ class Permutation:
         columns. If a null integer would promote the row to float64 and lose
         precision in a scalar integer column, use "arrow" for exact values.
 
+        PyTorch versions before 2.3 use the corresponding signed integer dtype
+        for uint16, uint32, or uint64 tensors when every value fits. Larger
+        values require PyTorch 2.3 or newer.
+
         ``lance.bfloat16`` values become ``torch.bfloat16`` tensors when the
         leaf field is ``fixed_size_binary[2]`` and carries the
         ``ARROW:extension:name`` metadata value ``lance.bfloat16``. Unmarked
@@ -2578,6 +2603,44 @@ class Permutation:
             return await self.reader.take_offsets(offsets, selection=self.selection)
 
         batch = LOOP.run(do_take_offsets())
+        return self.transform_fn(batch)
+
+    def take_range(self, start: int, length: int) -> Any:
+        """Read `length` consecutive rows from an identity permutation.
+
+        `start` is a zero-based offset among the live rows of the current
+        permutation, including any `with_skip` and `with_take` bounds. Rows are
+        returned in storage order. The selected columns, output format, and
+        transforms apply to the batch as they do for `take_offsets`.
+
+        A zero-length span returns an empty batch through the current
+        transform. `start` may equal the length of the permutation for an
+        empty span. Negative values, spans outside the current permutation,
+        and calls on a permutation backed by a plan raise an error.
+
+        The read uses the version pinned when the permutation was created.
+        Call `checkout(version)` on the table before construction to select a
+        specific retained version.
+
+        Examples
+        --------
+        ```python
+        table.checkout(version)
+        permutation = (
+            Permutation.identity(table).select_columns(["frame"]).with_format("arrow")
+        )
+        batch = permutation.take_range(start=0, length=4096)
+        ```
+        """
+        start, length = operator.index(start), operator.index(length)
+        if start < 0 or length < 0:
+            raise ValueError("start and length must be nonnegative")
+        self._ensure_open()
+
+        async def do_take_range():
+            return await self.reader.take_range(start, length, selection=self.selection)
+
+        batch = LOOP.run(do_take_range())
         return self.transform_fn(batch)
 
     def __getitem__(self, index: int) -> Any:

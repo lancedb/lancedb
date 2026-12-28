@@ -21,7 +21,8 @@ use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
-use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt};
+use crate::table::take_ranges::collect_batch;
+use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, TakeRangesRequest};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
@@ -89,7 +90,7 @@ impl PermutationReader {
         };
         let (base_table, base_only) = match &permutation_table {
             Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
-            None => (base_table, false),
+            None => (base_table.checkout_current().await?, false),
         };
         let mut slf = Self {
             base_table,
@@ -164,7 +165,7 @@ impl PermutationReader {
     }
 
     /// A reader over the base table in storage order, with no permutation.
-    /// Fallible because construction counts the base table.
+    /// Construction pins the selected version before counting its rows.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
         Self::inner_new(base_table, None, 0).await
     }
@@ -570,6 +571,54 @@ impl PermutationReader {
         }
     }
 
+    /// Fetch a contiguous span from an identity permutation in storage order.
+    ///
+    /// `start` counts live rows in the reader's current skip/take window.
+    /// A zero length returns an empty batch, and the whole span must fit in
+    /// that window. The read uses the snapshot pinned by the identity reader.
+    ///
+    /// ```
+    /// use lancedb::dataloader::permutation::reader::PermutationReader;
+    /// use lancedb::query::Select;
+    ///
+    /// # async fn read_frames(reader: &PermutationReader) -> lancedb::Result<()> {
+    /// let _batch = reader.take_range(0, 4096, Select::columns(&["frame"])).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_range(
+        &self,
+        start: u64,
+        length: u64,
+        selection: Select,
+    ) -> Result<RecordBatch> {
+        if self.permutation_table.is_some() {
+            return Err(Error::InvalidInput {
+                message: "take_range requires an identity permutation".into(),
+            });
+        }
+        if start > self.available_rows || length > self.available_rows - start {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Range starting at {start} with length {length} is outside the permutation window of length {}",
+                    self.available_rows
+                ),
+            });
+        }
+        if length == 0 {
+            return self.take_offsets(&[], selection).await;
+        }
+
+        let start = self.offset.unwrap_or(0) + start;
+        let request = TakeRangesRequest {
+            ranges: std::iter::once(start..start + length).collect(),
+            select: selection,
+            use_rte: None,
+        };
+        let stream = self.base_table.take_ranges(request).await?;
+        collect_batch(stream).await
+    }
+
     /// Fetch the windows at the requested positions as their distinct rows.
     ///
     /// Unlike [`Self::take_offsets`], this reads and returns a row that several of the
@@ -583,6 +632,18 @@ impl PermutationReader {
     ///
     /// This API is experimental and may change.
     pub async fn take_window_rows(&self, offsets: &[u64], selection: Select) -> Result<WindowRows> {
+        self.take_window_rows_with_positions(offsets, selection, &[])
+            .await
+    }
+
+    /// Read extra columns' window positions without loading their values.
+    #[doc(hidden)]
+    pub async fn take_window_rows_with_positions(
+        &self,
+        offsets: &[u64],
+        selection: Select,
+        positions: &[String],
+    ) -> Result<WindowRows> {
         let (Some(permutation_table), Some(windows)) = (&self.permutation_table, &self.windows)
         else {
             return Err(Error::InvalidInput {
@@ -599,7 +660,11 @@ impl PermutationReader {
                 load_fixed_rows(base_table, starts, *length, selection).await
             }
             Windows::Fields(fields) => {
-                let projection = fields.project(base_table.schema().await?, selection)?;
+                let projection = fields.project_with_positions(
+                    base_table.schema().await?,
+                    selection,
+                    positions,
+                )?;
                 projection.load_rows(base_table, &entries).await
             }
         }
@@ -1877,6 +1942,13 @@ mod tests {
 
         async fn version(&self) -> Result<u64> {
             self.inner.version().await
+        }
+
+        async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
+            Ok(Arc::new(Self {
+                inner: self.inner.checkout_current().await?,
+                ..self.clone()
+            }))
         }
 
         async fn checkout(&self, version: u64) -> Result<()> {

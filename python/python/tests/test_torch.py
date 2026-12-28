@@ -334,25 +334,36 @@ def test_dataset_with_connection_and_table_dataloader(tmp_path, start_method):
     assert sorted(seen) == list(range(20))
 
 
-def test_permutation_dataloader_multiprocessing(tmp_db):
-    """Using a Permutation with a PyTorch DataLoader that has num_workers > 0
-    must work end-to-end. Each worker process gets a pickled copy of the
-    dataset and reads batches from it."""
+@pytest.mark.parametrize(
+    "start_method",
+    [
+        "spawn",
+        pytest.param(
+            "fork",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="requires Linux"),
+        ),
+    ],
+)
+def test_permutation_dataloader_multiprocessing(tmp_db, start_method):
+    """Forked and spawned DataLoader workers both read the original snapshot."""
     table = tmp_db.create_table("test_table", pa.table({"a": range(1000)}))
     permutation = Permutation.identity(table)
+    table.delete("a < 50")
+    table.add(pa.table({"a": [1000]}))
 
     dataloader = torch.utils.data.DataLoader(
         permutation,
         batch_size=10,
         shuffle=True,
         num_workers=2,
-        multiprocessing_context="spawn",
+        multiprocessing_context=start_method,
+        timeout=30,
     )
-    seen = 0
+    seen = []
     for batch in dataloader:
         assert batch["a"].size(0) == 10
-        seen += batch["a"].size(0)
-    assert seen == 1000
+        seen.extend(batch["a"].tolist())
+    assert sorted(seen) == list(range(1000))
 
 
 def test_remote_table_dataloader_multiprocessing():
@@ -393,12 +404,13 @@ def test_permutation_pickle_with_connection_factory(tmp_path):
     through that factory rather than introspecting the connection URI. Useful
     for remote / cloud connections where the URI alone isn't reopenable."""
     db = lancedb.connect(tmp_path)
-    db.create_table("test_table", pa.table({"a": range(50)}))
+    table = db.create_table("test_table", pa.table({"a": range(50)}))
 
     factory = functools.partial(_open_native_table, str(tmp_path))
     permutation = Permutation.identity(factory("test_table")).with_connection_factory(
         factory
     )
+    table.delete("a < 3")
 
     restored = pickle.loads(pickle.dumps(permutation))
 
@@ -560,6 +572,86 @@ def test_remote_permutation_dataloader_fork_workers():
         finally:
             server.shutdown()
             handle.join()
+
+
+def test_permutation_torch_dict_unsigned_row_ids(mem_db):
+    table = mem_db.create_table("row_ids", pa.table({"value": range(8)}))
+    permutation = Permutation.identity(table).select_columns(["_rowid"])
+    expected = permutation.with_format("arrow").take_offsets([2, 5])["_rowid"]
+    result = permutation.with_format("torch_dict").take_offsets([2, 5])["_rowid"]
+    assert result.dtype == getattr(torch, "uint64", torch.int64)
+    assert result.tolist() == expected.to_pylist()
+
+
+@pytest.mark.parametrize("bits", [16, 32, 64])
+@pytest.mark.parametrize(
+    "format_name", ["torch", "torch_dict", "torch_col", "torch_row"]
+)
+@pytest.mark.parametrize("legacy_torch", [False, True])
+def test_permutation_torch_unsigned_columns(
+    mem_db, monkeypatch, bits, format_name, legacy_torch
+):
+    unsigned_name = f"uint{bits}"
+    if legacy_torch:
+        monkeypatch.delattr(torch, unsigned_name, raising=False)
+    unsigned_dtype = getattr(torch, unsigned_name, None)
+    expected_dtype = unsigned_dtype or getattr(torch, f"int{bits}")
+    signed_max = (1 << (bits - 1)) - 1
+    values = pa.array(
+        [0, signed_max, signed_max + 1, None], type=pa.type_for_alias(unsigned_name)
+    )
+    table = mem_db.create_table("unsigned_values", pa.table({"value": values}))
+    permutation = Permutation.identity(table).with_format(format_name)
+
+    offsets = [0, 1]
+    expected = [0, signed_max]
+    if unsigned_dtype is not None:
+        offsets.append(2)
+        expected.append(signed_max + 1)
+    else:
+        with pytest.raises(ValueError, match=r"`value`.*PyTorch 2\.3 or newer"):
+            permutation.take_offsets([0, 2])
+
+    batch = permutation.take_offsets(offsets)
+    if format_name == "torch":
+        tensor = torch.stack([row["value"] for row in batch])
+    elif format_name == "torch_dict":
+        tensor = batch["value"]
+    elif format_name == "torch_col":
+        tensor = batch[0]
+    else:
+        tensor = torch.cat(batch)
+    assert tensor.dtype == expected_dtype
+    assert tensor.tolist() == expected
+
+    if format_name == "torch_row":
+        rows = permutation.take_offsets([0, 3])
+        assert rows[0].tolist() == [0.0]
+        assert torch.isnan(rows[1]).all()
+    else:
+        with pytest.raises(ValueError, match=r"`value`.*contains 1 null"):
+            permutation.take_offsets([0, 3])
+
+
+@pytest.mark.parametrize("format_name", ["torch_col", "torch_row"])
+@pytest.mark.parametrize("legacy_torch", [False, True])
+def test_permutation_torch_stacks_large_row_ids_with_floats(
+    mem_db, monkeypatch, format_name, legacy_torch
+):
+    if legacy_torch:
+        monkeypatch.delattr(torch, "uint64", raising=False)
+    data = pa.table({"score": pa.array([0.5, 1.5], type=pa.float32())})
+    table = mem_db.create_table("mixed_row_ids", data)
+    table.add(data)
+    permutation = Permutation.identity(table).select_columns(["_rowid", "score"])
+    row_ids = permutation.with_format("arrow").take_offsets([3])["_rowid"]
+    assert row_ids.to_pylist() == [2**32 + 1]
+
+    batch = permutation.with_format(format_name).take_offsets([3])
+    tensor = batch[:, 0] if format_name == "torch_col" else batch[0]
+    assert tensor.dtype == torch.float32
+    # float32 has 24 bits of precision, so 2**32 + 1 rounds to 2**32.
+    assert tensor.tolist() == [2.0**32, 1.5]
 
 
 def test_permutation_torch_dict_mixed_columns(mem_db):
@@ -920,7 +1012,7 @@ def test_torch_row_preserves_nullable_numeric_scalar_nan(mem_db):
     [
         (pa.int64(), 2**53, 2**53 + 1),
         (pa.int64(), -(2**53), -(2**53) - 1),
-        (pa.uint64(), 2**63, 2**63 + 1),
+        (pa.uint64(), 2**53, 2**53 + 1),
     ],
 )
 def test_torch_row_rejects_inexact_nullable_integer_batch(
