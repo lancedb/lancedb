@@ -15,6 +15,7 @@ import {
 import { NapiScannable } from "./native.js";
 import { isPlainRecord } from "./schema";
 
+/** Pass options to the Scannable constructors as a plain object, such as `{ numRows: 100 }`. */
 export interface ScannableOptions {
   /** Non-negative safe integer row count hint. Not checked against the stream. */
   numRows?: number;

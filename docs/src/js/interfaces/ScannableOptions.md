@@ -6,6 +6,8 @@
 
 # Interface: ScannableOptions
 
+Pass options to the Scannable constructors as a plain object, such as `{ numRows: 100 }`.
+
 ## Properties
 
 ### numRows?
