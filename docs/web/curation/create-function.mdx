@@ -272,6 +272,7 @@ gpu_class = next(
     gpu=True,
     gpu_class=gpu_class,
     row_timeout_seconds=600,
+    inline_init_timeout_seconds=180,
     pip=["torch==2.12.0", "sentence-transformers==5.7.0"],
     input_schema=pa.schema([pa.field("text", pa.string(), nullable=True)]),
     output_schema=pa.list_(pa.float32(), 384),
@@ -294,7 +295,13 @@ table.add_columns({"embedding": version(text=col("caption"))})
 ```
 </CodeGroup>
 
-`row_timeout_seconds` sets the per-call deadline, not the `__init__` budget.
+For inline Python calls, `inline_init_timeout_seconds` limits cold
+initialization, including loading the model in `__init__`. The example allows
+180 seconds. Set an integer from 1 to 1200 seconds. If omitted, Enterprise
+allows 1200 seconds. This setting leaves queue time and the refresh
+`init_timeout_seconds` budget unchanged.
+
+`row_timeout_seconds` sets the per-call deadline.
 Current Enterprise builds default to 300 seconds for both CPU and GPU
 Functions. Enterprise 1.13.0 through 1.14.1, and 1.15.0 builds before the
 shared default was restored, reject a GPU refresh unless the Function
