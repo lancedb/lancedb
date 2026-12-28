@@ -56,8 +56,35 @@ def create_import_stub(module_name: str, package_name: str = None):
     return _ImportStub()
 
 
+def _validate_retry_params(tries, delay, max_delay, backoff, jitter):
+    if (
+        isinstance(tries, (bool, np.bool_))
+        or not isinstance(tries, (int, np.integer))
+        or tries < 1
+    ):
+        raise ValueError("tries must be a positive integer")
+    for name, value in (
+        ("delay", delay),
+        ("max_delay", max_delay),
+        ("backoff", backoff),
+        ("jitter", jitter),
+    ):
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"{name} must be a non-negative finite number")
+    return int(tries), float(delay), float(max_delay), float(backoff), float(jitter)
+
+
 # ruff: noqa: PERF203
 def retry(tries=10, delay=1, max_delay=30, backoff=3, jitter=1):
+    tries, delay, max_delay, backoff, jitter = _validate_retry_params(
+        tries, delay, max_delay, backoff, jitter
+    )
+
     def wrapper(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
@@ -67,9 +94,17 @@ def retry(tries=10, delay=1, max_delay=30, backoff=3, jitter=1):
                 except Exception:
                     if i + 1 == tries:
                         raise
+                    if delay == 0:
+                        wait = jitter
+                    elif backoff == 0:
+                        wait = (delay if i == 0 else 0.0) + jitter
                     else:
-                        sleep = min(delay * (backoff**i) + jitter, max_delay)
-                        time.sleep(sleep)
+                        try:
+                            wait = delay * (backoff**i) + jitter
+                        except OverflowError:
+                            wait = max_delay
+                    sleep = min(wait, max_delay)
+                    time.sleep(sleep)
 
         return wrapped
 
@@ -224,6 +259,9 @@ class FunctionWrapper:
         return self
 
     def retry(self, tries=10, delay=1, max_delay=30, backoff=3, jitter=1):
+        tries, delay, max_delay, backoff, jitter = _validate_retry_params(
+            tries, delay, max_delay, backoff, jitter
+        )
         self.retry_kwargs = dict(
             tries=tries,
             delay=delay,
