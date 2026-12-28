@@ -25,6 +25,10 @@ import {
   tableToIPC,
 } from "../lancedb/arrow";
 
+const ROW_OFFSET = "_rowoffset";
+const WINDOW_START_COL = "window_start";
+const SPLIT_ID_COL = "split_id";
+
 interface RecordedRequest {
   path: string;
   body: Record<string, unknown>;
@@ -148,6 +152,29 @@ function createMockEnterpriseServer(tableName: string, numRows: number) {
               res,
               makeArrowTable(
                 matched.map((id) => ({ id: BigInt(id), _rowid: BigInt(id) })),
+                { schema },
+              ),
+            );
+            return;
+          }
+
+          if (
+            Array.isArray(body.columns) &&
+            body.columns.includes(ROW_OFFSET)
+          ) {
+            const schema = new Schema([
+              new Field("id", new Int64(), false),
+              new Field(ROW_OFFSET, new Uint64(), false),
+            ]);
+            sendArrowFile(
+              res,
+              makeArrowTable(
+                rows
+                  .map((id, offset) => ({
+                    id: BigInt(id),
+                    [ROW_OFFSET]: BigInt(offset),
+                  }))
+                  .reverse(),
                 { schema },
               ),
             );
@@ -324,6 +351,72 @@ describe("PermutationReader with Enterprise base", () => {
       ).rejects.toThrow();
       expect(mock.scans.filter((body) => body.version === 2)).toEqual([]);
       expect(mock.takes.filter((body) => body.version === 2)).toEqual([]);
+    });
+  });
+
+  test("reads fixed-length windows from a pinned Enterprise base", async () => {
+    const mock = createMockEnterpriseServer("enterprise_data", 8);
+    const embeddedDb = await connect(tmpDir.name);
+
+    await withEnterpriseTable(mock, async (enterpriseDb, enterpriseTable) => {
+      const plan = await embeddedDb.createTable(
+        "window_plan",
+        makeArrowTable(
+          [5n, 0n, 2n].map((start) => ({
+            [WINDOW_START_COL]: start,
+            [SPLIT_ID_COL]: 0n,
+          })),
+          {
+            schema: new Schema([
+              new Field(WINDOW_START_COL, new Uint64(), false),
+              new Field(SPLIT_ID_COL, new Uint64(), false),
+            ]),
+          },
+          new Map([
+            ["base_version", String(await enterpriseTable.version())],
+            ["window_length", "2"],
+          ]),
+        ),
+      );
+
+      mock.publishVersion(2, [100, 101, 102, 103, 104, 105, 106, 107]);
+      const freshHandle = await enterpriseDb.openTable("enterprise_data");
+      expect(await freshHandle.version()).toBe(2);
+      const reader = await PermutationReader.fromTables(freshHandle, plan, {
+        columns: ["id"],
+        batchSize: 2,
+      });
+      expect(reader.countRows()).toBe(3n);
+      const windows = (batch: RecordBatch) =>
+        Array.from(batch.getChild("id") ?? [], (ids) => Array.from(ids));
+      const batches: RecordBatch[] = [];
+      for await (const batch of reader.read()) {
+        batches.push(batch);
+      }
+      expect(batches.map((batch) => batch.numRows)).toEqual([2, 1]);
+      expect(batches.flatMap(windows)).toEqual([
+        [5n, 6n],
+        [0n, 1n],
+        [2n, 3n],
+      ]);
+      expect(windows(await reader.takeOffsets([2, 0, 2]))).toEqual([
+        [2n, 3n],
+        [5n, 6n],
+        [2n, 3n],
+      ]);
+
+      const offsetQueries = mock.queryBodies.filter(
+        (body) =>
+          Array.isArray(body.columns) && body.columns.includes(ROW_OFFSET),
+      );
+      expect(offsetQueries.length).toBeGreaterThan(0);
+      for (const body of offsetQueries) {
+        expect(body.columns).toEqual(["id", ROW_OFFSET]);
+        expect(body.version).toBe(1);
+        expect(body.use_rte).toBe(false);
+      }
+      expect(mock.takes).toHaveLength(0);
+      expect(await freshHandle.version()).toBe(2);
     });
   });
 });

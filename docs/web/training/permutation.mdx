@@ -345,7 +345,17 @@ The plan records the base table version and branch in its schema metadata. `Perm
 `Permutation.base_branch` read those values without querying the base table; both are `None` for older plans that did
 not record them.
 
-In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by offset with `takeOffsets`. Plans made of [windows of rows](#windows) can only be read from Python and Rust; opening one in Node.js raises an error. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
+In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)`
+to stream Arrow batches or fetch output rows by offset with `takeOffsets`. The plan handle must be Embedded, and the base
+handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the
+caller's base handle. A legacy plan without `base_version` reads from the supplied base handle as-is. Callers must
+supply the matching base table and retain the recorded version, because plan metadata does not verify base identity.
+In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are
+Python-only).
+
+The Node.js reader accepts [fixed-length window plans](#windows) created in Python or Rust. Each output row is one
+window, with a fixed-size Arrow list per projected column. Reader offsets, limits, and batch sizes count whole windows.
+Read [plans with per-column window offsets](#window-offsets) in Python or Rust.
 
 ## Version Pinning {#version-pinning}
 

@@ -18,6 +18,8 @@ import {
   Schema,
   Uint64,
   Utf8,
+  isFixedSizeList,
+  isLargeUtf8,
   makeArrowTable,
 } from "../lancedb/arrow";
 
@@ -67,6 +69,10 @@ function columnStrings(
 const ROW_ID_COL = "row_id";
 const SPLIT_ID_COL = "split_id";
 const GROUP_ID_COL = "group_id";
+const WINDOW_START_COL = "window_start";
+const WINDOW_ANCHOR_COL = "window_anchor";
+const RUN_START_COL = "run_start";
+const RUN_END_COL = "run_end";
 
 async function createBaseTable(db: Awaited<ReturnType<typeof connect>>) {
   const schema = new Schema([
@@ -411,26 +417,115 @@ describe("PermutationReader", () => {
     expect(columnNumbers([await reader.takeOffsets([2])], "id")).toEqual([2]);
   });
 
-  test("rejects plans made of windows of rows", async () => {
+  test("streams and gathers fixed-length windows from an Embedded plan", async () => {
     const base = await createBaseTable(db);
-    const windows = await db.createTable(
+    const plan = await db.createTable(
       "plan_windows",
       makeArrowTable(
-        [{ ["window_start"]: 0n, [SPLIT_ID_COL]: 0 }],
+        [
+          { [WINDOW_START_COL]: 0n, [SPLIT_ID_COL]: 0n },
+          { [WINDOW_START_COL]: 6n, [SPLIT_ID_COL]: 1n },
+          { [WINDOW_START_COL]: 4n, [SPLIT_ID_COL]: 0n },
+          { [WINDOW_START_COL]: 1n, [SPLIT_ID_COL]: 0n },
+          { [WINDOW_START_COL]: 3n, [SPLIT_ID_COL]: 0n },
+        ],
         {
           schema: new Schema([
-            new Field("window_start", new Uint64(), false),
-            new Field(SPLIT_ID_COL, new Int32(), false),
+            new Field(WINDOW_START_COL, new Uint64(), false),
+            new Field(SPLIT_ID_COL, new Uint64(), false),
           ]),
         },
         new Map([
           ["base_version", String(await base.version())],
+          ["split_names", JSON.stringify(["train", "validation"])],
           ["window_length", "2"],
         ]),
       ),
     );
-    await expect(PermutationReader.fromTables(base, windows)).rejects.toThrow(
-      /windows of rows, which Node\.js cannot read yet/,
+    const reader = await PermutationReader.fromTables(base, plan, {
+      split: "train",
+      columns: ["label", "id"],
+      offset: 1,
+      limit: 2,
+      batchSize: 1,
+    });
+
+    expect(reader.countRows()).toBe(2n);
+    const { fields } = reader.schema();
+    expect(fields.map((field) => field.name)).toEqual(["label", "id"]);
+    const [labelType, idType] = fields.map((field) => field.type);
+    if (!isFixedSizeList(labelType) || !isFixedSizeList(idType)) {
+      throw new Error("Expected fixed-size list columns");
+    }
+    expect(labelType.listSize).toBe(2);
+    expect(idType.listSize).toBe(2);
+    expect(isLargeUtf8(labelType.children[0].type)).toBe(true);
+    expect(labelType.children[0].nullable).toBe(true);
+    expect(idType.children[0].type.toString()).toBe("Int64");
+
+    const values = (batch: RecordBatch, name: string) =>
+      Array.from(batch.getChild(name) ?? [], (window) => Array.from(window));
+    const batches = await readAllBatches(reader);
+    expect(batches.map((batch) => batch.numRows)).toEqual([1, 1]);
+    expect(batches.flatMap((batch) => values(batch, "id"))).toEqual([
+      [4n, 5n],
+      [1n, 2n],
+    ]);
+    expect(batches.flatMap((batch) => values(batch, "label"))).toEqual([
+      ["row-4", "row-5"],
+      ["row-1", null],
+    ]);
+
+    const gathered = await reader.takeOffsets([1, 0, 1]);
+    expect(gathered.schema.fields).toEqual(fields);
+    expect(values(gathered, "id")).toEqual([
+      [1n, 2n],
+      [4n, 5n],
+      [1n, 2n],
+    ]);
+
+    const empty = await reader.takeOffsets([]);
+    expect(empty.numRows).toBe(0);
+    expect(empty.schema.fields).toEqual(fields);
+    await expect(reader.takeOffsets([0, 2])).rejects.toThrow(InvalidInputError);
+
+    const emptyReader = await PermutationReader.fromTables(base, plan, {
+      split: "train",
+      offset: 4,
+    });
+    expect(emptyReader.countRows()).toBe(0n);
+    expect(await readAllBatches(emptyReader)).toEqual([]);
+  });
+
+  test("rejects plans with per-column window offsets", async () => {
+    const base = await createBaseTable(db);
+    const plan = await db.createTable(
+      "plan_column_windows",
+      makeArrowTable(
+        [
+          {
+            [WINDOW_ANCHOR_COL]: 0n,
+            [RUN_START_COL]: 0n,
+            [RUN_END_COL]: 8n,
+            [SPLIT_ID_COL]: 0n,
+          },
+        ],
+        {
+          schema: new Schema([
+            new Field(WINDOW_ANCHOR_COL, new Uint64(), false),
+            new Field(RUN_START_COL, new Uint64(), false),
+            new Field(RUN_END_COL, new Uint64(), false),
+            new Field(SPLIT_ID_COL, new Uint64(), false),
+          ]),
+        },
+        new Map([
+          ["base_version", String(await base.version())],
+          ["window_offsets", '{"offsets":{"id":[0,1]},"at_ends":"pad"}'],
+        ]),
+      ),
+    );
+    await expect(PermutationReader.fromTables(base, plan)).rejects.toThrow(
+      InvalidInputError,
     );
   });
 

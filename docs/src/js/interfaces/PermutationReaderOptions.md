@@ -8,6 +8,9 @@
 
 Options for opening a [PermutationReader](../classes/PermutationReader.md).
 
+For fixed-length window plans, `offset`, `limit`, and `batchSize` count
+whole windows.
+
 ## Properties
 
 ### batchSize?
