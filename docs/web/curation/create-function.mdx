@@ -294,6 +294,20 @@ table.add_columns({"embedding": version(text=col("caption"))})
 ```
 </CodeGroup>
 
+{/*
+Draft until both the Python SDK and LanceDB Enterprise support this option
+in published releases. Add the following line after row_timeout_seconds
+in the GPU example above when publishing this guidance.
+
+    inline_init_timeout_seconds=180,
+
+For inline Python calls, `inline_init_timeout_seconds` limits cold
+initialization, including loading the model in `__init__`. The example allows
+180 seconds. Set an integer from 1 to 1200 seconds. If omitted, Enterprise
+allows 1200 seconds. This setting leaves queue time and the refresh
+`init_timeout_seconds` budget unchanged.
+*/}
+
 `row_timeout_seconds` sets the per-call deadline, not the `__init__` budget.
 Current Enterprise builds default to 300 seconds for both CPU and GPU
 Functions. Enterprise 1.13.0 through 1.14.1, and 1.15.0 builds before the

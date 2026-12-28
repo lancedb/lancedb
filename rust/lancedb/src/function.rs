@@ -806,6 +806,12 @@ pub struct FunctionVersion {
     /// Per-call deadline in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     row_timeout_seconds: Option<RowTimeoutSeconds>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_inline_init_timeout"
+    )]
+    inline_init_timeout_seconds: Option<u32>,
     /// Result-stability value declared at registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result_stability: Option<String>,
@@ -941,6 +947,12 @@ impl FunctionVersion {
     /// Per-call deadline in seconds, when declared.
     pub fn row_timeout_seconds(&self) -> Option<f64> {
         self.row_timeout_seconds.map(RowTimeoutSeconds::get)
+    }
+
+    /// Cold initialization deadline for inline Python calls, if declared.
+    /// Enterprise uses 1200 seconds when the version omits this setting.
+    pub fn inline_init_timeout_seconds(&self) -> Option<u32> {
+        self.inline_init_timeout_seconds
     }
 
     /// Result-stability value declared at registration, when present.
@@ -1252,11 +1264,44 @@ fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
     serde_json::from_value(document).map_err(de::Error::custom)
 }
 
+pub(crate) fn validate_inline_init_timeout(seconds: u32) -> Result<()> {
+    if !(1..=1200).contains(&seconds) {
+        return Err(Error::InvalidInput {
+            message: "inline_init_timeout_seconds must be an integer between 1 and 1200".into(),
+        });
+    }
+    Ok(())
+}
+
+fn deserialize_inline_init_timeout<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u32>::deserialize(deserializer)
+        .map_err(|error| de::Error::custom(format!("inline_init_timeout_seconds: {error}")))?;
+    if let Some(seconds) = value {
+        validate_inline_init_timeout(seconds).map_err(de::Error::custom)?;
+    }
+    Ok(value)
+}
+
 /// Optional settings for a Function registration.
+///
+/// ```
+/// use lancedb::function::FunctionRegistrationOptions;
+/// let mut options = FunctionRegistrationOptions::default();
+/// options.inline_init_timeout_seconds = Some(90);
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct FunctionRegistrationOptions {
+    /// Cold initialization deadline for inline Python calls (1 to 1200 seconds).
+    /// Defaults to 1200 on Enterprise. Independent of queue, row and refresh timeouts.
+    #[serde(deserialize_with = "deserialize_inline_init_timeout")]
+    pub inline_init_timeout_seconds: Option<u32>,
     /// Optional 40- or 64-digit hexadecimal Git object ID for provenance.
     /// Sent separately from the inputs that determine the Function version.
     pub git_commit: Option<String>,
@@ -1287,6 +1332,11 @@ impl FunctionRegistrationRequest {
         json: &str,
     ) -> Result<(Self, Option<FunctionResultStability>)> {
         let (request, options) = Self::from_json_with_options(json)?;
+        if options.inline_init_timeout_seconds.is_some() {
+            return Err(Error::InvalidInput {
+                message: "inline_init_timeout_seconds requires registration options".into(),
+            });
+        }
         if options.git_commit.is_some() {
             return Err(Error::InvalidInput {
                 message: "git_commit requires registration options".into(),
