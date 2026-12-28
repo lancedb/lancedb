@@ -355,9 +355,9 @@ for info in first_five:
 ```
 
 Synchronous indexing and slicing refer to the remaining results without
-consuming them. A bounded forward slice such as `jobs[:5]` fetches only enough
-pages to reach its stop. `len(jobs)` returns the remaining count by fetching
-and caching every remaining result. Negative indexes and open-ended or reverse
+consuming them. A bounded forward slice such as `jobs[:6:2]` fetches only enough
+pages to reach its last selected item. `len(jobs)` fetches and caches all
+remaining results to count them. Negative indexes and open-ended or reverse
 slices also fetch and cache all remaining results. These operations can raise
 request errors; later iteration drains their cache. `AsyncListing` remains an
 async iterator: use `async for` to read it.
