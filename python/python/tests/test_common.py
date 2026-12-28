@@ -160,6 +160,8 @@ def test_casting_yields_all_chunks_from_multi_batch_table(monkeypatch):
                 real_table = real_pa.Table.from_batches(batches)
 
                 class _SplitTable:
+                    schema = real_table.schema
+
                     def cast(self, target_schema: pa.Schema) -> Any:
                         casted = real_table.cast(target_schema)
 

@@ -64,6 +64,52 @@ pub trait Cosine: Dot + Normalize {
             *distance = Self::cosine_fast(x, x_norm, y);
         }
     }
+
+    /// Writes the cosine distance from `x` (whose L2 norm is `x_norm`) to each
+    /// `dimension`-sized vector in `batch` (whose L2 norms are `y_norms`) into
+    /// the matching element of `output`.
+    ///
+    /// The default validates the slice layouts and calls
+    /// [`Cosine::cosine_with_norms`] per vector. `bf16`, `f16`, `f32`, and
+    /// `f64` override it to hoist dispatch and reuse batch kernels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dimension == 0`, if `x.len() != dimension`, if `batch.len()`
+    /// is not a multiple of `dimension`, if `y_norms.len() != output.len()`, or
+    /// if `output.len() != batch.len() / dimension`.
+    ///
+    /// ```
+    /// # use lance_linalg::distance::Cosine;
+    /// let mut distances = [0.0; 2];
+    /// f32::cosine_with_norms_batch_into(
+    ///     &[1.0, 0.0],
+    ///     1.0,
+    ///     &[2.0, 0.0, 0.0, 3.0],
+    ///     &[2.0, 3.0],
+    ///     2,
+    ///     &mut distances,
+    /// );
+    /// assert_eq!(distances, [0.0, 1.0]);
+    /// ```
+    fn cosine_with_norms_batch_into(
+        x: &[Self],
+        x_norm: f32,
+        batch: &[Self],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        assert_equal_lengths(y_norms.len(), output.len());
+        for ((distance, &y_norm), y) in output
+            .iter_mut()
+            .zip(y_norms)
+            .zip(batch.chunks_exact(dimension))
+        {
+            *distance = Self::cosine_with_norms(x, x_norm, y_norm, y);
+        }
+    }
 }
 
 impl Cosine for u8 {
@@ -80,6 +126,9 @@ pub(super) type CosineKernel<T> = unsafe fn(&[T], f32, &[T]) -> f32;
 /// order of [`Cosine::cosine_with_norms`].
 type CosineWithNormsKernel = unsafe fn(&[f32], f32, f32, &[f32]) -> f32;
 
+/// Batched cosine distance with precomputed norms for `x` and every row in `batch`.
+type CosineWithNormsBatchKernel<T = f32> = unsafe fn(&[T], f32, &[T], &[f32], usize, &mut [f32]);
+
 impl Cosine for bf16 {
     fn cosine_fast(x: &[Self], x_norm: f32, y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
@@ -89,6 +138,22 @@ impl Cosine for bf16 {
     fn cosine_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
         COSINE_BF16_BATCH.get().call(x, batch, dimension, output);
+    }
+
+    fn cosine_with_norms_batch_into(
+        x: &[Self],
+        x_norm: f32,
+        batch: &[Self],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        assert_equal_lengths(y_norms.len(), output.len());
+        Self::dot_batch_into(x, batch, dimension, output);
+        for (distance, &y_norm) in output.iter_mut().zip(y_norms) {
+            *distance = 1.0 - (*distance / (x_norm * y_norm));
+        }
     }
 }
 
@@ -113,6 +178,31 @@ impl Cosine for f16 {
             let (x_norm, kernel) = (norm_l2(x), COSINE_F16.get());
             for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
                 *distance = kernel.call(x, x_norm, y);
+            }
+        }
+    }
+
+    fn cosine_with_norms_batch_into(
+        x: &[Self],
+        x_norm: f32,
+        batch: &[Self],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        assert_equal_lengths(y_norms.len(), output.len());
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            COSINE_WITH_NORMS_F16_BATCH
+                .get()
+                .call(x, x_norm, batch, y_norms, dimension, output);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            Self::dot_batch_into(x, batch, dimension, output);
+            for (distance, &y_norm) in output.iter_mut().zip(y_norms) {
+                *distance = 1.0 - (*distance / (x_norm * y_norm));
             }
         }
     }
@@ -155,6 +245,15 @@ lance_core::dispatch! {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         neon::COSINE_F16_BATCH_NEON,
         COSINE_F16_BATCH_SCALAR,
+    ];
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+lance_core::dispatch! {
+    /// Batch cached-norm cosine dispatch for `f16` on aarch64 little-endian.
+    static COSINE_WITH_NORMS_F16_BATCH: Dispatch<CosineWithNormsBatchKernel<f16>> = &[
+        neon::COSINE_WITH_NORMS_F16_BATCH_NEON,
+        COSINE_WITH_NORMS_F16_BATCH_SCALAR,
     ];
 }
 
@@ -210,6 +309,29 @@ lance_core::target_kernel! {
         let (x, x_norm) = (&x[..dimension], norm_l2(&x[..dimension]));
         for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
             *distance = cosine_scalar(x, x_norm, y);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(COSINE_WITH_NORMS_F16_BATCH_SCALAR: CosineWithNormsBatchKernel<f16>)]
+    fn cosine_with_norms_batch_f16_scalar(
+        x: &[f16],
+        x_norm: f32,
+        batch: &[f16],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        let x = &x[..dimension];
+        for ((distance, &y_norm), y) in output
+            .iter_mut()
+            .zip(y_norms)
+            .zip(batch.chunks_exact(dimension))
+        {
+            *distance = cosine_scalar_fast(x, x_norm, y, y_norm);
         }
     }
 }
@@ -450,6 +572,21 @@ impl Cosine for f32 {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
         COSINE_F32_BATCH.get().call(x, batch, dimension, output);
     }
+
+    fn cosine_with_norms_batch_into(
+        x: &[Self],
+        x_norm: f32,
+        batch: &[Self],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        assert_equal_lengths(y_norms.len(), output.len());
+        COSINE_WITH_NORMS_F32_BATCH
+            .get()
+            .call(x, x_norm, batch, y_norms, dimension, output);
+    }
 }
 
 impl Cosine for f64 {
@@ -457,6 +594,22 @@ impl Cosine for f64 {
     fn cosine_fast(x: &[Self], x_norm: f32, y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
         COSINE_F64.get().call(x, x_norm, y)
+    }
+
+    fn cosine_with_norms_batch_into(
+        x: &[Self],
+        x_norm: f32,
+        batch: &[Self],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        assert_equal_lengths(y_norms.len(), output.len());
+        Self::dot_batch_into(x, batch, dimension, output);
+        for (distance, &y_norm) in output.iter_mut().zip(y_norms) {
+            *distance = 1.0 - (*distance / (x_norm * y_norm));
+        }
     }
 }
 
@@ -492,6 +645,27 @@ lance_core::dispatch! {
         #[cfg(not(target_arch = "x86_64"))]
         {
             &[COSINE_WITH_NORMS_F32_PORTABLE]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    /// Batch cached-norm cosine dispatch for `f32`, mirroring
+    /// [`COSINE_WITH_NORMS_F32`] so dispatch and length checks run once per
+    /// batch while preserving each tier's exact reduction tree.
+    static COSINE_WITH_NORMS_F32_BATCH: Dispatch<CosineWithNormsBatchKernel> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::COSINE_WITH_NORMS_F32_BATCH_AVX512,
+                x86::COSINE_WITH_NORMS_F32_BATCH_AVX_FMA,
+                x86::COSINE_WITH_NORMS_F32_BATCH_AVX,
+                COSINE_WITH_NORMS_F32_BATCH_PORTABLE,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[COSINE_WITH_NORMS_F32_BATCH_PORTABLE]
         }
     };
 }
@@ -576,6 +750,29 @@ lance_core::target_kernel! {
 #[cfg(target_arch = "x86_64")]
 lance_core::target_kernel! {
     #[target_features()]
+    #[candidate(COSINE_WITH_NORMS_F32_BATCH_PORTABLE: CosineWithNormsBatchKernel)]
+    fn cosine_with_norms_batch_f32_portable(
+        x: &[f32],
+        x_norm: f32,
+        batch: &[f32],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        let x = &x[..dimension];
+        for ((distance, &y_norm), y) in output
+            .iter_mut()
+            .zip(y_norms)
+            .zip(batch.chunks_exact(dimension))
+        {
+            *distance = cosine_with_norms_f32_portable(x, x_norm, y_norm, y);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features()]
     #[candidate(COSINE_F32_BATCH_PORTABLE: BatchKernel)]
     fn cosine_batch_f32_portable(x: &[f32], batch: &[f32], dimension: usize, output: &mut [f32]) {
         let x_norm = norm_l2(x);
@@ -624,8 +821,8 @@ pub(super) mod x86 {
     use half::f16;
 
     use super::{
-        CosineKernel, CosineWithNormsKernel, cosine_f32_from_sums, cosine_f32_with_norms, dot,
-        norm_l2, norm_l2_impl,
+        CosineKernel, CosineWithNormsBatchKernel, CosineWithNormsKernel, cosine_f32_from_sums,
+        cosine_f32_with_norms, dot, norm_l2, norm_l2_impl,
     };
     use crate::distance::BatchKernel;
     use crate::simd::f32::{f32x8, f32x16};
@@ -1013,6 +1210,72 @@ pub(super) mod x86 {
 
     lance_core::target_kernel! {
         #[target_features("avx512f")]
+        #[candidate(pub(super) COSINE_WITH_NORMS_F32_BATCH_AVX512: CosineWithNormsBatchKernel)]
+        fn cosine_with_norms_batch_f32_avx512(
+            x: &[f32],
+            x_norm: f32,
+            batch: &[f32],
+            y_norms: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let x = &x[..dimension];
+            for ((distance, &y_norm), y) in output
+                .iter_mut()
+                .zip(y_norms)
+                .zip(batch.chunks_exact(dimension))
+            {
+                *distance = cosine_with_norms_f32_avx512(x, x_norm, y_norm, y);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma")]
+        #[candidate(pub(super) COSINE_WITH_NORMS_F32_BATCH_AVX_FMA: CosineWithNormsBatchKernel)]
+        fn cosine_with_norms_batch_f32_avx_fma(
+            x: &[f32],
+            x_norm: f32,
+            batch: &[f32],
+            y_norms: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let x = &x[..dimension];
+            for ((distance, &y_norm), y) in output
+                .iter_mut()
+                .zip(y_norms)
+                .zip(batch.chunks_exact(dimension))
+            {
+                *distance = cosine_with_norms_f32_avx_fma(x, x_norm, y_norm, y);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx")]
+        #[candidate(pub(super) COSINE_WITH_NORMS_F32_BATCH_AVX: CosineWithNormsBatchKernel)]
+        fn cosine_with_norms_batch_f32_avx(
+            x: &[f32],
+            x_norm: f32,
+            batch: &[f32],
+            y_norms: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let x = &x[..dimension];
+            for ((distance, &y_norm), y) in output
+                .iter_mut()
+                .zip(y_norms)
+                .zip(batch.chunks_exact(dimension))
+            {
+                *distance = cosine_with_norms_f32_avx(x, x_norm, y_norm, y);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
         #[candidate(pub(super) COSINE_F64_AVX512: CosineKernel<f64>)]
         /// 8-wide `__m512d` xy/yy with `vfmadd231pd` per iteration.
         #[inline]
@@ -1295,7 +1558,7 @@ pub(super) mod neon {
 
     use half::f16;
 
-    use super::{cosine_f32_from_sums, cosine_f32_norm_in_range};
+    use super::{CosineWithNormsBatchKernel, cosine_f32_from_sums, cosine_f32_norm_in_range};
     use crate::distance::norm_l2::{
         arm::{load_f16x4, load_f16x8},
         norm_l2,
@@ -1482,6 +1745,116 @@ pub(super) mod neon {
         ) {
             // SAFETY: NEON is enabled.
             unsafe { cosine_f16_batch_impl(x, norm_l2(&x[..dim]), batch, dim, out) }
+        }
+    }
+
+    /// Processes `ROWS` rows of length `dim` for cached-norm `f16` cosine
+    /// using non-FMA NEON arithmetic (`vmulq_f32` + `vaddq_f32`) with two-level
+    /// `f64` folding every 128 elements (`<= 16` ops/lane per block).
+    ///
+    /// # Safety
+    /// NEON must be enabled and callers must bound `xp` (`dim`), `bp`
+    /// (`ROWS * dim`), `norms` (`ROWS`), and `out` (`ROWS`).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn cosine_with_norms_f16_tile<const ROWS: usize>(
+        xp: *const f16,
+        x_norm: f32,
+        bp: *const f16,
+        norms: *const f32,
+        dim: usize,
+        out: *mut f32,
+    ) {
+        let vec_end = dim & !7;
+        // SAFETY: NEON is enabled; caller bounds `xp`, `bp`, `norms`, and `out`.
+        unsafe {
+            let p: [*const f16; ROWS] = std::array::from_fn(|r| bp.add(r * dim));
+            let (mut txy, mut i) = ([0.0f64; ROWS], 0);
+            while i < vec_end {
+                let block_end = (i + 128).min(vec_end);
+                let mut xy = [[vdupq_n_f32(0.0); 2]; ROWS];
+                while i < block_end {
+                    let (q0, q1) = load_f16x8(xp.add(i));
+                    for r in 0..ROWS {
+                        let (y0, y1) = load_f16x8(p[r].add(i));
+                        xy[r][0] = vaddq_f32(xy[r][0], vmulq_f32(q0, y0));
+                        xy[r][1] = vaddq_f32(xy[r][1], vmulq_f32(q1, y1));
+                    }
+                    i += 8;
+                }
+                for r in 0..ROWS {
+                    txy[r] += vaddvq_f32(vaddq_f32(xy[r][0], xy[r][1])) as f64;
+                }
+            }
+            if i + 4 <= dim {
+                let q0 = load_f16x4(xp.add(i));
+                for r in 0..ROWS {
+                    let y0 = load_f16x4(p[r].add(i));
+                    txy[r] += vaddvq_f32(vmulq_f32(q0, y0)) as f64;
+                }
+                i += 4;
+            }
+            for j in i..dim {
+                let qf = (*xp.add(j)).to_f32() as f64;
+                for r in 0..ROWS {
+                    let yf = (*p[r].add(j)).to_f32() as f64;
+                    txy[r] += qf * yf;
+                }
+            }
+            // Finalize in f32 to match `cosine_scalar_fast` bit-for-bit on small
+            // differences and avoid ranking reversals between f64 and f32 division.
+            for (r, &xy_r) in txy.iter().enumerate() {
+                let xy = xy_r as f32;
+                let yn = *norms.add(r);
+                *out.add(r) = 1.0 - (xy / (x_norm * yn));
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) COSINE_WITH_NORMS_F16_BATCH_NEON: CosineWithNormsBatchKernel<f16>)]
+        pub(super) fn cosine_with_norms_batch_f16_neon(
+            x: &[f16],
+            x_norm: f32,
+            batch: &[f16],
+            y_norms: &[f32],
+            dim: usize,
+            out: &mut [f32],
+        ) {
+            let num_rows = out.len();
+            if num_rows == 0 {
+                return;
+            }
+            let total = num_rows.checked_mul(dim).expect("batch length overflow");
+            let (x, batch, y_norms) = (&x[..dim], &batch[..total], &y_norms[..num_rows]);
+            let (xp, bp, np, op) = (x.as_ptr(), batch.as_ptr(), y_norms.as_ptr(), out.as_mut_ptr());
+            let mut row = 0;
+            // SAFETY: NEON is enabled; `num_rows * dim == batch.len()` and `y_norms.len() >= num_rows`.
+            unsafe {
+                while row + 4 <= num_rows {
+                    cosine_with_norms_f16_tile::<4>(
+                        xp,
+                        x_norm,
+                        bp.add(row * dim),
+                        np.add(row),
+                        dim,
+                        op.add(row),
+                    );
+                    row += 4;
+                }
+                while row < num_rows {
+                    cosine_with_norms_f16_tile::<1>(
+                        xp,
+                        x_norm,
+                        bp.add(row * dim),
+                        np.add(row),
+                        dim,
+                        op.add(row),
+                    );
+                    row += 1;
+                }
+            }
         }
     }
 
@@ -1763,6 +2136,29 @@ lance_core::target_kernel! {
         }
         let xy = xy16.reduce_sum() + xy8.reduce_sum() + dot(&x[aligned_len..], &y[aligned_len..]);
         cosine_f32_with_norms(x, x_norm, y, xy, y_norm)
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(COSINE_WITH_NORMS_F32_BATCH_PORTABLE: CosineWithNormsBatchKernel)]
+    fn cosine_with_norms_batch_f32_portable(
+        x: &[f32],
+        x_norm: f32,
+        batch: &[f32],
+        y_norms: &[f32],
+        dimension: usize,
+        output: &mut [f32],
+    ) {
+        let x = &x[..dimension];
+        for ((distance, &y_norm), y) in output
+            .iter_mut()
+            .zip(y_norms)
+            .zip(batch.chunks_exact(dimension))
+        {
+            *distance = cosine_with_norms_f32_portable(x, x_norm, y_norm, y);
+        }
     }
 }
 
@@ -2176,6 +2572,21 @@ mod tests {
             if let Some(kernel) = candidate.kernel() {
                 let mut got = vec![f32::NAN; vectors.len()];
                 kernel.call(x, &batch, x.len(), &mut got);
+                for (&got, &want) in got.iter().zip(&expected) {
+                    assert_relative_eq!(got, want, epsilon = 1e-6);
+                }
+            }
+        }
+        let y_norms: Vec<_> = vectors.iter().map(|y| norm_l2(y)).collect();
+        let mut got = vec![f32::NAN; vectors.len()];
+        f32::cosine_with_norms_batch_into(x, x_norm, &batch, &y_norms, x.len(), &mut got);
+        for (&got, &want) in got.iter().zip(&expected) {
+            assert_relative_eq!(got, want, epsilon = 1e-6);
+        }
+        for candidate in COSINE_WITH_NORMS_F32_BATCH.candidates() {
+            if let Some(kernel) = candidate.kernel() {
+                let mut got = vec![f32::NAN; vectors.len()];
+                kernel.call(x, x_norm, &batch, &y_norms, x.len(), &mut got);
                 for (&got, &want) in got.iter().zip(&expected) {
                     assert_relative_eq!(got, want, epsilon = 1e-6);
                 }
@@ -2855,5 +3266,207 @@ mod tests {
                 assert!(v.is_nan(), "dim={dim} nan-query row={r}: got {v}");
             }
         }
+    }
+
+    fn assert_cosine_with_norms_batch_parity<T>(
+        dims: &[usize],
+        rows_list: &[usize],
+        conv: fn(f32) -> T,
+        eps: f32,
+        require_exact_bits: bool,
+    ) where
+        T: Cosine + Dot + Normalize + Copy + std::fmt::Debug,
+    {
+        for &dim in dims {
+            let x: Vec<T> = (0..dim)
+                .map(|i| conv(((i as f32 * 0.37).sin()) * 1.5))
+                .collect();
+            let x_norm = T::norm_l2(&x);
+            for &rows in rows_list {
+                let batch: Vec<T> = (0..rows * dim)
+                    .map(|i| conv(((i as f32 * 0.19).cos()) * 1.7))
+                    .collect();
+                let y_norms: Vec<f32> = batch.chunks_exact(dim).map(T::norm_l2).collect();
+                let mut got = vec![f32::NAN; rows];
+                T::cosine_with_norms_batch_into(&x, x_norm, &batch, &y_norms, dim, &mut got);
+                for (r, (y, &y_norm)) in batch.chunks_exact(dim).zip(&y_norms).enumerate() {
+                    let want = T::cosine_with_norms(&x, x_norm, y_norm, y);
+                    if want.is_nan() {
+                        assert!(
+                            got[r].is_nan(),
+                            "dim={dim} rows={rows} row={r}: expected NaN, got {}",
+                            got[r]
+                        );
+                    } else if require_exact_bits {
+                        assert_eq!(
+                            got[r].to_bits(),
+                            want.to_bits(),
+                            "dim={dim} rows={rows} row={r}: got {} want {}",
+                            got[r],
+                            want
+                        );
+                    } else {
+                        assert_relative_eq!(got[r], want, epsilon = eps, max_relative = eps);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cosine_with_norms_batch_parity_and_edges() {
+        let dims = [1, 4, 7, 8, 12, 16, 17, 24, 128, 131];
+        let rows = [0, 1, 3, 4, 5, 7, 9];
+        assert_cosine_with_norms_batch_parity::<f32>(&dims, &rows, |v| v, 0.0, true);
+        assert_cosine_with_norms_batch_parity::<f16>(&dims, &rows, f16::from_f32, 1e-4, false);
+        assert_cosine_with_norms_batch_parity::<bf16>(&dims, &rows, bf16::from_f32, 1e-4, false);
+        assert_cosine_with_norms_batch_parity::<f64>(&dims, &rows, |v| v as f64, 1e-6, false);
+
+        // Orthogonal cancellation: [8192, 1, 8192, 1] vs [±4097, ...]
+        let q_cancel = [8192.0f32, 1.0, 8192.0, 1.0];
+        let q_cancel_norm = f32::norm_l2(&q_cancel);
+        let b_cancel = [
+            1.0f32, -8192.0, -1.0, 8192.0, 4097.0, -4097.0, -4097.0, 4097.0,
+        ];
+        let norms_cancel: Vec<f32> = b_cancel
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::norm_l2(v))
+            .collect();
+        let mut out_cancel = [0.0f32; 2];
+        f32::cosine_with_norms_batch_into(
+            &q_cancel,
+            q_cancel_norm,
+            &b_cancel,
+            &norms_cancel,
+            4,
+            &mut out_cancel,
+        );
+        for (r, (y, &yn)) in b_cancel
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&norms_cancel)
+            .enumerate()
+        {
+            assert_eq!(
+                out_cancel[r].to_bits(),
+                f32::cosine_with_norms(&q_cancel, q_cancel_norm, yn, y).to_bits()
+            );
+        }
+
+        // Near-parallel f16 ranking-order regression test (matches scalar f32 finalization).
+        let q_rank = [f16::from_f32(1.0), f16::from_f32(1.0)];
+        let q_rank_norm = f16::norm_l2(&q_rank);
+        let b_rank = [
+            f16::from_f32(978.0 / 1024.0),  // 0.955078125
+            f16::from_f32(980.0 / 1024.0),  // 0.95703125
+            f16::from_f32(1076.0 / 1024.0), // 1.05078125
+            f16::from_f32(1078.0 / 1024.0), // 1.052734375
+        ];
+        let n_rank: Vec<f32> = b_rank
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| f16::norm_l2(v))
+            .collect();
+        let mut o_rank = [0.0f32; 2];
+        f16::cosine_with_norms_batch_into(&q_rank, q_rank_norm, &b_rank, &n_rank, 2, &mut o_rank);
+        for (r, (y, &yn)) in b_rank.as_chunks::<2>().0.iter().zip(&n_rank).enumerate() {
+            let want = f16::cosine_with_norms(&q_rank, q_rank_norm, yn, y);
+            assert_eq!(
+                o_rank[r].to_bits(),
+                want.to_bits(),
+                "f16 rank row={r}: got {} want {}",
+                o_rank[r],
+                want
+            );
+        }
+        assert!(o_rank[0] < o_rank[1], "row A must still rank before row B");
+
+        // Special IEEE-754 values (zero, -0.0, +Inf, -Inf, NaN) across f32 & f16.
+        for &dim in &[4usize, 8, 17, 24] {
+            let specials_f32: [Vec<f32>; 5] = [
+                vec![0.0; dim],
+                vec![-0.0; dim],
+                {
+                    let mut v = vec![1.0; dim];
+                    v[0] = f32::INFINITY;
+                    v
+                },
+                {
+                    let mut v = vec![1.0; dim];
+                    v[0] = f32::NEG_INFINITY;
+                    v
+                },
+                {
+                    let mut v = vec![1.0; dim];
+                    v[0] = f32::NAN;
+                    v
+                },
+            ];
+            let x32 = vec![1.0f32; dim];
+            let x32_norm = f32::norm_l2(&x32);
+            let b32: Vec<f32> = specials_f32
+                .iter()
+                .flat_map(|v| v.iter().copied())
+                .collect();
+            let n32: Vec<f32> = specials_f32.iter().map(|v| f32::norm_l2(v)).collect();
+            let mut o32 = vec![0.0f32; specials_f32.len()];
+            f32::cosine_with_norms_batch_into(&x32, x32_norm, &b32, &n32, dim, &mut o32);
+            for (r, (y, &yn)) in specials_f32.iter().zip(&n32).enumerate() {
+                let want = f32::cosine_with_norms(&x32, x32_norm, yn, y);
+                assert_eq!(o32[r].is_nan(), want.is_nan(), "f32 dim={dim} row={r}");
+            }
+
+            let x16 = vec![f16::from_f32(1.0); dim];
+            let x16_norm = f16::norm_l2(&x16);
+            let b16: Vec<f16> = b32.iter().copied().map(f16::from_f32).collect();
+            let n16: Vec<f32> = b16.chunks_exact(dim).map(f16::norm_l2).collect();
+            let mut o16 = vec![0.0f32; specials_f32.len()];
+            f16::cosine_with_norms_batch_into(&x16, x16_norm, &b16, &n16, dim, &mut o16);
+            for (r, (y, &yn)) in b16.chunks_exact(dim).zip(&n16).enumerate() {
+                let want = f16::cosine_with_norms(&x16, x16_norm, yn, y);
+                assert_eq!(o16[r].is_nan(), want.is_nan(), "f16 dim={dim} row={r}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_cosine_with_norms_batch_mismatched_lengths_panic() {
+        let mut out = [0.0f32; 2];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f32::cosine_with_norms_batch_into(
+                    &[1.0, 0.0],
+                    1.0,
+                    &[1.0, 0.0, 0.0, 1.0],
+                    &[1.0], // short y_norms
+                    2,
+                    &mut out,
+                );
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f32::cosine_with_norms_batch_into(&[], 0.0, &[], &[], 0, &mut []);
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f16::cosine_with_norms_batch_into(
+                    &[f16::from_f32(1.0), f16::from_f32(0.0)],
+                    1.0,
+                    &[f16::from_f32(1.0), f16::from_f32(0.0)],
+                    &[1.0, 1.0], // long y_norms
+                    2,
+                    &mut [0.0],
+                );
+            }))
+            .is_err()
+        );
     }
 }

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -10,7 +11,7 @@ use crate::{
     arrow::RecordBatchStream, error::PythonErrorExt, runtime::future_into_py, table::Table,
 };
 use arrow::{
-    array::{Array, ArrayData, UInt64Array},
+    array::{Array, ArrayData, RecordBatch, UInt64Array},
     datatypes::DataType,
     pyarrow::{PyArrowType, ToPyArrow},
 };
@@ -28,6 +29,7 @@ use lancedb::{
         },
         reader::PermutationReader,
         split::{SplitSizes, SplitStrategy},
+        window::{WindowEnds, WindowRows, WindowSpec},
     },
     query::Select,
 };
@@ -65,6 +67,35 @@ pub fn async_permutation_builder(table: Bound<'_, PyAny>) -> PyResult<PyAsyncPer
             builder: Some(inner_builder),
         })),
     })
+}
+
+/// Convert `(start, length)` pairs from Python.
+pub(crate) fn parse_ranges(ranges: Vec<(u64, u64)>) -> PyResult<Vec<Range<u64>>> {
+    ranges
+        .into_iter()
+        .map(|(start, length)| match start.checked_add(length) {
+            Some(end) => Ok(start..end),
+            None => Err(PyValueError::new_err(format!(
+                "range of {length} rows at offset {start} is too long"
+            ))),
+        })
+        .collect()
+}
+
+/// Convert the arguments that divide rows across splits. Exactly one must be given.
+fn parse_split_sizes(
+    ratios: Option<Vec<f64>>,
+    counts: Option<Vec<u64>>,
+    fixed: Option<u64>,
+) -> PyResult<SplitSizes> {
+    match (ratios, counts, fixed) {
+        (Some(ratios), None, None) => Ok(SplitSizes::Percentages(ratios)),
+        (None, Some(counts), None) => Ok(SplitSizes::Counts(counts)),
+        (None, None, Some(fixed)) => Ok(SplitSizes::Fixed(fixed)),
+        _ => Err(PyValueError::new_err(
+            "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
+        )),
+    }
 }
 
 struct PyAsyncPermutationBuilderState {
@@ -105,27 +136,7 @@ impl PyAsyncPermutationBuilder {
         clump_size: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        // Check that exactly one split type is provided
-        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
-            .iter()
-            .filter(|&&x| x)
-            .count();
-
-        if split_args_count != 1 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
-            ));
-        }
-
-        let sizes = if let Some(ratios) = ratios {
-            SplitSizes::Percentages(ratios)
-        } else if let Some(counts) = counts {
-            SplitSizes::Counts(counts)
-        } else if let Some(fixed) = fixed {
-            SplitSizes::Fixed(fixed)
-        } else {
-            unreachable!("One of the split arguments must be provided");
-        };
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
 
         slf.modify(|builder| {
             builder.with_split_strategy(
@@ -168,27 +179,7 @@ impl PyAsyncPermutationBuilder {
         fixed: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        // Check that exactly one split type is provided
-        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
-            .iter()
-            .filter(|&&x| x)
-            .count();
-
-        if split_args_count != 1 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
-            ));
-        }
-
-        let sizes = if let Some(ratios) = ratios {
-            SplitSizes::Percentages(ratios)
-        } else if let Some(counts) = counts {
-            SplitSizes::Counts(counts)
-        } else if let Some(fixed) = fixed {
-            SplitSizes::Fixed(fixed)
-        } else {
-            unreachable!("One of the split arguments must be provided");
-        };
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
 
         slf.modify(|builder| {
             builder.with_split_strategy(SplitStrategy::Sequential { sizes }, split_names)
@@ -205,32 +196,41 @@ impl PyAsyncPermutationBuilder {
         seed: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        // Check that exactly one split type is provided
-        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
-            .iter()
-            .filter(|&&x| x)
-            .count();
-
-        if split_args_count != 1 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
-            ));
-        }
-
-        let sizes = if let Some(ratios) = ratios {
-            SplitSizes::Percentages(ratios)
-        } else if let Some(counts) = counts {
-            SplitSizes::Counts(counts)
-        } else if let Some(fixed) = fixed {
-            SplitSizes::Fixed(fixed)
-        } else {
-            unreachable!("One of the split arguments must be provided");
-        };
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
 
         slf.modify(|builder| {
             builder.with_split_strategy(
                 SplitStrategy::Bootstrap {
                     num_samples,
+                    sizes,
+                    seed,
+                },
+                split_names,
+            )
+        })
+    }
+
+    #[pyo3(signature = (num_samples, weight, *, replacement=true, ratios=None, counts=None, fixed=None, seed=None, split_names=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn weighted_sample(
+        slf: PyRefMut<'_, Self>,
+        num_samples: u64,
+        weight: String,
+        replacement: bool,
+        ratios: Option<Vec<f64>>,
+        counts: Option<Vec<u64>>,
+        fixed: Option<u64>,
+        seed: Option<u64>,
+        split_names: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        let sizes = parse_split_sizes(ratios, counts, fixed)?;
+
+        slf.modify(|builder| {
+            builder.with_split_strategy(
+                SplitStrategy::Weighted {
+                    weight,
+                    num_samples,
+                    replacement,
                     sizes,
                     seed,
                 },
@@ -257,6 +257,42 @@ impl PyAsyncPermutationBuilder {
         slf.modify(|builder| {
             builder.with_shuffle_strategy(ShuffleStrategy::Random { seed, clump_size })
         })
+    }
+
+    /// Make each entry a window, of `length` rows or with `offsets` for each column.
+    #[pyo3(signature = (stride, *, length=None, offsets=None, pad=true, key=None, time_column=None))]
+    pub fn windows(
+        slf: PyRefMut<'_, Self>,
+        stride: u64,
+        length: Option<u64>,
+        offsets: Option<HashMap<String, Vec<i64>>>,
+        pad: bool,
+        key: Option<String>,
+        time_column: Option<String>,
+    ) -> PyResult<Self> {
+        let mut windows = match (length, offsets) {
+            (Some(length), None) => WindowSpec::fixed(length, stride),
+            (None, Some(offsets)) => {
+                let at_ends = if pad {
+                    WindowEnds::Pad
+                } else {
+                    WindowEnds::Drop
+                };
+                WindowSpec::offsets(offsets, stride, at_ends)
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "windows need either a length or offsets",
+                ));
+            }
+        };
+        if let Some(key) = key {
+            windows = windows.with_key(key);
+        }
+        if let Some(time_column) = time_column {
+            windows = windows.with_time_column(time_column);
+        }
+        slf.modify(|builder| builder.with_windows(windows))
     }
 
     pub fn filter(slf: PyRefMut<'_, Self>, filter: String) -> PyResult<Self> {
@@ -324,7 +360,7 @@ impl PyPermutationReader {
         }
     }
 
-    fn parse_selection(selection: Option<Bound<'_, PyAny>>) -> PyResult<Select> {
+    pub(crate) fn parse_selection(selection: Option<Bound<'_, PyAny>>) -> PyResult<Select> {
         let Some(selection) = selection else {
             return Ok(Select::All);
         };
@@ -543,5 +579,62 @@ impl PyPermutationReader {
                 .infer_error()?;
             Ok(PyArrowType(batch))
         })
+    }
+
+    #[pyo3(signature = (start, length, *, selection=None))]
+    pub fn take_range<'py>(
+        slf: PyRef<'py, Self>,
+        start: u64,
+        length: u64,
+        selection: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let selection = Self::parse_selection(selection)?;
+        let reader = slf.reader.clone();
+        future_into_py(slf.py(), async move {
+            let batch = reader
+                .take_range(start, length, selection)
+                .await
+                .infer_error()?;
+            Ok(PyArrowType(batch))
+        })
+    }
+
+    /// The distinct rows of the windows at `indices`, and a batch with one row per
+    /// window: for each column the positions of its rows among them, or a mask.
+    #[pyo3(signature = (indices, *, selection=None, _positions=None))]
+    pub fn take_window_rows<'py>(
+        slf: PyRef<'py, Self>,
+        indices: Vec<u64>,
+        selection: Option<Bound<'py, PyAny>>,
+        _positions: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let selection = Self::parse_selection(selection)?;
+        let reader = slf.reader.clone();
+        future_into_py(slf.py(), async move {
+            let windows = reader
+                .take_window_rows_with_positions(
+                    &indices,
+                    selection,
+                    _positions.as_deref().unwrap_or_default(),
+                )
+                .await
+                .infer_error()?;
+            Ok((PyArrowType(windows.rows), PyArrowType(windows.windows)))
+        })
+    }
+
+    /// One row per window, from what `take_window_rows` returns.
+    #[staticmethod]
+    fn _rows_to_windows(
+        py: Python<'_>,
+        rows: PyArrowType<RecordBatch>,
+        windows: PyArrowType<RecordBatch>,
+    ) -> PyResult<PyArrowType<RecordBatch>> {
+        let windows = WindowRows {
+            rows: rows.0,
+            windows: windows.0,
+        };
+        let batch = py.detach(|| windows.to_windows()).infer_error()?;
+        Ok(PyArrowType(batch))
     }
 }

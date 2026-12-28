@@ -54,6 +54,16 @@ describe("Hybrid search rank window", () => {
     },
   );
 
+  it("explains and analyzes both searches of a hybrid query", async () => {
+    const query = table.query().nearestTo([0, 0]).fullTextSearch("apple");
+    for (const plan of [await query.explainPlan(), await query.analyzePlan()]) {
+      const [vector, fts] = plan.split("FTS Search Plan:");
+      expect(vector.startsWith("Vector Search Plan:")).toBe(true);
+      expect(vector).toContain("KNNVectorDistance");
+      expect(fts).toContain("MatchQuery");
+    }
+  });
+
   it("gives a custom reranker limit + offset candidates per side", async () => {
     const rrf = await RRFReranker.create();
     const seen: number[][] = [];

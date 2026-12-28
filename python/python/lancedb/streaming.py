@@ -18,19 +18,25 @@ documentation on StreamingDataset for how this interacts with the guarantees
 above.
 """
 
+import contextlib
 import ctypes
 import hashlib
 import heapq
 import json
 import logging
+import math
+import operator
 import os
+import pickle
 import random
 import re
+import sys
+import tempfile
 import threading
 import time
 import warnings
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
@@ -44,20 +50,27 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from ._lancedb import _parse_field_path
 from .permutation import (
     Permutation,
     PermutationBuilder,
     Transforms,
+    WindowBatch,
     permutation_builder,
-    _drop_base_version,
     _extract_plan_base_pin,
     _is_persisted_plan,
+    _is_window_plan,
+    _rebase_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from .arrow import AsyncRecordBatchReader
+from .background_loop import LOOP
+from .exceptions import BlobSourceChangedError, BlobSourceNotFoundError
 from .query import _U32_MAX
-from .schema import schema_has_blob_field
+from .schema import row_addressable_blob_paths, schema_has_blob_field
 from .table import LanceTable, Table
+from .util import _format_field_path
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +102,7 @@ _EPOCH_PRIME = 100003
 
 # Offsets added when seeding each split's 2-phase bounded shuffle
 # permutation (distinct from _EPOCH_PRIME and from each other so they
-# can't collide).
+# can't collide).  _SIGMA_PRIME also seeds the 1-phase shuffle of fixed splits.
 _SIGMA_PRIME = 1000003
 _SIGMA_SPLIT_PRIME = 3000017
 
@@ -101,12 +114,31 @@ DEFAULT_METRICS_HISTORY_SIZE = 1024
 # was flat across window sizes.
 DEFAULT_WINDOW_BLOCKS = 8
 _UNSET = object()
+# Shared-memory slot layout for StreamingDataset._worker_stats.
+# Slots 0..2 are per-worker pipeline snapshots; slots 3..6 are cumulative
+# counters updated under _worker_stats.get_lock(); slots 7.. hold per-split
+# consumed row counts, indexed by global split.
+_STAT_UNSCANNED = 0
+_STAT_RAW = 1
+_STAT_COOKED = 2
+_STAT_BYTES_LOADED = 3
+_STAT_FETCH_NS = 4
+_STAT_TRANSFORM_NS = 5
+_STAT_ROWS_SKIPPED = 6
+_STAT_CONSUMED_BASE = 7
 # Checkpoint schema version emitted by StreamingDataset.state_dict().
 # Version 1 refers to legacy checkpoints saved before provenance metadata was
 # added; load_state_dict() and merge_state_dicts() remain backward-compatible
 # with v1 checkpoints.
 CHECKPOINT_VERSION = 2
-_SUPPORTED_CHECKPOINT_VERSIONS = (1, CHECKPOINT_VERSION)
+# Emitted only with reshuffle_splits_per_epoch=False. Readers that predate the
+# option ignore its field, so they need a version that they already reject.
+_FIXED_SPLITS_CHECKPOINT_VERSION = 3
+_SUPPORTED_CHECKPOINT_VERSIONS = (
+    1,
+    CHECKPOINT_VERSION,
+    _FIXED_SPLITS_CHECKPOINT_VERSION,
+)
 
 # Checkpoint keys pinning the 2-phase read order; absent in 1-phase checkpoints.
 # block_size comes first so a 1-phase/2-phase mix reports the mode setting.
@@ -145,6 +177,28 @@ _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS = frozenset(
 # ids, unless the table uses stable row ids), so a filter on them can select
 # different rows after a Rewrite.
 _PHYSICAL_ROW_ID_COLUMN = re.compile(r"\b_row(?:id|addr)\b", re.IGNORECASE)
+# What ``load_state_dict`` replaces to read another version of the table.
+_PLAN_ATTRIBUTES = (
+    "_perm_table",
+    "_table_version",
+    "_table_generation",
+    "_blocks_per_epoch",
+)
+# What changes between the iterations of a persistent DataLoader worker, besides
+# the row order. The worker keeps the rest, such as its open tables.
+_WORKER_ASSIGNMENT_ATTRIBUTES = (
+    "_epoch",
+    "_rank",
+    "_world_size",
+    "_rank_splits",
+    "_blocks_per_epoch",
+    "_resume_offset",
+    "_resume_samples",
+    "_resume_positions",
+    "_pack_consumed",
+    "_pack_blocks_emitted",
+    "_pack_buffers",
+)
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
     "total_data_file_rows",
@@ -201,13 +255,141 @@ def _resolve_output_schema(
         return table.schema
     if not isinstance(columns, dict):
         try:
-            return pa.schema([table.schema.field(name) for name in columns])
+            schema = table.schema
+            return pa.schema([schema.field(name) for name in columns])
         except KeyError:
             pass
     query = table.search().select(columns).limit(1)
     if base_only:
         query = query.use_rte(False)
     return query.output_schema()
+
+
+# Maps a blob column to the (offset, length) columns of its byte range, or to
+# None to fetch the whole blob.
+_BlobColumns = dict[str, Optional[tuple[str, str]]]
+
+
+def _normalize_blob_columns(
+    blob_columns: Optional[list[str] | dict[str, Optional[tuple[str, str]]]],
+) -> _BlobColumns:
+    if blob_columns is None:
+        return {}
+    if isinstance(blob_columns, dict):
+        items = list(blob_columns.items())
+    elif isinstance(blob_columns, (list, tuple)):
+        items = [(name, None) for name in blob_columns]
+    else:
+        raise TypeError(
+            "blob_columns must be a list of column names or a dict, "
+            f"got {type(blob_columns).__name__}"
+        )
+    if not items:
+        raise ValueError("blob_columns must name at least one column")
+    normalized: _BlobColumns = {}
+    for name, byte_range in items:
+        if not isinstance(name, str):
+            raise TypeError(f"blob_columns names must be strings, got {name!r}")
+        if byte_range is not None:
+            if (
+                not isinstance(byte_range, (list, tuple))
+                or len(byte_range) != 2
+                or not all(isinstance(part, str) for part in byte_range)
+            ):
+                raise ValueError(
+                    f"blob_columns[{name!r}] must be None or an "
+                    f"(offset_column, length_column) pair, got {byte_range!r}"
+                )
+            byte_range = (byte_range[0], byte_range[1])
+        normalized[name] = byte_range
+    return normalized
+
+
+def _check_blob_columns(schema: pa.Schema, blob_columns: _BlobColumns) -> None:
+    """Raise unless each name, quoted or not, is a blob fetchable by row id."""
+    fetchable = row_addressable_blob_paths(schema, quote_paths=True)
+    for name in blob_columns:
+        try:
+            path = _format_field_path(_parse_field_path(name))
+        except ValueError:
+            path = None
+        if path is None or path not in fetchable:
+            raise ValueError(
+                f"blob_columns: {name!r} is not a blob column that can be fetched "
+                f"by row; this table has {fetchable}"
+            )
+
+
+def _plan_blob_read(
+    schema: pa.Schema,
+    columns: Optional[list[str] | dict[str, str]],
+    blob_columns: _BlobColumns,
+) -> tuple[list[str] | dict[str, str], list[str]]:
+    """Return the projection to read and the column names of the final batch.
+
+    Blob columns are left out of the read, which only needs their row ids. The
+    fetched bytes take the place of a selected blob column, and are appended
+    when the blob column is not selected.
+    """
+    selected = schema.names if columns is None else list(columns)
+    if isinstance(columns, dict):
+        for name in blob_columns:
+            if columns.get(name, name) != name:
+                raise ValueError(
+                    f"columns maps {name!r} to {columns[name]!r}, but blob_columns "
+                    "returns the bytes under that name; rename the output"
+                )
+        # Blobs are fetched by the row id that this column holds.
+        if columns.get("_rowid", "_rowid") != "_rowid":
+            raise ValueError(
+                f"columns maps '_rowid' to {columns['_rowid']!r}, but blob_columns "
+                "needs the real row id under that name; rename the output"
+            )
+    read = [name for name in selected if name not in blob_columns]
+    for name, byte_range in blob_columns.items():
+        for part in byte_range or ():
+            if part not in read:
+                raise ValueError(
+                    f"blob_columns[{name!r}] reads its range from {part!r}, which is "
+                    "not among the columns this dataset reads; add it to columns"
+                )
+    output = selected + [name for name in blob_columns if name not in selected]
+    if "_rowid" not in read:
+        read.append("_rowid")
+    if isinstance(columns, dict):
+        return {name: columns.get(name, name) for name in read}, output
+    return read, output
+
+
+def _fetch_blob_column(
+    table, batch: pa.RecordBatch, column: str, byte_range: Optional[tuple[str, str]]
+) -> pa.Array:
+    """Fetch one blob value per row of ``batch``, in row order, with one call."""
+    row_ids = batch.column("_rowid")
+    if byte_range is None:
+        return table.fetch_blobs(column, row_ids)
+    offsets, lengths = (batch.column(name) for name in byte_range)
+    # A row without a range has nothing to fetch.
+    has_range = pc.and_(offsets.is_valid(), lengths.is_valid())
+    requests = list(
+        zip(
+            row_ids.filter(has_range).to_pylist(),
+            offsets.filter(has_range).to_pylist(),
+            lengths.filter(has_range).to_pylist(),
+        )
+    )
+    if not requests:
+        return pa.nulls(batch.num_rows, pa.large_binary())
+    values = table.fetch_blob_ranges(column, requests)
+    if len(requests) == batch.num_rows:
+        return values
+    ranks = iter(range(len(requests)))
+    return values.take(
+        pa.array(
+            [next(ranks) if present else None for present in has_range.to_pylist()],
+            pa.int64(),
+        )
+    )
 
 
 def _validate_packing_field(field: pa.Field, role: str = "token") -> None:
@@ -237,6 +419,163 @@ def _copy_pack_buffer(buffer: dict, *, labeled: bool) -> dict[str, list[int]]:
             )
         copied["labels"] = list(labels)
     return copied
+
+
+def _owned_split_progress(
+    states: list[dict],
+    num_splits: int,
+    get_progress: Callable[[dict, int], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return each split's progress from its owners, which must all agree."""
+    owners: dict[int, tuple[dict[str, Any], int]] = {}
+    for state in states:
+        rank = state["rank"]
+        for split in state["owned_splits"]:
+            if not 0 <= split < num_splits:
+                raise ValueError(f"invalid owned split {split} for rank {rank}")
+            progress = get_progress(state, split)
+            previous, previous_rank = owners.setdefault(split, (progress, rank))
+            if progress != previous:
+                differences = ", ".join(
+                    name
+                    if name == "pack buffer"
+                    else f"{name} {previous[name]} != {progress[name]}"
+                    for name in progress
+                    if progress[name] != previous[name]
+                )
+                raise ValueError(
+                    f"checkpoint progress disagrees for split {split} "
+                    f"between ranks {previous_rank} and {rank}: {differences}"
+                )
+    for split in range(num_splits):
+        if split not in owners:
+            ranks = [state["rank"] for state in states]
+            raise ValueError(
+                f"no owner for split {split} in checkpoints from ranks {ranks}"
+            )
+    return [owners[split][0] for split in range(num_splits)]
+
+
+class _PackedTokenBuffer:
+    """A queue of immutable token slices; only emitted blocks are materialized.
+
+    A snapshot owns its queue, but can retain the immutable slices. This avoids
+    boxing or copying the remainder of a long document after every block.
+    """
+
+    def __init__(self) -> None:
+        self._chunks: deque[np.ndarray | int] = deque()
+        self._length = 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    def extend(self, values: Iterable[int] | np.ndarray) -> None:
+        if isinstance(values, np.ndarray):
+            # Arrow views are read-only. A repair callback may instead return
+            # its own writable array; don't retain a mutable shared buffer.
+            if values.dtype == np.uint64:
+                # Preserve the int64 conversion used by packed Torch tensors.
+                # A NumPy unsigned-to-signed assignment would wrap instead.
+                array = np.asarray(values.tolist(), dtype=np.int64)
+            else:
+                array = values.copy() if values.flags.writeable else values
+        else:
+            array = np.asarray(list(values), dtype=np.int64)
+        if len(array):
+            self._chunks.append(array)
+            self._length += len(array)
+
+    def append(self, value: int) -> None:
+        self._chunks.append(value)
+        self._length += 1
+
+    def pad(self, value: int, count: int) -> None:
+        if count:
+            self._chunks.append(np.full(count, value, dtype=np.int64))
+            self._length += count
+
+    def take(self, length: int) -> torch.Tensor:
+        out = np.empty(length, dtype=np.int64)
+        written = 0
+        while written < length:
+            chunk = self._chunks.popleft()
+            if isinstance(chunk, np.ndarray):
+                count = min(len(chunk), length - written)
+                out[written : written + count] = chunk[:count]
+                if count < len(chunk):
+                    self._chunks.appendleft(chunk[count:])
+                written += count
+            else:
+                out[written] = chunk
+                written += 1
+        self._length -= length
+        return torch.from_numpy(out)
+
+    def snapshot(self) -> "_PackedTokenBuffer":
+        result = _PackedTokenBuffer()
+        result._chunks = self._chunks.copy()
+        result._length = self._length
+        return result
+
+    def to_list(self) -> list[int]:
+        result: list[int] = []
+        for chunk in self._chunks:
+            if isinstance(chunk, np.ndarray):
+                result.extend(chunk.tolist())
+            else:
+                result.append(chunk)
+        return result
+
+
+@dataclass
+class _PackedBuffer:
+    tokens: _PackedTokenBuffer
+    starts: list[int]
+    labels: Optional[_PackedTokenBuffer]
+
+    @classmethod
+    def empty(cls, *, labeled: bool) -> "_PackedBuffer":
+        return cls(_PackedTokenBuffer(), [], _PackedTokenBuffer() if labeled else None)
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: dict, *, labeled: bool) -> "_PackedBuffer":
+        checkpoint = _copy_pack_buffer(checkpoint, labeled=labeled)
+        result = cls.empty(labeled=labeled)
+        result.tokens.extend(checkpoint["tokens"])
+        result.starts = checkpoint["starts"]
+        if result.labels is not None:
+            result.labels.extend(checkpoint["labels"])
+        return result
+
+    def snapshot(self) -> "_PackedBuffer":
+        return _PackedBuffer(
+            self.tokens.snapshot(),
+            self.starts.copy(),
+            self.labels.snapshot() if self.labels is not None else None,
+        )
+
+    def to_checkpoint(self) -> dict[str, list[int]]:
+        result = {"tokens": self.tokens.to_list(), "starts": self.starts.copy()}
+        if self.labels is not None:
+            result["labels"] = self.labels.to_list()
+        return result
+
+
+def _packed_rows(column: pa.Array) -> list[np.ndarray]:
+    """Get read-only integer views of each row, retaining its Arrow owner."""
+    # The selected column is validated as an integer list at construction.
+    if isinstance(column, pa.FixedSizeListArray):
+        width = column.type.list_size
+        offsets = np.arange(len(column) + 1, dtype=np.int64) * width
+    else:
+        column = cast(Union[pa.ListArray, pa.LargeListArray], column)
+        offsets = column.offsets.to_numpy(zero_copy_only=True)
+        offsets = offsets - offsets[0]
+    # Use only this array's child range; the backing array may also contain
+    # values outside the slice. Null validation is likewise scoped to this range.
+    values = column.flatten().to_numpy(zero_copy_only=True)
+    return [values[start:end] for start, end in zip(offsets[:-1], offsets[1:])]
 
 
 def _sanitize_uri_for_identity(uri: str) -> str:
@@ -450,6 +789,14 @@ def _parse_checkpoint_version(state: dict, source: str) -> int:
             f"Unsupported checkpoint_version in {source}: {version}; "
             f"supported versions are {list(_SUPPORTED_CHECKPOINT_VERSIONS)}"
         )
+    if (
+        version == _FIXED_SPLITS_CHECKPOINT_VERSION
+        and state.get("reshuffle_splits_per_epoch") is not False
+    ):
+        raise ValueError(
+            f"{source} with checkpoint_version {version} must have "
+            "reshuffle_splits_per_epoch=False"
+        )
     return version
 
 
@@ -462,8 +809,30 @@ def _filter_uses_physical_row_ids(filter) -> bool:
     return isinstance(filter, str) and bool(_PHYSICAL_ROW_ID_COLUMN.search(filter))
 
 
+def _compaction_keeps_row_order(table, version: int) -> bool:
+    """Whether the compaction in ``version`` left every row in its scan position.
+
+    False if that cannot be read, because reading the saved version is always safe.
+    """
+    try:
+        return table._table._inner._compaction_keeps_row_order_sync(version)
+    except Exception:
+        return False
+
+
+def _cleaned_up_error(saved_version: int, current_version: int) -> ValueError:
+    return ValueError(
+        f"table_version mismatch: checkpoint has {saved_version}, current dataset "
+        f"has {current_version}. Version {saved_version} can no longer be opened. It "
+        "may have been cleaned up"
+    )
+
+
 def _is_compaction_only_version_advance(
-    table, saved_version: int, current_version: int
+    table,
+    saved_version: int,
+    current_version: int,
+    compactions: Optional[list[int]] = None,
 ) -> bool:
     """Return True if every version in (saved_version, current_version] on an
     Embedded, non-``memory://`` LanceTable is a non-data-mutating maintenance
@@ -471,9 +840,12 @@ def _is_compaction_only_version_advance(
 
     Each version's operation is read with ``Table.version_transaction``. A
     version with no recorded transaction, or one that cannot be read, counts
-    as a data change.
+    as a data change. Compaction versions are appended to ``compactions``.
+
+    Raises ``ValueError`` if ``saved_version`` and some of the versions after it
+    were cleaned up and the remaining ones are maintenance.
     """
-    if not isinstance(table, LanceTable) or current_version <= saved_version:
+    if not isinstance(table, LanceTable) or not 0 < saved_version < current_version:
         return False
     if _is_memory_table(table):
         return False
@@ -486,7 +858,11 @@ def _is_compaction_only_version_advance(
         return False
 
     saved_rows = version_meta.get(saved_version, {}).get("total_rows")
+    cleaned_up = False
     for version in range(saved_version + 1, current_version + 1):
+        if saved_version not in version_meta and version not in version_meta:
+            cleaned_up = True
+            continue
         transaction = _version_transaction(table, version)
         if transaction is None:
             # No recorded (or readable) transaction: treat it as a data change.
@@ -496,6 +872,8 @@ def _is_compaction_only_version_advance(
         if operation in _ROW_PRESERVING_MAINTENANCE_OPERATIONS:
             if saved_rows is not None and cur_meta.get("total_rows") != saved_rows:
                 return False
+            if operation == "Rewrite" and compactions is not None:
+                compactions.append(version)
             continue
         if operation in _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS:
             prev_meta = version_meta.get(version - 1)
@@ -507,7 +885,20 @@ def _is_compaction_only_version_advance(
             ):
                 continue
         return False
+    if cleaned_up:
+        raise _cleaned_up_error(saved_version, current_version)
     return True
+
+
+def _plan_entries(schema: pa.Schema) -> tuple[list[str], bytes]:
+    """The columns that say what each entry of a plan reads, and the windows' shape."""
+    metadata = schema.metadata or {}
+    if "window_anchor" in schema.names:
+        columns = ["window_anchor", "run_start", "run_end"]
+        return columns, metadata.get(b"window_offsets", b"")
+    if _is_window_plan(schema):
+        return ["window_start"], metadata.get(b"window_length", b"")
+    return ["row_id"], b""
 
 
 def _validate_external_plan(
@@ -517,10 +908,10 @@ def _validate_external_plan(
     """Validate a caller-supplied permutation table and compute its identity.
 
     Reads only the permutation table (never the base table) in a single
-    streaming pass over ``row_id`` and ``split_id``, verifying:
+    streaming pass over its entries and ``split_id``, verifying:
 
-    - Required columns ``row_id`` (``uint64``, non-null) and ``split_id``
-      (integer, non-null) are present.
+    - Required columns ``row_id``, or those that locate a window (``uint64``,
+      non-null), and ``split_id`` (integer, non-null) are present.
     - Optional ``base_version``, ``base_branch``, and ``split_names`` schema
       metadata entries are well-formed when present.
     - The plan is non-empty, contains exactly contiguous split IDs
@@ -529,17 +920,19 @@ def _validate_external_plan(
     Returns ``(num_splits, fingerprint, base_version, base_branch)``.
     """
     schema = plan_table.schema
-    if "row_id" not in schema.names:
-        raise ValueError("permutation_table must contain a 'row_id' column")
-    if "split_id" not in schema.names:
-        raise ValueError("permutation_table must contain a 'split_id' column")
+    entry_columns, window_shape = _plan_entries(schema)
+    columns = [*entry_columns, "split_id"]
+    for name in columns:
+        if name not in schema.names:
+            raise ValueError(f"permutation_table must contain a '{name}' column")
 
-    row_id_type = schema.field("row_id").type
-    if not pa.types.is_uint64(row_id_type):
-        raise ValueError(
-            "permutation_table 'row_id' column must have type uint64, "
-            f"got {row_id_type}"
-        )
+    for entry_column in entry_columns:
+        entry_type = schema.field(entry_column).type
+        if not pa.types.is_uint64(entry_type):
+            raise ValueError(
+                f"permutation_table '{entry_column}' column must have type uint64, "
+                f"got {entry_type}"
+            )
     split_id_type = schema.field("split_id").type
     if not pa.types.is_integer(split_id_type):
         raise ValueError(
@@ -597,24 +990,17 @@ def _validate_external_plan(
 
     counts_by_split: dict[int, int] = {}
     total_rows = 0
-    row_id_hasher = hashlib.sha256()
-    split_id_hasher = hashlib.sha256()
+    hashers = {name: hashlib.sha256() for name in columns}
 
-    for batch in (
-        plan_table.search().select(["row_id", "split_id"]).limit(None).to_batches()
-    ):
+    for batch in plan_table.search().select(columns).limit(None).to_batches():
         if batch.num_rows == 0:
             continue
-        row_col = batch.column("row_id")
+        for name in columns:
+            if batch.column(name).null_count:
+                raise ValueError(
+                    f"permutation_table '{name}' column must not contain null values"
+                )
         split_col = batch.column("split_id")
-        if row_col.null_count:
-            raise ValueError(
-                "permutation_table 'row_id' column must not contain null values"
-            )
-        if split_col.null_count:
-            raise ValueError(
-                "permutation_table 'split_id' column must not contain null values"
-            )
 
         total_rows += batch.num_rows
         vc = pc.value_counts(split_col)
@@ -629,12 +1015,9 @@ def _validate_external_plan(
                 )
             counts_by_split[split_int] = counts_by_split.get(split_int, 0) + int(count)
 
-        row_id_hasher.update(
-            np.asarray(row_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
-        )
-        split_id_hasher.update(
-            np.asarray(split_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
-        )
+        for name, column_hasher in hashers.items():
+            values = batch.column(name).to_numpy(zero_copy_only=False)
+            column_hasher.update(np.asarray(values, dtype="<u8").tobytes())
 
     if total_rows == 0:
         raise ValueError("permutation_table is empty")
@@ -665,8 +1048,9 @@ def _validate_external_plan(
 
     hasher = hashlib.sha256()
     hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
-    hasher.update(row_id_hasher.digest())
-    hasher.update(split_id_hasher.digest())
+    for column_hasher in hashers.values():
+        hasher.update(column_hasher.digest())
+    hasher.update(window_shape)
     return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
 
@@ -702,6 +1086,35 @@ def _build_bounded_permutation(n: int, max_distance: int, seed: int) -> np.ndarr
     return sigma
 
 
+class _BlockSlice(NamedTuple):
+    """Rows ``[start, stop)`` of one 2-phase block, by position within the block."""
+
+    block_id: int
+    start: int
+    stop: int
+
+
+class _UnshuffledBlockSlices(Sequence[_BlockSlice]):
+    """Block slices for a contiguous range of live row positions."""
+
+    def __init__(self, rows: range, block_size: int):
+        self.rows = rows
+        self.block_size = block_size
+        self.ids = range(rows.start // block_size, -(-rows.stop // block_size))
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> _BlockSlice:
+        block_id = self.ids[index]
+        start = block_id * self.block_size
+        return _BlockSlice(
+            block_id,
+            max(self.rows.start - start, 0),
+            min(self.rows.stop - start, self.block_size),
+        )
+
+
 class _TwoPhaseSplitReader:
     """Sequential-only stand-in for ``Permutation`` driving 2-phase reads.
 
@@ -721,6 +1134,7 @@ class _TwoPhaseSplitReader:
     in to replace it, as soon as every one of its rows has been read past
     in the output order -- which happens naturally once ``sigma`` has been
     applied, without any extra bookkeeping about "generations" or "slots".
+    Unshuffled reads derive block slices and offsets as each batch is fetched.
 
     Only one ``__getitems__`` call executes its own gather/evict logic at a
     time (serialized by ``_lock``): the block cache and read plan are
@@ -741,8 +1155,8 @@ class _TwoPhaseSplitReader:
 
     def __init__(
         self,
-        block_ids: list[Any],
-        block_live_counts: list[int],
+        block_ids: list[Any] | _UnshuffledBlockSlices,
+        block_live_counts: Optional[list[int]],
         shuffle: bool,
         max_shuffle_distance: int,
         seed: int,
@@ -758,6 +1172,23 @@ class _TwoPhaseSplitReader:
         self._loaded: dict[int, pa.Table] = {}
         self._pending: dict[int, Future] = {}
         self._prefetch_depth = max(1, prefetch_depth)
+        self._served_prefix = 0
+        # Avoid rescanning blocks whose last use is behind the read watermark.
+        self._visit_cursor = 0
+        self._unshuffled_blocks = (
+            block_ids if isinstance(block_ids, _UnshuffledBlockSlices) else None
+        )
+        if isinstance(block_ids, _UnshuffledBlockSlices):
+            rows = block_ids.rows
+            if not 0 <= skip <= len(rows):
+                raise ValueError(f"skip ({skip}) out of range for {len(rows)} row(s)")
+            self.num_rows = len(rows) - skip
+            self._unshuffled_start = rows.start + skip
+            first = self._unshuffled_start // block_ids.block_size - block_ids.ids.start
+            self._block_visit_order = range(first, len(block_ids))
+            self._served_batches: dict[int, int] = {}
+            self._executor = ThreadPoolExecutor(max_workers=self._prefetch_depth)
+            return
 
         counts = np.asarray(block_live_counts, dtype=np.int64)
         total_rows = int(counts.sum())
@@ -830,11 +1261,6 @@ class _TwoPhaseSplitReader:
             self._block_visit_order = self._plan_block_pos[np.sort(first_pos)].tolist()
         else:
             self._block_visit_order = []
-        # Prefetch's starting point in _block_visit_order. Every entry
-        # before it is a block whose last use is already behind the read
-        # watermark, so rescanning that ever-growing prefix on each top-up
-        # would make prefetch cost quadratic in the split's block count.
-        self._visit_cursor = 0
         # io_queue_depth submits several calls at once and they may take
         # _lock out of order, so a later call's max index is not a safe
         # eviction point: an earlier, still-waiting call can need a block
@@ -842,7 +1268,6 @@ class _TwoPhaseSplitReader:
         # Evict only behind _served_prefix, the first plan position not yet
         # returned by any call.
         self._served = np.zeros(self.num_rows, dtype=bool)
-        self._served_prefix = 0
         # Created last so a failed construction leaves no threads behind.
         self._executor = ThreadPoolExecutor(max_workers=self._prefetch_depth)
 
@@ -853,8 +1278,23 @@ class _TwoPhaseSplitReader:
         # here pays that copy a single time per block instead of per call.
         return self._read_block_fn(block_id).combine_chunks()
 
+    def _last_block_position(self, block_pos: int) -> int:
+        if self._unshuffled_blocks is None:
+            return self._block_last_pos.get(block_pos, -1)
+        blocks = self._unshuffled_blocks
+        block_end = (blocks.ids[block_pos] + 1) * blocks.block_size
+        return min(block_end - self._unshuffled_start, self.num_rows) - 1
+
     def _advance_served_prefix(self, idx_arr: np.ndarray) -> int:
         """Mark ``idx_arr`` served; return the last position of the served prefix."""
+        if self._unshuffled_blocks is not None:
+            # The I/O pipeline submits consecutive batches of positions, but
+            # threads can acquire the reader lock out of order.
+            self._served_batches[int(idx_arr[0])] = int(idx_arr[-1]) + 1
+            while self._served_prefix in self._served_batches:
+                self._served_prefix = self._served_batches.pop(self._served_prefix)
+            return self._served_prefix - 1
+
         self._served[idx_arr] = True
         n = self.num_rows
         while self._served_prefix < n:
@@ -867,13 +1307,20 @@ class _TwoPhaseSplitReader:
         return self._served_prefix - 1
 
     def __getitems__(self, indices) -> pa.RecordBatch:
-        # Fancy-indexed (not sliced) so this also supports non-contiguous
-        # index lists, not just the contiguous range(start, start + fetch)
-        # that the main I/O pipeline requests.
         idx_arr = np.asarray(indices, dtype=np.int64)
         with self._lock:
-            block_pos_slice = self._plan_block_pos[idx_arr]
-            local_off_slice = self._plan_local_offset[idx_arr]
+            if self._unshuffled_blocks is None:
+                block_pos_slice = self._plan_block_pos[idx_arr]
+                local_off_slice = self._plan_local_offset[idx_arr]
+            else:
+                blocks = self._unshuffled_blocks
+                block_pos_slice, local_off_slice = np.divmod(
+                    idx_arr + self._unshuffled_start, blocks.block_size
+                )
+                block_pos_slice -= blocks.ids.start
+                local_off_slice[block_pos_slice == 0] -= (
+                    blocks.rows.start % blocks.block_size
+                )
             for bp in np.unique(block_pos_slice).tolist():
                 if bp not in self._loaded:
                     if bp in self._pending:
@@ -906,7 +1353,7 @@ class _TwoPhaseSplitReader:
 
             watermark = self._advance_served_prefix(idx_arr)
             for bp in list(self._loaded):
-                if self._block_last_pos.get(bp, -1) <= watermark:
+                if self._last_block_position(bp) <= watermark:
                     del self._loaded[bp]
 
             # Top up the prefetch queue: scan forward from this call's end
@@ -919,7 +1366,7 @@ class _TwoPhaseSplitReader:
                 visit_order = self._block_visit_order
                 while (
                     self._visit_cursor < len(visit_order)
-                    and self._block_last_pos[visit_order[self._visit_cursor]]
+                    and self._last_block_position(visit_order[self._visit_cursor])
                     <= watermark
                 ):
                     self._visit_cursor += 1
@@ -929,7 +1376,7 @@ class _TwoPhaseSplitReader:
                     bp = visit_order[i]
                     if bp in self._loaded or bp in self._pending:
                         continue
-                    if self._block_last_pos.get(bp, -1) <= watermark:
+                    if self._last_block_position(bp) <= watermark:
                         # Already read past: never needed again.
                         continue
                     self._pending[bp] = self._executor.submit(
@@ -946,6 +1393,80 @@ class _TwoPhaseSplitReader:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+def _default_process_group() -> Optional[tuple[int, int]]:
+    """This process's rank and world size in the default process group, if any."""
+    dist = torch.distributed
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    return dist.get_rank(), dist.get_world_size()
+
+
+def _infer_rank() -> Optional[tuple[int, int]]:
+    """The rank and world size to use when the caller passed neither."""
+    group = _default_process_group()
+    # Accelerator.prepare() shards an iterable dataset itself, so inferring a rank
+    # here would drop rows. Whether the loader will be prepared is not knowable.
+    accelerate_state = sys.modules.get("accelerate.state")
+    if (
+        group is not None
+        and group[1] > 1
+        and accelerate_state is not None
+        and accelerate_state.is_initialized()
+    ):
+        raise ValueError(
+            "StreamingDataset cannot infer rank and world_size while an Accelerate "
+            "Accelerator is active, because Accelerator.prepare() also splits the "
+            "data among ranks. If the DataLoader is prepared (the Hugging Face "
+            "Trainer always prepares it), pass rank=0, world_size=1. Otherwise pass "
+            "rank=accelerator.process_index, world_size=accelerator.num_processes."
+        )
+    return group
+
+
+def _check_rank_pair(rank: Optional[int], world_size: Optional[int]) -> None:
+    """Reject a lone rank or world size in a job with more than one rank."""
+    if (rank is None) == (world_size is None):
+        return
+    group = _default_process_group()
+    if (rank or 0) > 0 or (world_size or 1) > 1 or (group is not None and group[1] > 1):
+        raise ValueError(
+            "rank and world_size must be passed together in a job with more "
+            "than one rank; omit both to use the default torch.distributed "
+            "process group"
+        )
+
+
+def _splits_for_rank(
+    rank: int, world_size: int, num_splits: int, split_ranks: Optional[tuple[int, ...]]
+) -> list[int]:
+    """The split indices ``rank`` reads, in ascending order."""
+    if split_ranks is None:
+        if num_splits % world_size != 0:
+            sizes = [n for n in range(1, num_splits + 1) if num_splits % n == 0]
+            if world_size > num_splits:
+                remedy = f"pass a larger num_splits, such as {world_size}"
+            else:
+                remedy = "pass split_ranks to choose which rank reads each split"
+            raise ValueError(
+                f"num_splits ({num_splits}) must be divisible by world_size "
+                f"({world_size}). This num_splits supports world sizes "
+                f"{', '.join(map(str, sizes))}. To use {world_size} ranks, {remedy}"
+            )
+        share = num_splits // world_size
+        return list(range(rank * share, (rank + 1) * share))
+    if len(split_ranks) != num_splits:
+        raise ValueError(
+            f"split_ranks must name one rank per split: got {len(split_ranks)} "
+            f"entries for {num_splits} splits"
+        )
+    if set(split_ranks) != set(range(world_size)):
+        raise ValueError(
+            f"split_ranks must give every rank from 0 to {world_size - 1} at least "
+            f"one split and name no other rank, got {list(split_ranks)}"
+        )
+    return [split for split, owner in enumerate(split_ranks) if owner == rank]
+
+
 def _default_worker_start_method() -> str:
     """Return the worker start method used when the caller omits a context."""
     if "forkserver" in get_all_start_methods():
@@ -953,12 +1474,13 @@ def _default_worker_start_method() -> str:
     return "spawn"
 
 
-class _BlockSlice(NamedTuple):
-    """Rows ``[start, stop)`` of one 2-phase block, by position within the block."""
+class _RawBatch(NamedTuple):
+    """A fetched batch on its way to the transform stage."""
 
-    block_id: int
-    start: int
-    stop: int
+    batch: pa.RecordBatch | WindowBatch
+    fetch_ms: float
+    # Samples whose blob_columns bytes could not be fetched, by position in batch.
+    blob_errors: dict[int, list[Exception]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1186,7 +1708,48 @@ class _CheckpointCollate:
             raise RuntimeError(
                 "collate_fn raised StopIteration before returning a batch"
             ) from exc
-        return _WorkerBatch(data, dataset._checkpoint_snapshot(), batch_metrics)
+        state = (
+            dataset._checkpoint_snapshot(packed_buffer_snapshots=True)
+            if dataset._pack_sequences is not None
+            else dataset._checkpoint_snapshot()
+        )
+        return _WorkerBatch(data, state, batch_metrics)
+
+
+class _WorkerAssignments:
+    """Tells persistent workers what to read, through files in a directory.
+
+    A worker starts with the dataset state it was pickled with. Before each later
+    iteration the parent publishes the new state under the next number, and every
+    worker applies the latest one when it starts to iterate. Applying a state
+    replaces the previous one, so a worker still busy with an iteration that the
+    trainer abandoned cannot affect the next.
+
+    Files, unlike queues, need no file descriptors per worker, of which
+    ``forkserver`` can only pass a limited number.
+    """
+
+    def __init__(self, directory: str):
+        self._directory = directory
+        self._published = 0
+
+    def publish(self, dataset: "StreamingDataset") -> None:
+        self._published += 1
+        path = os.path.join(self._directory, str(self._published))
+        # Renamed once complete, so that a worker never reads a partial file.
+        with open(f"{path}.tmp", "wb") as f:
+            pickle.dump(dataset._worker_assignment(), f, pickle.HIGHEST_PROTOCOL)
+        os.rename(f"{path}.tmp", path)
+        # A worker can still be reading the previous file, but not older ones.
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self._directory, str(self._published - 2)))
+
+    def apply_latest(self, dataset: "StreamingDataset") -> None:
+        published = [int(n) for n in os.listdir(self._directory) if n.isdigit()]
+        if published:
+            path = os.path.join(self._directory, str(max(published)))
+            with open(path, "rb") as f:
+                dataset._apply_worker_assignment(pickle.load(f))
 
 
 class _StreamingDatasetAdapter(IterableDataset):
@@ -1195,10 +1758,17 @@ class _StreamingDatasetAdapter(IterableDataset):
     def __init__(self, dataset: "StreamingDataset"):
         super().__init__()
         self.dataset = dataset
+        self.assignments: Optional[_WorkerAssignments] = None
 
     def __iter__(self):
-        for sample in self.dataset._iter(consumer_checkpoint_transport=True):
-            yield _WorkerSample(sample, self.dataset, self.dataset._last_sample_metrics)
+        if self.assignments is not None and get_worker_info() is not None:
+            self.assignments.apply_latest(self.dataset)
+        samples = self.dataset._iter(consumer_checkpoint_transport=True)
+        # Python 3.12 does not close the inner generator along with this one.
+        with contextlib.closing(samples):
+            for sample in samples:
+                metrics = self.dataset._last_sample_metrics
+                yield _WorkerSample(sample, self.dataset, metrics)
 
     def __getattr__(self, name):
         dataset = self.__dict__.get("dataset")
@@ -1215,11 +1785,15 @@ class _ConsumerCommitIterator:
         *,
         owner_token: int,
         require_uniform: bool,
+        persistent_loader: Optional["StreamingDataLoader"] = None,
     ):
         self._iterator = iterator
         self._dataset = dataset
         self._owner_token = owner_token
         self._require_uniform = require_uniform
+        # Set when the workers outlive this iterator.
+        self._persistent_loader = persistent_loader
+        self._failed = False
         self._released = False
         self._terminal = False
 
@@ -1234,9 +1808,12 @@ class _ConsumerCommitIterator:
             batch = next(self._iterator)
         except StopIteration:
             self._terminal = True
+            if self._persistent_loader is not None and self._failed:
+                self._persistent_loader._stop_persistent_workers()
             self._release()
             raise
         except BaseException as exc:
+            self._failed = True
             self._dataset._invalidate_checkpoint(
                 f"a DataLoader batch failed before it was returned: {exc}"
             )
@@ -1251,6 +1828,7 @@ class _ConsumerCommitIterator:
                 batch.state, require_uniform=self._require_uniform
             )
         except BaseException as exc:
+            self._failed = True
             self._dataset._invalidate_checkpoint(
                 f"a DataLoader batch failed before it was returned: {exc}"
             )
@@ -1291,6 +1869,8 @@ class _ConsumerCommitIterator:
         self._terminal = True
         iterator = self.__dict__.get("_iterator")
         shutdown = getattr(iterator, "_shutdown_workers", None)
+        if self._persistent_loader is not None:
+            shutdown = self._persistent_loader._stop_persistent_workers
         try:
             if shutdown is not None:
                 shutdown()
@@ -1313,7 +1893,12 @@ class _ConsumerCommitIterator:
 
     def __del__(self):
         try:
-            self._shutdown_workers()
+            if self._persistent_loader is not None and not self._failed:
+                # The next iteration resumes from the last batch returned here.
+                self._terminal = True
+                self._release()
+            else:
+                self._shutdown_workers()
         except BaseException:
             pass
 
@@ -1321,12 +1906,80 @@ class _ConsumerCommitIterator:
         return getattr(self._iterator, name)
 
 
+def sample_seed(shuffle_seed: int, epoch: int, position: int) -> int:
+    """Derive the random seed of one sample.
+
+    The seed is a hash of the three arguments and nothing else, so a restarted
+    run computes the same seeds without storing any random state. It is the BLAKE2b
+    digest of ``"{shuffle_seed}:{epoch}:{position}"``, computed with
+    ``digest_size=8``, read as a big-endian integer and shifted right by one bit.
+
+    [StreamingDataset][lancedb.streaming.StreamingDataset] calls this for every
+    sample when ``pass_sample_info=True``. Call it directly to seed samples from
+    another run seed or epoch, for example when ``permutation_table`` is set.
+
+    Parameters
+    ----------
+    shuffle_seed:
+        Seed of the training run.
+    epoch:
+        Training epoch.
+    position:
+        The sample's position in the epoch, from
+        [SampleInfo.positions][lancedb.streaming.SampleInfo].
+
+    Returns
+    -------
+    int
+        A seed from 0 to ``2**63 - 1``, which ``torch.manual_seed``,
+        ``random.seed`` and ``numpy.random.default_rng`` accept. The older
+        ``numpy.random.seed`` needs ``seed % 2**32``.
+
+    Examples
+    --------
+    >>> from lancedb.streaming import sample_seed
+    >>> sample_seed(42, 0, 7) == sample_seed(42, 0, 7)
+    True
+    >>> sample_seed(42, 0, 7) == sample_seed(42, 1, 7)
+    False
+    """
+    key = f"{int(shuffle_seed)}:{int(epoch)}:{int(position)}".encode()
+    digest = hashlib.blake2b(key, digest_size=8).digest()
+    return int.from_bytes(digest, "big") >> 1
+
+
+@dataclass(frozen=True)
+class SampleInfo:
+    """The seed and position of each row in a transform's batch.
+
+    [StreamingDataset][lancedb.streaming.StreamingDataset] passes this as the
+    second argument of ``transform`` when ``pass_sample_info=True``. Both lists
+    have one entry per row of the batch, in row order. With a plan of windows,
+    each window is one row.
+
+    Attributes
+    ----------
+    seeds:
+        Random seed of each sample, from
+        [sample_seed][lancedb.streaming.sample_seed].
+    positions:
+        Position of each sample in the epoch's global order, counted from 0
+        across all splits. It does not depend on the rank, the number of ranks
+        or the number of DataLoader workers. ``position % num_splits`` is the
+        split, and ``position // num_splits`` is the row within the split.
+    """
+
+    seeds: list[int]
+    positions: list[int]
+
+
 class StreamingDataset(IterableDataset):
     """An elastic, resumable PyTorch IterableDataset backed by a LanceDB table.
 
     The table is partitioned into ``num_splits`` fixed splits using a
     deterministic random shuffle controlled by ``shuffle_seed`` and ``epoch``.
-    Each rank is assigned a contiguous block of splits, and within a rank each
+    By default each rank is assigned a contiguous block of splits (see
+    ``split_ranks`` to choose the assignment), and within a rank each
     DataLoader worker is assigned a contiguous sub-block.  Samples are yielded
     by round-robining over the assigned splits, one sample per split per cycle.
 
@@ -1353,9 +2006,12 @@ class StreamingDataset(IterableDataset):
         To use an RTE table with spawned workers, use reopenable storage.
     num_splits:
         Number of fixed splits to partition the table into.  Must be divisible
-        by ``world_size``.  When used with DataLoader workers it must also be
-        divisible by ``world_size * num_workers``.  Defaults to ``world_size``,
-        or to the plan's split count when ``permutation_table`` is provided.
+        by ``world_size`` unless ``split_ranks`` is passed.  When used with
+        DataLoader workers it must also be divisible by
+        ``world_size * num_workers``, or meet the worker rule in
+        ``split_ranks`` when that is passed.  Defaults to the plan's split
+        count when ``permutation_table`` is provided, otherwise to
+        ``world_size``.  ``split_ranks`` needs one of the two to be passed.
         If the row count (after any ``filter``) is not evenly divisible by
         ``num_splits``, the surplus rows — at most ``num_splits - 1`` per epoch
         — are silently dropped to keep all splits the same length.
@@ -1371,10 +2027,14 @@ class StreamingDataset(IterableDataset):
         reference in spawned DataLoader workers without copying the plan as
         Arrow data.  The plan must contain non-null ``row_id`` (``uint64``) and
         ``split_id`` (integer) columns with contiguous split IDs
-        ``0..num_splits - 1`` and equal row counts across all splits.  Cannot
-        be combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
-        ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
-        any of those alongside ``permutation_table`` raises ``ValueError``.
+        ``0..num_splits - 1`` and equal row counts across all splits.  A plan
+        of windows has a ``window_start`` column in place of ``row_id``, or
+        ``window_anchor``, ``run_start`` and ``run_end`` columns.  Cannot be
+        combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
+        ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
+        ``split_strategy``, or ``block_size``; passing any of those alongside
+        ``permutation_table`` raises ``ValueError``.
+        With more than one rank, every rank must use the same plan; see ``rank``.
         Enterprise permutation tables are not supported.
 
         ```python
@@ -1385,6 +2045,31 @@ class StreamingDataset(IterableDataset):
             .execute()
         )
         ds = StreamingDataset(table, permutation_table=plan, num_splits=4)
+        ```
+
+        The plan can also be made of windows of rows, for training on time series
+        or robot episodes (see
+        [PermutationBuilder.windows][lancedb.permutation.PermutationBuilder.windows]).
+        Each sample is then one window: a row whose columns are lists of the
+        window's values. In windows built with ``offsets``, only the columns with
+        offsets are lists. Every count (``read_batch_size``, checkpoints, metrics) is
+        in windows. Lower ``read_batch_size`` for long windows, since a fetch holds
+        that many windows in memory. Not compatible with ``pack_sequences``.
+
+        ```python
+        plan = (
+            permutation_builder(frames)
+            .windows(16, stride=4, key="episode_id")
+            .split_random(fixed=4, seed=42)
+            .execute()
+        )
+        # Each column becomes a tensor of shape (batch_size, 16, ...).
+        ds = StreamingDataset(
+            frames,
+            columns=["state", "action"],
+            permutation_table=plan,
+            transform=batch_to_tensor_dict,
+        )
         ```
     shuffle:
         Whether to randomly assign rows to splits.  When ``True`` (the
@@ -1397,27 +2082,86 @@ class StreamingDataset(IterableDataset):
         Escape hatch for any ``PermutationBuilder`` split strategy this class
         doesn't otherwise expose a dedicated parameter for -- ``split_hash``,
         ``split_calculated``, ``bootstrap_sample`` (uniform sampling with
-        replacement), or any strategy added later.  A callable that receives a
+        replacement), ``weighted_sample`` (sampling in proportion to a weight), or
+        any strategy added later.  A callable that receives a
         fresh ``PermutationBuilder`` for ``table`` and returns a configured one;
         it is called and ``.execute()``'d directly, taking over permutation
         construction entirely.  When provided, ``shuffle``, ``shuffle_seed``,
-        ``epoch``, and ``shuffle_clump_size`` are ignored -- the callable is
-        solely responsible for how rows are split and ordered.  For example,
+        ``epoch``, and ``shuffle_clump_size`` do not affect the plan -- the
+        callable is solely responsible for how rows are split and ordered.
+        (``shuffle_seed`` and ``epoch`` still set the per-sample seeds; see
+        ``pass_sample_info``.)  For example,
         ``split_strategy=lambda b: b.bootstrap_sample(10_000, fixed=num_splits,
         seed=42)`` draws 10,000 samples with replacement, divided evenly across
         ``num_splits`` splits.
+        With more than one rank, the callable must build the same plan on every
+        rank, so pass a fixed ``seed`` to any random strategy; see ``rank``.
         Cannot be combined with ``block_size``.
     shuffle_seed:
         Base seed for the random permutation.  Combined with ``epoch`` so
         each epoch produces a different ordering.  Pass ``None`` to generate
-        a random seed at construction time.
+        a random seed at construction time.  Each rank would generate its own
+        seed, so with more than one rank pass the same integer on every rank;
+        see ``rank``.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
-        epoch produces a different sample ordering.
+        epoch produces a different sample ordering.  By default the epoch also
+        changes which rows each split holds; see ``reshuffle_splits_per_epoch``.
     rank:
-        This process's rank in the distributed training group.
+        This process's data-parallel rank: which share of the splits it reads.
+        Pass ``rank`` and ``world_size`` together, or omit both to use the
+        default ``torch.distributed`` process group.  Passing only a ``rank``
+        above 0 or only a ``world_size`` above 1 raises ``ValueError``, as does
+        passing only one of them when the default group has more than one rank.
+        Without an initialized group, omitting both reads the whole table in one
+        process.  A group initialized after construction is picked up when
+        iteration starts: passing only one of them is then checked again, and
+        omitting both requires ``num_splits``.  A ``split_ranks`` that names
+        more than one rank needs the group, or an explicit ``rank`` and
+        ``world_size``, at construction.
+
+        Pass both explicitly when the default group is not the data-parallel
+        group.  With tensor or pipeline parallelism, ranks that share a batch
+        must pass the same ``rank``.  Pass ``rank=0, world_size=1`` to read the
+        whole table on every rank or on a single one, such as when only rank 0
+        evaluates.  Pass it too when something else splits the data among
+        ranks, as Accelerate's ``Accelerator.prepare()`` and the Hugging Face
+        ``Trainer`` do.  Omitting both while an ``Accelerator`` is active on
+        more than one rank raises ``ValueError``.
+
+        Ranks only read different rows if they shuffle with the same seed.
+        When shuffling with ``shuffle_seed=None`` on more than one rank, an
+        omitted rank raises ``ValueError`` and an explicit one emits a warning.
+        Accelerate also needs the same integer ``shuffle_seed`` on every rank.
+        With ``split_strategy`` or ``permutation_table``, every rank must use
+        the same plan: pass a fixed seed to each random step that builds it, or
+        share one persisted plan.  Differing plans are not detected.
     world_size:
-        Total number of processes in the distributed training group.
+        Total number of data-parallel ranks.  See ``rank``.
+
+        The dataset has no length, so trainers that derive the number of steps
+        from ``len()`` need it set explicitly, such as ``max_steps`` in the
+        Hugging Face ``TrainingArguments``.
+    split_ranks:
+        Which rank reads each split: entry ``i`` is the rank that reads split
+        ``i``.  Pass the same value on every rank.  By default each rank reads an
+        equal, contiguous block of splits, which needs a ``num_splits`` divisible
+        by ``world_size``.  Pass this to run on any other number of ranks up to
+        ``num_splits``, for example to resume a job with 8 splits on 6 ranks:
+        ``split_ranks=[0, 0, 1, 1, 2, 3, 4, 5]``.  Every rank needs at least one
+        split.
+
+        Every split serves the same number of rows, so ranks that read more
+        splits read more rows.  Give each rank a batch size proportional to its
+        number of splits.  Every rank then takes the same number of steps, and
+        global steps hold the same rows as on a world size that divides
+        ``num_splits``.  With equal batch sizes, ranks finish at different steps,
+        which can hang synchronous training.  When gradients are averaged across
+        ranks, scale each rank's mean loss by its number of splits times
+        ``world_size / num_splits``.  With DataLoader workers, use the same
+        ``num_workers`` on every rank, and make sure it divides every rank's
+        number of splits.  A different ``num_workers`` per rank can also make
+        ranks finish at different steps.
     read_batch_size:
         Number of rows fetched from each split in a single ``take_offsets``
         call.  Larger values amortise per-request overhead (critical on object
@@ -1439,6 +2183,70 @@ class StreamingDataset(IterableDataset):
         expressions over the table, such as ``{"total": "price * quantity"}``.
         The reader evaluates these expressions before passing the resulting
         columns to ``transform``. The default reads every column.
+    blob_columns:
+        Experimental; may change in a future release. Blob columns to fetch as
+        bytes. Without it, a blob column reaches ``transform`` as descriptors.
+        With it, each named column is a ``large_binary`` column, fetched with one
+        call per read batch in the I/O stage, so ``transform`` doesn't have to
+        fetch blobs row by row.
+
+        Backticks can quote parts of a nested path, as in `` `photo data`.image ``.
+        The output keeps the spelling given in ``blob_columns``, as ``columns``
+        does for selected paths. Use the same spelling in ``columns`` to replace
+        that projection with bytes.
+
+        A list fetches whole blobs. A dictionary maps each blob column to
+        ``None`` for the whole blob, or to the names of two integer columns
+        holding the byte offset and length to read for each row:
+
+        ```python
+        ds = StreamingDataset(
+            clips,
+            columns=["label", "clip_offset", "clip_length"],
+            blob_columns={"video": ("clip_offset", "clip_length")},
+            transform=decode_clips,
+        )
+        ```
+
+        The offset and length columns must be among the columns read, and can be
+        expressions when ``columns`` is a dictionary. The blob column itself does
+        not have to be in ``columns``, and ``columns`` can't use the name
+        ``_rowid`` for another expression. Null blobs, and rows with a null offset
+        or length, are null.
+
+        With windows, each column uses its own span or the anchor row. Each
+        distinct row's bytes are fetched once per column per read batch, even
+        when windows overlap. At the ends of a run, the first or last row stands in
+        for each missing row, as for other columns. Select ``pad.time.<column>`` to
+        get the mask of those places. With ``shared_rows=True``, a row that only
+        other columns' windows use has a null blob in the transform's input.
+
+        Bytes come from the same table version as the rows. A
+        ``permutation_table`` must therefore record its base version, as plans
+        built with ``permutation_builder`` do. Rebuild an older or hand-made plan
+        that doesn't.
+
+        If a fetch fails, ``on_transform_error`` applies to the rows that can't be
+        fetched, as if ``transform`` had raised for them. In every mode but
+        ``"raise"`` the rows of a failed fetch are retried one at a time to find
+        those rows, and ``repair`` receives null for the missing bytes. An outage
+        fails every row it touches, so ``"skip"`` drops them; pass a callable to
+        re-raise such errors. With windows, the policy applies to each window
+        that needs the failed bytes, and ``repair`` receives a one-window batch.
+        To stop when a blob's file was deleted, see ``stop_on_missing_file``.
+
+        For large blobs, lower ``read_batch_size`` to fetch fewer blobs at a
+        time. Lower ``io_queue_depth`` to buffer fewer batches before the
+        transform and ``transform_queue_depth`` to buffer fewer results when
+        the transform returns blob bytes.
+        There is no byte cap. For a blob column with a span of ``L`` positions,
+        a read batch fetches at most ``read_batch_size * L`` values for that column
+        (fewer if windows overlap). The window transform may materialize one
+        value per position. Shared-row transforms can process the distinct
+        bytes before that expansion.
+
+        Checkpoints don't record this option; use ``policy_fingerprint`` to bind
+        them to it. Not compatible with ``pack_sequences``.
     shuffle_clump_size:
         When set, rows are shuffled in contiguous groups of this size rather
         than individually.  Larger clumps improve I/O locality (important on
@@ -1449,8 +2257,8 @@ class StreamingDataset(IterableDataset):
     block_size:
         Enables 2-phase shuffled reads: rows are shuffled at the granularity
         of contiguous blocks of exactly this many live rows, and each split
-        reads a rolling window of ``window_blocks`` blocks at a time instead
-        of taking individual rows by row-id.  This trades some randomness
+        reads a rolling window of nearby blocks instead of taking individual
+        rows by row-id.  This trades some randomness
         for I/O that is mostly contiguous range scans (or, when ``filter``
         is set, sparse takes of just the live rows) rather than one row-id
         take per row, which is far cheaper on object storage.  ``None`` (the
@@ -1465,9 +2273,10 @@ class StreamingDataset(IterableDataset):
         a block; as in 1-phase, fewer than ``num_splits`` rows are dropped
         per epoch.
     window_blocks:
-        Number of blocks kept in RAM per split at once in 2-phase mode.
-        Larger windows shuffle across more rows at the cost of more memory;
-        must be at least 1.  Requires ``block_size``.  Defaults to
+        Sets the default shuffle distance in units of blocks in 2-phase mode.
+        Larger windows shuffle across more rows at the cost of more memory.
+        Each split may also hold blocks fetched ahead of its current window.
+        Must be at least 1.  Requires ``block_size``.  Defaults to
         ``DEFAULT_WINDOW_BLOCKS`` (8).
     max_shuffle_distance:
         Bounds how far, in rows, 2-phase shuffling may displace a row from
@@ -1475,9 +2284,8 @@ class StreamingDataset(IterableDataset):
         ``block_size``.  Smaller values shuffle less but let a block's RAM
         be reclaimed and refilled with the next block sooner; larger values
         shuffle more but hold blocks in RAM longer.  Defaults to
-        ``window_blocks * block_size``, so the default window actually
-        holds ``window_blocks`` blocks in RAM at once; pass this explicitly
-        to decouple the shuffle bound from ``window_blocks``.
+        ``window_blocks * block_size``. Pass this explicitly to set the
+        shuffle distance in rows.
     reshuffle_blocks_per_epoch:
         Whether ``epoch`` feeds into which blocks are assigned to which
         split, in addition to the row-level shuffle within each split's
@@ -1487,6 +2295,19 @@ class StreamingDataset(IterableDataset):
         split's blocks fixed across epochs -- only the row order within
         them changes -- which keeps a block's on-disk location, and thus
         its read locality, stable across an entire training run.
+    reshuffle_splits_per_epoch:
+        Whether ``epoch`` feeds into which rows are assigned to which split
+        in 1-phase mode, in addition to the row order within each split
+        (which always varies by epoch).  ``True`` (the default) reassigns
+        rows every epoch.  ``False`` assigns rows from ``shuffle_seed``
+        alone, so datasets that differ only in ``epoch`` have the same rows
+        in each split, in a different order.  The surplus rows dropped when
+        the row count is not divisible by ``num_splits`` are then the same
+        in every epoch.  With ``shuffle_clump_size``, some clumps are broken
+        up unless both the row count and the rows per split are multiples of
+        the clump size.  Has no effect when ``shuffle`` is ``False``.  Cannot
+        be combined with ``block_size`` (use ``reshuffle_blocks_per_epoch``),
+        ``split_strategy``, or ``permutation_table``.
     filter:
         Optional SQL filter expression (e.g. ``"label = 'dog'"``).  Only rows
         that satisfy the predicate are included in the permutation.  The filter
@@ -1503,7 +2324,75 @@ class StreamingDataset(IterableDataset):
         Optional callable applied to each ``pyarrow.RecordBatch`` before rows
         are yielded.  Receives one batch at a time and must return an iterable
         whose length equals the number of rows in the batch.  When ``None``
-        (the default) rows are returned as plain Python dicts.
+        (the default) rows are returned as plain Python dicts.  With
+        ``pass_sample_info=True`` it is called as ``transform(batch, samples)``.
+    pass_sample_info:
+        Whether to pass each sample's random seed and position to
+        ``transform``, as a second argument of type
+        [SampleInfo][lancedb.streaming.SampleInfo].  Seed random augmentations
+        from it so that a run resumed from a checkpoint augments the remaining
+        samples exactly as the interrupted run would have.  Requires
+        ``transform``, and cannot be combined with ``shared_rows``, where one row
+        can belong to several samples.  ``False`` (the default) passes only the
+        batch.
+
+        A seed depends only on ``shuffle_seed``, ``epoch`` and the sample's
+        position, so it is the same for any ``world_size`` or number of
+        DataLoader workers as long as ``num_splits`` is the same.  Rows dropped
+        by ``on_transform_error`` do not shift the positions of later rows.
+
+        ``shuffle_seed`` and ``epoch`` set the seeds even when they do not set
+        the order, as with ``shuffle=False`` or ``split_strategy``; pass a new
+        ``epoch`` each epoch to get new augmentations.  With
+        ``permutation_table``, which accepts neither, both count as 0, so every
+        epoch that reuses a plan gets the same seeds.  In that case, call
+        [sample_seed][lancedb.streaming.sample_seed] in the transform with your
+        own seed and epoch and the given positions.
+
+        ```python
+        def add_noise(batch, samples):
+            rows = []
+            for vector, seed in zip(batch["vector"].to_pylist(), samples.seeds):
+                rng = torch.Generator().manual_seed(seed)
+                vector = torch.tensor(vector)
+                rows.append(vector + torch.randn(vector.shape, generator=rng))
+            return rows
+
+        ds = StreamingDataset(
+            table, shuffle_seed=42, transform=add_noise, pass_sample_info=True
+        )
+        ```
+
+        Transforms run in several threads, which share PyTorch's global random
+        state.  Use a generator per sample, as above.  For a library that only
+        reads the global state, call ``torch.manual_seed(seed)`` before each
+        sample, with ``transform_parallelism=1`` and at least one DataLoader
+        worker so that nothing else draws from that state.
+    shared_rows:
+        For a plan made of windows of rows, whether ``transform`` runs once per
+        distinct row instead of once per window.  Overlapping windows share rows,
+        so by default a transform that decodes images decodes a frame again for
+        each window it is in.  With ``True``, each fetch of ``read_batch_size``
+        windows reads their distinct rows once and passes them to ``transform``
+        as an ordinary batch of rows.  It must return one dict per row.  The
+        dataset then builds each window from those dicts.  It stacks a column if
+        its values in the window are all tensors or all NumPy arrays, and collects
+        them in a list otherwise, so the samples are the ones that an equivalent
+        transform of whole windows returns.  Columns with windows of their own, their
+        ``pad.time`` masks and what ``transform`` must return for them work as in
+        [Permutation.with_shared_rows][lancedb.permutation.Permutation.with_shared_rows].
+        Tensors and
+        arrays are copied.  Other Python objects are not, including any tensors and
+        arrays in them, so windows that share a row share its objects.  A window
+        fails if the transform of any of its rows fails, or if its rows cannot be
+        combined, such as arrays of different shapes or dicts with different keys.
+        If several of its rows fail, a callable ``on_transform_error`` gets each
+        error, and the window is skipped only if it returns ``True`` for all of
+        them.  ``repair`` gets the first one.  Checkpoints do not
+        depend on this setting.  Rows are only shared within a fetch, so it helps
+        when windows next to each other in the plan overlap.  ``split_random``
+        scatters them unless it gets a ``clump_size``, such as
+        ``read_batch_size``.  Experimental, and may change.
     transform_parallelism:
         Maximum number of transforms to run concurrently.  Must be greater
         than zero.  When ``None`` (the default), uses ``os.cpu_count()`` or 1
@@ -1549,9 +2438,12 @@ class StreamingDataset(IterableDataset):
         are left out of the epoch. This fixed per-split budget keeps packed
         iteration and checkpoints independent of rank topology.
         Pass ``"auto"`` to estimate a corpus-level budget from a bounded sample
-        of token lists. The estimate may be inaccurate.
+        of token lists. The estimate may be inaccurate. With
+        ``on_transform_error="fill"`` it assumes that a replaced null list is
+        as long as an average one.
     on_transform_error:
-        What to do when the transform raises an exception:
+        What to do when the transform raises an exception, or when
+        ``blob_columns`` can't fetch a row's bytes:
 
         - ``"raise"`` (the default): the exception propagates and iteration
           aborts.
@@ -1572,6 +2464,34 @@ class StreamingDataset(IterableDataset):
         skipped or filled.  Transforms should therefore be deterministic and
         accept batches of any size (including one row).  Skipped and filled
         rows are counted in ``rows_skipped`` and ``rows_filled`` respectively.
+
+        A [BlobSourceChangedError][lancedb.exceptions.BlobSourceChangedError]
+        always propagates and aborts iteration, in every mode and without calling
+        the callable or ``repair``. It means that a file changed after the table
+        was built, so all rows that use the file are out of date.
+
+        That needs a check in ``transform`` that raises it, and the check runs
+        only on bytes that could be read.  If a file was overwritten by a shorter
+        one, a ``blob_columns`` range can end past the end of the file.  The
+        fetch then fails with an ordinary error before ``transform`` runs, so
+        ``"skip"``, ``"warn"``, ``"fill"`` or a callable that accepts the error
+        drops or replaces those rows.  To stop on such failures too, raise your
+        own error type for clips that don't decode, and pass a callable that
+        returns ``True`` only for that type:
+
+        ```python
+        class ClipDecodeError(ValueError):
+            pass
+
+
+        def skip_bad_clips(exc):
+            return isinstance(exc, ClipDecodeError)
+        ```
+
+        Define the callable at module level, so that DataLoader workers can
+        unpickle it.  Every other failure then stops iteration.  A failed read is
+        retried once per row, and iteration stops if the retry fails too, even
+        when the failure is temporary.
 
         Skipping weakens the elastic-determinism guarantee at the end of the
         epoch: splits that lose more rows than others run dry earlier, and
@@ -1595,6 +2515,9 @@ class StreamingDataset(IterableDataset):
         deterministically; in multi-rank training each rank must save its
         own ``state_dict`` and the states must be combined with
         ``merge_state_dicts`` before resuming on a different topology.
+        When ranks read the same data, use ``"raise"`` or ``"fill"``.
+        With ``"skip"``, ``"warn"``, or a callable that skips, those ranks
+        can train on different samples even when their saved cursors agree.
         Prefer the ``filter`` parameter when bad rows can be expressed as a
         SQL predicate (e.g. ``"col IS NOT NULL"``) — filtering happens before
         splits are built, so every guarantee is fully preserved.
@@ -1610,16 +2533,46 @@ class StreamingDataset(IterableDataset):
         transformed output.  Replacements should have the same structure as
         successful transform outputs.  The repair must be deterministic for
         reproducible checkpoints and elastic steps.
+    stop_on_missing_file:
+        Whether a missing file always aborts iteration, as a changed file does.
+        ``False`` (the default) applies ``on_transform_error`` to it like any
+        other failure, so ``"skip"`` drops the rows of a deleted file.  Use
+        ``True`` to keep ``"skip"``, ``"warn"``, ``"fill"`` or a callable that
+        accepts most errors, but still stop on a deleted file.  A callable that
+        accepts only your own decode error, as shown in ``on_transform_error``,
+        doesn't need it.
+
+        Covers ``blob_columns`` and transforms that raise
+        [BlobSourceNotFoundError][lancedb.exceptions.BlobSourceNotFoundError], as
+        ``fetch_blobs`` and ``fetch_blob_ranges`` do, or ``FileNotFoundError``.
+        Reading a handle from ``fetch_blob_files`` can raise a plain
+        ``RuntimeError`` instead, which isn't covered.  The store must report the
+        file as missing, and S3 does so only if your credentials can list the
+        bucket.
+
+        On ``db://`` tables, the server doesn't report which reads failed because
+        of a missing file.  ``True`` with ``blob_columns`` therefore raises an
+        error.  The fetch methods raise an HTTP error for a missing file, not
+        ``BlobSourceNotFoundError``, so a transform must raise
+        ``BlobSourceNotFoundError`` or ``FileNotFoundError`` itself.
     transform_queue_depth:
         Number of transform-result batches to buffer per split in the
         post-transform queue before backpressure is applied to the transform
         stage.  When the combined count of in-flight transform futures and
         already-buffered rows for a split reaches
         ``transform_queue_depth * read_batch_size``, no new transforms are
-        submitted for that split until the consumer catches up.  Useful for
-        capping peak memory when the consumer (e.g. a GPU training step) is
-        slower than the transform stage.  Must be greater than zero.
-        ``None`` (the default) imposes no limit.
+        submitted for that split until there is room for another batch.
+        A small explicit value also limits how many transforms run at once.
+        If omitted, each DataLoader worker (or the main process without
+        workers) uses ``max(4, ceil(transform_parallelism / owned_splits) + 1)``,
+        where ``owned_splits`` is the number of splits it reads.  This lets every
+        transform thread stay busy, but buffers more on hosts with many cores:
+        with 32 transform threads and one split, up to 33 batches, or 2,112
+        samples at the default ``read_batch_size``.  Use a smaller positive value
+        for large rows or windows, or a larger value if training waits for data
+        and memory allows.  This limit counts samples per split.  With a window
+        plan, each window is one sample.  Pass ``None`` explicitly to allow
+        unlimited transform read-ahead.
     connection_factory:
         Optional picklable function that takes the table name and returns an
         open LanceDB table.  When set, pickling the dataset (as DataLoader
@@ -1670,19 +2623,24 @@ class StreamingDataset(IterableDataset):
         ] = None,
         shuffle_seed: Optional[int] = cast(Any, _UNSET),
         epoch: int = cast(Any, _UNSET),
-        rank: int = 0,
-        world_size: int = 1,
+        rank: Optional[int] = None,
+        world_size: Optional[int] = None,
+        split_ranks: Optional[Sequence[int]] = None,
         read_batch_size: int = DEFAULT_READ_BATCH_SIZE,
         io_queue_depth: int = DEFAULT_PREFETCH_BATCHES,
         columns: Optional[list[str] | dict[str, str]] = None,
+        blob_columns: Optional[list[str] | dict[str, Optional[tuple[str, str]]]] = None,
         shuffle_clump_size: Optional[int] = None,
         block_size: Optional[int] = None,
         window_blocks: Optional[int] = None,
         max_shuffle_distance: Optional[int] = None,
         reshuffle_blocks_per_epoch: Optional[bool] = None,
+        reshuffle_splits_per_epoch: Optional[bool] = None,
         filter: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
+        pass_sample_info: bool = False,
+        shared_rows: bool = False,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
         pack_label_column: Optional[str] = None,
@@ -1692,7 +2650,8 @@ class StreamingDataset(IterableDataset):
         on_transform_error: Union[str, Callable[[Exception], bool]] = "raise",
         fill_value: Any = _UNSET,
         repair: Optional[Callable[[Exception, pa.RecordBatch], Any]] = None,
-        transform_queue_depth: Optional[int] = None,
+        stop_on_missing_file: bool = False,
+        transform_queue_depth: Optional[int] = cast(Any, _UNSET),
         connection_factory: Optional[Callable[[str], Any]] = None,
         worker_info_override=None,
         policy_fingerprint: Optional[str] = None,
@@ -1708,6 +2667,36 @@ class StreamingDataset(IterableDataset):
                 "version; use io_queue_depth instead"
             )
             io_queue_depth = prefetch_batches
+
+        _check_rank_pair(rank, world_size)
+        # Checked again once a process group exists; see _refresh_rank.
+        self._passed_rank_pair = (rank, world_size)
+        self._rank_omitted = rank is None and world_size is None
+        if self._rank_omitted:
+            rank, world_size = _infer_rank() or (0, 1)
+        else:
+            rank = 0 if rank is None else rank
+            world_size = 1 if world_size is None else world_size
+        if not 0 <= rank < world_size:
+            raise ValueError(
+                f"rank ({rank}) must be at least 0 and less than "
+                f"world_size ({world_size})"
+            )
+
+        self._split_ranks = (
+            None if split_ranks is None else tuple(map(operator.index, split_ranks))
+        )
+        if (
+            self._rank_omitted
+            and self._split_ranks is not None
+            and any(self._split_ranks)
+            and _default_process_group() is None
+        ):
+            raise ValueError(
+                "split_ranks names more than one rank, but rank and world_size were "
+                "omitted and torch.distributed is not initialized. Initialize it "
+                "before creating the StreamingDataset, or pass rank and world_size"
+            )
 
         pinned_external_plan: Optional[LanceTable] = None
         plan_version: Optional[int] = None
@@ -1758,6 +2747,12 @@ class StreamingDataset(IterableDataset):
                     "permutation_table cannot be combined with epoch; build a "
                     "separate permutation table per epoch instead"
                 )
+            if reshuffle_splits_per_epoch is not None:
+                raise ValueError(
+                    "permutation_table cannot be combined with "
+                    "reshuffle_splits_per_epoch; splits are defined by the "
+                    "permutation table"
+                )
             if num_splits is not None and num_splits <= 0:
                 raise ValueError("num_splits must be greater than 0")
 
@@ -1785,14 +2780,16 @@ class StreamingDataset(IterableDataset):
             shuffle_seed = 0 if shuffle_seed is _UNSET else shuffle_seed
             epoch = 0 if epoch is _UNSET else epoch
             if num_splits is None:
+                if self._split_ranks is not None:
+                    raise ValueError(
+                        "split_ranks requires num_splits or a permutation_table"
+                    )
                 num_splits = world_size
-            if shuffle_seed is None:
-                shuffle_seed = random.randrange(2**32)
-        if num_splits % world_size != 0:
-            raise ValueError(
-                f"num_splits ({num_splits}) must be divisible by "
-                f"world_size ({world_size})"
-            )
+        random_seed = shuffle_seed is None
+        if random_seed:
+            shuffle_seed = random.randrange(2**32)
+        # Reject an unsupported topology before reading the table.
+        _splits_for_rank(rank, world_size, num_splits, self._split_ranks)
         if io_queue_depth <= 0:
             raise ValueError("io_queue_depth must be greater than 0")
         if block_size is not None and block_size <= 1:
@@ -1819,10 +2816,30 @@ class StreamingDataset(IterableDataset):
                     "(2-phase mode uses window_blocks/max_shuffle_distance "
                     "instead); remove one of them"
                 )
+            if reshuffle_splits_per_epoch is not None:
+                raise ValueError(
+                    "reshuffle_splits_per_epoch cannot be combined with block_size; "
+                    "use reshuffle_blocks_per_epoch instead"
+                )
+        if split_strategy is not None and reshuffle_splits_per_epoch is not None:
+            raise ValueError(
+                "reshuffle_splits_per_epoch cannot be combined with split_strategy; "
+                "the strategy defines the splits"
+            )
         if transform_parallelism is not None and transform_parallelism <= 0:
             raise ValueError("transform_parallelism must be greater than 0")
+        if pass_sample_info and transform is None:
+            raise ValueError("pass_sample_info requires transform")
+        if pass_sample_info and shared_rows:
+            raise ValueError(
+                "pass_sample_info cannot be combined with shared_rows; a shared row "
+                "can belong to several samples, so it has no single seed or position"
+            )
         if isinstance(columns, dict) and not columns:
             raise ValueError("Must select at least one column")
+        normalized_blob_columns = _normalize_blob_columns(blob_columns)
+        if normalized_blob_columns and pack_sequences is not None:
+            raise ValueError("blob_columns cannot be combined with pack_sequences")
         token_index = 0
         if pack_label_column is not None:
             if pack_sequences is None:
@@ -1872,13 +2889,8 @@ class StreamingDataset(IterableDataset):
             if block_size is not None or (
                 pinned_external_plan is not None and plan_base_version is None
             ):
-                if isinstance(columns, dict):
-                    schema = _resolve_output_schema(table, columns)
-                    token_field = schema.field(token_index)
-                else:
-                    schema = table.schema
-                    token_field = schema.field(columns[token_index])
-                _validate_packing_field(token_field)
+                schema = _resolve_output_schema(table, columns)
+                _validate_packing_field(schema.field(token_index))
                 if pack_label_column is not None:
                     _validate_packing_field(schema.field(pack_label_column), "label")
         elif blocks_per_epoch is not None:
@@ -1897,7 +2909,18 @@ class StreamingDataset(IterableDataset):
                 )
         elif fill_value is not _UNSET or repair is not None:
             raise ValueError("fill_value and repair require on_transform_error='fill'")
-        if transform_queue_depth is not None and transform_queue_depth <= 0:
+        if stop_on_missing_file and normalized_blob_columns:
+            from .remote.table import RemoteTable
+
+            if isinstance(table, RemoteTable):
+                raise NotImplementedError(
+                    "stop_on_missing_file does not support blob_columns on a db:// "
+                    "table: the server does not report which reads failed because "
+                    "of a missing file"
+                )
+        if transform_queue_depth is _UNSET:
+            transform_queue_depth = cast(Any, "auto")
+        elif transform_queue_depth is not None and transform_queue_depth <= 0:
             raise ValueError("transform_queue_depth must be greater than 0")
         if policy_fingerprint is not None:
             if not isinstance(policy_fingerprint, str):
@@ -1926,17 +2949,30 @@ class StreamingDataset(IterableDataset):
         self._num_splits = num_splits
         self._shuffle = shuffle
         self._shuffle_seed = shuffle_seed
+        self._uses_random_seed = random_seed and shuffle and split_strategy is None
         self._epoch = epoch
-        self._rank = rank
-        self._world_size = world_size
+        self._assign_rank(rank, world_size)
         self._read_batch_size = read_batch_size
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
+        self._blob_columns = normalized_blob_columns
+        # What the I/O stage reads, and the columns it hands to the transform.
+        # They differ from `columns` only with blob_columns (set below).
+        self._read_columns = self._columns
+        self._batch_columns: Optional[list[str]] = None
         self._shuffle_clump_size = shuffle_clump_size
+        # Unshuffled splits never depend on the epoch, so the setting is moot.
+        self._reshuffle_splits_per_epoch = (
+            not shuffle
+            or reshuffle_splits_per_epoch is None
+            or bool(reshuffle_splits_per_epoch)
+        )
         self._block_size = block_size
         self._filter = filter
         self._use_scalar_index = use_scalar_index
         self._transform = transform
+        self._pass_sample_info = pass_sample_info
+        self._shared_rows = bool(shared_rows)
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
         self._pack_label_column = pack_label_column
@@ -1947,6 +2983,7 @@ class StreamingDataset(IterableDataset):
         self._on_transform_error = on_transform_error
         self._fill_value = None if fill_value is _UNSET else fill_value
         self._repair = repair
+        self._stop_on_missing_file = stop_on_missing_file
         self._transform_queue_depth = transform_queue_depth
         self._connection_factory = connection_factory
         self._worker_info_override = worker_info_override
@@ -1969,7 +3006,7 @@ class StreamingDataset(IterableDataset):
 
         # Packing resume state: permutation positions and partial-block buffers.
         self._pack_consumed: list[int] = [0] * num_splits
-        self._pack_buffers: dict[int, dict[str, list[int]]] = {}
+        self._pack_buffers: dict[int, _PackedBuffer] = {}
         self._pack_blocks_emitted: list[int] = [0] * num_splits
 
         # Live references to pipeline state, set only while __iter__ is running
@@ -1979,16 +3016,16 @@ class StreamingDataset(IterableDataset):
         self._cooked_ref: Optional[list[deque]] = None
         self._fetch_head_ref: Optional[list[int]] = None
         self._split_sizes_ref: Optional[list[int]] = None
-        self._local_consumed_ref: Optional[list[int]] = None
 
         # Shared-memory counters written by __iter__ (which may run in a
         # DataLoader worker process) and read by the observability properties
-        # in the main process.  RawArray is picklable via the forkserver
-        # reduction protocol so it survives the dataset pickle round-trip.
-        # Layout: [unscanned_rows, raw_rows, cooked_rows, consumed_rows,
-        #          bytes_loaded, fetch_time_us, transform_time_us,
-        #          rows_skipped]
-        self._worker_stats: RawArray = RawArray(ctypes.c_int64, 8)
+        # in the main process.  The spawn-context Array carries a lock shared
+        # across threads and worker processes (like _filled_count) so
+        # cumulative slots never lose updates or overwrite one another, while
+        # per-split consumed slots let each worker report its own splits.
+        self._worker_stats = get_context("spawn").Array(
+            ctypes.c_int64, _STAT_CONSUMED_BASE + num_splits
+        )
         # A locked shared counter keeps fills from separate DataLoader workers
         # from overwriting one another's totals.
         self._filled_count = get_context("spawn").Value(ctypes.c_int64, 0)
@@ -2008,14 +3045,6 @@ class StreamingDataset(IterableDataset):
         self._consumer_iterator_lock = threading.Lock()
         self._consumer_iterator_generation = 0
         self._consumer_iterator_lease: Optional[_ConsumerIteratorLease] = None
-
-        # Cumulative bytes of Arrow buffer data fetched across all iterations.
-        self._bytes_loaded: int = 0
-        # Cumulative seconds spent in LanceDB I/O and in transform functions.
-        self._fetch_time: float = 0.0
-        self._transform_time: float = 0.0
-        # Cumulative rows dropped by on_transform_error across all iterations.
-        self._rows_skipped: int = 0
 
         # Number of samples each split has already been consumed.  At global
         # step boundaries all splits have consumed this many samples, so a
@@ -2108,7 +3137,7 @@ class StreamingDataset(IterableDataset):
             from .remote.table import RemoteTable as _RemoteTable
 
             self._pinned_table_state: Optional[dict] = (
-                _table_to_pickle_state(table)
+                _table_to_pickle_state(table, preserve_memory_row_ids=True)
                 if self._connection_factory is None
                 and not isinstance(table, _RemoteTable)
                 else None
@@ -2119,13 +3148,11 @@ class StreamingDataset(IterableDataset):
             # ordering column. Resolve the default projection once per dataset.
             setup_schema = pinned_for_setup.schema
             self._all_columns = setup_schema.names if columns is None else None
-            # Unfiltered blocks of an Embedded table without blob columns skip the
-            # sync query builder's per-call preparation (see _read_block). Blob
-            # columns need that preparation, so those tables keep the builder.
-            self._native_block_scan = (
-                filter is None
-                and isinstance(pinned_for_setup, LanceTable)
-                and not schema_has_blob_field(setup_schema)
+            # Unfiltered blocks of a table without blob columns skip the sync query
+            # builder's per-call preparation (see _read_block). Blob columns need
+            # that preparation, so those tables keep the builder.
+            self._native_block_read = filter is None and not schema_has_blob_field(
+                setup_schema
             )
             self._live_offsets: Optional[np.ndarray] = None
             if filter is None:
@@ -2159,11 +3186,7 @@ class StreamingDataset(IterableDataset):
                 if reshuffle_blocks_per_epoch is not None
                 else True
             )
-            # Kept as a plain Python list for simplicity, unlike the
-            # 1-phase row mapping below, which is Arrow-backed because it
-            # is built and consumed through the Arrow-based permutation
-            # table machinery; a block permutation has no such need.
-            self._block_perm: Optional[list[int]] = self._shuffled_block_order()
+            self._block_perm = self._shuffled_block_order()
             self._perm_table = None
             # Block mode has no PermutationBuilder output to fingerprint.
             # These fields still drive common checkpoint code.
@@ -2182,8 +3205,8 @@ class StreamingDataset(IterableDataset):
             # window_blocks is the primary residency knob: by default,
             # max_shuffle_distance (the displacement bound that actually
             # drives which blocks stay resident -- see
-            # _TwoPhaseSplitReader) is derived from it so that a split
-            # holds roughly window_blocks blocks in RAM at once. Passing
+            # _TwoPhaseSplitReader) is derived from it. A split can also hold
+            # blocks prefetched ahead of the window (io_queue_depth). Passing
             # max_shuffle_distance explicitly overrides that derivation.
             self._window_blocks = (
                 window_blocks if window_blocks is not None else DEFAULT_WINDOW_BLOCKS
@@ -2197,15 +3220,8 @@ class StreamingDataset(IterableDataset):
             pre_plan_version = table.version
             pre_plan_branch = table.current_branch()
             # Build the permutation table once, deterministically.
-            builder = permutation_builder(table)
-            if filter is not None:
-                builder = builder.filter(filter)
-            if use_scalar_index is not None:
-                builder = builder.use_scalar_index(use_scalar_index)
+            self._perm_table = self._build_plan(table, split_strategy)
             if split_strategy is not None:
-                # Escape hatch: lets any PermutationBuilder split strategy drive
-                # this dataset without a bespoke parameter for each strategy.
-                self._perm_table = split_strategy(builder).execute()
                 if _is_persisted_plan(self._perm_table):
                     # Pin before validating or fingerprinting so live reads,
                     # checkpoints, and reopened workers stay on one snapshot.
@@ -2241,13 +3257,6 @@ class StreamingDataset(IterableDataset):
                         "unequal sizes, or split unevenly-sized groups into separate "
                         "StreamingDatasets instead."
                     )
-            elif shuffle:
-                perm_seed = shuffle_seed + epoch * _EPOCH_PRIME
-                self._perm_table = builder.split_random(
-                    fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
-                ).execute()
-            else:
-                self._perm_table = builder.split_sequential(fixed=num_splits).execute()
             # Only split_strategy needs a fingerprint: the built-in strategies
             # are pinned by shuffle_seed/num_splits, while row ids can change
             # across compaction.
@@ -2278,6 +3287,31 @@ class StreamingDataset(IterableDataset):
             self._plan_base_version = None
             self._plan_base_branch = None
 
+        if (
+            pack_sequences is not None
+            and self._perm_table is not None
+            and _is_window_plan(self._perm_table.schema)
+        ):
+            raise ValueError(
+                "pack_sequences cannot be combined with a permutation of windows; "
+                "a window is already one fixed sample"
+            )
+        if self._blob_columns:
+            if self._perm_table is not None and not base_only:
+                # Rows and blobs would be read from the live table, so a write
+                # between the two reads could pair a row with newer bytes.
+                raise ValueError(
+                    "blob_columns requires a permutation plan that records its "
+                    "base_version, and this plan has none. Rebuild the plan with "
+                    "permutation_builder(table)."
+                )
+            self._plan_blob_columns(provenance_table.schema)
+            self._check_blob_range_types(provenance_table, base_only)
+        if self._shared_rows and (
+            self._perm_table is None or not _is_window_plan(self._perm_table.schema)
+        ):
+            raise ValueError("shared_rows requires a permutation of windows")
+
         # Keep the original connection identity and use the selected snapshot
         # for generation and projected schema.
         # Block reads can reconstruct a memory table from Arrow, which gives
@@ -2294,9 +3328,7 @@ class StreamingDataset(IterableDataset):
         )
         self._output_schema_fingerprint: Optional[str] = None
         try:
-            output_schema = _resolve_output_schema(
-                provenance_table, self._columns, base_only=base_only
-            )
+            output_schema = self._projected_schema(provenance_table, base_only)
             fingerprint = _schema_fingerprint(output_schema)
         except Exception:
             if pack_sequences is not None and (
@@ -2315,15 +3347,304 @@ class StreamingDataset(IterableDataset):
                     )
             self._output_schema_fingerprint = fingerprint
 
-        if self._blocks_per_epoch == "auto":
+        self._estimates_blocks = blocks_per_epoch == "auto"
+        if self._estimates_blocks:
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
 
-        # Contiguous block of global split indices assigned to this rank.
-        splits_per_rank = num_splits // world_size
-        rank_start = rank * splits_per_rank
-        self._rank_splits: list[int] = list(
-            range(rank_start, rank_start + splits_per_rank)
+    def _assign_rank(self, rank: int, world_size: int) -> None:
+        """Give this rank its global split indices."""
+        if self._uses_random_seed and world_size > 1:
+            message = (
+                "shuffle_seed=None draws a different random seed on every rank, so "
+                "ranks can read the same rows and skip others. Pass the same integer "
+                "shuffle_seed on every rank"
+            )
+            if self._rank_omitted:
+                raise ValueError(message)
+            warnings.warn(message, stacklevel=3)
+        rank_splits = _splits_for_rank(
+            rank, world_size, self._num_splits, self._split_ranks
         )
+        self._rank = rank
+        self._world_size = world_size
+        self._rank_splits = rank_splits
+
+    def _refresh_rank(self) -> None:
+        """Follow the default process group when the caller omitted the rank.
+
+        The group may be initialized after construction, so a lone rank or world
+        size is checked again too. Without a group, as in a spawned DataLoader
+        worker, keep the assignment made in the parent.
+        """
+        _check_rank_pair(*self._passed_rank_pair)
+        inferred = _infer_rank() if self._rank_omitted else None
+        if inferred is None or inferred == (self._rank, self._world_size):
+            return
+        try:
+            self._assign_rank(*inferred)
+        except ValueError as error:
+            raise ValueError(
+                f"{error}. torch.distributed was initialized after this "
+                "StreamingDataset was created"
+            ) from error
+
+    def _plan_blob_columns(self, schema: pa.Schema) -> None:
+        columns = self._columns
+        if (
+            columns is None
+            and self._perm_table is not None
+            and "window_anchor" in self._perm_table.schema.names
+        ):
+            config = json.loads(_plan_entries(self._perm_table.schema)[1])
+            if config["at_ends"] == "pad":
+                masks = [f"pad.time.{name}" for name in config["offsets"]]
+                columns = [*schema.names, *masks]
+        _check_blob_columns(schema, self._blob_columns)
+        self._read_columns, self._batch_columns = _plan_blob_read(
+            schema, columns, self._blob_columns
+        )
+
+    def _check_blob_range_types(self, table, base_only: bool) -> None:
+        range_columns = {
+            name: self._read_columns[name]
+            if isinstance(self._read_columns, dict)
+            else name
+            for byte_range in self._blob_columns.values()
+            for name in byte_range or ()
+        }
+        if not range_columns:
+            return
+        schema = _resolve_output_schema(
+            table,
+            range_columns if isinstance(self._read_columns, dict) else [*range_columns],
+            base_only=base_only,
+        )
+        for name in range_columns:
+            if not pa.types.is_integer(schema.field(name).type):
+                raise ValueError(
+                    "blob_columns requires integer offset and length columns; "
+                    f"{name!r} has type {schema.field(name).type}"
+                )
+
+    def _always_stops(self, exc: Exception) -> bool:
+        """Whether ``exc`` aborts iteration whatever ``on_transform_error`` says."""
+        if isinstance(exc, BlobSourceChangedError):
+            return True
+        return self._stop_on_missing_file and isinstance(
+            exc, (BlobSourceNotFoundError, FileNotFoundError)
+        )
+
+    def _fetch_blob_values(
+        self, table, batch, name, byte_range, errors: dict[int, Exception]
+    ) -> pa.Array:
+        try:
+            return _fetch_blob_column(table, batch, name, byte_range)
+        except Exception as exc:
+            if self._on_transform_error == "raise" or self._always_stops(exc):
+                raise
+        # One bad row rejects the whole call, so find it row by row.
+        values = []
+        for j in range(batch.num_rows):
+            # A row that failed in another column can still have a fatal error here.
+            try:
+                value = _fetch_blob_column(table, batch.slice(j, 1), name, byte_range)
+            except Exception as exc:
+                if self._always_stops(exc):
+                    raise
+                errors.setdefault(j, exc)
+                value = pa.nulls(1, pa.large_binary())
+            values.append(value)
+        return pa.concat_arrays(values)
+
+    def _attach_blobs(
+        self, table, batch: pa.RecordBatch
+    ) -> tuple[pa.RecordBatch, dict[int, list[Exception]]]:
+        """Add the bytes of ``blob_columns`` to a batch read with row ids.
+
+        Returns the batch and the error of each row whose bytes can't be fetched.
+        Those rows hold null, and the transform stage applies
+        ``on_transform_error`` to them. Errors that always stop iteration are
+        raised instead.
+        """
+        errors: dict[int, Exception] = {}
+        fetched = {
+            name: self._fetch_blob_values(table, batch, name, byte_range, errors)
+            for name, byte_range in self._blob_columns.items()
+        }
+        return self._blob_batch(batch, fetched), {j: [exc] for j, exc in errors.items()}
+
+    def _blob_batch(self, batch, fetched, *, masks=()) -> pa.RecordBatch:
+        arrays = []
+        fields = []
+        for name in cast(list[str], self._batch_columns):
+            if name in masks:
+                continue
+            if name in fetched:
+                arrays.append(fetched[name])
+                fields.append(pa.field(name, pa.large_binary()))
+            else:
+                index = batch.schema.get_field_index(name)
+                arrays.append(batch.column(index))
+                fields.append(batch.schema.field(index))
+        schema = pa.schema(fields, metadata=batch.schema.metadata)
+        return pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+    def _read_window_blobs(self, perm, indices, table):
+        selection = perm.selection.copy()
+        names = cast(list[str], self._batch_columns)
+        fixed = "window_start" in perm.permutation_table.schema.names
+        if not fixed and "_rowid" not in names:
+            del selection["_rowid"]
+
+        async def read():
+            return await perm.reader.take_window_rows(
+                indices, selection=selection, _positions=list(self._blob_columns)
+            )
+
+        rows, positions = LOOP.run(read())
+        windows = WindowBatch._from_arrow(rows, positions, fixed)
+        fetched = {}
+        errors: dict[int, list[Exception]] = {}
+        for name, byte_range in self._blob_columns.items():
+            at = windows.indices["_rowid"] if fixed else windows.indices[name]
+            windows.indices[name] = at
+            # Some of the distinct rows only supply other columns.
+            used = np.unique(at)
+            column_errors: dict[int, Exception] = {}
+            if len(used) == rows.num_rows:
+                values = self._fetch_blob_values(
+                    table, rows, name, byte_range, column_errors
+                )
+            else:
+                values = self._fetch_blob_values(
+                    table, rows.take(used), name, byte_range, column_errors
+                )
+                ranks = np.zeros(rows.num_rows, dtype=np.int64)
+                ranks[used] = np.arange(len(used))
+                unused = np.ones(rows.num_rows, dtype=bool)
+                unused[used] = False
+                values = values.take(pa.array(ranks, mask=unused))
+            fetched[name] = values
+            if column_errors:
+                failed = {used[j]: exc for j, exc in column_errors.items()}
+                for j, wanted in enumerate(at.reshape(len(windows), -1)):
+                    for row in dict.fromkeys(wanted):
+                        if row in failed:
+                            errors.setdefault(j, []).append(failed[row])
+
+        masks = windows.masks
+        return WindowBatch(
+            self._blob_batch(rows, fetched, masks=masks),
+            {name: windows.indices[name] for name in names if name not in masks},
+            masks,
+            tuple(names),
+        ), errors
+
+    def _build_plan(self, table, split_strategy=None):
+        """Build the 1-phase permutation table over ``table``'s current version."""
+        builder = permutation_builder(table)
+        if self._filter is not None:
+            builder = builder.filter(self._filter)
+        if self._use_scalar_index is not None:
+            builder = builder.use_scalar_index(self._use_scalar_index)
+        if split_strategy is not None:
+            # Escape hatch: lets any PermutationBuilder split strategy drive
+            # this dataset without a bespoke parameter for each strategy.
+            return split_strategy(builder).execute()
+        if not self._shuffle:
+            return builder.split_sequential(fixed=self._num_splits).execute()
+        perm_seed = self._shuffle_seed + self._epoch * _EPOCH_PRIME
+        if self._reshuffle_splits_per_epoch:
+            return builder.split_random(
+                fixed=self._num_splits,
+                seed=perm_seed,
+                clump_size=self._shuffle_clump_size,
+            ).execute()
+        return (
+            builder.split_random(
+                fixed=self._num_splits,
+                seed=self._shuffle_seed,
+                clump_size=self._shuffle_clump_size,
+            )
+            # Offset so epoch 0 does not repeat the split's permutation.
+            .shuffle(seed=perm_seed + _SIGMA_PRIME, clump_size=self._shuffle_clump_size)
+            .execute()
+        )
+
+    def _start_epoch(self, epoch: int) -> None:
+        """Read from the start of ``epoch``, as a new dataset over the same rows would.
+
+        Does nothing if this is already the current epoch, which keeps the
+        position of a loaded checkpoint.
+        """
+        if epoch == self._epoch:
+            return
+        if self._consumer_iterator_active or self._raw_batches_ref is not None:
+            raise RuntimeError(
+                "cannot change the epoch while an iterator is running. Exhaust or "
+                "close the iterator first"
+            )
+        attributes = (*_PLAN_ATTRIBUTES, "_constructed_plan", "_epoch", "_block_perm")
+        previous = {k: getattr(self, k) for k in attributes if hasattr(self, k)}
+        # Only the epoch of a resumed checkpoint reads the version it was saved on.
+        self.__dict__.update(self._constructed_plan or {})
+        self._constructed_plan = None
+        self._epoch = epoch
+        try:
+            if self._block_size is not None:
+                self._block_perm = self._shuffled_block_order()
+            elif self._plan_mode == "default" and self._shuffle:
+                base_version, _ = _extract_plan_base_pin(self._perm_table)
+                snapshot = _checkout_private_snapshot(
+                    self._table,
+                    self._table_version,
+                    self._table_branch,
+                    strict=base_version is not None,
+                )
+                self._perm_table = self._build_plan(snapshot)
+            if self._estimates_blocks:
+                self._blocks_per_epoch = self._estimate_blocks_per_epoch()
+        except BaseException:
+            self.__dict__.update(previous)
+            raise
+        self._consumer_checkpoint_requires_uniform = False
+        self._resume_offset = 0
+        self._resume_samples = {}
+        self._resume_positions = {}
+        self._pack_consumed = [0] * self._num_splits
+        self._pack_blocks_emitted = [0] * self._num_splits
+        self._pack_buffers = {}
+
+    def _worker_assignment(self) -> tuple[dict, Optional[tuple[str, pa.Table]]]:
+        """What a persistent worker needs to read this dataset's next rows."""
+        state = {k: getattr(self, k) for k in _WORKER_ASSIGNMENT_ATTRIBUTES}
+        # Other plans never change: workers keep the one they started with.
+        plan = None
+        if self._plan_mode == "default":
+            plan = (self._perm_table.name, self._perm_table.to_arrow())
+        return state, plan
+
+    def _apply_worker_assignment(
+        self, assignment: tuple[dict, Optional[tuple[str, pa.Table]]]
+    ) -> None:
+        state, plan = assignment
+        self.__dict__.update(state)
+        if plan is not None:
+            self._perm_table = self._open_inline_plan(*plan)
+        if self._block_size is not None:
+            self._block_perm = self._shuffled_block_order()
+
+    # Whether ``_table`` was rebuilt in this process from the rows of an in-memory
+    # table, so that it lacks the version recorded in a plan.
+    _base_rebuilt = False
+
+    def _open_inline_plan(self, name: str, data: pa.Table) -> LanceTable:
+        """Open a plan that the parent process sent as Arrow data."""
+        from . import connect as _connect
+
+        if self._base_rebuilt:
+            data = _rebase_plan(data, self._table)
+        return _connect("memory://").create_table(name, data)
 
     def _open_pinned_table(self):
         """Open a private table handle checked out to this dataset's pin.
@@ -2393,6 +3714,9 @@ class StreamingDataset(IterableDataset):
         if self._pinned_table_state["kind"] != "memory":
             pinned.checkout(self._pinned_version)
         return pinned
+
+    # The pinned table of a DataLoader worker process.
+    _worker_pinned_table: Any = None
 
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
@@ -2467,8 +3791,10 @@ class StreamingDataset(IterableDataset):
                 # of only this block's rows, in storage order, which is the
                 # _rowoffset order the block plan counts in. use_rte(False) reads
                 # the base table, which is all a version pin can see (block mode
-                # rejects RTE tables up front anyway).
-                if self._native_block_scan:
+                # rejects RTE tables up front anyway). Keeping the scan here is
+                # intended: a range read returns exactly the same rows but costs
+                # more, because it expands the range into row offsets.
+                if self._native_block_read:
                     return self._read_block_native(
                         pinned_table, columns, row_start, row_end - row_start
                     )
@@ -2482,14 +3808,29 @@ class StreamingDataset(IterableDataset):
                 if columns is not None:
                     query = query.select(columns)
                 return query.to_arrow()
-            # Enterprise offset/limit pages don't guarantee a consistent row
+            # Range reads serve the blocks that cannot be scanned in order.
+            # Offset/limit pages of a remote table don't guarantee a consistent row
             # order across requests, so independent pages can overlap or skip
-            # rows; explicit offsets name exactly this block's rows. Embedded
-            # offsets beyond the query builder's u32 bound take this path too.
+            # rows; a range read names exactly this block's rows, and raises if
+            # one is missing. Embedded offsets beyond the query builder's u32
+            # bound take this path too.
+            if self._native_block_read:
+                return self._read_block_range(
+                    pinned_table, columns, row_start, row_end - row_start
+                )
+            # Remote tables with blob columns still use offset takes: blob columns
+            # need the sync query builder's preparation, which the internal range
+            # read skips.
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
-            lance_ds = self._pinned_lance_dataset(pinned_table)
+            # pylance's take() returns a path such as "meta.a" as a struct column
+            # instead of a column with that name, and doesn't find a quoted name
+            # such as "`user name`", so the query builder reads those.
+            has_path = isinstance(columns, (list, tuple)) and any(
+                "." in name or "`" in name for name in columns
+            )
+            lance_ds = None if has_path else self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:
                 # Local table: pylance's native take() preserves the requested
                 # offset order already, so no sort-and-rebuild pass is needed.
@@ -2528,17 +3869,40 @@ class StreamingDataset(IterableDataset):
         query._blob_row_id_prepared = True
         return query._execute_eager_sync()
 
-    def _shuffled_block_order(self) -> list[int]:
+    def _read_block_range(
+        self,
+        pinned_table,
+        columns: Optional[list[str] | dict[str, str]],
+        offset: int,
+        length: int,
+    ) -> pa.Table:
+        """Read one unfiltered block of a blob-free table by its row range."""
+        if columns is None:
+            columns = self._all_columns
+
+        async def read():
+            stream = await pinned_table._table._inner._take_ranges(
+                [(offset, length)], columns
+            )
+            reader = AsyncRecordBatchReader(stream)
+            return pa.Table.from_batches(await reader.read_all(), reader.schema)
+
+        return LOOP.run(read())
+
+    def _shuffled_block_order(self) -> list[int] | range:
         """The epoch's block permutation, derived only from scalar config."""
+        if not self._shuffle:
+            return range(self._num_blocks)
         block_order = list(range(self._num_blocks))
-        if self._shuffle:
-            block_seed = self._shuffle_seed
-            if self._reshuffle_blocks_per_epoch:
-                block_seed += self._epoch * _EPOCH_PRIME
-            random.Random(block_seed).shuffle(block_order)
+        block_seed = self._shuffle_seed
+        if self._reshuffle_blocks_per_epoch:
+            block_seed += self._epoch * _EPOCH_PRIME
+        random.Random(block_seed).shuffle(block_order)
         return block_order
 
-    def _split_blocks(self, split_idx: int) -> list[_BlockSlice]:
+    def _split_blocks(
+        self, split_idx: int
+    ) -> list[_BlockSlice] | _UnshuffledBlockSlices:
         """Block slices assigned to one split, in the split's read order.
 
         The epoch's shuffled blocks, laid end to end, form one row stream;
@@ -2547,15 +3911,20 @@ class StreamingDataset(IterableDataset):
         blocks drops fewer than ``num_splits`` rows per epoch, like 1-phase,
         so a split's first and last blocks may be partial.
         """
+        rows_per_split = self._num_rows // self._num_splits
+        split_start = split_idx * rows_per_split
+        split_end = split_start + rows_per_split
+        if not self._shuffle:
+            return _UnshuffledBlockSlices(
+                range(split_start, split_end), self._block_size
+            )
+
         block_perm = np.asarray(self._block_perm, dtype=np.int64)
         block_rows = np.full(len(block_perm), self._block_size, dtype=np.int64)
         runt = self._num_rows - (self._num_blocks - 1) * self._block_size
         block_rows[block_perm == self._num_blocks - 1] = runt
         block_ends = np.cumsum(block_rows)
 
-        rows_per_split = self._num_rows // self._num_splits
-        split_start = split_idx * rows_per_split
-        split_end = split_start + rows_per_split
         first = int(np.searchsorted(block_ends, split_start, side="right"))
         last = int(np.searchsorted(block_ends, split_end, side="left"))
         blocks = []
@@ -2591,7 +3960,11 @@ class StreamingDataset(IterableDataset):
         )
         return _TwoPhaseSplitReader(
             block_ids=blocks,
-            block_live_counts=[block.stop - block.start for block in blocks],
+            block_live_counts=(
+                [block.stop - block.start for block in blocks]
+                if self._shuffle
+                else None
+            ),
             shuffle=self._shuffle,
             max_shuffle_distance=self._max_shuffle_distance,
             seed=sigma_seed,
@@ -2622,11 +3995,17 @@ class StreamingDataset(IterableDataset):
             "pass an explicit value for exact epoch sizing",
         )
 
-        def _sampled_token_count(column: Union[pa.Array, pa.ChunkedArray]) -> int:
+        def _add_sample(column: Union[pa.Array, pa.ChunkedArray]) -> None:
+            nonlocal sampled_tokens, total_sampled
             lengths = pc.list_value_length(column)
-            if lengths.null_count:
+            if lengths.null_count and self._on_transform_error == "raise":
                 raise ValueError("pack_sequences does not support null token lists")
-            return int(pc.sum(lengths).as_py())
+            # Each document contributes one EOS token.
+            documents = len(lengths) - lengths.null_count
+            sampled_tokens += (pc.sum(lengths).as_py() or 0) + documents
+            # A filled row counts as an average one, and a skipped row as empty.
+            filling = self._on_transform_error == "fill"
+            total_sampled += documents if filling else len(lengths)
 
         def _sample_size(split_rows: int) -> int:
             # Sample roughly 1% from each logical split, with at least one row
@@ -2653,10 +4032,7 @@ class StreamingDataset(IterableDataset):
                 )
                 for block in rng.sample(split_blocks, num_sample_blocks):
                     table = self._read_block(pinned_table, block, self._columns)
-                    sampled_tokens += _sampled_token_count(
-                        table.column(self._pack_token_index)
-                    )
-                    total_sampled += table.num_rows
+                    _add_sample(table.column(self._pack_token_index))
                 total_rows += split_rows
         else:
             for split in range(self._num_splits):
@@ -2678,18 +4054,12 @@ class StreamingDataset(IterableDataset):
                     batch = permutation.__getitems__(
                         sample_offsets[start : start + sample_batch_size]
                     )
-                    sampled_tokens += _sampled_token_count(
-                        batch.column(self._pack_token_index)
-                    )
+                    _add_sample(batch.column(self._pack_token_index))
 
-                total_sampled += sample_rows
                 total_rows += split_rows
 
-        # Pool the samples into one global average. Each document contributes
-        # one EOS token.
-        estimated_tokens = (
-            (sampled_tokens + total_sampled) * total_rows // total_sampled
-        )
+        # Pool the samples into one global average.
+        estimated_tokens = sampled_tokens * total_rows // max(1, total_sampled)
         blocks = estimated_tokens // pack_len
         return max(
             self._num_splits,
@@ -2698,6 +4068,7 @@ class StreamingDataset(IterableDataset):
 
     def _resolve_my_splits(self) -> list[int]:
         """Return the split indices this instance should read in __iter__."""
+        self._refresh_rank()
         torch_worker_info = get_worker_info()
         if self._worker_info_override is not None:
             if torch_worker_info is not None:
@@ -2778,6 +4149,11 @@ class StreamingDataset(IterableDataset):
             active_worker_info.id if active_worker_info is not None else 0
         )
 
+        window_blobs = (
+            self._blob_columns
+            and self._perm_table is not None
+            and _is_window_plan(self._perm_table.schema)
+        )
         if self._block_size is None:
             # 1-phase: set identity transform on each Permutation so
             # __getitems__ returns the raw RecordBatch.  Stage 2 applies the
@@ -2789,9 +4165,11 @@ class StreamingDataset(IterableDataset):
                 perm = Permutation.from_tables(
                     self._table, self._perm_table, split=split_idx
                 )
-                if self._columns is not None:
-                    perm = perm.select_columns(self._columns)
-                perm = perm.with_transform(Transforms.arrow2arrow)
+                if self._read_columns is not None:
+                    perm = perm.select_columns(self._read_columns)
+                perm = perm.with_transform(Transforms.arrow2arrow).with_shared_rows(
+                    self._shared_rows
+                )
                 sample_count = self._resume_samples.get(split_idx, self._resume_offset)
                 # Both modes resume from absolute permutation positions. Packing
                 # stores them separately because it also checkpoints partial blocks.
@@ -2808,6 +4186,13 @@ class StreamingDataset(IterableDataset):
 
             n = len(permutations)
             split_sizes = [perm.num_rows for perm in permutations]
+            blob_table = None
+            if self._blob_columns:
+                # Row ids are only valid in the snapshot the readers use.
+                base_version, base_branch = _extract_plan_base_pin(self._perm_table)
+                blob_table = _checkout_private_snapshot(
+                    self._table, base_version, base_branch, strict=True
+                )
         else:
             # 2-phase: each split owns an equal, contiguous run of rows from
             # the epoch's shuffled block order (see _split_blocks); the
@@ -2818,7 +4203,12 @@ class StreamingDataset(IterableDataset):
             # 2-phase flows through the exact same stage-1 I/O machinery
             # (_fill_io/_submit_io/_drain_io, io_queue_depth prefetch) as
             # 1-phase.  No 2-phase-specific code exists past this point.
-            pinned_table = self._open_pinned_table()
+            pinned_table = self._worker_pinned_table
+            if pinned_table is None:
+                pinned_table = self._open_pinned_table()
+                if real_worker:
+                    # Persistent workers keep its connection and caches.
+                    self._worker_pinned_table = pinned_table
 
             permutations: list[_TwoPhaseSplitReader] = []
             initial_samples = []
@@ -2841,7 +4231,7 @@ class StreamingDataset(IterableDataset):
                 )
                 try:
                     reader = self._make_two_phase_reader(
-                        split_idx, pinned_table, self._columns, skip=start_pos
+                        split_idx, pinned_table, self._read_columns, skip=start_pos
                     )
                 except BaseException:
                     # The consumer loop's finally, which closes the readers'
@@ -2855,7 +4245,12 @@ class StreamingDataset(IterableDataset):
 
             n = len(permutations)
             split_sizes = [reader.num_rows for reader in permutations]
+            blob_table = pinned_table
         local_consumed = [0] * n
+        stats_raw = self._worker_stats.get_obj()
+        split_stat_slots = [_STAT_CONSUMED_BASE + split_idx for split_idx in my_splits]
+        for slot in split_stat_slots:
+            stats_raw[slot] = 0
         # Permutation position each split has consumed through (absolute,
         # i.e. counted from the start of the unskipped split).  Runs ahead of
         # initial + local_consumed when rows are skipped.
@@ -2868,16 +4263,16 @@ class StreamingDataset(IterableDataset):
             if self._transform_parallelism is not None
             else (os.cpu_count() or 1)
         )
-        final_transform: Callable[[pa.RecordBatch], Any]
+        final_transform: Callable[..., Any]
         if self._pack_sequences is not None:
             # Packing consumes raw token lists, one per document.
-            def arrow_tokens(batch: pa.RecordBatch) -> list[list[int]]:
+            def arrow_tokens(batch: pa.RecordBatch) -> list[np.ndarray]:
                 token_column = batch.column(self._pack_token_index)
                 if token_column.null_count or token_column.flatten().null_count:
                     raise ValueError(
                         "pack_sequences does not support null token lists or values"
                     )
-                return cast(list[list[int]], token_column.to_pylist())
+                return _packed_rows(token_column)
 
             if self._pack_label_column is None:
                 final_transform = arrow_tokens
@@ -2888,7 +4283,7 @@ class StreamingDataset(IterableDataset):
                     labels = batch.column(1 - self._pack_token_index)
                     if labels.null_count or labels.flatten().null_count:
                         raise ValueError("pack_sequences does not support null labels")
-                    rows = list(zip(tokens, labels.to_pylist()))
+                    rows = list(zip(tokens, _packed_rows(labels)))
                     if any(len(ids) != len(targets) for ids, targets in rows):
                         raise ValueError(
                             "pack_sequences requires one label per input token"
@@ -2904,9 +4299,12 @@ class StreamingDataset(IterableDataset):
             )
         # None means no limit; otherwise cap rows per split to
         # transform_queue_depth batches worth (including in-flight transforms).
+        transform_queue_depth = self._transform_queue_depth
+        if transform_queue_depth == "auto":
+            transform_queue_depth = max(4, math.ceil(transform_workers / n) + 1)
         max_cooked_rows = (
-            self._transform_queue_depth * batch_size
-            if self._transform_queue_depth is not None
+            transform_queue_depth * batch_size
+            if transform_queue_depth is not None
             else None
         )
 
@@ -2914,8 +4312,8 @@ class StreamingDataset(IterableDataset):
         # permutation position of their first row so that skipped rows can be
         # accounted for in pos_consumed.
         fetch_head = [0] * n
-        io_pending = [deque() for _ in range(n)]  # (abs_start, Future[RecordBatch])
-        raw_batches = [deque() for _ in range(n)]  # (abs_start, RecordBatch)
+        io_pending = [deque() for _ in range(n)]  # (abs_start, Future[_RawBatch])
+        raw_batches = [deque() for _ in range(n)]  # (abs_start, _RawBatch)
         tx_pending = [deque() for _ in range(n)]  # Future[list[(abs_pos, row)]]
         cooked = [deque() for _ in range(n)]  # (abs_pos, row) ready to yield
 
@@ -2926,11 +4324,21 @@ class StreamingDataset(IterableDataset):
 
         def _io_call(perm, indices):
             t0 = time.perf_counter()
-            batch = perm.__getitems__(indices)
+            blob_errors: dict[int, list[Exception]] = {}
+            if window_blobs:
+                batch, blob_errors = self._read_window_blobs(perm, indices, blob_table)
+            else:
+                batch = perm.__getitems__(indices)
+                if self._blob_columns:
+                    batch, blob_errors = self._attach_blobs(blob_table, batch)
             fetch_dt = time.perf_counter() - t0
-            self._bytes_loaded += batch.nbytes
-            self._fetch_time += fetch_dt
-            return batch, fetch_dt * 1000.0
+            rows = batch.rows if isinstance(batch, WindowBatch) else batch
+            nbytes = rows.nbytes
+            fetch_ns = round(fetch_dt * 1_000_000_000)
+            with self._worker_stats.get_lock():
+                stats_raw[_STAT_BYTES_LOADED] += nbytes
+                stats_raw[_STAT_FETCH_NS] += fetch_ns
+            return _RawBatch(batch, fetch_dt * 1000.0, blob_errors)
 
         def _submit_io(i: int) -> None:
             remaining = split_sizes[i] - fetch_head[i]
@@ -2963,15 +4371,14 @@ class StreamingDataset(IterableDataset):
             """Move completed I/O futures into raw_batches non-blockingly."""
             while io_pending[i] and io_pending[i][0][1].done():
                 abs_start, fut = io_pending[i].popleft()
-                batch, fetch_ms = fut.result()
-                raw_batches[i].append((abs_start, batch, fetch_ms))
+                raw_batches[i].append((abs_start, fut.result()))
 
         # ── Stage 2 helpers ───────────────────────────────────────────────────
 
         on_error = self._on_transform_error
 
         def _should_continue(exc: Exception) -> bool:
-            if on_error == "raise":
+            if on_error == "raise" or self._always_stops(exc):
                 return False
             if callable(on_error):
                 return bool(on_error(exc))
@@ -2986,22 +4393,109 @@ class StreamingDataset(IterableDataset):
                     "transform and pass on_transform_error='skip'."
                 )
 
-        def _transform_isolated(abs_start, batch, batch_exc):
-            """Re-run the transform on single-row slices to isolate failures."""
+        def _apply_transform(split_idx, abs_start, batch) -> list:
+            if not self._pass_sample_info:
+                return list(final_transform(batch))
+            # Splits are read round-robin, so row r of split s is sample
+            # r * num_splits + s of the epoch on every topology.
+            positions = [
+                (abs_start + j) * self._num_splits + split_idx
+                for j in range(batch.num_rows)
+            ]
+            seeds = [
+                sample_seed(self._shuffle_seed, self._epoch, position)
+                for position in positions
+            ]
+            return list(final_transform(batch, SampleInfo(seeds, positions)))
+
+        def _check_rows(rows: list, num_rows: int) -> None:
+            _check_row_count(rows, num_rows)
+            if self._shared_rows and not all(isinstance(row, dict) for row in rows):
+                raise TypeError(
+                    "shared_rows requires a transform that returns one dict per row"
+                )
+
+        def _row_outcomes(split_idx, abs_start, batch, blob_errors, positions=None):
+            """Transform one row at a time, yielding (input, output, errors).
+
+            Rows in ``blob_errors`` have already failed and are not transformed.
+            """
+            if positions is None:
+                positions = range(batch.num_rows)
+            for j in positions:
+                row_batch = batch.slice(j, 1)
+                if j in blob_errors:
+                    yield row_batch, None, blob_errors[j]
+                    continue
+                try:
+                    rows = _apply_transform(split_idx, abs_start + j, row_batch)
+                except Exception as exc:
+                    yield row_batch, None, [exc]
+                    continue
+                _check_rows(rows, 1)
+                yield row_batch, rows[0], []
+
+        def _window_outcomes(split_idx, abs_start, batch, blob_errors):
+            """Like _row_outcomes, for windows that share rows.
+
+            Each distinct row is transformed once. A window fails with the errors of
+            all of its rows that failed, or because its rows cannot be combined.
+            """
+            windows = [batch._window(j) for j in range(len(batch))]
+            used_rows = [window._used_rows() for window in windows]
+            positions = sorted(
+                {
+                    i
+                    for j, used in enumerate(used_rows)
+                    if j not in blob_errors
+                    for i in used
+                }
+            )
+            outcomes = _row_outcomes(split_idx, abs_start, batch.rows, {}, positions)
+            results = {
+                i: (row, errors) for i, (_, row, errors) in zip(positions, outcomes)
+            }
+            for j in range(len(batch)):
+                window = windows[j]
+                used = used_rows[j]
+                errors = blob_errors.get(j) or [
+                    exc for i in used for exc in results[i][1]
+                ]
+                row = None
+                if not errors:
+                    good = [results[i][0] for i in used]
+                    compact = window._map_indices(
+                        lambda idx, used=used: np.searchsorted(used, idx)
+                    )
+                    compact = compact._with_rows(good)
+                    try:
+                        row = compact.assemble()[0]
+                    except Exception as exc:
+                        errors = [exc]
+                if errors:
+                    yield window.assemble(), None, errors
+                else:
+                    yield None, row, []
+
+        def _transform_isolated(split_idx, abs_start, batch, batch_exc, blob_errors):
+            """Re-run the transform on single rows to isolate failures."""
             out = []
             skipped = 0
             filled = 0
             first_exc = None
-            for j in range(batch.num_rows):
-                row_batch = batch.slice(j, 1)
-                try:
-                    rows = list(final_transform(row_batch))
-                except Exception as exc:
-                    if not _should_continue(exc):
-                        raise
+            outcomes = (
+                _window_outcomes(split_idx, abs_start, batch, blob_errors)
+                if isinstance(batch, WindowBatch)
+                else _row_outcomes(split_idx, abs_start, batch, blob_errors)
+            )
+            for j, (row_batch, row, errors) in enumerate(outcomes):
+                if errors:
+                    for exc in errors:
+                        if not _should_continue(exc):
+                            raise exc
                     if on_error == "fill":
                         row = (
-                            self._repair(exc, row_batch)
+                            self._repair(errors[0], row_batch)
                             if self._repair is not None
                             else deepcopy(self._fill_value)
                         )
@@ -3010,44 +4504,71 @@ class StreamingDataset(IterableDataset):
                         continue
                     skipped += 1
                     if first_exc is None:
-                        first_exc = exc
+                        first_exc = errors[0]
                     continue
-                _check_row_count(rows, 1)
-                out.append((abs_start + j, rows[0]))
-            self._rows_skipped += skipped
+                out.append((abs_start + j, row))
             if filled:
                 with self._filled_count.get_lock():
                     self._filled_count.value += filled
             if skipped and on_error == "warn":
                 logger.warning(
-                    "Skipped %d of %d rows whose transform failed (first error: %r)",
+                    "Skipped %d of %d rows whose %s failed (first error: %r)",
                     skipped,
-                    batch.num_rows,
+                    len(batch),
+                    "blob fetch or transform" if blob_errors else "transform",
                     first_exc if first_exc is not None else batch_exc,
                 )
-            return out
+            return out, skipped
 
-        def _transform_batch(abs_start, batch):
-            """Apply the transform, returning [(abs_pos, row), ...]."""
+        def _transform_batch(split_idx, abs_start, batch, blob_errors):
+            """Apply the transform, returning ([(abs_pos, row), ...], skipped)."""
+            if isinstance(batch, WindowBatch) and not self._shared_rows:
+                batch = batch.assemble()
+            if blob_errors:
+                return _transform_isolated(
+                    split_idx, abs_start, batch, None, blob_errors
+                )
+            shared = isinstance(batch, WindowBatch)
+            source = batch.rows if shared else batch
             try:
-                rows = list(final_transform(batch))
+                rows = _apply_transform(split_idx, abs_start, source)
             except Exception as exc:
                 if not _should_continue(exc):
                     raise
-                return _transform_isolated(abs_start, batch, exc)
-            _check_row_count(rows, batch.num_rows)
-            return [(abs_start + j, row) for j, row in enumerate(rows)]
+                return _transform_isolated(split_idx, abs_start, batch, exc, {})
+            _check_rows(rows, source.num_rows)
+            if shared:
+                # Not an error of these rows if it fails: the names are wrong.
+                windows = batch._with_rows(rows)
+                try:
+                    rows = windows.assemble()
+                except Exception as exc:
+                    if not _should_continue(exc):
+                        raise
+                    return _transform_isolated(split_idx, abs_start, batch, exc, {})
+            return [(abs_start + j, row) for j, row in enumerate(rows)], 0
 
-        def _tx_call_guarded(abs_start, batch, fetch_ms):
+        def _tx_call_guarded(split_idx, abs_start, raw: _RawBatch):
+            batch, fetch_ms, blob_errors = raw
+            t0 = time.perf_counter()
+            tx_dt: Optional[float] = None
+            skipped = 0
             try:
-                t0 = time.perf_counter()
-                result = _transform_batch(abs_start, batch)
+                result, skipped = _transform_batch(
+                    split_idx, abs_start, batch, blob_errors
+                )
                 tx_dt = time.perf_counter() - t0
-                self._transform_time += tx_dt
                 ready_ts = time.perf_counter()
                 return result, fetch_ms, tx_dt * 1000.0, ready_ts
             finally:
                 tx_semaphore.release()
+                if tx_dt is None:
+                    tx_dt = time.perf_counter() - t0
+                tx_ns = round(tx_dt * 1_000_000_000)
+                with self._worker_stats.get_lock():
+                    stats_raw[_STAT_TRANSFORM_NS] += tx_ns
+                    if skipped:
+                        stats_raw[_STAT_ROWS_SKIPPED] += skipped
 
         def _try_submit_tx(i: int) -> None:
             """Submit transforms for raw_batches[i] up to available capacity."""
@@ -3064,9 +4585,9 @@ class StreamingDataset(IterableDataset):
                         break
                 if not tx_semaphore.acquire(blocking=False):
                     break
-                abs_start, batch, fetch_ms = raw_batches[i].popleft()
+                abs_start, raw = raw_batches[i].popleft()
                 tx_pending[i].append(
-                    tx_pool.submit(_tx_call_guarded, abs_start, batch, fetch_ms)
+                    tx_pool.submit(_tx_call_guarded, my_splits[i], abs_start, raw)
                 )
 
         def _drain_tx(i: int) -> None:
@@ -3102,40 +4623,35 @@ class StreamingDataset(IterableDataset):
                     # Acquire a transform slot (may block briefly if all
                     # transform_workers are busy with other splits).
                     tx_semaphore.acquire()
-                    abs_start, batch, fetch_ms = raw_batches[i].popleft()
+                    abs_start, raw = raw_batches[i].popleft()
                     tx_pending[i].append(
-                        tx_pool.submit(_tx_call_guarded, abs_start, batch, fetch_ms)
+                        tx_pool.submit(_tx_call_guarded, my_splits[i], abs_start, raw)
                     )
                 elif io_pending[i]:
                     # Block on the oldest in-flight I/O fetch.
                     abs_start, fut = io_pending[i].popleft()
-                    batch, fetch_ms = fut.result()
-                    raw_batches[i].append((abs_start, batch, fetch_ms))
+                    raw_batches[i].append((abs_start, fut.result()))
                     _advance(i)
                 else:
                     break  # split exhausted
 
         def _current_queue_depths() -> tuple[int, int]:
-            raw_q = sum(batch.num_rows for q in raw_batches for _, batch, _ in q)
+            raw_q = sum(len(raw.batch) for q in raw_batches for _, raw in q)
             cooked_q = sum(len(q) for q in cooked)
             return raw_q, cooked_q
 
         def _update_stats(*, idle: bool = False) -> None:
             """Refresh pipeline statistics visible to the parent process."""
-            ws = self._worker_stats
-            ws[0] = sum(split_sizes[j] - fetch_head[j] for j in range(n))
+            stats_raw[_STAT_UNSCANNED] = sum(
+                split_sizes[j] - fetch_head[j] for j in range(n)
+            )
             if idle:
-                ws[1] = 0
-                ws[2] = 0
+                stats_raw[_STAT_RAW] = 0
+                stats_raw[_STAT_COOKED] = 0
             else:
                 raw_q, cooked_q = _current_queue_depths()
-                ws[1] = raw_q
-                ws[2] = cooked_q
-            ws[3] = sum(local_consumed)
-            ws[4] = self._bytes_loaded
-            ws[5] = int(self._fetch_time * 1_000_000)
-            ws[6] = int(self._transform_time * 1_000_000)
-            ws[7] = self._rows_skipped
+                stats_raw[_STAT_RAW] = raw_q
+                stats_raw[_STAT_COOKED] = cooked_q
 
         # Sequence-packing helpers
         pack_len = cast(int, self._pack_sequences)
@@ -3147,15 +4663,17 @@ class StreamingDataset(IterableDataset):
             else 0
         )
         pack_consumed = list(self._pack_consumed)
-        pack_buffers = deepcopy(self._pack_buffers)
+        pack_buffers = {
+            split: buffer.snapshot() for split, buffer in self._pack_buffers.items()
+        }
         pack_blocks_emitted = list(self._pack_blocks_emitted)
 
-        def _pack_buffer(i: int) -> dict[str, list[int]]:
+        def _pack_buffer(i: int) -> _PackedBuffer:
             split = my_splits[i]
             if split not in pack_buffers:
-                pack_buffers[split] = {"tokens": [], "starts": []}
-                if self._pack_label_column is not None:
-                    pack_buffers[split]["labels"] = []
+                pack_buffers[split] = _PackedBuffer.empty(
+                    labeled=self._pack_label_column is not None
+                )
             return pack_buffers[split]
 
         def _fill_block(i: int) -> tuple[float, float, float]:
@@ -3164,11 +4682,11 @@ class StreamingDataset(IterableDataset):
             max_fetch_ms = 0.0
             max_tx_ms = 0.0
             max_queue_wait_ms = 0.0
-            while len(buf["tokens"]) < pack_len:
+            while len(buf.tokens) < pack_len:
                 _ensure_cooked(i)
                 if not cooked[i]:
                     return max_fetch_ms, max_tx_ms, max_queue_wait_ms
-                buf["starts"].append(len(buf["tokens"]))
+                buf.starts.append(len(buf.tokens))
                 pos, tokens, fetch_ms, tx_ms, ready_ts = cooked[i].popleft()
                 q_wait_ms = max(0.0, (time.perf_counter() - ready_ts) * 1000.0)
                 if fetch_ms > max_fetch_ms:
@@ -3177,21 +4695,26 @@ class StreamingDataset(IterableDataset):
                     max_tx_ms = tx_ms
                 if q_wait_ms > max_queue_wait_ms:
                     max_queue_wait_ms = q_wait_ms
-                if self._pack_label_column is not None:
+                if buf.labels is not None:
                     tokens, labels = tokens
-                    target_buffer = buf["labels"]
-                    target_buffer.extend(labels)
-                    target_buffer.append(-100)
-                buf["tokens"].extend(tokens)
-                buf["tokens"].append(eos_id)
+                    buf.labels.extend(labels)
+                    buf.labels.append(-100)
+                buf.tokens.extend(tokens)
+                buf.tokens.append(eos_id)
+                # Fill values and repair callbacks bypass the Arrow row checks.
+                if buf.labels is not None and len(buf.tokens) != len(buf.labels):
+                    raise ValueError(
+                        "pack_sequences requires one label per input token"
+                    )
                 pack_consumed[my_splits[i]] = pos + 1
                 local_consumed[i] += 1
+                stats_raw[split_stat_slots[i]] = local_consumed[i]
                 _advance(i)
             return max_fetch_ms, max_tx_ms, max_queue_wait_ms
 
         def _emit_block(i: int) -> dict[str, Any]:
             buf = _pack_buffer(i)
-            tokens, starts = buf["tokens"], buf["starts"]
+            starts = buf.starts
             # doc_ids label document segments within the block; 0 also covers
             # the continuation of a document begun in a prior block.
             doc_ids = torch.zeros(pack_len, dtype=torch.int64)
@@ -3199,19 +4722,16 @@ class StreamingDataset(IterableDataset):
             doc_ids[doc_starts] = 1
             doc_ids.cumsum_(dim=0)  # cumulative sum marks document boundaries
             block = {
-                "input_ids": torch.tensor(tokens[:pack_len], dtype=torch.int64),
+                "input_ids": buf.tokens.take(pack_len),
                 "doc_ids": doc_ids,
             }
-            if self._pack_label_column is not None:
-                labels = buf["labels"]
-                block["labels"] = torch.tensor(labels[:pack_len], dtype=torch.int64)
-                del labels[:pack_len]
-            del tokens[:pack_len]
+            if buf.labels is not None:
+                block["labels"] = buf.labels.take(pack_len)
             # Shift start boundaries for the next call.
-            buf["starts"] = [s - pack_len for s in starts if s >= pack_len]
+            buf.starts = [s - pack_len for s in starts if s >= pack_len]
             return block
 
-        committed_buffers: dict[int, dict[str, list[int]]] = {}
+        committed_buffers: dict[int, _PackedBuffer] = {}
 
         def _commit_pack_state(i: int) -> None:
             # Filling a cycle can change every split. After the first yield,
@@ -3219,9 +4739,7 @@ class StreamingDataset(IterableDataset):
             changed = pack_buffers.keys() if i == 0 else (my_splits[i],)
             for split in changed:
                 buffer = pack_buffers[split]
-                committed_buffers[split] = _copy_pack_buffer(
-                    buffer, labeled=self._pack_label_column is not None
-                )
+                committed_buffers[split] = buffer.snapshot()
             self._pack_consumed = list(pack_consumed)
             self._pack_buffers = committed_buffers.copy()
             self._pack_blocks_emitted = list(pack_blocks_emitted)
@@ -3234,7 +4752,6 @@ class StreamingDataset(IterableDataset):
                 self._cooked_ref = cooked
                 self._fetch_head_ref = fetch_head
                 self._split_sizes_ref = split_sizes
-                self._local_consumed_ref = local_consumed
 
                 try:
                     for i in range(n):
@@ -3249,6 +4766,7 @@ class StreamingDataset(IterableDataset):
                         # current row becomes durable checkpoint progress.
                         _advance(i)
                         local_consumed[i] += 1
+                        stats_raw[split_stat_slots[i]] = local_consumed[i]
                         pos_consumed[i] = pos + 1
                         split_idx = my_splits[i]
                         self._resume_samples[split_idx] = (
@@ -3317,12 +4835,11 @@ class StreamingDataset(IterableDataset):
 
                             for i in range(n):
                                 buf = _pack_buffer(i)
-                                tokens = buf["tokens"]
-                                if len(tokens) < pack_len:
-                                    padding = pack_len - len(tokens)
-                                    tokens.extend([pad_id] * padding)
-                                    if self._pack_label_column is not None:
-                                        buf["labels"].extend([-100] * padding)
+                                if len(buf.tokens) < pack_len:
+                                    padding = pack_len - len(buf.tokens)
+                                    buf.tokens.pad(pad_id, padding)
+                                    if buf.labels is not None:
+                                        buf.labels.pad(-100, padding)
                                 block = _emit_block(i)
                                 pack_blocks_emitted[my_splits[i]] += 1
                                 # Checkpoint state must advance before yielding so
@@ -3404,13 +4921,12 @@ class StreamingDataset(IterableDataset):
                     # Final stats flush: the per-cycle write above never runs
                     # when iteration ends mid-cycle (e.g. a split whose rows
                     # were all skipped before completing a single cycle), so
-                    # counters like rows_skipped would otherwise be stale.
+                    # unscanned_rows would otherwise be stale.
                     _update_stats(idle=True)
                     self._raw_batches_ref = None
                     self._cooked_ref = None
                     self._fetch_head_ref = None
                     self._split_sizes_ref = None
-                    self._local_consumed_ref = None
                     if self._block_size is not None:
                         # Each _TwoPhaseSplitReader owns a private prefetch
                         # executor; a fresh set is built on every
@@ -3428,21 +4944,17 @@ class StreamingDataset(IterableDataset):
         output.  Accumulates across multiple iterations of the same dataset
         instance and is never reset automatically.
         """
-        if self._raw_batches_ref is not None:
-            return self._bytes_loaded
-        return int(self._worker_stats[4])
+        return int(self._worker_stats.get_obj()[_STAT_BYTES_LOADED])
 
     @property
     def fetch_time(self) -> float:
         """Cumulative seconds spent waiting for data from LanceDB.
 
         Measured per batch in the Stage 1 I/O threads as the total elapsed
-        time of the ``take_offsets`` call.  Accumulates across all splits and
-        all iterations.
+        time of the ``take_offsets`` call and any ``blob_columns`` fetches.
+        Accumulates across all splits and all iterations.
         """
-        if self._raw_batches_ref is not None:
-            return self._fetch_time
-        return self._worker_stats[5] / 1_000_000
+        return self._worker_stats.get_obj()[_STAT_FETCH_NS] / 1_000_000_000
 
     @property
     def transform_time(self) -> float:
@@ -3453,9 +4965,7 @@ class StreamingDataset(IterableDataset):
         conversion when no transform is set).  Accumulates across all splits
         and all iterations.
         """
-        if self._raw_batches_ref is not None:
-            return self._transform_time
-        return self._worker_stats[6] / 1_000_000
+        return self._worker_stats.get_obj()[_STAT_TRANSFORM_NS] / 1_000_000_000
 
     @property
     def raw_queue_depth(self) -> int:
@@ -3466,10 +4976,8 @@ class StreamingDataset(IterableDataset):
         batches.  Returns 0 when not iterating.
         """
         if self._raw_batches_ref is not None:
-            return sum(
-                batch.num_rows for q in self._raw_batches_ref for _, batch, _ in q
-            )
-        return int(self._worker_stats[1])
+            return sum(len(raw.batch) for q in self._raw_batches_ref for _, raw in q)
+        return int(self._worker_stats.get_obj()[_STAT_RAW])
 
     @property
     def prefetch_queue_depth(self) -> int:
@@ -3481,7 +4989,7 @@ class StreamingDataset(IterableDataset):
         """
         if self._cooked_ref is not None:
             return sum(len(q) for q in self._cooked_ref)
-        return int(self._worker_stats[2])
+        return int(self._worker_stats.get_obj()[_STAT_COOKED])
 
     @property
     def unscanned_rows(self) -> int:
@@ -3496,20 +5004,18 @@ class StreamingDataset(IterableDataset):
                 size - head
                 for size, head in zip(self._split_sizes_ref, self._fetch_head_ref)
             )
-        return int(self._worker_stats[0])
+        return int(self._worker_stats.get_obj()[_STAT_UNSCANNED])
 
     @property
     def rows_skipped(self) -> int:
-        """Number of rows dropped because their transform raised an exception.
+        """Number of rows dropped because their transform or blob fetch failed.
 
         Only ever non-zero when ``on_transform_error`` is set to ``"skip"``,
         ``"warn"``, or a callable that returned ``True``.  Accumulates across
         multiple iterations of the same dataset instance and is never reset
         automatically.
         """
-        if self._raw_batches_ref is not None:
-            return self._rows_skipped
-        return int(self._worker_stats[7])
+        return int(self._worker_stats.get_obj()[_STAT_ROWS_SKIPPED])
 
     def _record_latency_observation(
         self,
@@ -3596,7 +5102,7 @@ class StreamingDataset(IterableDataset):
 
     @property
     def rows_filled(self) -> int:
-        """Number of failed transform rows replaced by fill mode.
+        """Number of rows replaced by fill mode after a failed transform or blob fetch.
 
         Accumulates across iterations of the same dataset instance and is
         never reset automatically.
@@ -3610,9 +5116,12 @@ class StreamingDataset(IterableDataset):
         Monotonically increases throughout iteration.  Returns 0 when not
         iterating.
         """
-        if self._local_consumed_ref is not None:
-            return sum(self._local_consumed_ref)
-        return int(self._worker_stats[3])
+        return int(sum(self._worker_stats.get_obj()[_STAT_CONSUMED_BASE:]))
+
+    def _reset_consumed_rows(self) -> None:
+        stats_raw = self._worker_stats.get_obj()
+        for slot in range(_STAT_CONSUMED_BASE, len(stats_raw)):
+            stats_raw[slot] = 0
 
     def __getstate__(self):
         """Support pickling for multi-worker DataLoader (forkserver / spawn).
@@ -3629,6 +5138,8 @@ class StreamingDataset(IterableDataset):
         plan as Arrow data, unless the base table itself is an in-memory table
         rebuilt from Arrow.
         """
+        # A spawned worker has no process group, so it reads the splits resolved here.
+        self._refresh_rank()
         state = self.__dict__.copy()
         # _table: replace with reconnect info (credentials must not be embedded).
         state["_table_name"] = self._table.name
@@ -3671,10 +5182,10 @@ class StreamingDataset(IterableDataset):
             "_cooked_ref",
             "_fetch_head_ref",
             "_split_sizes_ref",
-            "_local_consumed_ref",
         ):
             state[key] = None
         state["_consumer_iterator_lock"] = None
+        state["_constructed_plan"] = None
         # Parent-only observability state: drop callback and retained history so
         # worker pickles stay tiny and non-picklable callbacks work with spawn.
         state["_metrics_callback"] = None
@@ -3701,20 +5212,27 @@ class StreamingDataset(IterableDataset):
 
     def __setstate__(self, state):
         """Reconnect to LanceDB after unpickling in a worker process."""
-        from . import connect as _connect
-
         state = dict(state)
         table_name = state.pop("_table_name")
         table_state = state.pop("_table")
         perm_table_state = state.pop("_perm_table_state", None)
         perm_table_inline = state.pop("_perm_table", None)
         self.__dict__.update(state)
+        self._rank_omitted = getattr(self, "_rank_omitted", False)
+        self._passed_rank_pair = getattr(self, "_passed_rank_pair", (None, None))
+        self._split_ranks = getattr(self, "_split_ranks", None)
+        self._uses_random_seed = getattr(self, "_uses_random_seed", False)
         self._uses_external_plan = getattr(self, "_uses_external_plan", False)
         self._plan_version = getattr(self, "_plan_version", None)
         self._plan_branch = getattr(self, "_plan_branch", None)
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
+        self._blob_columns = getattr(self, "_blob_columns", {})
+        self._read_columns = getattr(self, "_read_columns", self._columns)
+        self._pass_sample_info = getattr(self, "_pass_sample_info", False)
+        self._shared_rows = getattr(self, "_shared_rows", False)
+        self._stop_on_missing_file = getattr(self, "_stop_on_missing_file", False)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(
@@ -3727,11 +5245,11 @@ class StreamingDataset(IterableDataset):
         self._last_sample_metrics = None
         if "_block_perm" in state:
             self._block_perm = self._shuffled_block_order()
-        base_is_memory = False
+        self._base_rebuilt = False
         if self._connection_factory is not None:
             self._table = self._connection_factory(table_name)
         else:
-            base_is_memory = (
+            self._base_rebuilt = (
                 table_state is not None and table_state.get("kind") == "memory"
             )
             self._table = _table_from_pickle_state(table_state)
@@ -3741,11 +5259,7 @@ class StreamingDataset(IterableDataset):
             self._plan_version = nested_state.get("checkout_version")
             self._plan_branch = nested_state.get("branch")
         elif perm_table_inline is not None:
-            perm_name, perm_data = perm_table_inline
-            if base_is_memory:
-                # Rebuilt from Arrow, so the recorded pin cannot resolve on it.
-                perm_data = _drop_base_version(perm_data)
-            self._perm_table = _connect("memory://").create_table(perm_name, perm_data)
+            self._perm_table = self._open_inline_plan(*perm_table_inline)
         else:
             # 2-phase mode never builds a permutation table.
             self._perm_table = None
@@ -3762,14 +5276,21 @@ class StreamingDataset(IterableDataset):
         boundary, so calling this method after one has started raises
         ``RuntimeError`` instead of returning stale producer state.
 
-        In row mode, the returned dict is topology-independent at global step
-        boundaries. ``positions_consumed_per_split`` records how far each
-        split's permutation has advanced, which can differ from the sample
-        count when ``on_transform_error`` skips rows. ``StreamingDataLoader``
-        combines worker state in its parent process. Combine state dicts from
-        every rank with
-        [merge_state_dicts][lancedb.streaming.StreamingDataset.merge_state_dicts]
-        before resuming on a different topology.
+        The dict records this reader's ``rank`` and ``owned_splits``
+        (including splits with no progress). In row mode,
+        ``positions_consumed_per_split`` records how far each split's
+        permutation has advanced, which can differ from the sample count
+        when ``on_transform_error`` skips rows.
+
+        Entries for unowned splits are estimates, not recorded progress. One
+        rank's state can be right for the other ranks only if all ranks have taken
+        the same number of steps. The estimates can also lag behind after
+        ``load_state_dict`` or when using
+        [StreamingDataLoader][lancedb.streaming.StreamingDataLoader], which
+        replays rows on the other ranks. The safe way to resume is to combine the
+        state dicts from every rank with
+        [merge_state_dicts][lancedb.streaming.StreamingDataset.merge_state_dicts],
+        which takes each split only from its owners.
 
         Packed state includes partial token buffers and emitted block counts
         for every logical split. When packing is sharded, merge every rank
@@ -3787,6 +5308,8 @@ class StreamingDataset(IterableDataset):
                 f"{self._checkpoint_invalid_reason}. Load the last valid "
                 "checkpoint into a fresh dataset before continuing."
             )
+        if not self._consumer_iterator_active:
+            self._refresh_rank()
         state = self._checkpoint_snapshot()
         if self._pack_sequences is not None:
             rank_blocks = [
@@ -3809,12 +5332,16 @@ class StreamingDataset(IterableDataset):
                     "split assigned to this rank has the same consumed-sample "
                     "count. Consume more batches before calling state_dict()."
                 )
-        return state
+        return dict(
+            state,
+            rank=self._rank,
+            owned_splits=list(self._rank_splits),
+        )
 
     @property
     def _perm_fingerprint(self) -> str:
         """Cheap identity check for the built permutation, computed once and cached
-        (``_perm_table`` never changes after construction).
+        (``_perm_table`` never changes after construction for a ``split_strategy``).
 
         Only meaningful -- and only recorded in a checkpoint -- for the
         ``split_strategy`` path (see ``_checkpoint_snapshot``): ``num_splits``/
@@ -3835,7 +5362,9 @@ class StreamingDataset(IterableDataset):
             arrow_tbl = self._perm_table.to_arrow()
             hasher = hashlib.sha256()
             hasher.update(str(arrow_tbl.num_rows).encode())
-            for name in ("row_id", "split_id"):
+            entry_columns, window_shape = _plan_entries(arrow_tbl.schema)
+            hasher.update(window_shape)
+            for name in (*entry_columns, "split_id"):
                 column = arrow_tbl.column(name).combine_chunks()
                 hasher.update(column.to_numpy(zero_copy_only=False).tobytes())
             self._perm_fingerprint_cache = hasher.hexdigest()
@@ -3846,6 +5375,23 @@ class StreamingDataset(IterableDataset):
         if self._block_size is None:
             return {}
         return {key: getattr(self, f"_{key}") for key in _TWO_PHASE_CHECKPOINT_KEYS}
+
+    def _fixed_splits_checkpoint_config(self) -> dict:
+        """Recorded only when splits are fixed across epochs.
+
+        Checkpoints without the key were saved with splits that change per epoch.
+        """
+        if self._reshuffle_splits_per_epoch:
+            return {}
+        return {"reshuffle_splits_per_epoch": False}
+
+    def _check_fixed_splits_checkpoint_config(self, state: dict, source: str) -> None:
+        saved = state.get("reshuffle_splits_per_epoch", True)
+        if saved != self._reshuffle_splits_per_epoch:
+            raise ValueError(
+                f"reshuffle_splits_per_epoch mismatch: {source} has {saved}, "
+                f"current dataset has {self._reshuffle_splits_per_epoch}"
+            )
 
     def _check_two_phase_checkpoint_config(self, state: dict, source: str) -> None:
         ours = self._two_phase_checkpoint_config()
@@ -3925,6 +5471,24 @@ class StreamingDataset(IterableDataset):
                 "rows."
             )
 
+    def _projected_schema(self, provenance_table, base_only: bool) -> pa.Schema:
+        """The schema that identifies this dataset's columns in a checkpoint.
+
+        Windows with offsets have mask columns that the base table does not, so
+        their schema comes from the permutation. Other plans use the base table's.
+        """
+        if (
+            self._perm_table is None
+            or "window_anchor" not in self._perm_table.schema.names
+        ):
+            return _resolve_output_schema(
+                provenance_table, self._columns, base_only=base_only
+            )
+        windows = Permutation.from_tables(self._table, self._perm_table)
+        if self._columns is not None:
+            windows = windows.select_columns(self._columns)
+        return windows.schema
+
     def _ensure_output_schema_fingerprint(self) -> str:
         if self._output_schema_fingerprint is None:
             base_version, _ = _extract_plan_base_pin(self._perm_table)
@@ -3933,9 +5497,7 @@ class StreamingDataset(IterableDataset):
                 self._table, self._table_version, self._table_branch, strict=base_only
             )
             self._output_schema_fingerprint = _schema_fingerprint(
-                _resolve_output_schema(
-                    provenance_table, self._columns, base_only=base_only
-                )
+                self._projected_schema(provenance_table, base_only)
             )
         return self._output_schema_fingerprint
 
@@ -3958,7 +5520,11 @@ class StreamingDataset(IterableDataset):
     def _checkpoint_provenance(self) -> dict:
         """Versioned provenance metadata binding a checkpoint to its dataset."""
         return {
-            "checkpoint_version": CHECKPOINT_VERSION,
+            "checkpoint_version": (
+                CHECKPOINT_VERSION
+                if self._reshuffle_splits_per_epoch
+                else _FIXED_SPLITS_CHECKPOINT_VERSION
+            ),
             "table_id": self._table_id,
             "table_uri_fingerprint": self._table_uri_fingerprint,
             "table_generation": self._table_generation,
@@ -3981,8 +5547,11 @@ class StreamingDataset(IterableDataset):
         *,
         allow_compaction: bool,
         require_identity: bool = True,
-    ) -> int:
-        """Validate schema version and provenance fields without mutating self."""
+    ) -> list[int]:
+        """Validate schema version and provenance fields without mutating self.
+
+        Returns the compaction versions between the checkpoint and this dataset.
+        """
         checkpoint_version = _parse_checkpoint_version(state, source)
         for key in ("num_splits", "shuffle_seed"):
             if key not in state:
@@ -4012,6 +5581,7 @@ class StreamingDataset(IterableDataset):
 
         ours = self._checkpoint_provenance()
         compaction_advanced = False
+        compactions: list[int] = []
         for key in _CHECKPOINT_PROVENANCE_KEYS:
             if key not in state:
                 if checkpoint_version >= 2:
@@ -4046,7 +5616,7 @@ class StreamingDataset(IterableDataset):
                     # always blocks a resume across compaction.
                     and not _filter_uses_physical_row_ids(self._filter)
                     and _is_compaction_only_version_advance(
-                        self._table, saved_val, cur_val
+                        self._table, saved_val, cur_val, compactions
                     )
                 ):
                     compaction_advanced = True
@@ -4073,6 +5643,9 @@ class StreamingDataset(IterableDataset):
                     expected_gen = self._timestamp_generation(
                         state["table_version"] if compaction_advanced else None
                     )
+                if compaction_advanced and expected_gen is None:
+                    # Raises a clearer error if the version was cleaned up.
+                    self._open_saved_version(state["table_version"])
                 if require_identity and (saved_val is None or expected_gen is None):
                     raise ValueError(
                         "table_generation is unavailable; cannot verify "
@@ -4089,9 +5662,10 @@ class StreamingDataset(IterableDataset):
                     f"{key} mismatch: {source} has {saved_val!r}, "
                     f"current dataset has {cur_val!r}"
                 )
-        return checkpoint_version
+        self._check_fixed_splits_checkpoint_config(state, source)
+        return compactions
 
-    def _checkpoint_snapshot(self) -> dict:
+    def _checkpoint_snapshot(self, *, packed_buffer_snapshots: bool = False) -> dict:
         # Only recorded for external plans and split_strategy: split_random /
         # split_sequential are already pinned by shuffle_seed/num_splits below,
         # and row ids are not stable across compaction by default, so
@@ -4106,6 +5680,7 @@ class StreamingDataset(IterableDataset):
                 "num_splits": self._num_splits,
                 **plan_identity,
                 **self._two_phase_checkpoint_config(),
+                **self._fixed_splits_checkpoint_config(),
                 "epoch": self._epoch,
                 "pack_sequences": self._pack_sequences,
                 **(
@@ -4118,7 +5693,16 @@ class StreamingDataset(IterableDataset):
                 "blocks_per_epoch": self._blocks_per_epoch,
                 "samples_consumed_per_split": list(self._pack_consumed),
                 "blocks_emitted_per_split": list(self._pack_blocks_emitted),
-                "pack_buffers": deepcopy(self._pack_buffers),
+                # Worker transport is private and can keep numeric buffers.
+                # Public checkpoints always retain the existing list format.
+                "pack_buffers": {
+                    split: (
+                        buffer.snapshot()
+                        if packed_buffer_snapshots
+                        else buffer.to_checkpoint()
+                    )
+                    for split, buffer in self._pack_buffers.items()
+                },
             }
         samples = [
             self._resume_samples.get(split, self._resume_offset)
@@ -4134,6 +5718,7 @@ class StreamingDataset(IterableDataset):
             "num_splits": self._num_splits,
             **plan_identity,
             **self._two_phase_checkpoint_config(),
+            **self._fixed_splits_checkpoint_config(),
             "epoch": self._epoch,
             "samples_consumed_per_split": samples,
             "positions_consumed_per_split": positions,
@@ -4236,8 +5821,10 @@ class StreamingDataset(IterableDataset):
                     buffer = buffers.get(split, buffers.get(str(split)))
                     if buffer is None:
                         self._pack_buffers.pop(split, None)
+                    elif isinstance(buffer, _PackedBuffer):
+                        self._pack_buffers[split] = buffer.snapshot()
                     else:
-                        self._pack_buffers[split] = _copy_pack_buffer(
+                        self._pack_buffers[split] = _PackedBuffer.from_checkpoint(
                             buffer, labeled=self._pack_label_column is not None
                         )
             self._consumer_checkpoint_requires_uniform |= require_uniform
@@ -4259,11 +5846,38 @@ class StreamingDataset(IterableDataset):
         )
         self._consumer_checkpoint_requires_uniform |= require_uniform
 
+    # The plan as built by the constructor, while another version is read.
+    _constructed_plan: Optional[dict] = None
+
+    def _open_saved_version(self, version: int):
+        try:
+            return _checkout_private_snapshot(
+                self._table, version, self._table_branch, strict=True
+            )
+        except Exception as e:
+            raise _cleaned_up_error(version, self._table_version) from e
+
+    def _read_saved_version(self, version: int) -> None:
+        """Rebuild the plan on ``version``, where the rows have their old order.
+
+        Reads follow the version recorded in the plan, so ``self._table``,
+        which the caller may still be using, stays where it is.
+        """
+        self._constructed_plan = {k: getattr(self, k) for k in _PLAN_ATTRIBUTES}
+        snapshot = self._open_saved_version(version)
+        self._perm_table = self._build_plan(snapshot)
+        self._table_version = version
+        self._table_generation = _generation_for_version(snapshot, version)
+        if self._estimates_blocks:
+            self._blocks_per_epoch = self._estimate_blocks_per_epoch()
+
     def load_state_dict(self, state: dict) -> None:
         """Resume from a previously snapshotted state.
 
         Checkpoints emitted by ``state_dict()`` carry
-        ``checkpoint_version == 2`` along with dataset provenance metadata:
+        ``checkpoint_version == 2`` (``3`` with
+        ``reshuffle_splits_per_epoch=False``, so that readers limited to
+        version 2 reject it) along with dataset provenance metadata:
         base-table identity (``table_id``, ``table_uri_fingerprint``,
         ``table_generation``, ``table_version``, ``table_branch``),
         ``filter``, ``columns``, ``output_schema_fingerprint``, ``shuffle``,
@@ -4282,6 +5896,14 @@ class StreamingDataset(IterableDataset):
         references ``_rowid`` or ``_rowaddr``, because compaction can
         renumber them.
 
+        Compaction can also change the row order. If it did, this dataset reads
+        the version the checkpoint was saved on, which has the same rows in the
+        old order. This includes a checkpoint from the start of an epoch. The
+        table passed to the constructor does not change version. Keep the saved
+        version until the epoch ends: ``ValueError`` is raised if it was cleaned
+        up. ``RuntimeError`` is raised if this would change the version under a
+        running iterator.
+
         Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
         backward-compatible: fields present in the legacy dict are validated,
         while newly added v2 provenance fields are not required.
@@ -4293,10 +5915,40 @@ class StreamingDataset(IterableDataset):
         ``blocks_per_epoch``, and ``epoch``. Checkpoints from a ``block_size``
         dataset pin ``block_size``, ``shuffle``, ``max_shuffle_distance``, and
         ``reshuffle_blocks_per_epoch``, and are rejected by a 1-phase dataset
-        and vice versa.
+        and vice versa. Checkpoints saved with
+        ``reshuffle_splits_per_epoch=False`` pin that setting; those without
+        the field were saved with the default.
         """
-        self._validate_checkpoint_provenance(state, "checkpoint", allow_compaction=True)
+        previous = {
+            k: getattr(self, k) for k in (*_PLAN_ATTRIBUTES, "_constructed_plan")
+        }
+        self.__dict__.update(self._constructed_plan or {})
+        try:
+            compactions = self._validate_checkpoint_provenance(
+                state, "checkpoint", allow_compaction=True
+            )
+            # Also at the start and the end of an epoch: ``state`` may come from
+            # one of several ranks, and the others can be part way through.
+            keeps_order = all(
+                _compaction_keeps_row_order(self._table, version)
+                for version in compactions
+            )
+            version = self._table_version if keeps_order else state["table_version"]
+            if version != previous["_table_version"] and self._consumer_iterator_active:
+                raise RuntimeError(
+                    f"this checkpoint needs table version {version}, but a running "
+                    f"iterator reads version {previous['_table_version']}. Close the "
+                    "iterator, then call load_state_dict() again"
+                )
+            if not keeps_order:
+                self._read_saved_version(version)
+            self._load_progress(state)
+        except BaseException:
+            self.__dict__.update(previous)
+            raise
 
+    def _load_progress(self, state: dict) -> None:
+        """Replace the read positions with those in ``state``."""
         if "pack_buffers" in state or self._pack_sequences is not None:
             for key in (
                 "pack_sequences",
@@ -4319,7 +5971,7 @@ class StreamingDataset(IterableDataset):
             new_pack_consumed = [int(c) for c in samples]
             new_pack_emitted = [int(c) for c in emitted]
             new_pack_buffers = {
-                int(g): _copy_pack_buffer(
+                int(g): _PackedBuffer.from_checkpoint(
                     b, labeled=self._pack_label_column is not None
                 )
                 for g, b in state["pack_buffers"].items()
@@ -4365,25 +6017,29 @@ class StreamingDataset(IterableDataset):
 
     @staticmethod
     def merge_state_dicts(states: list[dict]) -> dict:
-        """Merge state dicts saved by different ranks into one exact state.
+        """Combine per-rank checkpoints for resuming on any supported topology.
 
-        In row mode, each rank records exact consumer-committed progress for
-        its own splits and lower bounds for the rest, so elementwise maxima
-        recover both sample counts and permutation positions. In packed mode,
-        the state that emitted the most blocks for each logical split supplies
-        that split's permutation position and partial token buffer. Packed
-        states must cover every rank at the same global step.
+        Take each split's progress from its owners. Every split must have an
+        owner, and readers that share a split must agree on its progress. Save
+        the dataset states at the same trainer checkpoint as the model and
+        optimizer. The merge compares data cursors and cannot verify the
+        trainer step.
 
-        Raises ``ValueError`` if the states are empty, were not produced by
-        the same run, or do not represent the same global step.
+        In row mode, progress is the sample count and permutation position.
+        Distinct splits can have different progress. In packed mode, progress
+        is the emitted-block count, consumed-sample count, and partial token
+        buffer. The emitted-block counts must also agree across splits.
 
-        The merge is always all-to-all and topology-agnostic: collect the
-        ``state_dict()`` from every rank of the *previous* run into
-        one list, merge that whole list, and hand the identical merged result
-        to every rank of the *next* run — regardless of whether the
-        topology grew, shrank, or stayed the same. There is no pairwise or
-        subset merging step, because each split's exact state is only known to
-        whichever iterator owned that split.
+        Raises ``ValueError`` for empty input, incompatible checkpoints,
+        missing split coverage, or conflicting progress. Merging only legacy
+        checkpoints without ownership keeps the furthest progress for each
+        split, with a warning. Mixing legacy and ownership-aware checkpoints
+        raises ``ValueError``.
+
+        Collect the ``state_dict()`` from every rank of the previous run in
+        one list, then pass the result to ``load_state_dict()`` on every rank
+        of the resumed run. An ownership-aware result represents the entire
+        checkpoint and carries no individual rank assignment.
 
         Examples
         --------
@@ -4397,19 +6053,18 @@ class StreamingDataset(IterableDataset):
             ds.load_state_dict(merged)  # same dict on every rank
         ```
 
-        The rank count on either side never affects the merge itself, since
-        ``merge_state_dicts`` only cares about the list of states it is
-        given.  Each split's position is recovered by elementwise maximum;
-        here rank 0 owned split 0 (and skipped two rows there) while rank 1
+        Here rank 0 owned split 0 (and skipped two rows there) while rank 1
         owned split 1 (and skipped one row):
 
         >>> rank0 = {
         ...     "shuffle_seed": 0, "num_splits": 2, "epoch": 0,
+        ...     "rank": 0, "owned_splits": [0],
         ...     "samples_consumed_per_split": [3, 3],
         ...     "positions_consumed_per_split": [5, 3],
         ... }
         >>> rank1 = {
         ...     "shuffle_seed": 0, "num_splits": 2, "epoch": 0,
+        ...     "rank": 1, "owned_splits": [1],
         ...     "samples_consumed_per_split": [3, 3],
         ...     "positions_consumed_per_split": [3, 4],
         ... }
@@ -4442,6 +6097,13 @@ class StreamingDataset(IterableDataset):
 
         for state in states[1:]:
             state_version = _parse_checkpoint_version(state, "state dict")
+            # Absent on purpose in some states, so compare presence too.
+            for key in (*_TWO_PHASE_CHECKPOINT_KEYS, "reshuffle_splits_per_epoch"):
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
+                    raise ValueError(
+                        f"{key} mismatch across state dicts: "
+                        f"{state.get(key)} != {first.get(key)}"
+                    )
             if state_version != first_version:
                 raise ValueError(
                     "checkpoint_version mismatch across state dicts: "
@@ -4455,13 +6117,6 @@ class StreamingDataset(IterableDataset):
                         )
             if ("pack_buffers" in state) != packed:
                 raise ValueError("cannot merge packed and unpacked state dicts")
-            # Absent on purpose in 1-phase states, so compare presence too.
-            for key in _TWO_PHASE_CHECKPOINT_KEYS:
-                if (key in state) != (key in first) or state.get(key) != first.get(key):
-                    raise ValueError(
-                        f"{key} mismatch across state dicts: "
-                        f"{state.get(key)} != {first.get(key)}"
-                    )
             for key in ("perm_fingerprint", *_EXTERNAL_PLAN_CHECKPOINT_KEYS):
                 if (key in state) != (key in first) or state.get(key) != first.get(key):
                     raise ValueError(
@@ -4481,6 +6136,26 @@ class StreamingDataset(IterableDataset):
                         f"{state.get(key)!r} != {first.get(key)!r}"
                     )
 
+        ownership_aware = "owned_splits" in first
+        if any(("owned_splits" in state) != ownership_aware for state in states):
+            raise ValueError(
+                "cannot merge legacy checkpoints with ownership-aware checkpoints"
+            )
+        merged = dict(first)
+        if ownership_aware:
+            if any(state["owned_splits"] is None for state in states):
+                if len(states) == 1:
+                    return merged
+                raise ValueError("an already merged checkpoint must be loaded directly")
+            merged.pop("rank", None)
+            merged["owned_splits"] = None
+        else:
+            warnings.warn(
+                "Merging legacy StreamingDataset checkpoints without split "
+                "ownership using the legacy merge rules. Ownership cannot be verified.",
+                stacklevel=2,
+            )
+
         if packed:
             num_splits = first["num_splits"]
             for state in states:
@@ -4493,28 +6168,37 @@ class StreamingDataset(IterableDataset):
                             f"{key} must contain one entry per logical split"
                         )
 
+            def packed_progress(state: dict, split: int) -> dict[str, Any]:
+                buffers = state["pack_buffers"]
+                return {
+                    "blocks emitted": state["blocks_emitted_per_split"][split],
+                    "samples consumed": state["samples_consumed_per_split"][split],
+                    "pack buffer": buffers.get(split, buffers.get(str(split))),
+                }
+
+            if ownership_aware:
+                progress_by_split = _owned_split_progress(
+                    states, num_splits, packed_progress
+                )
+            else:
+                progress_by_split = [
+                    max(
+                        (packed_progress(state, split) for state in states),
+                        key=lambda progress: (
+                            progress["blocks emitted"],
+                            progress["samples consumed"],
+                        ),
+                    )
+                    for split in range(num_splits)
+                ]
+
             merged_consumed = []
             merged_emitted = []
             merged_buffers = {}
-            for split in range(num_splits):
-                owner = states[0]
-                owner_progress = (
-                    owner["blocks_emitted_per_split"][split],
-                    owner["samples_consumed_per_split"][split],
-                )
-                for state in states[1:]:
-                    progress = (
-                        state["blocks_emitted_per_split"][split],
-                        state["samples_consumed_per_split"][split],
-                    )
-                    if progress > owner_progress:
-                        owner = state
-                        owner_progress = progress
-                merged_consumed.append(owner["samples_consumed_per_split"][split])
-                merged_emitted.append(owner["blocks_emitted_per_split"][split])
-                buffer = owner["pack_buffers"].get(
-                    split, owner["pack_buffers"].get(str(split))
-                )
+            for split, progress in enumerate(progress_by_split):
+                merged_consumed.append(progress["samples consumed"])
+                merged_emitted.append(progress["blocks emitted"])
+                buffer = progress["pack buffer"]
                 if buffer is not None:
                     merged_buffers[split] = deepcopy(buffer)
 
@@ -4524,7 +6208,6 @@ class StreamingDataset(IterableDataset):
                     "step or do not cover every rank"
                 )
 
-            merged = dict(first)
             merged["samples_consumed_per_split"] = merged_consumed
             merged["blocks_emitted_per_split"] = merged_emitted
             merged["pack_buffers"] = merged_buffers
@@ -4544,18 +6227,36 @@ class StreamingDataset(IterableDataset):
                     "per logical split"
                 )
 
-        merged = dict(first)
-        merged["samples_consumed_per_split"] = [
-            max(per_split)
-            for per_split in zip(
-                *(state["samples_consumed_per_split"] for state in states)
-            )
-        ]
+        if ownership_aware:
+
+            def row_progress(state: dict, split: int) -> dict[str, Any]:
+                samples = state["samples_consumed_per_split"]
+                positions = state.get("positions_consumed_per_split", samples)
+                return {
+                    "samples consumed": samples[split],
+                    "position": positions[split],
+                }
+
+            progress_by_split = _owned_split_progress(states, num_splits, row_progress)
+            merged["samples_consumed_per_split"] = [
+                progress["samples consumed"] for progress in progress_by_split
+            ]
+            merged["positions_consumed_per_split"] = [
+                progress["position"] for progress in progress_by_split
+            ]
+            return merged
+
         all_positions = [
             state.get(
                 "positions_consumed_per_split", state["samples_consumed_per_split"]
             )
             for state in states
+        ]
+        merged["samples_consumed_per_split"] = [
+            max(per_split)
+            for per_split in zip(
+                *(state["samples_consumed_per_split"] for state in states)
+            )
         ]
         merged["positions_consumed_per_split"] = [
             max(per_split) for per_split in zip(*all_positions)
@@ -4577,16 +6278,23 @@ class StreamingDataLoader(DataLoader):
     With more than one worker, row-mode ``state_dict()`` is available only at
     complete logical step boundaries, when every split assigned to the rank has
     the same consumed-sample count. Packed checkpoints require equal emitted-block
-    counts across the rank's splits for any worker count. ``persistent_workers=True``
-    is not supported because prefetched worker copies cannot be restored from
-    parent-committed state. If batch collation raises, checkpointing remains
-    invalid for that dataset instance; restore the last valid checkpoint into a
-    fresh dataset before continuing.
+    counts across the rank's splits for any worker count. If batch collation
+    raises, checkpointing remains invalid for that dataset instance; restore the
+    last valid checkpoint into a fresh dataset before continuing.
     Only one active iterator may own a dataset at a time, including when worker
     processes are used. Exhausting or explicitly shutting down the iterator
     releases that ownership. ``drop_last=True`` is not supported because worker
     replicas discard incomplete tails independently, which cannot produce a
     topology-independent checkpoint.
+
+    To train for several epochs with one loader, call
+    [set_epoch][lancedb.streaming.StreamingDataLoader.set_epoch] before each one.
+    Iterating again without it continues from the last batch returned, so a
+    finished epoch yields nothing. With ``persistent_workers=True`` the worker
+    processes keep running between epochs, with their open tables and caches.
+    Each iteration sends them the row order and position to read from, so the
+    batches and checkpoints are the same as with new workers. After an error, the
+    next iteration starts new workers.
 
     Parameters are the same as ``torch.utils.data.DataLoader`` except that
     ``dataset`` must be a
@@ -4625,11 +6333,6 @@ class StreamingDataLoader(DataLoader):
                 "StreamingDataLoader requires in_order=True for deterministic "
                 "consumer checkpoints"
             )
-        if kwargs.get("persistent_workers", False):
-            raise ValueError(
-                "StreamingDataLoader does not support persistent_workers=True "
-                "because worker prefetch state cannot be reset from a checkpoint"
-            )
         self._streaming_dataset = dataset
         super().__init__(_StreamingDatasetAdapter(dataset), *args, **kwargs)
         # Fill the default only after DataLoader has handled an explicit context;
@@ -4643,6 +6346,64 @@ class StreamingDataLoader(DataLoader):
                 "topology-independently"
             )
         self.collate_fn = _CheckpointCollate(self.collate_fn)
+        self._assignment_dir: Optional[tempfile.TemporaryDirectory] = None
+        self._worker_table_version: Optional[int] = None
+
+    def set_epoch(self, epoch: int) -> None:
+        """Move the dataset to the start of ``epoch``.
+
+        The next iteration yields the same batches as a new
+        [StreamingDataset][lancedb.streaming.StreamingDataset] created with this
+        ``epoch`` on the same table version. Rows added to the table since the
+        dataset was created are not read. If ``permutation_table`` or
+        ``split_strategy`` defines the row order, every epoch has the same order.
+
+        Setting the current epoch does nothing, so a training loop can call this
+        before every epoch, including the one it resumes from a checkpoint.
+        Rows left over from the previous epoch are skipped.
+
+        To resume from a checkpoint, call ``set_epoch(state["epoch"])`` before
+        ``dataset.load_state_dict(state)``, then start the loop at that epoch.
+
+        Raises ``RuntimeError`` if an iterator is still running.
+
+        Parameters
+        ----------
+        epoch:
+            The epoch to read next, combined with the dataset's ``shuffle_seed``.
+
+        Examples
+        --------
+        >>> # loader = StreamingDataLoader(
+        >>> #     dataset, batch_size=8, num_workers=2, persistent_workers=True
+        >>> # )
+        >>> # for epoch in range(3):
+        >>> #     loader.set_epoch(epoch)
+        >>> #     for batch in loader:
+        >>> #         train_step(batch)
+        """
+        self._streaming_dataset._start_epoch(epoch)
+
+    def _prepare_persistent_workers(self) -> None:
+        """Send running workers their next assignment, or get ready to start some."""
+        dataset = self._streaming_dataset
+        # Workers opened the tables for the version that they were started with.
+        if self._worker_table_version != dataset._table_version:
+            self._stop_persistent_workers()
+        adapter = cast(_StreamingDatasetAdapter, self.dataset)
+        if self._iterator is None:
+            self._assignment_dir = tempfile.TemporaryDirectory(
+                prefix="lancedb-workers-", ignore_cleanup_errors=True
+            )
+            self._worker_table_version = dataset._table_version
+            adapter.assignments = _WorkerAssignments(self._assignment_dir.name)
+        else:
+            cast(_WorkerAssignments, adapter.assignments).publish(dataset)
+
+    def _stop_persistent_workers(self) -> None:
+        iterator, self._iterator = self._iterator, None
+        if iterator is not None:
+            iterator._shutdown_workers()
 
     def __iter__(self):
         dataset = self._streaming_dataset
@@ -4650,6 +6411,7 @@ class StreamingDataLoader(DataLoader):
         owner_token = None
         try:
             owner_token = dataset._acquire_consumer_iterator()
+            dataset._refresh_rank()
             state = dataset._checkpoint_snapshot()
             packed = dataset._pack_sequences is not None
             if packed:
@@ -4671,11 +6433,22 @@ class StreamingDataLoader(DataLoader):
                         "splits assigned to this rank have equal consumed-sample "
                         "counts"
                     )
+            dataset._reset_consumed_rows()
+            if self.persistent_workers:
+                try:
+                    self._prepare_persistent_workers()
+                    iterator = super().__iter__()
+                except BaseException:
+                    self._stop_persistent_workers()
+                    raise
+            else:
+                iterator = super().__iter__()
             return _ConsumerCommitIterator(
-                super().__iter__(),
+                iterator,
                 dataset,
                 owner_token=owner_token,
                 require_uniform=self.num_workers > 1 or packed,
+                persistent_loader=self if self.persistent_workers else None,
             )
         except BaseException:
             if owner_token is not None:

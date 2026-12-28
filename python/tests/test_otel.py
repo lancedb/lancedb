@@ -99,3 +99,199 @@ def test_instrument_warns_when_recorder_unavailable(monkeypatch):
     provider = MeterProvider(metric_readers=[reader])
     with pytest.warns(UserWarning, match="recorder"):
         assert otel.instrument_lancedb_metrics(provider) is False
+
+
+def test_instrument_lancedb_metrics_reuses_snapshot_per_collection(monkeypatch):
+    pytest.importorskip("opentelemetry.sdk.metrics")
+    from types import SimpleNamespace
+
+    import lancedb.otel as otel
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    catalog = [
+        SimpleNamespace(name="test_counter", kind="counter", unit="1", description="c"),
+        SimpleNamespace(name="test_gauge", kind="gauge", unit="1", description="g"),
+        SimpleNamespace(name="test_hist", kind="histogram", unit="s", description="h"),
+    ]
+    calls = 0
+
+    def fake_snapshot():
+        nonlocal calls
+        calls += 1
+        n = calls
+        return [
+            SimpleNamespace(name="test_counter", value=n, attributes={"op": "read"}),
+            SimpleNamespace(name="test_gauge", value=n, attributes={"op": "read"}),
+            SimpleNamespace(
+                name="test_hist",
+                buckets=[("+Inf", n)],
+                count=n,
+                sum=n * 0.5,
+                attributes={"op": "read"},
+            ),
+        ]
+
+    monkeypatch.setattr(otel, "_INSTRUMENTED", False)
+    monkeypatch.setattr(otel, "register_lancedb_metrics_recorder", lambda: True)
+    monkeypatch.setattr(otel, "lancedb_metrics_catalog", lambda: catalog)
+    monkeypatch.setattr(otel, "snapshot_lancedb_metrics", fake_snapshot)
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    assert otel.instrument_lancedb_metrics(provider) is True
+
+    first = _metrics_by_name(reader)
+    assert calls == 1
+    assert list(first["test_counter"].data.data_points)[0].value == 1
+    assert list(first["test_gauge"].data.data_points)[0].value == 1
+    assert list(first["test_hist_bucket"].data.data_points)[0].value == 1
+    assert list(first["test_hist_count"].data.data_points)[0].value == 1
+    assert list(first["test_hist_sum"].data.data_points)[0].value == 0.5
+
+    second = _metrics_by_name(reader)
+    assert calls == 2
+    assert list(second["test_counter"].data.data_points)[0].value == 2
+    assert list(second["test_gauge"].data.data_points)[0].value == 2
+    assert list(second["test_hist_bucket"].data.data_points)[0].value == 2
+    assert list(second["test_hist_count"].data.data_points)[0].value == 2
+    assert list(second["test_hist_sum"].data.data_points)[0].value == 1.0
+
+
+def test_instrument_lancedb_metrics_recovers_after_snapshot_error_and_partial_cycle(
+    monkeypatch,
+):
+    pytest.importorskip("opentelemetry.sdk.metrics")
+    from types import SimpleNamespace
+
+    import lancedb.otel as otel
+
+    catalog = [
+        SimpleNamespace(name="test_counter", kind="counter", unit="1", description="c"),
+        SimpleNamespace(name="test_hist", kind="histogram", unit="s", description="h"),
+    ]
+    recorded_callbacks = {}
+
+    class FakeMeter:
+        def create_observable_counter(self, name, callbacks=None, **_kwargs):
+            recorded_callbacks[name] = callbacks[0]
+
+        def create_observable_gauge(self, name, callbacks=None, **_kwargs):
+            recorded_callbacks[name] = callbacks[0]
+
+    class FakeProvider:
+        def get_meter(self, _name):
+            return FakeMeter()
+
+    calls = 0
+    fail_next = True
+
+    def fake_snapshot():
+        nonlocal calls, fail_next
+        calls += 1
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("snapshot boom")
+        n = calls
+        return [
+            SimpleNamespace(name="test_counter", value=n, attributes={"op": "read"}),
+            SimpleNamespace(
+                name="test_hist",
+                buckets=[("+Inf", n)],
+                count=n,
+                sum=n * 0.5,
+                attributes={"op": "read"},
+            ),
+        ]
+
+    monkeypatch.setattr(otel, "_INSTRUMENTED", False)
+    monkeypatch.setattr(otel, "register_lancedb_metrics_recorder", lambda: True)
+    monkeypatch.setattr(otel, "lancedb_metrics_catalog", lambda: catalog)
+    monkeypatch.setattr(otel, "snapshot_lancedb_metrics", fake_snapshot)
+
+    assert otel.instrument_lancedb_metrics(FakeProvider()) is True
+
+    # Failed snapshot must propagate and leave no stale snapshot cached.
+    with pytest.raises(RuntimeError, match="snapshot boom"):
+        recorded_callbacks["test_counter"](None)
+    assert calls == 1
+
+    # Partial cycle: invoke only the first callback, then restart from it;
+    # the repeated callback must capture a fresh snapshot.
+    obs_partial = recorded_callbacks["test_counter"](None)
+    assert calls == 2
+    assert obs_partial[0].value == 2
+
+    obs_counter = recorded_callbacks["test_counter"](None)
+    obs_bucket = recorded_callbacks["test_hist_bucket"](None)
+    obs_count = recorded_callbacks["test_hist_count"](None)
+    obs_sum = recorded_callbacks["test_hist_sum"](None)
+    assert calls == 3
+    assert obs_counter[0].value == 3
+    assert obs_bucket[0].value == 3
+    assert obs_count[0].value == 3
+    assert obs_sum[0].value == 1.5
+
+
+@pytest.mark.parametrize("fail_count", [1, 2])
+def test_instrument_lancedb_metrics_no_phase_drift_after_initial_snapshot_error(
+    monkeypatch, fail_count
+):
+    pytest.importorskip("opentelemetry.sdk.metrics")
+    from types import SimpleNamespace
+
+    import lancedb.otel as otel
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    catalog = [
+        SimpleNamespace(name="test_counter", kind="counter", unit="1", description="c"),
+        SimpleNamespace(name="test_gauge", kind="gauge", unit="1", description="g"),
+        SimpleNamespace(name="test_hist", kind="histogram", unit="s", description="h"),
+    ]
+    calls = 0
+
+    def fake_snapshot():
+        nonlocal calls
+        calls += 1
+        if calls <= fail_count:
+            raise RuntimeError(f"snapshot fail {calls}")
+        n = calls
+        return [
+            SimpleNamespace(name="test_counter", value=n, attributes={"op": "read"}),
+            SimpleNamespace(name="test_gauge", value=n, attributes={"op": "read"}),
+            SimpleNamespace(
+                name="test_hist",
+                buckets=[("+Inf", n)],
+                count=n,
+                sum=n * 0.5,
+                attributes={"op": "read"},
+            ),
+        ]
+
+    monkeypatch.setattr(otel, "_INSTRUMENTED", False)
+    monkeypatch.setattr(otel, "register_lancedb_metrics_recorder", lambda: True)
+    monkeypatch.setattr(otel, "lancedb_metrics_catalog", lambda: catalog)
+    monkeypatch.setattr(otel, "snapshot_lancedb_metrics", fake_snapshot)
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    assert otel.instrument_lancedb_metrics(provider) is True
+
+    # First scrape fails on the first fail_count snapshot calls; SDK catches
+    # those errors and keeps invoking remaining callbacks in the same cycle.
+    _metrics_by_name(reader)
+    prev_calls = calls
+
+    for _ in range(3):
+        collected = _metrics_by_name(reader)
+        assert calls == prev_calls + 1
+        prev_calls = calls
+        expected = calls
+        assert list(collected["test_counter"].data.data_points)[0].value == expected
+        assert list(collected["test_gauge"].data.data_points)[0].value == expected
+        assert list(collected["test_hist_bucket"].data.data_points)[0].value == expected
+        assert list(collected["test_hist_count"].data.data_points)[0].value == expected
+        assert (
+            list(collected["test_hist_sum"].data.data_points)[0].value == expected * 0.5
+        )

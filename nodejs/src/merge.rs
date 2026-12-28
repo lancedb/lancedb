@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use lancedb::{ipc::ipc_file_to_batches, table::merge::MergeInsertBuilder};
+use lancedb::{
+    ipc::ipc_file_to_batches,
+    table::{BaseTable, merge::MergeInsertBuilder},
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use crate::{error::convert_error, table::MergeResult};
+use crate::{error::convert_error, table::MergeResult, util::schema_to_buffer};
 
 #[napi]
 #[derive(Clone)]
 /// A builder used to create and run a merge insert operation
 pub struct NativeMergeInsertBuilder {
-    pub(crate) inner: MergeInsertBuilder,
+    inner: MergeInsertBuilder,
+    table: Arc<dyn BaseTable>,
+}
+
+impl NativeMergeInsertBuilder {
+    pub(crate) fn new(inner: MergeInsertBuilder, table: Arc<dyn BaseTable>) -> Self {
+        Self { inner, table }
+    }
 }
 
 #[napi]
@@ -59,6 +69,13 @@ impl NativeMergeInsertBuilder {
         this
     }
 
+    /// Return the current schema of the table as an empty Arrow IPC file.
+    #[napi(catch_unwind)]
+    pub async fn schema(&self) -> napi::Result<Buffer> {
+        let schema = self.table.schema().await.map_err(|e| convert_error(&e))?;
+        schema_to_buffer(&schema)
+    }
+
     #[napi(catch_unwind)]
     pub async fn execute(
         &self,
@@ -88,11 +105,5 @@ impl NativeMergeInsertBuilder {
             .await
             .map_err(|e| convert_error(&e))?;
         Ok(res.into())
-    }
-}
-
-impl From<MergeInsertBuilder> for NativeMergeInsertBuilder {
-    fn from(inner: MergeInsertBuilder) -> Self {
-        Self { inner }
     }
 }

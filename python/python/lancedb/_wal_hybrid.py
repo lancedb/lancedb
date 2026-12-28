@@ -165,7 +165,8 @@ def _with_pk_columns(columns, pk_columns: List[str]):
             injected.append(alias)
             stamp_columns.append(alias)
         return result, injected, stamp_columns
-    missing = [c for c in pk_columns if c not in columns]
+    projected = set(columns)
+    missing = [c for c in pk_columns if c not in projected]
     return list(columns) + missing, missing, list(pk_columns)
 
 
@@ -199,7 +200,8 @@ def _stamp_surrogate_row_ids(
             # row that would need one.
             row_ids = pa.array([], type=pa.uint64())
         else:
-            missing = [c for c in pk_columns if c not in table.column_names]
+            schema = table.schema
+            missing = [c for c in pk_columns if not schema.get_all_field_indices(c)]
             if missing:
                 raise ValueError(
                     "hybrid search could not deduplicate: primary key "
@@ -290,7 +292,10 @@ class PkFusion:
         The surrogate is an internal join key, never an answer, and a caller
         who asked for `_rowid` was refused in `for_query`.
         """
-        drop = [c for c in ["_rowid", *self.injected] if c in results.column_names]
+        schema = results.schema
+        drop = [
+            c for c in ["_rowid", *self.injected] if schema.get_all_field_indices(c)
+        ]
         return results.drop(drop) if drop else results
 
 

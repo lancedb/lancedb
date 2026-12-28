@@ -12,6 +12,7 @@ import pyarrow.dataset
 
 from .dependencies import _check_for_pandas, pandas as pd
 from .scannable import _duckdb_relation_to_arrow, _is_duckdb_relation
+from ._blob_cast import _cast_table_with_blobs
 
 COLUMNAR_ARRAY = Union[np.ndarray, pa.Array, pa.ChunkedArray]
 COLUMNAR_MAPPING = Mapping[str, COLUMNAR_ARRAY]
@@ -62,7 +63,7 @@ def _casting_recordbatch_iter(
         if not batch.schema.equals(schema, check_metadata=True):
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                table = pa.Table.from_batches([batch]).cast(schema)
+                table = _cast_table_with_blobs(pa.Table.from_batches([batch]), schema)
             except (
                 pa.ArrowInvalid,
                 pa.ArrowNotImplementedError,

@@ -681,6 +681,49 @@ fn test_mrr_multivector_consensus_dedup_and_return_score() {
     }
 }
 
+#[test]
+fn test_mrr_multivector_preserves_user_score_column() {
+    let ranking = |ids: Vec<u64>, scores: Vec<i32>, dists: Vec<f32>| {
+        RecordBatch::try_from_iter([
+            (ROW_ID, Arc::new(UInt64Array::from(ids)) as ArrayRef),
+            (SCORE_COL, Arc::new(Int32Array::from(scores))),
+            (DIST_COL, Arc::new(Float32Array::from(dists))),
+        ])
+        .unwrap()
+    };
+
+    let lists = [
+        ranking(vec![1, 2], vec![95, 80], vec![0.1, 0.2]),
+        ranking(vec![2, 3], vec![80, 70], vec![0.05, 0.3]),
+    ];
+
+    let rel = MRRReranker::default()
+        .rerank_multivector(&lists, true)
+        .unwrap();
+    assert!(rel.schema().column_with_name(DIST_COL).is_none());
+    assert!(rel.schema().column_with_name(SCORE_COL).is_some());
+    assert!(rel.schema().column_with_name(RELEVANCE_SCORE).is_some());
+    assert_eq!(
+        downcast_array::<UInt64Array>(rel.column_by_name(ROW_ID).unwrap())
+            .values()
+            .as_ref(),
+        &[2, 1, 3]
+    );
+    assert_eq!(
+        downcast_array::<Int32Array>(rel.column_by_name(SCORE_COL).unwrap())
+            .values()
+            .as_ref(),
+        &[80, 95, 70]
+    );
+
+    let empty = lists.each_ref().map(|list| list.slice(0, 0));
+    let empty = MRRReranker::default()
+        .rerank_multivector(&empty, true)
+        .unwrap();
+    assert_eq!(empty.num_rows(), 0);
+    assert_eq!(empty.schema(), rel.schema());
+}
+
 #[tokio::test]
 async fn test_mrr_hybrid_query_embedded_batched_and_output_schema() {
     let conn = connect("memory://").execute().await.unwrap();

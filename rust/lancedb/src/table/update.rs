@@ -71,6 +71,11 @@ impl UpdateBuilder {
     }
 
     /// Executes the update operation.
+    ///
+    /// Returns [`Error::InvalidInput`] if no columns are specified. Fails if this
+    /// handle is checked out to a specific version, including when a concurrent
+    /// checkout lands before the update captures its snapshot. The error is
+    /// [`Error::InvalidInput`] on Embedded and [`Error::NotSupported`] on Enterprise.
     pub async fn execute(mut self) -> Result<UpdateResult> {
         if self.columns.is_empty() {
             Err(Error::InvalidInput {
@@ -98,10 +103,8 @@ pub(crate) async fn execute_update(
     mut update: UpdateBuilder,
 ) -> Result<UpdateResult> {
     update.canonicalize_filter()?;
-    table.dataset.ensure_mutable()?;
-
-    // 1. Snapshot the current dataset
-    let dataset = table.dataset.get().await?;
+    // 1. Capture one writable snapshot of the dataset
+    let dataset = table.dataset.writable_dataset().await?;
     crate::materialized_view::ensure_not_a_view(&table.name, &dataset.schema().metadata, "update")?;
     super::computed_columns::ensure_not_written(
         &arrow_schema::Schema::from(dataset.schema()),

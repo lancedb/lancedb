@@ -1530,15 +1530,6 @@ def test_partial_merge_insert_coerces_blob_v2(tmp_path, source_type, with_ranges
         updates = [{"id": 1, "image": value}, {"id": 2, "image": value}]
     else:
         images = pa.array([value, value], type=source_type)
-        view_storage_types = {
-            pa.binary_view(): pa.large_binary(),
-            pa.string_view(): pa.string(),
-        }
-        if source_type in view_storage_types:
-            try:
-                images.cast(view_storage_types[source_type])
-            except pa.ArrowNotImplementedError:
-                pytest.skip(f"PyArrow does not support casting {source_type}")
         updates = pa.table({"id": [1, 2], "image": images})
 
     initial = _blob_layout_data([{"id": 1, "image": {"data": b"before"}}], with_ranges)
@@ -3761,6 +3752,58 @@ def test_add_minimal_blob_schema_preserves_whole_file_and_inline_values(
         payload,
         payload,
     ]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_two_field_blob_schema_never_drops_ranges(tmp_path, nested):
+    """The input may have range fields that the requested schema lacks."""
+    blob_path = tmp_path / "payload.bin"
+    blob_path.write_bytes(b"0123456789")
+    column = "doc.image" if nested else "image"
+    two_fields = pa.struct([("data", pa.large_binary()), ("uri", pa.string())])
+    four_fields = pa.struct(
+        [*two_fields, ("position", pa.uint64()), ("size", pa.uint64())]
+    )
+
+    def table_of(storage, values, metadata=None):
+        field = pa.field("image", storage, metadata=metadata)
+        rows = [{"id": i, "image": value} for i, value in enumerate(values)]
+        if nested:
+            field = pa.field("doc", pa.struct([field]))
+            rows = [{"id": row.pop("id"), "doc": row} for row in rows]
+        schema = pa.schema([pa.field("id", pa.int64()), field])
+        return pa.Table.from_pylist(rows, schema=schema)
+
+    schema = table_of(
+        two_fields, [], metadata={"ARROW:extension:name": "lance.blob.v2"}
+    ).schema
+    inline = {"data": b"inline"}
+    ranged = {"uri": blob_path.as_uri(), "position": 4, "size": 6}
+    db = lancedb.connect(tmp_path / "db")
+
+    for name, values, expected in (
+        ("no_ranges", [inline, None], [b"inline", None]),
+        ("ranges", [inline, ranged, None], [b"inline", b"456789", None]),
+    ):
+        data = table_of(four_fields, values)
+        db.create_table(
+            name, data, schema=schema, allow_external_blob_outside_bases=True
+        )
+        table = db.open_table(name, allow_external_blob_outside_bases=True)
+        by_id = _row_ids_by_id(table)
+        blobs = table.fetch_blobs(column, [by_id[i] for i in range(len(values))])
+        assert blobs.to_pylist() == expected
+
+    invalid = table_of(four_fields, [{**inline, "position": 1, "size": 2}])
+    with pytest.raises(ValueError, match="sets `position` and `size` but `uri`"):
+        db.create_table("invalid", invalid, schema=schema)
+
+    table = db.create_table("two_fields", schema=schema)
+    with pytest.raises(RuntimeError, match="cannot store byte ranges"):
+        table.add(
+            table_of(four_fields, [ranged]), allow_external_blob_outside_bases=True
+        )
+    assert table.count_rows() == 0
 
 
 @pytest.mark.parametrize("as_pandas", [False, True])
@@ -6009,3 +6052,166 @@ async def test_blob_validation_rejects_bool_and_bytes_inputs():
         _ = [f async for f in async_table.open_blob_files([], buffer_size=-1)]
     with pytest.raises(TypeError, match="buffer_size"):
         _ = [f async for f in async_table.open_blob_files([], buffer_size=False)]
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_new_table_keeps_blob_type_for_struct_values(tmp_path, mode, nested):
+    if nested and pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot cast a struct to a nested extension type")
+    path = tmp_path / "ext.bin"
+    path.write_bytes(b"0123456789")
+    bases = [lancedb.BasePath(path=tmp_path.as_uri(), name="ext")]
+    values = [{"data": b"inline"}, {"uri": path.as_uri(), "position": 2, "size": 3}]
+    blob = lancedb.blob("b", inline_size_threshold=0)
+    if nested:
+        schema = pa.schema(
+            [pa.field("doc", pa.struct([blob])), pa.field("docs", pa.list_(blob))]
+        )
+        data = [{"doc": {"b": value}, "docs": [value]} for value in [*values, None]]
+    else:
+        schema = pa.schema([blob])
+        data = pa.table({"b": [*values, None]})
+
+    db = lancedb.connect(tmp_path / "db")
+    if mode == "create":
+        table = db.create_table("t", data, schema=schema, initial_bases=bases)
+    else:
+        table = db.create_table("t", schema=schema, initial_bases=bases)
+        table.add(data, mode="overwrite")
+
+    assert table.schema.remove_metadata().equals(schema, check_metadata=True)
+    query = table.search().select(["doc" if nested else "b"])
+    rows = query.to_arrow(blob_mode="bytes").to_pylist()
+    got = [row["doc"]["b"] if nested else row["b"] for row in rows]
+    assert got == [b"inline", b"234", None]
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+def test_new_table_fills_missing_blob_struct_fields(mode):
+    db = lancedb.connect("memory:///")
+    schema = pa.schema([lancedb.blob("b")])
+    data = pa.table({"b": [{"data": b"only data"}, None]})
+    if mode == "create":
+        table = db.create_table("t", data, schema=schema)
+    else:
+        table = db.create_table("t", schema=schema)
+        table.add(data, mode="overwrite")
+
+    assert table.schema.remove_metadata().equals(schema, check_metadata=True)
+    rows = table.search().to_arrow(blob_mode="bytes")["b"].to_pylist()
+    assert rows == [b"only data", None]
+
+
+@pytest.mark.asyncio
+async def test_take_blob_files_and_blob_ranges_reject_bool_and_bytes_inputs():
+    import numpy as np
+
+    table = _blob_table(
+        "take_blob_bool_bytes",
+        [{"id": 0, "image": b"abcdef"}, {"id": 1, "image": b"ghijkl"}],
+    )
+    row_ids = _row_ids_by_id(table)
+
+    # take_blob_files rejects bytes-like/str containers and bool elements
+    for bad in (
+        b"",
+        b"\x00\x01",
+        bytearray(b"\x00"),
+        memoryview(b"\x00"),
+        "",
+        "0",
+        [True],
+        [False],
+        [np.bool_(True)],
+        np.array([True, False]),
+    ):
+        with pytest.raises(TypeError):
+            table.take_blob_files("image", bad)
+
+    # Positive regression: numpy ints, 1D integer ndarray, range, generator
+    for valid in (
+        [np.int64(0), np.uint64(1)],
+        np.array([0, 1], dtype=np.int64),
+        range(2),
+        (i for i in range(2)),
+    ):
+        handles = table.take_blob_files("image", valid)
+        assert [h.read() for h in handles] == [b"abcdef", b"ghijkl"]
+
+    # fetch_blob_ranges rejects bytes-like/str outer and inner containers and bools
+    for bad_requests in (
+        b"",
+        b"\x00\x01\x02",
+        bytearray(b"\x00\x01\x02"),
+        memoryview(b"\x00\x01\x02"),
+        "",
+        "012",
+        [b"\x00\x01\x03"],
+        [bytearray(b"\x00\x01\x03")],
+        [memoryview(b"\x00\x01\x03")],
+        ["013"],
+        [(True, 0, 1)],
+        [(row_ids[0], False, 1)],
+        [(row_ids[0], 0, True)],
+        [(np.bool_(False), 0, 1)],
+    ):
+        with pytest.raises(TypeError):
+            table.fetch_blob_ranges("image", bad_requests)
+
+    # Positive regression for fetch_blob_ranges with numpy ints and generator
+    got = table.fetch_blob_ranges(
+        "image", ((np.uint64(row_ids[0]), np.int64(1), np.int64(3)),)
+    )
+    assert got.to_pylist() == [b"bcd"]
+
+    # BlobFile.read_range and read_ranges reject bool and bytes-like inputs
+    handle = table.take_blob_files("image", [0])[0]
+    assert handle is not None
+    for bad_offset, bad_len in (
+        (True, 1),
+        (0, True),
+        (np.bool_(False), 1),
+        (0, np.bool_(True)),
+    ):
+        with pytest.raises(TypeError):
+            handle.read_range(bad_offset, bad_len)
+    for bad_ranges in (
+        b"",
+        b"\x00\x02",
+        bytearray(b"\x00\x02"),
+        memoryview(b"\x00\x02"),
+        "",
+        [b"\x00\x02"],
+        [bytearray(b"\x00\x02")],
+        [memoryview(b"\x00\x02")],
+        ["02"],
+        [(True, 2)],
+        [(0, False)],
+        [(np.bool_(True), 2)],
+    ):
+        with pytest.raises(TypeError):
+            handle.read_ranges(bad_ranges)
+    assert handle.read_range(np.int64(1), np.int64(3)) == b"bcd"
+    assert handle.read_ranges(((np.int64(0), np.int64(2)),)) == [b"ab"]
+
+    # Async table parity
+    db = await lancedb.connect_async("memory:///take_blob_bool_bytes_async")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    async_table = await db.create_table(
+        "take_blob_bool_bytes_async",
+        data=[{"id": 0, "image": b"abcdef"}, {"id": 1, "image": b"ghijkl"}],
+        schema=schema,
+    )
+    with pytest.raises(TypeError):
+        await async_table.take_blob_files("image", b"\x00\x01")
+    with pytest.raises(TypeError):
+        await async_table.take_blob_files("image", [True])
+    with pytest.raises(TypeError):
+        await async_table.fetch_blob_ranges("image", b"")
+    with pytest.raises(TypeError):
+        await async_table.fetch_blob_ranges("image", [b"\x00\x01\x03"])
+    with pytest.raises(TypeError):
+        await async_table.fetch_blob_ranges("image", [(True, 0, 1)])
+    handles = await async_table.take_blob_files("image", range(1))
+    assert await handles[0].aread() == b"abcdef"

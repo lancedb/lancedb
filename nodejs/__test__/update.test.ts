@@ -8,11 +8,13 @@ import {
   Bool,
   type DataType,
   Field,
+  FixedSizeBinary,
   FixedSizeList,
   Float32,
   Float64,
   Int32,
   Int64,
+  LargeBinary,
   List,
   Schema,
   Struct,
@@ -96,6 +98,31 @@ describe("Embedded update with Arrow values", () => {
     },
   );
 
+  it("round trips Uint64 values above the Int64 maximum", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32()),
+      new Field("hash", new Uint64()),
+    ]);
+    const hashes = [1n << 63n, (1n << 64n) - 1n];
+    const rows = hashes.map((hash, id) => ({ id, hash }));
+    const hashTable = await db.createTable(
+      "hashes",
+      [...rows, { id: 9, hash: 0n }],
+      { schema },
+    );
+
+    for (const id of [0, 1]) {
+      const [source] = await hashTable.query().where(`id = ${id}`).toArray();
+      await hashTable.update({
+        where: "id = 9",
+        values: { hash: source.hash },
+      });
+      const [target] = await hashTable.query().where("id = 9").toArray();
+      expect(target.hash).toBe(hashes[id]);
+    }
+  });
+
   it("continues to accept ordinary arrays typed as IntoSql[]", async () => {
     const vector: IntoSql[] = [0.75, -0.5];
     await table.update({ where: "id = 1", values: { vector } });
@@ -110,10 +137,15 @@ describe("Embedded update with Arrow values", () => {
     const min = -(1n << 63n);
     const max = (1n << 63n) - 1n;
 
-    for (const big of [min - 1n, max + 1n]) {
+    for (const [big, error] of [
+      [min - 1n, "must fit in a 64-bit integer"],
+      [1n << 64n, "must fit in a 64-bit integer"],
+      // Fits in a Uint64, but not in this Int64 column.
+      [max + 1n, "Can't cast value 9223372036854775808 to type Int64"],
+    ] as const) {
       await expect(
         table.update({ where, values: { vector: [0.75, -0.5], big } }),
-      ).rejects.toThrow("must fit in a signed 64-bit integer");
+      ).rejects.toThrow(error);
     }
     for (const coordinate of [NaN, Infinity, -Infinity]) {
       await expect(
@@ -157,6 +189,21 @@ describe("Embedded update with Arrow values", () => {
       ["text", list(new Utf8()), ["O'Reilly", null, ""]],
       ["bool", list(new Bool()), [true, null, false]],
       ["binary", list(new Binary()), [Buffer.from([0, 255]), null]],
+      [
+        "nested_binary",
+        list(list(new Binary())),
+        [[Buffer.from([0, 255]), null], [null, Buffer.alloc(0)], null, []],
+      ],
+      [
+        "nested_large_binary",
+        list(list(new LargeBinary())),
+        [[Buffer.from("ab"), null]],
+      ],
+      [
+        "nested_fsb",
+        list(list(new FixedSizeBinary(4))),
+        [[Buffer.from("abcd"), null]],
+      ],
       ["all_null", list(new Utf8()), [null, null]],
       ["empty", list(new Float32()), []],
       ["nested", list(list(new Int64())), [[1n, null], null, []]],
@@ -200,6 +247,95 @@ describe("Embedded update with Arrow values", () => {
       }
       expect(target.f32.get(1)).toBe(-0);
       expect(target.i64.get(2)).toBe((1n << 63n) - 1n);
+    });
+
+    it("updates flat and nested binary list columns mixing bytes and null", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("flatBin", list(new Binary()), true),
+        new Field("flatLarge", list(new LargeBinary()), true),
+        new Field("flatFsb", list(new FixedSizeBinary(4)), true),
+        new Field("flatText", list(new Utf8()), true),
+        new Field("nestedBin", list(list(new Binary())), true),
+        new Field("nestedLarge", list(list(new LargeBinary())), true),
+        new Field("nestedFsb", list(list(new FixedSizeBinary(4))), true),
+        new Field("nestedFixed", list(fixed(new FixedSizeBinary(4))), true),
+      ]);
+      const zeros = Buffer.from("0000");
+      const binTable = await db.createTable(
+        "binary_null_lists",
+        [
+          {
+            id: 1,
+            flatBin: [zeros],
+            flatLarge: [zeros],
+            flatFsb: [zeros],
+            flatText: ["x"],
+            nestedBin: [[zeros]],
+            nestedLarge: [[zeros]],
+            nestedFsb: [[zeros]],
+            nestedFixed: [[zeros, zeros]],
+          },
+          {
+            id: 2,
+            flatBin: [zeros],
+            flatLarge: [zeros],
+            flatFsb: [zeros],
+            flatText: ["y"],
+            nestedBin: [[zeros]],
+            nestedLarge: [[zeros]],
+            nestedFsb: [[zeros]],
+            nestedFixed: [[zeros, zeros]],
+          },
+        ],
+        { schema },
+      );
+
+      const ab = Uint8Array.from([0x61, 0x62, 0x63, 0x64]).buffer;
+      await binTable.update({
+        where: "id = 1",
+        values: {
+          flatBin: [Buffer.from("abcd"), null],
+          flatLarge: [Buffer.from("abcd"), null],
+          flatFsb: [Buffer.from("abcd"), null],
+          flatText: [Buffer.from("a"), null],
+          nestedBin: [[Buffer.from("b"), null], [null, Buffer.alloc(0)], []],
+          nestedLarge: [[null, new Uint8Array([0x62, 0x63])]],
+          nestedFsb: [[ab, null]],
+          nestedFixed: [[null, Buffer.from("abcd")]],
+        },
+      });
+
+      const plain = (value: unknown): unknown =>
+        value instanceof Uint8Array
+          ? Array.from(value)
+          : value && typeof value === "object"
+            ? Array.from(value as Iterable<unknown>, plain)
+            : value;
+      const rows = (await binTable.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect(plain(rows[0].flatBin)).toEqual([[0x61, 0x62, 0x63, 0x64], null]);
+      expect(plain(rows[0].flatLarge)).toEqual([
+        [0x61, 0x62, 0x63, 0x64],
+        null,
+      ]);
+      expect(plain(rows[0].flatFsb)).toEqual([[0x61, 0x62, 0x63, 0x64], null]);
+      expect(plain(rows[0].flatText)).toEqual(["a", null]);
+      expect(plain(rows[0].nestedBin)).toEqual([
+        [[0x62], null],
+        [null, []],
+        [],
+      ]);
+      expect(plain(rows[0].nestedLarge)).toEqual([[null, [0x62, 0x63]]]);
+      expect(plain(rows[0].nestedFsb)).toEqual([
+        [[0x61, 0x62, 0x63, 0x64], null],
+      ]);
+      expect(plain(rows[0].nestedFixed)).toEqual([
+        [null, [0x61, 0x62, 0x63, 0x64]],
+      ]);
+      expect(plain(rows[1].flatText)).toEqual(["y"]);
     });
 
     it.each([

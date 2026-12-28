@@ -29,7 +29,7 @@ use crate::remote::ARROW_STREAM_CONTENT_TYPE;
 use crate::remote::client::{HttpSend, REQUEST_ID_HEADER, RestfulLanceDbClient, Sender};
 use crate::remote::table::{
     FreshnessHeaders, FreshnessState, MergeInsertRequest, REQUEST_TIMEOUT_HEADER, RemoteTable,
-    freshness_headers_snapshot,
+    SchemaWriteGuard, freshness_headers_snapshot,
 };
 use crate::table::datafusion::insert::COUNT_SCHEMA;
 use crate::table::write_progress::WriteProgressTracker;
@@ -914,6 +914,17 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             let (error_tx, mut error_rx) = tokio::sync::oneshot::channel();
             let body = Self::stream_as_http_body(input_stream, error_tx, tracker)?;
             let (request, freshness_request) = freshness.prepare(request.body(body));
+            let guard = match (&op, schema_cache, &freshness.state, freshness_request) {
+                (WriteOp::Insert { overwrite: true }, Some(cache), Some(state), Some(request)) => {
+                    Some(SchemaWriteGuard {
+                        schema_cache: cache,
+                        freshness: state.clone(),
+                        request,
+                        settled: false,
+                    })
+                }
+                _ => None,
+            };
 
             let result: DataFusionResult<(String, _)> = async {
                 let (request_id, response) = if let Some(id) = add_request_id {
@@ -964,12 +975,6 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             // For multipart writes, the staging response is not the final
             // version. Only parse the result for non-multipart writes.
             if upload_id.is_none() {
-                if matches!(op, WriteOp::Insert { overwrite: true })
-                    && let Some(cache) = &schema_cache
-                {
-                    cache.invalidate();
-                }
-
                 let body_text = response.text().await.map_err(|e| {
                     DataFusionError::External(Box::new(Error::Http {
                         source: Box::new(e),
@@ -1017,6 +1022,9 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
                     WriteResult::Merge(merge) => merge.version,
                 };
                 freshness.observe_write_version(freshness_request, committed_version);
+                if let Some(guard) = guard {
+                    guard.finish(committed_version);
+                }
 
                 let mut res_lock = result_slot.lock().map_err(|_| {
                     DataFusionError::Execution(
@@ -1321,6 +1329,10 @@ mod tests {
                     .unwrap();
             }
             if path == "/v1/table/my_table/count_rows/" {
+                assert!(
+                    !request.headers().contains_key("x-lancedb-min-timestamp"),
+                    "a reply with a version needs no time floor"
+                );
                 *observed_min_version_clone.lock().unwrap() = request
                     .headers()
                     .get("x-lancedb-min-version")

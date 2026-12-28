@@ -809,7 +809,21 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
         {
             &["job_id"]
         }
+        Some((first, _)) if matches!(first.as_str(), "CREATE" | "ALTER" | "DROP") => &["job_id"],
         _ => &[],
+    }
+}
+
+/// Print output, and ignore a reader that has stopped reading it, such as `head`.
+/// `print!` would panic, and later statements of a script would not run.
+fn print_output(output: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -817,17 +831,13 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
 fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
     if !interactive_mode || !should_use_pager(output) {
         // Just print directly
-        print!("{}", output);
-        io::stdout().flush()?;
-        return Ok(());
+        return print_output(output);
     }
 
     // Find pager
     let Some(pager_cmd) = find_pager() else {
         // No pager available, just print
-        print!("{}", output);
-        io::stdout().flush()?;
-        return Ok(());
+        return print_output(output);
     };
 
     // Set up pager process
@@ -842,9 +852,7 @@ fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
         Err(error) => {
             // The query has already run, so its result must not be lost.
             eprintln!("warning: could not start pager '{pager_cmd}': {error}");
-            print!("{}", output);
-            io::stdout().flush()?;
-            return Ok(());
+            return print_output(output);
         }
     };
 
@@ -1358,10 +1366,17 @@ where
         // Execute the query
         let result = self.sql_executor.execute_query(query).await?;
 
+        // Some DDL returns a row, such as the id of the job it started.
+        let has_rows = matches!(
+            &result,
+            SqlResult::Query(batches) if batches.iter().any(|batch| batch.num_rows() > 0)
+        );
+        let ddl_command = ddl_command.filter(|_| !has_rows);
+
         // Display output based on whether it's DDL or not
         if let Some(command) = ddl_command {
             // For DDL, just echo the command type
-            println!("{}", command);
+            print_output(&format!("{command}\n"))?;
         } else {
             // For non-DDL, format and display the result.
             let (result, notice) = if is_show_jobs(query) {
@@ -1520,8 +1535,10 @@ where
             "\\c" => {
                 if parts.len() < 2 {
                     match &self.current_database {
-                        Some(db) => println!("You are now connected to database \"{}\".", db),
-                        None => println!("You are not connected to a database."),
+                        Some(db) => {
+                            print_output(&format!("You are now connected to database \"{db}\".\n"))?
+                        }
+                        None => print_output("You are not connected to a database.\n")?,
                     }
                 } else {
                     let new_db = parts[1].to_string();
@@ -1529,7 +1546,9 @@ where
                     // Check if we're already connected to this database
                     if let Some(current_db) = &self.current_database {
                         if current_db == &new_db {
-                            println!("You are now connected to database \"{}\".", new_db);
+                            print_output(&format!(
+                                "You are now connected to database \"{new_db}\".\n"
+                            ))?;
                             return Ok(MetaCommandResult::Handled);
                         }
                     }
@@ -1541,7 +1560,9 @@ where
                     if let Some(conn) = &self.connection_info.clone() {
                         match self.connect_internal(conn, false).await {
                             Ok(_) => {
-                                println!("You are now connected to database \"{}\".", new_db);
+                                print_output(&format!(
+                                    "You are now connected to database \"{new_db}\".\n"
+                                ))?;
                             }
                             Err(e) => {
                                 // Restore the previous database and SQL executor state on failure.
@@ -1585,7 +1606,9 @@ where
                             }
                         }
                     } else {
-                        println!("You are now connected to database \"{}\".", new_db);
+                        print_output(&format!(
+                            "You are now connected to database \"{new_db}\".\n"
+                        ))?;
                     }
                 }
             }
@@ -2051,19 +2074,23 @@ where
             return Ok(());
         }
 
-        println!("Index \"{}\"", index.name);
-        println!("  Table: {}", table_name);
-        println!("  Type: {}", index.index_type);
-        println!("  Columns: {}", index.columns.join(", "));
-
+        let mut output = format!(
+            "Index \"{}\"\n  Table: {}\n  Type: {}\n  Columns: {}\n",
+            index.name,
+            table_name,
+            index.index_type,
+            index.columns.join(", ")
+        );
         if let Some(stats) = stats {
-            println!("\nStatistics:");
-            println!("  Indexed rows: {}", stats.num_indexed_rows);
-            println!("  Unindexed rows: {}", stats.num_unindexed_rows);
+            output.push_str(&format!(
+                "\nStatistics:\n  Indexed rows: {}\n  Unindexed rows: {}\n",
+                stats.num_indexed_rows, stats.num_unindexed_rows
+            ));
             if let Some(dist) = stats.distance_type {
-                println!("  Distance type: {}", dist);
+                output.push_str(&format!("  Distance type: {dist}\n"));
             }
         }
+        print_output(&output)?;
         Ok(())
     }
 }

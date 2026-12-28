@@ -221,6 +221,92 @@ class MockPermutationServer:
         return self._arrow(request, pa.table({"id": pa.array([], pa.int64())}))
 
 
+class TableServer(MockPermutationServer):
+    """A stand-in server that answers from a real embedded table.
+
+    Serves every version of ``table``, honors filters and projections, and returns
+    rows in descending offset order, since a remote scan promises no order.
+    ``missing`` offsets are left out of every answer.
+    """
+
+    def __init__(self, table, missing=()):
+        super().__init__(name=table.name)
+        self.table = table
+        self.missing = set(missing)
+
+    def _at(self, version):
+        table = self.table._pin_current_snapshot()
+        if version is not None:
+            table.checkout(version)
+        return table
+
+    def __call__(self, request):
+        path = request.path
+        if path == f"/v1/table/{self.name}/describe/":
+            body = self._read_body(request)
+            self.describe_bodies.append(body)
+            table = self._at(body.get("version"))
+            types = {
+                pa.int64(): "int64",
+                pa.string(): "string",
+                pa.float64(): "double",
+            }
+            fields = [
+                {
+                    "name": field.name,
+                    "type": {"type": types[field.type]},
+                    "nullable": field.nullable,
+                }
+                for field in table.schema
+            ]
+            return self._json(
+                request, {"version": table.version, "schema": {"fields": fields}}
+            )
+        if path == f"/v1/table/{self.name}/version/list/":
+            self._read_body(request)
+            versions = [
+                {
+                    "version": entry["version"],
+                    "timestamp_millis": int(entry["timestamp"].timestamp() * 1000),
+                }
+                for entry in self.table.list_versions()
+            ]
+            return self._json(request, {"versions": versions})
+        if path == f"/v1/table/{self.name}/count_rows/":
+            body = self._read_body(request)
+            self.count_bodies.append(body)
+            table = self._at(body.get("version"))
+            return self._json(request, table.count_rows(body.get("predicate")))
+        return super().__call__(request)
+
+    def _query(self, request, body):
+        self.query_bodies.append(body)
+        columns = body.get("columns") or self.table.schema.names
+        projection = (
+            dict(columns)
+            if isinstance(columns, dict)
+            else {name: name for name in columns}
+        )
+        query = self._at(body.get("version")).search()
+        if body.get("with_row_id"):
+            query = query.with_row_id(True)
+        if body.get("filter"):
+            query = query.where(body["filter"])
+        limit = body.get("k")
+        rows = (
+            query.select({**projection, "server_offset": "_rowoffset"})
+            .limit(limit if limit and limit < 2**31 else None)
+            .to_arrow()
+            .sort_by([("server_offset", "descending")])
+        )
+        if body.get("with_row_id"):
+            projection["_rowid"] = "_rowid"
+        if self.missing:
+            keep = [o not in self.missing for o in rows["server_offset"].to_pylist()]
+            rows = rows.filter(pa.array(keep, pa.bool_()))
+        return self._arrow(request, rows.select(list(projection)))
+
+
 def start_server_thread(server, daemon=False) -> threading.Thread:
     """Serve on a thread; a short poll interval lets ``shutdown()`` return promptly."""
     thread = threading.Thread(

@@ -17,8 +17,9 @@ use crate::{
         sort::{sort_by_column_chunked, sort_by_split_id},
         split::{SplitStrategy, Splitter},
         util::{TemporaryDirectory, rename_column},
+        window::{FixedWindows, ScanOptions, WindowSpec},
     },
-    query::{ExecutableQuery, QueryBase, Select},
+    query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -32,6 +33,9 @@ pub const BASE_VERSION_CONFIG_KEY: &str = "base_version";
 pub const BASE_BRANCH_CONFIG_KEY: &str = "base_branch";
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
+
+/// Rows per batch when the scan reads only row ids.
+const ROW_ID_SCAN_BATCH_ROWS: u32 = 64 * 1024;
 
 /// Where to store the permutation table
 #[derive(Debug, Clone, Default)]
@@ -79,6 +83,8 @@ pub struct PermutationConfig {
     split_names: Option<Vec<String>>,
     /// Shuffle strategy
     shuffle_strategy: ShuffleStrategy,
+    /// Permute windows of rows instead of rows
+    windows: Option<WindowSpec>,
     /// Optional filter to apply to the base table
     filter: Option<String>,
     /// Whether the filtered scan may use scalar indexes; `None` keeps the default
@@ -122,7 +128,8 @@ pub enum ShuffleStrategy {
 ///
 /// The permutation table is not a materialized copy of the underlying data and can be very lightweight.
 /// It is not a view of the underlying data and is not a copy of the data.  It is a separate table that
-/// stores just row id and split id.
+/// stores just row id and split id, or, for [windows](PermutationBuilder::with_windows), each
+/// window's position and split id.
 pub struct PermutationBuilder {
     config: PermutationConfig,
     base_table: Table,
@@ -165,6 +172,36 @@ impl PermutationBuilder {
     /// with a random seed.
     pub fn with_shuffle_strategy(mut self, shuffle_strategy: ShuffleStrategy) -> Self {
         self.config.shuffle_strategy = shuffle_strategy;
+        self
+    }
+
+    /// Makes each entry of the permutation a window of consecutive rows.
+    ///
+    /// This is for models whose training sample is a stretch of rows, such as
+    /// part of a time series or a robot episode. Splitting and shuffling then
+    /// apply to whole windows. A [`PermutationReader`](super::reader::PermutationReader)
+    /// returns one row per window, whose columns are fixed-size lists of the
+    /// window's values. With [`WindowSpec::offsets`], each column can have a window
+    /// of its own.
+    ///
+    /// Overlapping windows share rows, so a random split can put the same row in
+    /// two splits. To keep a run of rows in one split, use
+    /// [`SplitStrategy::Hash`] on the window key.
+    ///
+    /// ```
+    /// use lancedb::dataloader::permutation::{builder::PermutationBuilder, window::WindowSpec};
+    ///
+    /// # async fn windows(frames: lancedb::Table) -> lancedb::Result<()> {
+    /// // 16-frame windows every 4 frames, never crossing between episodes
+    /// let plan = PermutationBuilder::new(frames)
+    ///     .with_windows(WindowSpec::fixed_by_key(16, 4, "episode_id"))
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_windows(mut self, windows: WindowSpec) -> Self {
+        self.config.windows = Some(windows);
         self
     }
 
@@ -252,6 +289,28 @@ impl PermutationBuilder {
         }))
     }
 
+    /// Options for the scan that loads row ids.
+    ///
+    /// The default batches are so short that handling them dominates a scan of nothing but row
+    /// ids. Longer ones are used only when no other column is read, because a long batch of
+    /// text or vectors could take a lot of memory. Remote tables keep the server's batch
+    /// sizes.
+    fn scan_execution_options(&self) -> QueryExecutionOptions {
+        // What `ExecutableQuery::execute` uses
+        let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        let reads_only_row_ids = self.config.filter.is_none()
+            && !matches!(
+                self.config.split_strategy,
+                SplitStrategy::Hash { .. }
+                    | SplitStrategy::Calculated { .. }
+                    | SplitStrategy::Weighted { .. }
+            );
+        if reads_only_row_ids {
+            options.max_batch_length = ROW_ID_SCAN_BATCH_ROWS;
+        }
+        options
+    }
+
     /// Builds the permutation table and stores it in the given database.
     ///
     /// For an RTE-enabled table, the permutation describes the published base
@@ -294,54 +353,68 @@ impl PermutationBuilder {
         let base_version = self.base_table.version().await?;
         let base_branch = self.base_table.current_branch();
 
-        // First pass, apply filter and load row ids.  `Shuffler` permutes positions, so
-        // every rank must scan the rows in the same order to build the same permutation.
-        let mut rows = self.base_table.query().select(Select::columns(&[ROW_ID]));
-
-        if let Some(filter) = &self.config.filter {
-            rows = rows.only_if(filter);
-        }
-        if let Some(use_scalar_index) = self.config.use_scalar_index {
-            rows = rows.use_scalar_index(use_scalar_index);
-        }
+        let scan = ScanOptions {
+            filter: self.config.filter.clone(),
+            use_scalar_index: self.config.use_scalar_index,
+            temp_dir: self.config.temp_dir.clone(),
+            memory_limit,
+        };
+        let windows = match self.config.windows.take() {
+            Some(spec) => Some(Arc::new(
+                FixedWindows::plan(spec, &self.base_table, &scan).await?,
+            )),
+            None => None,
+        };
 
         let splitter = Splitter::new(
             self.config.temp_dir.clone(),
             self.config.split_strategy.clone(),
         );
 
-        // Might need to load additional columns to calculate splits (e.g. hash columns or calculated
-        // split id)
-        rows = splitter.project(rows).use_rte(false);
-
-        let num_rows = self
-            .base_table
-            .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
-            .await? as u64;
+        let num_rows = match &windows {
+            Some(windows) => windows.num_windows,
+            None => {
+                self.base_table
+                    .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
+                    .await? as u64
+            }
+        };
 
         self.config.split_strategy.validate(num_rows)?;
-        // Bootstrap's output row count (num_samples) differs from its input row count
+        // A sampling strategy's output row count (num_samples) differs from its input row count
         // (num_rows); every other strategy's output matches its input. The shuffler
         // must be told the former, not assume it always equals the latter.
         // Plan the output row count before scanning so invalid or unrepresentable
         // dimensions fail fast before materialization.
         let output_rows = splitter.try_output_row_count(num_rows)?;
 
-        // Apply splits
-        let rows = rows.execute().await?;
-        // Splits are assigned by position, so the scan has to arrive in a fixed order.
-        let rows = if self.base_table.base_table().scan_order_is_deterministic() {
-            rows
+        // First pass, apply filter and load row ids.  `Shuffler` permutes positions, so
+        // every rank must scan the rows in the same order to build the same permutation.
+        let rows = if let Some(windows) = &windows {
+            windows.stream(&self.config.split_strategy)?
         } else {
-            sort_by_column_chunked(
-                rows,
-                ROW_ID,
-                self.config.temp_dir.clone(),
-                memory_limit,
-                false,
-            )
-            .await?
+            let rows = scan.apply(self.base_table.query().select(Select::columns(&[ROW_ID])));
+            // Might need to load additional columns to calculate splits (e.g. hash columns or
+            // calculated split id)
+            splitter
+                .project(rows)
+                .execute_with_options(self.scan_execution_options())
+                .await?
         };
+        // Splits are assigned by position, so the scan has to arrive in a fixed order.
+        let rows =
+            if windows.is_some() || self.base_table.base_table().scan_order_is_deterministic() {
+                rows
+            } else {
+                sort_by_column_chunked(
+                    rows,
+                    ROW_ID,
+                    self.config.temp_dir.clone(),
+                    memory_limit,
+                    false,
+                )
+                .await?
+            };
         let split_data = splitter.apply(rows, num_rows).await?;
 
         // Shuffle data if requested
@@ -371,13 +444,18 @@ impl PermutationBuilder {
             shuffled
         };
 
-        // Rename _rowid to row_id
-        let renamed = rename_column(sorted, ROW_ID, SRC_ROW_ID_COL)?;
+        let entries = match &windows {
+            Some(windows) => windows.entries(sorted)?,
+            None => rename_column(sorted, ROW_ID, SRC_ROW_ID_COL)?,
+        };
 
         let mut metadata = HashMap::from([(
             BASE_VERSION_CONFIG_KEY.to_string(),
             base_version.to_string(),
         )]);
+        if let Some(windows) = &windows {
+            metadata.extend([windows.config()?]);
+        }
         // Version numbers are per-branch, so the branch is part of the coordinate.
         if let Some(branch) = &base_branch {
             metadata.insert(BASE_BRANCH_CONFIG_KEY.to_string(), branch.clone());
@@ -391,7 +469,7 @@ impl PermutationBuilder {
                 })?,
             );
         }
-        let streaming_data = Self::add_config_metadata(renamed, metadata)?;
+        let streaming_data = Self::add_config_metadata(entries, metadata)?;
 
         let (name, database) = match &self.config.destination {
             PermutationDestination::Permanent {
@@ -481,6 +559,50 @@ mod tests {
                 writer.finish().unwrap();
             }
             Ok(bytes::Bytes::from(body))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_long_scan_batches_only_for_row_ids() {
+        let db = connect("memory:///").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(10), BatchCount::from(1));
+        let table = db.create_table("base", data).execute().await.unwrap();
+
+        let hash = SplitStrategy::Hash {
+            columns: vec!["id".to_string()],
+            split_weights: vec![1, 1],
+            discard_weight: 0,
+        };
+        let calculated = SplitStrategy::Calculated {
+            calculation: "id % 2".to_string(),
+        };
+        let weighted = SplitStrategy::Weighted {
+            weight: "id".to_string(),
+            num_samples: 5,
+            replacement: true,
+            sizes: SplitSizes::Fixed(1),
+            seed: None,
+        };
+        let short = QueryExecutionOptions::default().max_batch_length;
+        for (strategy, filter, expected) in [
+            (SplitStrategy::NoSplit, None, ROW_ID_SCAN_BATCH_ROWS),
+            (SplitStrategy::NoSplit, Some("id > 3"), short),
+            (hash, None, short),
+            (calculated, None, short),
+            (weighted, None, short),
+        ] {
+            let mut builder =
+                PermutationBuilder::new(table.clone()).with_split_strategy(strategy.clone(), None);
+            if let Some(filter) = filter {
+                builder = builder.with_filter(filter.to_string());
+            }
+            assert_eq!(
+                builder.scan_execution_options().max_batch_length,
+                expected,
+                "strategy={strategy:?} filter={filter:?}"
+            );
         }
     }
 
@@ -968,6 +1090,166 @@ mod tests {
         assert_eq!(permutation.count_rows(None).await.unwrap(), 1);
         assert_eq!(table.version().await.unwrap(), 6);
         assert_eq!(*planning_versions.lock().unwrap(), vec![7, 7, 6, 6]);
+    }
+
+    /// The `(row_id, split_id)` pairs of a permutation, in stored order.
+    async fn stored_entries(permutation: &Table) -> Vec<(u64, u64)> {
+        use arrow::{array::AsArray, datatypes::UInt64Type};
+
+        let batches = permutation.query().execute().await.unwrap();
+        let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let [rows, splits] = [SRC_ROW_ID_COL, SPLIT_ID_COLUMN]
+                    .map(|name| batch[name].as_primitive::<UInt64Type>().values());
+                rows.iter().copied().zip(splits.iter().copied())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_weighted_permutation_reads_every_occurrence() {
+        use crate::dataloader::permutation::reader::PermutationReader;
+        use arrow::array::AsArray;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = connect(temp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(5), BatchCount::from(4));
+        let base = db.create_table("base", data).execute().await.unwrap();
+
+        // Rows 0 to 9 pass the filter and only 8 and 9 have a weight above 0.
+        let build = |name: &str| {
+            PermutationBuilder::new(base.clone())
+                .with_filter("id < 10".to_string())
+                .with_split_strategy(
+                    SplitStrategy::Weighted {
+                        weight: "CASE WHEN id > 7 THEN id - 7 ELSE 0 END".to_string(),
+                        num_samples: 60,
+                        replacement: true,
+                        sizes: SplitSizes::Fixed(2),
+                        seed: Some(7),
+                    },
+                    None,
+                )
+                .with_shuffle_strategy(ShuffleStrategy::Random {
+                    seed: Some(7),
+                    clump_size: None,
+                })
+                .persist(db.database().clone(), name.to_string())
+                .build()
+        };
+        let plan = build("plan").await.unwrap();
+        let entries = stored_entries(&plan).await;
+        assert_eq!(
+            entries,
+            stored_entries(&build("again").await.unwrap()).await
+        );
+
+        // The stored plan keeps the repeats, and reading it returns each one in its place.
+        let reopened = db.open_table("plan").execute().await.unwrap();
+        assert_eq!(entries, stored_entries(&reopened).await);
+        for split in [0, 1] {
+            let expected = entries
+                .iter()
+                .filter(|(_, s)| *s == split)
+                .map(|(row, _)| *row as i32)
+                .collect::<Vec<_>>();
+            assert_eq!(expected.len(), 30);
+            assert!(expected.iter().all(|id| [8, 9].contains(id)));
+
+            let reader = PermutationReader::try_from_tables(
+                base.base_table().clone(),
+                reopened.base_table().clone(),
+                split,
+            )
+            .await
+            .unwrap();
+            let offsets = (0..30).collect::<Vec<_>>();
+            let batch = reader.take_offsets(&offsets, Select::All).await.unwrap();
+            assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &expected);
+        }
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_weighted_permutation_ignores_scan_order() {
+        use crate::dataloader::permutation::split::SAMPLE_WEIGHT_COLUMN;
+        use arrow_array::{ArrayRef, Float32Array, UInt64Array};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The server returns rows in a different order for every scan.
+        let reversed = Arc::new(AtomicBool::new(false));
+        let table = Table::new_with_handler("remote_base", move |request| {
+            let path = request.url().path();
+            let response = http::Response::builder().status(200);
+            match path {
+                "/v1/table/remote_base/describe/" => response
+                    .body(br#"{"version":7,"schema":{"fields":[]}}"#.to_vec())
+                    .unwrap(),
+                "/v1/table/remote_base/count_rows/" => response.body(b"20".to_vec()).unwrap(),
+                "/v1/table/remote_base/query/" => {
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(body["version"], 7);
+                    let columns = body["columns"].to_string();
+                    assert!(columns.contains("importance * 2"), "{columns}");
+
+                    let mut rows = (0..20u64).collect::<Vec<_>>();
+                    if reversed.fetch_xor(true, Ordering::SeqCst) {
+                        rows.reverse();
+                    }
+                    let weights = rows.iter().map(|row| (row % 4) as f32);
+                    let batch = RecordBatch::try_from_iter([
+                        (
+                            SAMPLE_WEIGHT_COLUMN,
+                            Arc::new(Float32Array::from_iter_values(weights)) as ArrayRef,
+                        ),
+                        (ROW_ID, Arc::new(UInt64Array::from(rows)) as ArrayRef),
+                    ])
+                    .unwrap();
+                    let mut bytes = Vec::new();
+                    {
+                        let mut writer =
+                            arrow_ipc::writer::FileWriter::try_new(&mut bytes, &batch.schema())
+                                .unwrap();
+                        writer.write(&batch).unwrap();
+                        writer.finish().unwrap();
+                    }
+                    response
+                        .header("content-type", "application/vnd.apache.arrow.file")
+                        .body(bytes)
+                        .unwrap()
+                }
+                _ => panic!("unexpected request: {path}"),
+            }
+        });
+
+        for (replacement, num_samples) in [(true, 100), (false, 10)] {
+            let build = || {
+                PermutationBuilder::new(table.clone())
+                    .with_split_strategy(
+                        SplitStrategy::Weighted {
+                            weight: "importance * 2".to_string(),
+                            num_samples,
+                            replacement,
+                            sizes: SplitSizes::Fixed(1),
+                            seed: Some(1),
+                        },
+                        None,
+                    )
+                    .build()
+            };
+            let entries = stored_entries(&build().await.unwrap()).await;
+            assert_eq!(entries.len(), num_samples as usize);
+            assert!(entries.iter().all(|(row, _)| row % 4 != 0));
+            assert_eq!(entries, stored_entries(&build().await.unwrap()).await);
+        }
     }
 
     #[tokio::test]

@@ -532,8 +532,12 @@ def test_windows_image_paths_do_not_download(
         {"image_download_timeout": -1},
         {"image_download_timeout": float("inf")},
         {"image_download_timeout": float("nan")},
+        {"image_download_timeout": True},
+        {"image_download_timeout": False},
         {"image_download_max_bytes": 0},
         {"image_download_max_bytes": -1},
+        {"image_download_max_bytes": True},
+        {"image_download_max_bytes": False},
     ],
 )
 @pytest.mark.parametrize("cls", PROVIDERS)
@@ -541,6 +545,20 @@ def test_invalid_download_configuration(cls, options):
     # Validation fails in the base __init__, before model dependencies are loaded.
     with pytest.raises(ValidationError):
         cls(**options)
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"timeout": True}, "timeout must be positive and finite"),
+        ({"timeout": False}, "timeout must be positive and finite"),
+        ({"max_bytes": True}, "max_bytes must be a positive integer"),
+        ({"max_bytes": False}, "max_bytes must be a positive integer"),
+    ],
+)
+def test_url_retrieve_rejects_bool_limits(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        url_retrieve("http://127.0.0.1:1/nope", **kwargs)
 
 
 def test_download_configuration_roundtrips_through_metadata():

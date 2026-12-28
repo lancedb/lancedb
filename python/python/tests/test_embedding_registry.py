@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import json
+
 import lancedb
+import pyarrow as pa
 import pytest
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry, get_registry
@@ -86,3 +89,171 @@ def test_alias_collision_does_not_change_persisted_table(tmp_path, monkeypatch):
     reopened = lancedb.connect(tmp_path).open_table("rows")
     assert isinstance(reopened.embedding_functions["vector"].function, FirstEmbedding)
     assert reopened.search("alpha").limit(1).to_list()[0]["text"] == "alpha"
+
+
+@pytest.fixture
+def node_embedding(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", dict(registry._functions))
+    monkeypatch.setattr(registry, "_safe_to_restore", set(registry._safe_to_restore))
+
+    class NodeEmbedding(FirstEmbedding):
+        pass
+
+    registry.register("from-node", safe_to_restore=True)(NodeEmbedding)
+    return NodeEmbedding
+
+
+def _create_node_table(db, name, model, dim=2):
+    """A table with the embedding metadata that the Node.js SDK writes."""
+    config = {
+        "sourceColumn": "text",
+        "vectorColumn": "vector",
+        "name": name,
+        "model": model,
+    }
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), dim)),
+        ],
+        metadata={"embedding_functions": json.dumps([config])},
+    )
+    rows = [{"id": 1, "text": "alpha", "vector": [1.0] + [0.0] * (dim - 1)}]
+    table = db.create_table("node", pa.Table.from_pylist(rows, schema))
+    assert json.loads(table.schema.metadata[b"embedding_functions"]) == [config]
+    return table
+
+
+@pytest.mark.asyncio
+async def test_use_table_with_nodejs_embedding_function(tmp_path, node_embedding):
+    table = _create_node_table(lancedb.connect(tmp_path), "from-node", {})
+    metadata = table.schema.metadata
+
+    config = table.embedding_functions["vector"]
+    assert (config.source_column, config.vector_column) == ("text", "vector")
+    assert isinstance(config.function, node_embedding)
+
+    table.add([{"id": 2, "text": "beta"}])
+    table.add([{"id": 3, "text": "gamma", "vector": [5.0, 5.0]}])
+    table.update(where="id = 1", values={"id": 10})
+    table.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 4, "text": "alpha"}]
+    )
+    vectors = {row["id"]: row["vector"] for row in table.to_arrow().to_pylist()}
+    assert vectors == {10: [1, 0], 2: [0, 1], 3: [5, 5], 4: [1, 0]}
+    assert table.search("beta").limit(1).to_list()[0]["id"] == 2
+
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table("node")
+    assert list(await async_table.embedding_functions()) == ["vector"]
+    await async_table.add([{"id": 5, "text": "alpha"}])
+    found = await (await async_table.search("beta")).limit(1).to_list()
+    assert found[0]["id"] == 2
+
+    table.add([{"id": 6, "text": "beta"}], mode="overwrite")
+    assert table.to_arrow()["vector"].to_pylist() == [[0, 1]]
+    assert table.schema.metadata == metadata
+
+
+@pytest.mark.parametrize(
+    "options,model,api_key",
+    [
+        ({}, "text-embedding-ada-002", None),
+        ({"model": None}, "text-embedding-ada-002", None),
+        (
+            {"model": "text-embedding-3-small", "apiKey": "$var:node_key"},
+            "text-embedding-3-small",
+            "secret",
+        ),
+    ],
+)
+def test_nodejs_openai_options(tmp_path, monkeypatch, options, model, api_key):
+    registry = get_registry()
+    for name in ("_variables", "_variable_versions"):
+        monkeypatch.setattr(registry, name, dict(getattr(registry, name)))
+    monkeypatch.setattr(registry, "_secret_variables", set(registry._secret_variables))
+    registry.set_var("node_key", "secret")
+    table = _create_node_table(lancedb.connect(tmp_path), "openai", options, 1536)
+
+    function = table.embedding_functions["vector"].function
+    assert (function.name, function.api_key) == (model, api_key)
+
+
+@pytest.mark.parametrize(
+    "name,options,unsupported",
+    [
+        (
+            "voyageai",
+            {"model": "voyage-4", "outputDimension": 2, "baseUrl": "https://a.test"},
+            "outputDimension, baseUrl",
+        ),
+        (
+            "voyageai",
+            {"model": "voyage-multimodal-3"},
+            "model voyage-multimodal-3",
+        ),
+        ("voyageai", {"model": "$var:voyage"}, r"model \$var:voyage"),
+        ("huggingface", {"tokenizerOptions": {"max_length": 8}}, "tokenizerOptions"),
+    ],
+)
+def test_nodejs_options_without_python_equivalent(tmp_path, name, options, unsupported):
+    db = lancedb.connect(tmp_path)
+    table = _create_node_table(db, name, options)
+
+    # Only an embedding needs the function.
+    table.add([{"id": 2, "text": "beta", "vector": [0.0, 1.0]}])
+    table.update(where="id = 1", values={"id": 10})
+    assert table.search([0.0, 1.0]).limit(1).to_list()[0]["id"] == 2
+
+    error = f"does not support: {unsupported}"
+    with pytest.raises(ValueError, match=error):
+        table.search("beta").to_list()
+    with pytest.raises(RuntimeError, match=error):
+        table.add([{"id": 3, "text": "gamma"}])
+    assert table.count_rows() == 2
+    # Python would store the function without the options.
+    config = table.embedding_functions["vector"]
+    with pytest.raises(ValueError, match=error):
+        db.create_table("copy", schema=table.schema, embedding_functions=[config])
+
+
+def test_unsupported_nodejs_options_do_not_block_other_columns(
+    tmp_path, node_embedding
+):
+    configs = [
+        {"sourceColumn": "text", "vectorColumn": "a", "name": "from-node", "model": {}},
+        {
+            "sourceColumn": "text",
+            "vectorColumn": "b",
+            "name": "voyageai",
+            "model": {"baseUrl": "https://a.test"},
+        },
+    ]
+    vector = pa.list_(pa.float32(), 2)
+    schema = pa.schema(
+        {"text": pa.string(), "a": vector, "b": vector},
+        metadata={"embedding_functions": json.dumps(configs)},
+    )
+    rows = [{"text": "alpha", "a": [1, 0], "b": [1, 0]}]
+    table = lancedb.connect(tmp_path).create_table(
+        "node", pa.Table.from_pylist(rows, schema)
+    )
+
+    found = table.search("alpha", vector_column_name="a").limit(1).to_list()
+    assert found[0]["_distance"] == 0
+    with pytest.raises(ValueError, match="does not support: baseUrl"):
+        table.search("alpha", vector_column_name="b").to_list()
+
+
+def test_python_options_keep_unknown_keys():
+    options = {"name": "text-embedding-3-small", "unsupported Node.js options": ["a"]}
+    config = {
+        "source_column": "text",
+        "vector_column": "vector",
+        "name": "openai",
+        "model": options,
+    }
+    metadata = {"embedding_functions": json.dumps([config])}
+    function = get_registry().parse_functions(metadata)["vector"].function
+    assert function.name == "text-embedding-3-small"

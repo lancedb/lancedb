@@ -307,7 +307,9 @@ def _query_to_namespace_request(
             full_text_query_request = QueryTableRequestFullTextQuery(
                 structured_query=StructuredFtsQuery.from_dict({"query": payload})
             )
-        elif getattr(fts_query, "operator", None) is not None:
+        elif fts_query.operator is not None or _is_single_quoted_phrase(
+            fts_query.query
+        ):
             columns = fts_query.columns or []
             text = fts_query.query
             if _is_single_quoted_phrase(text):
@@ -337,8 +339,10 @@ def _query_to_namespace_request(
                 )
             )
 
+    # A namespace may filter after the search if this is missing, but the default
+    # here is to filter before it.
     prefilter = None
-    if query.postfilter is not None:
+    if query.filter is not None or query.postfilter is not None:
         prefilter = not query.postfilter
 
     if query.limit is not None:
@@ -411,6 +415,33 @@ def _query_to_namespace_request(
     return QueryTableRequest(**kwargs)
 
 
+def _restore_projection_order(
+    reader: pa.RecordBatchReader, columns: Any
+) -> pa.RecordBatchReader:
+    """Put renamed columns in the order the query has them.
+
+    The request holds them in a map, so the server may return any order. Columns that
+    the server adds, such as `_distance`, come last.
+    """
+    if isinstance(columns, list) and all(isinstance(c, tuple) for c in columns):
+        columns = dict(columns)
+    if not isinstance(columns, dict):
+        return reader
+    ranks = {name: rank for rank, name in enumerate(columns)}
+    names = reader.schema.names
+    order = sorted(range(len(names)), key=lambda i: ranks.get(names[i], len(ranks)))
+    if order == list(range(len(names))):
+        return reader
+    schema = pa.schema(
+        [reader.schema.field(i) for i in order], metadata=reader.schema.metadata
+    )
+    batches = (
+        pa.RecordBatch.from_arrays([batch.column(i) for i in order], schema=schema)
+        for batch in reader
+    )
+    return pa.RecordBatchReader.from_batches(schema, batches)
+
+
 def _execute_server_side_query(
     namespace_client: LanceNamespace,
     table_id: List[str],
@@ -449,8 +480,10 @@ def _execute_server_side_query(
     request = _query_to_namespace_request(
         table_id, query, branch=branch, version=version
     )
-    ipc_bytes = namespace_client.query_table(request)
-    return _arrow_ipc_to_record_batch_reader(ipc_bytes)
+    response = namespace_client.query_table(request)
+    # ``QueryTableResponse`` holds the bytes in its ``data`` field.
+    reader = _arrow_ipc_to_record_batch_reader(getattr(response, "data", response))
+    return _restore_projection_order(reader, query.columns)
 
 
 def _coerce_count_int(value: Any) -> int:
@@ -1478,7 +1511,7 @@ class LanceNamespaceDBConnection(DBConnection):
         try:
             self._namespace_client.table_exists(request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     @override
@@ -2272,7 +2305,7 @@ class AsyncLanceNamespaceDBConnection:
         try:
             await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
-        except TableNotFoundError:
+        except (TableNotFoundError, NamespaceNotFoundError):
             return False
 
     def list_tables(
@@ -2474,6 +2507,13 @@ def connect_namespace(
         change the result. For example, ``when_not_matched_by_source_delete`` can
         delete a row whose match appears in another call.
 
+        A write can be committed even though it raises, for example when the
+        reply is lost. After such an error the table handle tries for up to 10
+        seconds to move to the latest version, so its version, schema, indexes
+        and reads can show the write. The refresh can fail too, and it does not
+        show whose write was committed. Call ``checkout_latest()`` and check
+        the affected rows or indexes before writing again.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -2620,6 +2660,14 @@ def connect_namespace_async(
         fails. Each merge treats its input as the entire source. Splitting it can
         change the result. For example, ``when_not_matched_by_source_delete`` can
         delete a row whose match appears in another call.
+
+        A write can be committed even though it raises, for example when the
+        reply is lost. After such an error the table handle tries for up to 10
+        seconds to move to the latest version, so its version, schema, indexes
+        and reads can show the write. The refresh can fail too, and it does not
+        show whose write was committed. Cancelling a write skips the refresh.
+        Call ``await table.checkout_latest()`` and check the affected rows or
+        indexes before writing again.
 
         Default is None (no pushdown, all operations run locally).
 

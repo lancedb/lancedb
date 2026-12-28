@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema;
@@ -12,10 +13,10 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::index::DatasetIndexExt;
-use lance_index::IndexType;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
 use lance_namespace::LanceNamespace;
+use lance_namespace::error::{ErrorCode, NamespaceError};
 use lance_namespace::models::{
     CreateTableIndexRequest, DeleteFromTableRequest, InsertIntoTableRequest,
     MergeInsertIntoTableRequest, UpdateTableRequest,
@@ -30,13 +31,16 @@ use super::merge::{
 use super::{
     AddDataBuilder, AddDataMode, AddResult, DeleteResult, MergeInsertBuilder, MergeResult,
     NativeTable, Predicate, TableDefinition, UpdateBuilder, UpdateResult, computed_columns,
-    validate_embedded_add,
+    find_namespace_error, validate_embedded_add,
 };
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::data::scannable::Scannable;
-use crate::index::{Index, IndexBuilder, vector::IvfPqIndexBuilder};
+use crate::index::{Index, IndexBuilder};
 use crate::utils::resolve_lance_fts_field_path;
 use crate::{Error, Result};
+
+/// How long a failed write may wait to learn whether it committed.
+const WRITE_ERROR_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl NativeTable {
     pub(super) fn namespace_for_pushdown(
@@ -103,9 +107,10 @@ impl NativeTable {
             ..Default::default()
         };
         let stream = execute_stream(output.plan, Arc::new(TaskContext::default()))?;
-        let response = client
+        let reply = client
             .insert_into_table(request, write_ipc(stream).await?)
-            .await?;
+            .await;
+        let response = self.check_namespace_reply(&dataset, reply).await?;
         let version = response_version(response.version);
         self.refresh_namespace_write(&dataset, version).await;
         Ok(AddResult {
@@ -125,14 +130,15 @@ impl NativeTable {
                 "a DataFusion predicate",
             ));
         };
-        let response = client
+        let reply = client
             .delete_from_table(DeleteFromTableRequest {
                 id: Some(self.namespace_table_id()),
                 branch: dataset.manifest().branch.clone(),
                 predicate: crate::expr::canonicalize_sql_predicate(predicate)?,
                 ..Default::default()
             })
-            .await?;
+            .await;
+        let response = self.check_namespace_reply(&dataset, reply).await?;
         let version = response_version(response.version);
         let committed = self.refresh_namespace_write(&dataset, version).await;
         // The namespace response has no row count. Comparing the two versions of
@@ -186,7 +192,7 @@ impl NativeTable {
                 "tables with Function bindings",
             ));
         }
-        let response = client
+        let reply = client
             .update_table(UpdateTableRequest {
                 id: Some(self.namespace_table_id()),
                 branch: dataset.manifest().branch.clone(),
@@ -198,7 +204,8 @@ impl NativeTable {
                     .collect(),
                 ..Default::default()
             })
-            .await?;
+            .await;
+        let response = self.check_namespace_reply(&dataset, reply).await?;
         let version = response_version(Some(response.version));
         self.refresh_namespace_write(&dataset, version).await;
         Ok(UpdateResult {
@@ -284,9 +291,10 @@ impl NativeTable {
             plan = cast_to_table_schema(plan, &schema)?;
         }
         let stream = execute_stream(plan, Arc::new(TaskContext::default()))?;
-        let response = client
+        let reply = client
             .merge_insert_into_table(request, write_ipc(stream).await?)
-            .await?;
+            .await;
+        let response = self.check_namespace_reply(&dataset, reply).await?;
         let version = response_version(response.version);
         self.refresh_namespace_write(&dataset, version).await;
         let num_inserted_rows = nonnegative(response.num_inserted_rows.unwrap_or_default());
@@ -337,14 +345,11 @@ impl NativeTable {
             ));
         }
         let index = match &opts.index {
-            Index::Auto
-                if Self::get_index_type_for_field(&field, &opts.index)? == IndexType::Vector =>
-            {
-                &Index::IvfPq(IvfPqIndexBuilder::default())
-            }
+            Index::Auto => &Self::resolve_auto_index(&field)?,
             index => index,
         };
         let mut request = match index {
+            // `Auto` never gets here, but the compiler cannot tell.
             Index::Auto | Index::BTree(_) => CreateTableIndexRequest::new(column, "BTREE".into()),
             Index::Bitmap(_) => CreateTableIndexRequest::new(column, "BITMAP".into()),
             Index::LabelList(_) => CreateTableIndexRequest::new(column, "LABEL_LIST".into()),
@@ -364,22 +369,7 @@ impl NativeTable {
                 json!({}),
                 &[],
             )?,
-            Index::FTS(params) => build_index_request(
-                column,
-                "FTS",
-                index_options_json(params.to_training_json())?,
-                index_options_json(InvertedIndexParams::default().to_training_json())?,
-                &[
-                    "with_position",
-                    "base_tokenizer",
-                    "language",
-                    "max_token_length",
-                    "lower_case",
-                    "stem",
-                    "remove_stop_words",
-                    "ascii_folding",
-                ],
-            )?,
+            Index::FTS(params) => fts_index_request(column, params)?,
             Index::IvfFlat(params) => vector_index_request(column, "IVF_FLAT", &field, params)?,
             Index::IvfPq(params) => vector_index_request(column, "IVF_PQ", &field, params)?,
             Index::IvfSq(params) => vector_index_request(column, "IVF_SQ", &field, params)?,
@@ -412,14 +402,61 @@ impl NativeTable {
         dataset: &Dataset,
         request: CreateTableIndexRequest,
     ) -> Result<()> {
-        client.create_table_index(request).await?;
-        if let Some(dataset) = self.refresh_namespace_write(dataset, None).await {
+        let reply = client.create_table_index(request).await;
+        let refreshed = match &reply {
+            Ok(_) => self.refresh_namespace_write(dataset, None).await,
+            Err(error) => self.refresh_after_write_error(dataset, error).await,
+        };
+        if let Some(dataset) = refreshed {
             self.dataset
                 .shard_writer()
                 .refresh_maintained_indexes(&dataset)
                 .await;
         }
+        reply?;
         Ok(())
+    }
+
+    /// Returns the reply to a write. If it is an error but the write may have
+    /// committed, this first moves the handle to the latest version.
+    async fn check_namespace_reply<T>(
+        &self,
+        target: &Dataset,
+        reply: lance::Result<T>,
+    ) -> Result<T> {
+        if let Err(error) = &reply {
+            self.refresh_after_write_error(target, error).await;
+        }
+        Ok(reply?)
+    }
+
+    /// Moves the handle to the latest version if a write that failed with
+    /// `error` may have committed.
+    ///
+    /// The namespace can commit a write and still answer with an error, for
+    /// example when the connection drops before the reply arrives. Without this,
+    /// the handle would hide that commit until the next successful write or
+    /// `checkout_latest`. The wait is limited because the namespace may be down.
+    async fn refresh_after_write_error(
+        &self,
+        target: &Dataset,
+        error: &lance::Error,
+    ) -> Option<Dataset> {
+        if !may_have_committed(error) {
+            return None;
+        }
+        let refresh = self.refresh_namespace_write(target, None);
+        match tokio::time::timeout(WRITE_ERROR_REFRESH_TIMEOUT, refresh).await {
+            Ok(refreshed) => refreshed,
+            Err(_) => {
+                log::warn!(
+                    "Table '{}' could not be refreshed within {WRITE_ERROR_REFRESH_TIMEOUT:?} \
+                     after a failed namespace write",
+                    self.id
+                );
+                None
+            }
+        }
     }
 
     async fn refresh_namespace_write(
@@ -444,13 +481,23 @@ impl NativeTable {
             }
             Err(error) => {
                 log::warn!(
-                    "Namespace write succeeded but table '{}' could not be refreshed: {error}",
+                    "Table '{}' could not be refreshed after a namespace write: {error}",
                     self.id
                 );
                 None
             }
         }
     }
+}
+
+/// Whether a write that failed with `error` may still have committed.
+///
+/// A lost connection or an unreadable reply has no namespace error code, or one
+/// of these two. Every other code means that the namespace refused the write.
+fn may_have_committed(error: &lance::Error) -> bool {
+    find_namespace_error(error)
+        .map(NamespaceError::code)
+        .is_none_or(|code| matches!(code, ErrorCode::ServiceUnavailable | ErrorCode::Internal))
 }
 
 pub(super) fn unsupported_option(operation: &str, option: &str) -> Error {
@@ -465,6 +512,42 @@ async fn write_ipc(mut stream: SendableRecordBatchStream) -> Result<Bytes> {
         writer.write(&batch)?;
     }
     Ok(writer.into_inner()?.into())
+}
+
+fn fts_index_request(
+    column: String,
+    params: &InvertedIndexParams,
+) -> Result<CreateTableIndexRequest> {
+    let options = index_options_json(params.to_training_json())?;
+    let mut defaults = InvertedIndexParams::default();
+    if let Some(base_tokenizer) = options["base_tokenizer"].as_str() {
+        defaults = defaults.base_tokenizer(base_tokenizer.to_string());
+        // The request cannot carry these two flags. Without split_identifiers they
+        // change no token, so accept them when both are off.
+        if base_tokenizer == "code"
+            && options["split_identifiers"].as_bool() == Some(false)
+            && options["split_on_numerics"].as_bool() == Some(false)
+            && options["preserve_original"].as_bool() == Some(false)
+        {
+            defaults = defaults.split_on_numerics(false).preserve_original(false);
+        }
+    }
+    build_index_request(
+        column,
+        "FTS",
+        options,
+        index_options_json(defaults.to_training_json())?,
+        &[
+            "with_position",
+            "base_tokenizer",
+            "language",
+            "max_token_length",
+            "lower_case",
+            "stem",
+            "remove_stop_words",
+            "ascii_folding",
+        ],
+    )
 }
 
 fn vector_index_request(

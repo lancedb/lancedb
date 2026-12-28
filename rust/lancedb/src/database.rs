@@ -653,7 +653,7 @@ pub trait Database:
         namespace_path: &[String],
         options: crate::function::FunctionRegistrationOptions,
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
-        if options.error_classification.is_some() {
+        if options.error_classification.is_some() || options.inline_init_timeout_seconds.is_some() {
             return function_catalog_not_supported();
         }
         self.create_function_async_with_result_stability(
@@ -1123,6 +1123,16 @@ fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> 
     } else {
         Cow::Borrowed(requested)
     }
+}
+
+/// Whether a table with the `existing` schema can be reopened by an exist-ok request.
+///
+/// Lance doesn't store every Arrow detail (such as the name and nullability of a fixed-size
+/// list's child), so also accept a schema that it stores as the existing one.
+pub(crate) fn matches_existing_schema(requested: &Schema, existing: &Schema) -> bool {
+    requested == existing
+        || lance::datatypes::Schema::try_from(requested)
+            .is_ok_and(|schema| Schema::from(&schema) == *existing)
 }
 
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.

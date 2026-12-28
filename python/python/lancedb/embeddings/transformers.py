@@ -20,7 +20,7 @@ from .base import (
     _strip_hardcoded_credentials,
 )
 from .registry import register
-from .utils import TEXT
+from .utils import TEXT, _is_float32_coordinate
 
 
 _BACKEND_CONFIG_FIELDS = frozenset({"name", "device", "trust_remote_code", "revision"})
@@ -246,8 +246,10 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             model, tokenizer = self._ensure_backend()
             if torch is None:
                 torch = attempt_import_or_raise("torch")
+            # Single-text tokenization needs no padding; padding=True fails
+            # when the tokenizer has no pad_token.
             encoding = tokenizer(
-                text, return_tensors="pt", padding=True, truncation=True
+                text, return_tensors="pt", padding=False, truncation=True
             ).to(self.device)
             with torch.no_grad():
                 emb = model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
@@ -257,9 +259,10 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
                     f"Pooled embedding shape {tuple(emb.shape)}, expected {expected}"
                 )
             vector = emb.tolist()
-            if not np.isfinite(vector).all():
+            if not all(_is_float32_coordinate(v) for v in vector):
                 raise ValueError(
-                    "Transformer returned non-finite pooled embedding values"
+                    "Transformer returned non-finite, non-numeric, or "
+                    "out-of-float32-range pooled embedding values"
                 )
             embedding.append(vector)
 

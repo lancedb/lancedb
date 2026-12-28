@@ -17,6 +17,7 @@ use lance::dataset::{
 };
 use lance_table::format::BasePath;
 
+use crate::arrow::SendableRecordBatchStream;
 use crate::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -46,6 +47,7 @@ use super::schema_evolution::{
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::Tags;
+use super::take_ranges::TakeRangesRequest;
 use super::update::{UpdateBuilder, UpdateResult};
 use super::{
     Filter, Predicate, TableOverrides, add_columns, computed_columns, optimize, staged_write,
@@ -205,6 +207,16 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     #[doc(hidden)]
     fn analyze_plan_is_remote(&self) -> bool {
         false
+    }
+
+    /// Read contiguous ranges of row offsets from one version of the table.
+    ///
+    /// Internal and experimental; see [`TakeRangesRequest`] for the contract.
+    #[doc(hidden)]
+    async fn take_ranges(&self, _request: TakeRangesRequest) -> Result<SendableRecordBatchStream> {
+        Err(Error::NotSupported {
+            message: "reads of row ranges are not supported on this table type".into(),
+        })
     }
 
     /// Add new records to the table.
