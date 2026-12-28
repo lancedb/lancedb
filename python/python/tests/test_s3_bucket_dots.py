@@ -6,12 +6,11 @@ Tests for S3 bucket names containing dots.
 
 Related issue: https://github.com/lancedb/lancedb/issues/1898
 
-These tests validate the early error checking for S3 bucket names with dots.
-When validation succeeds, eager namespace initialization may still fail later
-because these tests intentionally do not provide real S3 credentials.
+Exercise Python validation through both connection APIs without contacting S3.
 """
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import lancedb
@@ -50,24 +49,16 @@ def clean_aws_env(monkeypatch):
     for key in list(os.environ):
         if key.upper().startswith("AWS_") or key.lower() in ("region", "endpoint"):
             monkeypatch.delenv(key)
-    # Fixed credentials keep the credential chain from querying the metadata service.
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
 
 
-def assert_not_rejected_for_bucket_dots(connect):
-    try:
-        connect()
-    except (ValueError, RuntimeError) as err:
-        assert_not_bucket_dots_error(err)
+@pytest.fixture(autouse=True)
+def stub_native_connect(monkeypatch):
+    async def connect(uri, *args, **kwargs):
+        return SimpleNamespace(uri=uri)
 
-
-def assert_not_bucket_dots_error(err):
-    message = str(err)
-    assert "contains dots" not in message
-    if isinstance(err, RuntimeError):
-        assert "Generic S3 error:" in message
-        assert "Failed to resolve region for bucket" in message
+    # The sync and async APIs import the native binding separately.
+    monkeypatch.setattr(lancedb.db, "lancedb_connect", connect)
+    monkeypatch.setattr(lancedb, "lancedb_connect", connect)
 
 
 class TestS3BucketWithDotsSync:
@@ -79,15 +70,11 @@ class TestS3BucketWithDotsSync:
 
     def test_bucket_with_dots_and_region_is_not_rejected(self):
         uri, opts = BUCKET_WITH_DOTS_AND_REGION
-        assert_not_rejected_for_bucket_dots(
-            lambda: lancedb.connect(uri, storage_options=opts)
-        )
+        assert lancedb.connect(uri, storage_options=opts).uri == uri
 
     def test_bucket_with_dots_and_aws_region_is_not_rejected(self):
         uri, opts = BUCKET_WITH_DOTS_AND_AWS_REGION
-        assert_not_rejected_for_bucket_dots(
-            lambda: lancedb.connect(uri, storage_options=opts)
-        )
+        assert lancedb.connect(uri, storage_options=opts).uri == uri
 
     @pytest.mark.parametrize("options, env", REGION_OR_ENDPOINT)
     def test_bucket_with_dots_and_region_or_endpoint_is_not_rejected(
@@ -95,9 +82,8 @@ class TestS3BucketWithDotsSync:
     ):
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        assert_not_rejected_for_bucket_dots(
-            lambda: lancedb.connect(BUCKET_WITH_DOTS, storage_options=options)
-        )
+        db = lancedb.connect(BUCKET_WITH_DOTS, storage_options=options)
+        assert db.uri == BUCKET_WITH_DOTS
 
     @pytest.mark.parametrize("options, env", EMPTY_REGION_OR_ENDPOINT)
     def test_bucket_with_dots_and_empty_value_requires_region(
@@ -115,9 +101,7 @@ class TestS3BucketWithDotsSync:
             lancedb.connect(BUCKET_WITH_DOTS)
 
     def test_bucket_without_dots_is_not_rejected(self):
-        assert_not_rejected_for_bucket_dots(
-            lambda: lancedb.connect(BUCKET_WITHOUT_DOTS)
-        )
+        assert lancedb.connect(BUCKET_WITHOUT_DOTS).uri == BUCKET_WITHOUT_DOTS
 
 
 class TestS3BucketWithDotsAsync:
@@ -131,18 +115,14 @@ class TestS3BucketWithDotsAsync:
     @pytest.mark.asyncio
     async def test_bucket_with_dots_and_region_is_not_rejected(self):
         uri, opts = BUCKET_WITH_DOTS_AND_REGION
-        try:
-            await lancedb.connect_async(uri, storage_options=opts)
-        except (ValueError, RuntimeError) as err:
-            assert_not_bucket_dots_error(err)
+        db = await lancedb.connect_async(uri, storage_options=opts)
+        assert db.uri == uri
 
     @pytest.mark.asyncio
     async def test_bucket_with_dots_and_aws_region_is_not_rejected(self):
         uri, opts = BUCKET_WITH_DOTS_AND_AWS_REGION
-        try:
-            await lancedb.connect_async(uri, storage_options=opts)
-        except (ValueError, RuntimeError) as err:
-            assert_not_bucket_dots_error(err)
+        db = await lancedb.connect_async(uri, storage_options=opts)
+        assert db.uri == uri
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("options, env", REGION_OR_ENDPOINT)
@@ -151,10 +131,8 @@ class TestS3BucketWithDotsAsync:
     ):
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        try:
-            await lancedb.connect_async(BUCKET_WITH_DOTS, storage_options=options)
-        except (ValueError, RuntimeError) as err:
-            assert_not_bucket_dots_error(err)
+        db = await lancedb.connect_async(BUCKET_WITH_DOTS, storage_options=options)
+        assert db.uri == BUCKET_WITH_DOTS
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("options, env", EMPTY_REGION_OR_ENDPOINT)
@@ -176,7 +154,5 @@ class TestS3BucketWithDotsAsync:
 
     @pytest.mark.asyncio
     async def test_bucket_without_dots_is_not_rejected(self):
-        try:
-            await lancedb.connect_async(BUCKET_WITHOUT_DOTS)
-        except (ValueError, RuntimeError) as err:
-            assert_not_bucket_dots_error(err)
+        db = await lancedb.connect_async(BUCKET_WITHOUT_DOTS)
+        assert db.uri == BUCKET_WITHOUT_DOTS
