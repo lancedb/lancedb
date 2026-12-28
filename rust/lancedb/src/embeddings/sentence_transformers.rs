@@ -36,9 +36,9 @@ use tokenizers::{Encoding, PaddingParams, TruncationParams, tokenizer::Tokenizer
 /// with `normalize(false)`. Before you search a table filled by one of those versions, or add
 /// rows to it, recompute its embeddings with this version.
 ///
-/// 0.43.0-beta.16 cut texts at the limit in `tokenizer.json` instead of the model's
-/// `max_seq_length`: at 128 tokens instead of 256 with the default model. In tables filled by it,
-/// recompute the embeddings of texts longer than the smaller of the two limits.
+/// 0.43.0-beta.16 and 0.43.0-beta.17 cut texts at the limit in `tokenizer.json` instead of the
+/// model's `max_seq_length`: at 128 tokens instead of 256 with the default model. In tables
+/// filled by them, recompute the embeddings of texts longer than the smaller of the two limits.
 ///
 /// The Python and TypeScript SDKs don't run this function. To search a table filled by this
 /// version from them, use query vectors that match the table's: with the default model and
