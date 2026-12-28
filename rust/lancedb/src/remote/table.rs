@@ -699,6 +699,26 @@ fn normalize_branch(branch: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty() && value != "main")
 }
 
+/// Build the error for a 404 from a branch endpoint. The HTTP error is kept as
+/// the source, so the request id and the server's message are not lost.
+async fn branch_not_found(
+    table: &str,
+    branch: &str,
+    request_id: String,
+    response: reqwest::Response,
+) -> Error {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    Error::TableNotFound {
+        name: format!("{} (branch: {})", table, branch),
+        source: Box::new(Error::Http {
+            source: body.into(),
+            request_id,
+            status_code: Some(status),
+        }),
+    }
+}
+
 pub struct RemoteTags<'a, S: HttpSend = Sender> {
     inner: &'a RemoteTable<S>,
 }
@@ -4487,10 +4507,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         // instead of replaying a request that may already have removed the ref.
         let (request_id, response) = self.send(request, false).await?;
         if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound {
-                name: format!("{} (branch: {})", self.name, name),
-                source: format!("branch '{}' does not exist", name).into(),
-            });
+            return Err(branch_not_found(&self.name, name, request_id, response).await);
         }
         self.check_table_response(&request_id, response).await?;
         Ok(())
@@ -4508,10 +4525,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .json(&serde_json::json!({ "from_branch": from_branch }));
         let (request_id, response) = self.send_unfenced(request, true).await?;
         if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound {
-                name: format!("{} (branch: {})", self.name, from_branch),
-                source: format!("branch '{}' does not exist", from_branch).into(),
-            });
+            return Err(branch_not_found(&self.name, from_branch, request_id, response).await);
         }
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
@@ -4555,10 +4569,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let (request_id, response) = self.send_unfenced(request, false).await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound {
-                name: format!("{} (branch: {})", self.name, from_branch),
-                source: format!("branch '{}' does not exist", from_branch).into(),
-            });
+            return Err(branch_not_found(&self.name, from_branch, request_id, response).await);
         }
         // 200 and 409 both carry CherryPickResult.
         if status != StatusCode::OK && status != StatusCode::CONFLICT {
@@ -23854,16 +23865,46 @@ mod tests {
         table.delete_branch("exp").await.unwrap();
     }
 
+    #[rstest]
+    #[case::delete("delete")]
+    #[case::diff("diff")]
+    #[case::cherry_pick("cherry_pick")]
     #[tokio::test]
-    async fn test_delete_branch_not_found() {
-        let table = Table::new_with_handler("my_table", |_| {
+    async fn test_branch_not_found_keeps_http_error(#[case] operation: &str) {
+        let sent_id = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = sent_id.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            *captured.lock().unwrap() = request.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_string();
             http::Response::builder()
                 .status(404)
                 .body("no such branch")
                 .unwrap()
         });
-        let err = table.delete_branch("ghost").await.unwrap_err();
-        assert!(matches!(err, Error::TableNotFound { .. }), "got {err:?}");
+
+        let err = match operation {
+            "delete" => table.delete_branch("ghost").await.unwrap_err(),
+            "diff" => table.diff_branch("ghost").await.unwrap_err(),
+            _ => table.cherry_pick("ghost", true).await.unwrap_err(),
+        };
+
+        let Error::TableNotFound { name, source } = err else {
+            panic!("expected TableNotFound, got {err:?}");
+        };
+        assert_eq!(name, "my_table (branch: ghost)");
+        let Some(Error::Http {
+            source,
+            request_id,
+            status_code,
+        }) = source.downcast_ref::<Error>()
+        else {
+            panic!("expected the HTTP error as the source, got {source:?}");
+        };
+        assert_eq!(source.to_string(), "no such branch");
+        assert_eq!(*request_id, *sent_id.lock().unwrap());
+        assert_eq!(*status_code, Some(StatusCode::NOT_FOUND));
     }
 
     #[tokio::test]
