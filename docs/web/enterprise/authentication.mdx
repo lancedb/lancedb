@@ -393,8 +393,8 @@ is a Rust-only option through `DeviceCodeOptions`. Python and Rust use
 | Python field / TypeScript field | Required | Description |
 | --- | --- | --- |
 | `issuer_url` / `issuerUrl` | Yes | OIDC issuer URL or OAuth authority URL. For Azure, use `https://login.microsoftonline.com/{tenant_id}/v2.0`. |
-| `client_id` / `clientId` | Yes | Application / client ID registered with your identity provider. |
-| `scopes` | Yes | List of OAuth scopes to request. For Azure managed identity, provide exactly one scope or resource, for example `["api://your-app-id/.default"]`. |
+| `client_id` / `clientId` | Yes | Application client ID registered with your identity provider. OIDC flows require a nonblank value. |
+| `scopes` | Yes | Provide at least one scope. Each entry must contain a non-whitespace character. For Azure managed identity, provide exactly one scope or resource, for example `["api://your-app-id/.default"]`. Removing the optional `/.default` suffix must leave a nonblank resource. |
 | `flow` | Yes in Rust; otherwise no | Selects the OAuth flow. Defaults to Client Credentials in Python and TypeScript; Rust requires an explicit `OAuthFlow`. |
 | `client_secret` / `clientSecret` | Conditional | Required for Client Credentials; only required for Authorization Code and Device Code when the provider registers a confidential client. Redacted from the config's `repr` (Python) and `Debug` output (Rust and TypeScript native binding). |
 | `client_auth_method` / `clientAuthMethod` | No | Token endpoint authentication: `ClientAuthMethod.NONE` / `ClientAuthMethod.None` for a public client, `ClientAuthMethod.CLIENT_SECRET_BASIC` / `ClientAuthMethod.ClientSecretBasic`, or `ClientAuthMethod.CLIENT_SECRET_POST` / `ClientAuthMethod.ClientSecretPost`. Defaults to Basic when a client secret is set and no client authentication otherwise. The secret methods require `client_secret` / `clientSecret`. Omit for Azure Managed Identity. |

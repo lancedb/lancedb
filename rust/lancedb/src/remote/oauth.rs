@@ -313,15 +313,16 @@ pub struct OAuthConfig {
     /// For Azure: `https://login.microsoftonline.com/{tenant_id}/v2.0`
     pub issuer_url: String,
 
-    /// Application / Client ID.
+    /// Application client ID. OIDC flows require a nonblank value.
     pub client_id: String,
 
     /// Client secret (required for `ClientCredentials`, optional for others).
     pub client_secret: Option<String>,
 
-    /// OAuth scopes to request.
-    /// For Azure managed identity, exactly one scope or resource is required.
-    /// For example: `["api://{app_id}/.default"]`
+    /// One or more OAuth scopes. Each entry must contain a non-whitespace character.
+    /// Azure managed identity requires exactly one scope or resource, such as
+    /// `api://{app_id}/.default`. Removing the optional `/.default` suffix must
+    /// leave a nonblank resource.
     pub scopes: Vec<String>,
 
     /// Resource indicator sent to the authorization and token endpoints (RFC 8707).
