@@ -2,7 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { types as utilTypes } from "node:util";
-import { type Data as ArrowData, tableToIPC } from "apache-arrow";
+import {
+  type Data as ArrowData,
+  type Vector as ArrowVector,
+  tableToIPC,
+} from "apache-arrow";
 import {
   Table as ArrowTable,
   DataType,
@@ -616,8 +620,17 @@ export interface FullTextSearchOptions {
   columns?: string | string[];
 }
 
+function hasNullArrowVectorComponents(vector: unknown): boolean {
+  if (!isArrowVector(vector)) {
+    return false;
+  }
+  const { nullCount, type } = vector as ArrowVector;
+  // Nested Arrow vectors are handled by multivector unpacking.
+  return nullCount > 0 && !type.children?.length;
+}
+
 function toFloat32QueryVector(vector: Awaited<IntoVector>): Float32Array {
-  if (!Array.isArray(vector)) {
+  if (!Array.isArray(vector) && !hasNullArrowVectorComponents(vector)) {
     return Float32Array.from(vector);
   }
   return Float32Array.from(vector, (component, index) => {
@@ -681,7 +694,10 @@ function copyQueryVector(vector: Awaited<IntoVector>): Awaited<IntoVector> {
       return typedArraySlice.call(vector);
     }
     if (typeof vector === "object" && vector !== null) {
-      return Float32Array.from(vector);
+      // Preserve null components so validation can report them at query time.
+      return hasNullArrowVectorComponents(vector)
+        ? Array.from(vector)
+        : Float32Array.from(vector);
     }
   } catch {
     // An invalid vector raises its error when the query uses it.
