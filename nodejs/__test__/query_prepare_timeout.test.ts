@@ -472,6 +472,46 @@ describe("query preparation timeout enforcement", () => {
     }
   });
 
+  it("preserves the remaining query timeout when the wall clock jumps forward", async () => {
+    const onExecute = jest.fn();
+    const fake = makeFakeTable({ snapshotDelayMs: 20, onExecute });
+    const auto = createAutoQuery(fake.table, "hello", null, async () => {
+      throw new Error("unused");
+    });
+
+    jest.useFakeTimers();
+    try {
+      const result = auto.toArray({ timeoutMs: 100 });
+      jest.setSystemTime(Date.now() + 60_000);
+      await Promise.all([
+        expect(result).resolves.toEqual([]),
+        jest.advanceTimersByTimeAsync(20),
+      ]);
+      expect(onExecute).toHaveBeenCalledWith(undefined, 80, false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("expires the query at its deadline when the wall clock jumps backward", async () => {
+    const fake = makeFakeTable({ snapshotDelayMs: 101 });
+    const auto = createAutoQuery(fake.table, "hello", null, async () => {
+      throw new Error("unused");
+    });
+
+    jest.useFakeTimers();
+    try {
+      const result = auto.toArray({ timeoutMs: 100 });
+      jest.setSystemTime(Date.now() - 60_000);
+      await Promise.all([
+        expect(result).rejects.toThrow("Query timeout after 100 ms"),
+        jest.advanceTimersByTimeAsync(101),
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("propagates deadlineMs through VectorQuery.addQueryVector for toResult, toPage, and toArray", async () => {
     const {
       table,
@@ -904,14 +944,13 @@ describe("query preparation timeout enforcement", () => {
     remoteFetchGate.resolve();
 
     // 4. Finishing a stage after the deadline must not start the next call
-    //    or reset the timeout. Control the clock instead of sleeping.
-    let now = Date.now();
-    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    //    or reset the timeout. Advance elapsed time without firing timers.
+    jest.useFakeTimers({ doNotFake: ["setTimeout", "clearTimeout"] });
     try {
       const spentEmbeddedFake = makeBlobFakeTable({
         isNative: true,
         onCollectComplete: () => {
-          now += 100;
+          jest.advanceTimersByTime(100);
         },
       });
       const spentEmbeddedQuery = new VectorQuery(
@@ -927,7 +966,7 @@ describe("query preparation timeout enforcement", () => {
       const spentRemoteFake = makeBlobFakeTable({
         isNative: false,
         onCollectComplete: () => {
-          now += 100;
+          jest.advanceTimersByTime(100);
         },
       });
       const spentRemoteQuery = new VectorQuery(
@@ -943,10 +982,10 @@ describe("query preparation timeout enforcement", () => {
       const partialRemoteFake = makeBlobFakeTable({
         isNative: false,
         onCollectComplete: () => {
-          now += 70;
+          jest.advanceTimersByTime(70);
         },
         onIdentityComplete: () => {
-          now += 30;
+          jest.advanceTimersByTime(30);
         },
       });
       const partialRemoteQuery = new VectorQuery(
@@ -960,7 +999,7 @@ describe("query preparation timeout enforcement", () => {
       expect(partialRemoteFake.getIdentityCalls()).toBe(1);
       expect(partialRemoteFake.getFetchBlobsCalls()).toBe(0);
     } finally {
-      clock.mockRestore();
+      jest.useRealTimers();
     }
   });
 });
