@@ -31,7 +31,7 @@ use crate::{
 pub(super) const PERMUTATION_SHUFFLE_RUN_ROWS: u64 = 10 * 1024 * 1024;
 
 /// Rows gathered in memory before they are scattered to the temporary files.
-const SCATTER_ROWS: u64 = 1024 * 1024;
+pub const SCATTER_ROWS: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ShufflerConfig {

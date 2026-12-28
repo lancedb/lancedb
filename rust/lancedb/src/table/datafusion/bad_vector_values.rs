@@ -30,17 +30,17 @@ use crate::data::scannable::Scannable;
 use crate::table::BadVectorValueHandling;
 use crate::{Error, Result};
 
-static REJECT_NAN_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
+pub static REJECT_NAN_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
     LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(RejectNanUdf::new())));
 
-static VALID_VECTORS_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
+pub static VALID_VECTORS_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
     LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(ValidVectorsUdf::new())));
 
-static NULL_BAD_VECTORS_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
+pub static NULL_BAD_VECTORS_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
     LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(NullBadVectorsUdf::new())));
 
 /// Returns true if the field is a vector column: `FixedSizeList<Float16/32/64>`.
-pub(crate) fn is_vector_field(field: &Field) -> bool {
+pub fn is_vector_field(field: &Field) -> bool {
     if let DataType::FixedSizeList(child, _) = field.data_type() {
         matches!(
             child.data_type(),
@@ -72,7 +72,7 @@ pub fn handle_bad_vector_values(
 /// Applies the configured [`BadVectorValueHandling`] strategy to all vector
 /// columns in `input`, using `table_schema` (when present) to determine target
 /// column nullability for [`BadVectorValueHandling::Null`].
-pub(crate) fn handle_bad_vector_values_for_table(
+pub fn handle_bad_vector_values_for_table(
     input: Arc<dyn ExecutionPlan>,
     table_schema: Option<&arrow_schema::Schema>,
     handling: BadVectorValueHandling,
@@ -142,7 +142,7 @@ pub(crate) fn handle_bad_vector_values_for_table(
     }
 }
 
-fn wrap_vector_projection(
+pub fn wrap_vector_projection(
     input: Arc<dyn ExecutionPlan>,
     schema: &arrow_schema::SchemaRef,
     table_schema: Option<&arrow_schema::Schema>,
@@ -190,7 +190,7 @@ fn wrap_vector_projection(
 
 /// Wraps a [`Scannable`] so any stream read through it applies `handling` to
 /// vector columns using [`handle_bad_vector_values`].
-pub(crate) fn handle_bad_vector_values_scannable(
+pub fn handle_bad_vector_values_scannable(
     inner: Box<dyn Scannable>,
     handling: BadVectorValueHandling,
 ) -> Box<dyn Scannable> {
@@ -205,7 +205,7 @@ pub(crate) fn handle_bad_vector_values_scannable(
     })
 }
 
-struct BadVectorValuesScannable {
+pub struct BadVectorValuesScannable {
     inner: Box<dyn Scannable>,
     schema: SchemaRef,
     handling: BadVectorValueHandling,
@@ -249,7 +249,7 @@ impl Scannable for BadVectorValuesScannable {
 /// A scalar UDF that passes through FixedSizeList arrays unchanged, but errors
 /// if any float values in a valid list are NaN or null.
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct RejectNanUdf {
+pub struct RejectNanUdf {
     signature: Signature,
 }
 
@@ -292,7 +292,7 @@ impl ScalarUDFImpl for RejectNanUdf {
 /// A scalar UDF taking one or more vector columns and returning a boolean mask
 /// indicating which rows have no bad values across all passed vector columns.
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct ValidVectorsUdf {
+pub struct ValidVectorsUdf {
     signature: Signature,
 }
 
@@ -349,7 +349,7 @@ impl ScalarUDFImpl for ValidVectorsUdf {
 /// A scalar UDF that replaces vectors containing NaN or null elements with a null
 /// parent vector.
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct NullBadVectorsUdf {
+pub struct NullBadVectorsUdf {
     signature: Signature,
 }
 
@@ -432,7 +432,7 @@ impl ScalarUDFImpl for NullBadVectorsUdf {
 /// A scalar UDF that replaces NaN or null elements in valid vectors with a
 /// configured fill value.
 #[derive(Debug)]
-struct FillBadVectorsUdf {
+pub struct FillBadVectorsUdf {
     fill_value: f64,
     signature: Signature,
 }
@@ -527,12 +527,12 @@ impl ScalarUDFImpl for FillBadVectorsUdf {
     }
 }
 
-const NAN_SCAN_CHUNK_LEN: usize = 1024;
+pub const NAN_SCAN_CHUNK_LEN: usize = 1024;
 
 // Reduce without branching within each block so LLVM can vectorize the scan,
 // while still exiting early when a block contains a NaN.
 #[inline]
-fn has_nan_chunked<T: Copy>(values: &[T], is_nan: impl Fn(T) -> bool) -> bool {
+pub fn has_nan_chunked<T: Copy>(values: &[T], is_nan: impl Fn(T) -> bool) -> bool {
     let (chunks, remainder) = values.as_chunks::<NAN_SCAN_CHUNK_LEN>();
     for chunk in chunks {
         let mut found = false;
@@ -551,14 +551,14 @@ fn has_nan_chunked<T: Copy>(values: &[T], is_nan: impl Fn(T) -> bool) -> bool {
     found
 }
 
-fn range_has_nulls(nulls: &NullBuffer, start: usize, len: usize) -> bool {
+pub fn range_has_nulls(nulls: &NullBuffer, start: usize, len: usize) -> bool {
     // Unlike the primitive values slice, the bitmap bytes retain their offset.
     let chunks = BitChunks::new(nulls.validity(), nulls.offset() + start, len);
     chunks.iter().any(|word| word != u64::MAX)
         || chunks.remainder_bits() != (1u64 << chunks.remainder_len()) - 1
 }
 
-fn has_bad_values(
+pub fn has_bad_values(
     fsl: &FixedSizeListArray,
     dim: usize,
     has_nan: impl Fn(Range<usize>) -> bool,
@@ -579,7 +579,7 @@ fn has_bad_values(
     })
 }
 
-fn has_bad_float_values<T: ArrowPrimitiveType>(
+pub fn has_bad_float_values<T: ArrowPrimitiveType>(
     fsl: &FixedSizeListArray,
     dim: usize,
     is_nan: impl Fn(T::Native) -> bool,
@@ -600,7 +600,7 @@ fn has_bad_float_values<T: ArrowPrimitiveType>(
     }))
 }
 
-fn downcast_fsl(array: &dyn Array) -> datafusion_common::Result<&FixedSizeListArray> {
+pub fn downcast_fsl(array: &dyn Array) -> datafusion_common::Result<&FixedSizeListArray> {
     array
         .as_any()
         .downcast_ref::<FixedSizeListArray>()
@@ -611,7 +611,7 @@ fn downcast_fsl(array: &dyn Array) -> datafusion_common::Result<&FixedSizeListAr
         })
 }
 
-fn fsl_has_bad_values(fsl: &FixedSizeListArray, dim: usize) -> datafusion_common::Result<bool> {
+pub fn fsl_has_bad_values(fsl: &FixedSizeListArray, dim: usize) -> datafusion_common::Result<bool> {
     match fsl.values().data_type() {
         DataType::Float16 => has_bad_float_values::<Float16Type>(fsl, dim, half::f16::is_nan),
         DataType::Float32 => has_bad_float_values::<Float32Type>(fsl, dim, f32::is_nan),
@@ -620,7 +620,7 @@ fn fsl_has_bad_values(fsl: &FixedSizeListArray, dim: usize) -> datafusion_common
     }
 }
 
-fn mark_bad_vector_rows(
+pub fn mark_bad_vector_rows(
     fsl: &FixedSizeListArray,
     dim: usize,
     valid: &mut [bool],
@@ -635,7 +635,7 @@ fn mark_bad_vector_rows(
     }
 }
 
-fn mark_bad_float_rows<T: ArrowPrimitiveType>(
+pub fn mark_bad_float_rows<T: ArrowPrimitiveType>(
     fsl: &FixedSizeListArray,
     dim: usize,
     is_nan: impl Fn(T::Native) -> bool,
@@ -666,7 +666,7 @@ fn mark_bad_float_rows<T: ArrowPrimitiveType>(
     Ok(())
 }
 
-fn fill_float_values<T: ArrowPrimitiveType>(
+pub fn fill_float_values<T: ArrowPrimitiveType>(
     fsl: &FixedSizeListArray,
     fill_value: T::Native,
     is_nan: impl Fn(T::Native) -> bool,
@@ -694,7 +694,7 @@ fn fill_float_values<T: ArrowPrimitiveType>(
     Ok(Arc::new(PrimitiveArray::<T>::new(out.into(), None)))
 }
 
-fn checked_vector_dim(len: usize, dim: i32, values_len: usize) -> datafusion_common::Result<usize> {
+pub fn checked_vector_dim(len: usize, dim: i32, values_len: usize) -> datafusion_common::Result<usize> {
     let dim = usize::try_from(dim).map_err(|_| {
         datafusion_common::DataFusionError::Internal(format!(
             "reject_nan encountered negative FixedSizeList length: {dim}"
@@ -713,7 +713,7 @@ fn checked_vector_dim(len: usize, dim: i32, values_len: usize) -> datafusion_com
     Ok(dim)
 }
 
-fn check_no_nans(array: &dyn Array) -> datafusion_common::Result<()> {
+pub fn check_no_nans(array: &dyn Array) -> datafusion_common::Result<()> {
     let fsl = downcast_fsl(array)?;
 
     let len = fsl.len();

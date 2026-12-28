@@ -3,7 +3,7 @@
 
 //! Tracking for server-side jobs through the `/v1/jobs` API.
 
-mod profile;
+pub mod profile;
 
 use std::time::Duration;
 
@@ -24,14 +24,14 @@ use crate::job::{
 use crate::remote::client::{HttpSend, RequestResultExt, RestfulLanceDbClient};
 
 /// Delay before the second job-state poll; doubles up to [`MAX_POLL_INTERVAL`].
-const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+pub const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// A job's completion is seen at most this long after it happens. A 5 s cap
 /// added 2.5 s on average to every short refresh, as much as the job itself.
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_JOB_WAIT_WINDOW: Duration = Duration::from_secs(20);
+pub const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const MAX_JOB_WAIT_WINDOW: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JobState {
+pub enum JobState {
     InProgress,
     Cancelled,
     Failed,

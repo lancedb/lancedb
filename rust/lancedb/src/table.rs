@@ -31,54 +31,54 @@ use crate::query::{IntoQueryVector, Query, TakeQuery, VectorQuery};
 use self::merge::MergeInsertBuilder;
 
 pub mod add_columns;
-mod add_data;
-mod base;
-mod blob;
+pub mod add_data;
+pub mod base;
+pub mod blob;
 pub mod checkpoint;
 pub mod cherry_pick;
 pub mod computed_columns;
-mod create_index;
+pub mod create_index;
 pub mod datafusion;
-pub(crate) mod dataset;
-mod definition;
+pub mod dataset;
+pub mod definition;
 pub mod delete;
 pub mod delta;
 pub mod freshness;
 pub mod function_column_status;
 pub mod function_provenance;
-mod functions;
-mod index;
-mod maintenance;
+pub mod functions;
+pub mod index;
+pub mod maintenance;
 pub mod merge;
-mod namespace_pushdown;
-mod native;
+pub mod namespace_pushdown;
+pub mod native;
 pub mod optimize;
-mod options;
-mod staged_write;
-mod stats;
+pub mod options;
+pub mod staged_write;
+pub mod stats;
 pub use optimize::CompactionResult;
-mod cleanup;
+pub mod cleanup;
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
-mod prewarm;
+pub mod prewarm;
 pub use prewarm::{PrewarmDataOptions, PrewarmDataPlan, PrewarmDataResult, PrewarmPruningSummary};
-pub(crate) mod primary_key;
+pub mod primary_key;
 pub mod query;
-pub(crate) mod read_params;
+pub mod read_params;
 pub mod refresh;
-mod rte;
+pub mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
-mod tags;
-pub(crate) mod take_ranges;
-mod tokenize;
+pub mod tags;
+pub mod take_ranges;
+pub mod tokenize;
 pub mod update;
-mod versions;
+pub mod versions;
 pub mod write_progress;
 pub use add_columns::AddColumnsBuilder;
 #[allow(deprecated)]
 pub use add_data::NaNVectorBehavior;
 #[cfg(feature = "remote")]
-pub(crate) use add_data::PreprocessingOutput;
+pub use add_data::PreprocessingOutput;
 pub use add_data::{
     AddDataBuilder, AddDataMode, AddResult, BadVectorDimensionHandling, BadVectorValueHandling,
 };
@@ -102,7 +102,7 @@ pub use function_column_status::{
 pub use lance::dataset::refs::{BranchContents, Ref, TagContents, Tags as LanceTags};
 pub use lance::dataset::scanner::DatasetRecordBatchStream;
 pub use lance_index::optimize::OptimizeOptions;
-pub(crate) use native::validate_embedded_add;
+pub use native::validate_embedded_add;
 pub use native::{NativeTable, NativeTableExt};
 pub use optimize::{
     CompactionMode, CompactionOptions, CompactionOverrides, IndexRemapMode, OptimizeAction,
@@ -134,7 +134,7 @@ pub use update::{UpdateBuilder, UpdateResult};
 /// Callers like `DatasetBuilder::from_namespace` re-wrap their inner namespace error
 /// inside a fresh `lance::Error::Namespace`, so a single downcast at the top level
 /// won't find it. This walks `.source()` to unwrap arbitrarily nested layers.
-fn find_namespace_error<'a>(
+pub fn find_namespace_error<'a>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a NamespaceError> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
@@ -151,7 +151,7 @@ fn find_namespace_error<'a>(
 /// preserving the fine-grained namespace error code (e.g. `TableNotFound`,
 /// `TableAlreadyExists`). Errors that aren't recognized namespace error variants fall
 /// through to a generic runtime error rather than `TableNotFound`/`TableAlreadyExists`.
-pub(crate) fn map_namespace_lance_error(err: lance::Error, table_name: &str) -> Error {
+pub fn map_namespace_lance_error(err: lance::Error, table_name: &str) -> Error {
     if let Some(code) = find_namespace_error(&err).map(NamespaceError::code) {
         match code {
             lance_namespace::error::ErrorCode::TableNotFound => {
@@ -178,7 +178,7 @@ pub(crate) fn map_namespace_lance_error(err: lance::Error, table_name: &str) -> 
 
 pub use self::merge::MergeResult;
 
-fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64> {
+pub fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64> {
     versions
         .into_iter()
         .filter(|v| v.timestamp <= timestamp)
@@ -232,9 +232,9 @@ pub struct Table {
 }
 
 #[cfg(test)]
-mod lsm_manifest_io_test_utils;
+pub mod lsm_manifest_io_test_utils;
 #[cfg(all(test, feature = "remote"))]
-mod test_utils;
+pub mod test_utils;
 
 impl std::fmt::Display for Table {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -282,7 +282,7 @@ impl Table {
         &self.embedding_registry
     }
 
-    pub(crate) fn new_with_embedding_registry(
+    pub fn new_with_embedding_registry(
         inner: Arc<dyn BaseTable>,
         database: Arc<dyn Database>,
         embedding_registry: Arc<dyn EmbeddingRegistry>,
@@ -296,7 +296,7 @@ impl Table {
         }
     }
 
-    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
     }
@@ -1086,10 +1086,10 @@ impl Table {
 
 #[cfg(test)]
 #[allow(deprecated)]
-mod tests;
+pub mod tests;
 
 #[cfg(test)]
-mod commit_conflict_tests;
+pub mod commit_conflict_tests;
 
 #[cfg(test)]
-mod writable_dataset_tests;
+pub mod writable_dataset_tests;

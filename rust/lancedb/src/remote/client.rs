@@ -27,10 +27,10 @@ use crate::utils::validate_database_name;
 
 pub(super) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 pub const DEFAULT_BLOB_REQUEST_CONCURRENCY: usize = 8;
-const OBJECT_STORE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const OBJECT_STORE_MAX_ATTEMPTS: u8 = 2;
+pub const OBJECT_STORE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const OBJECT_STORE_MAX_ATTEMPTS: u8 = 2;
 /// Minimum logical read size for presigned Blob V2 reads by default.
-const DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn redact_sensitive_headers(headers: &mut HeaderMap) {
     const SENSITIVE_HEADERS: [&str; 5] = [
@@ -51,7 +51,7 @@ pub fn redact_sensitive_headers(headers: &mut HeaderMap) {
     }
 }
 
-const MAX_REDIRECTS: usize = 10;
+pub const MAX_REDIRECTS: usize = 10;
 
 /// Follow redirects only within the origin (scheme, host and port) of the
 /// original request.
@@ -61,7 +61,7 @@ const MAX_REDIRECTS: usize = 10;
 /// headers and header-provider tokens, which it would forward to the new host.
 /// reqwest cannot strip arbitrary headers from a redirect, so a cross-origin
 /// redirect is an error instead.
-fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+pub fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error("too many redirects");
@@ -131,12 +131,12 @@ pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
 
 /// Default target size for replayable multipart IPC payloads (64 MiB).
 /// A single oversized row (including its schema) may exceed the target.
-const DEFAULT_MAX_BYTES_PER_REQUEST: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES_PER_REQUEST: u64 = 64 * 1024 * 1024;
 
 /// The default max request duration is the read timeout divided by this, leaving
 /// headroom for the server to finalize and acknowledge a part before the read
 /// timeout (which also covers the request-body upload) fires.
-const DEFAULT_MAX_REQUEST_DURATION_DIVISOR: u32 = 2;
+pub const DEFAULT_MAX_REQUEST_DURATION_DIVISOR: u32 = 2;
 
 /// Configuration for the HTTP client used to connect to LanceDB Enterprise or
 /// LanceDB Cloud (legacy).
@@ -378,7 +378,7 @@ impl From<Error> for PresignedReadError {
     }
 }
 
-fn object_store_connection_lost(error: &reqwest::Error) -> bool {
+pub fn object_store_connection_lost(error: &reqwest::Error) -> bool {
     let mut cause = error.source();
     while let Some(source) = cause {
         if source.downcast_ref::<hyper::Error>().is_some_and(|error| {
@@ -519,7 +519,7 @@ pub fn parse_db_url(db_url: &str) -> Result<ParsedDbUrl> {
     Ok(ParsedDbUrl { db_name, db_prefix })
 }
 
-fn validate_host_override(host_override: &str) -> Result<()> {
+pub fn validate_host_override(host_override: &str) -> Result<()> {
     let parsed = url::Url::parse(host_override).map_err(|err| Error::InvalidInput {
         message: format!("Invalid host_override: {err}"),
     })?;
@@ -536,7 +536,7 @@ fn validate_host_override(host_override: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_dns_hostname(hostname: &str) -> Result<()> {
+pub fn validate_dns_hostname(hostname: &str) -> Result<()> {
     let ascii_hostname = match url::Host::parse(hostname) {
         Ok(url::Host::Domain(hostname)) => hostname,
         Ok(_) => {
@@ -574,7 +574,7 @@ fn validate_dns_hostname(hostname: &str) -> Result<()> {
 /// step with endpoints defined elsewhere -- so the knowledge lives with the
 /// call that has it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BodyLogging {
+pub enum BodyLogging {
     /// Log the body at debug. The default: a request body is diagnostic unless
     /// the call that built it says otherwise.
     Allowed,
@@ -591,7 +591,7 @@ enum BodyLogging {
 /// standard, which carries a delimiter setting for other catalogs to adopt.
 pub const ID_DELIMITER: &str = "$";
 
-fn validate_id_delimiter(delimiter: &str) -> Result<()> {
+pub fn validate_id_delimiter(delimiter: &str) -> Result<()> {
     if delimiter != ID_DELIMITER {
         return Err(Error::InvalidInput {
             message: format!(
@@ -886,13 +886,13 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
 
     /// Maximum bytes per insert request, or `None` if request splitting is
     /// disabled.
-    pub(crate) fn max_bytes_per_request(&self) -> Option<u64> {
+    pub fn max_bytes_per_request(&self) -> Option<u64> {
         self.max_bytes_per_request
     }
 
     /// Maximum wall-clock time per insert request, or `None` if the time-based
     /// cut is disabled.
-    pub(crate) fn max_request_duration(&self) -> Option<Duration> {
+    pub fn max_request_duration(&self) -> Option<Duration> {
         self.max_request_duration
     }
 
@@ -1163,7 +1163,7 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         Ok((request_id, response))
     }
 
-    pub(crate) fn with_retries(&self, retries: Option<u8>) -> Self {
+    pub fn with_retries(&self, retries: Option<u8>) -> Self {
         let mut client = self.clone();
         if let Some(retries) = retries {
             client.retry_config.retries = retries;
@@ -1379,7 +1379,7 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
     }
 }
 
-fn decode_structured_pagination_error(
+pub fn decode_structured_pagination_error(
     headers: &reqwest::header::HeaderMap,
     metadata: &RemoteErrorMetadata,
     response_text: Option<&str>,

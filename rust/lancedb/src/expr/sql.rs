@@ -40,7 +40,7 @@ use datafusion_sql::unparser::{self, dialect::Dialect as UnparserDialect};
 /// * starts with a digit, OR
 /// * contains upper-case letters (unquoted identifiers are normalised to
 ///   lower-case by the SQL parser, which would break case-sensitive schemas).
-struct LanceSqlDialect;
+pub struct LanceSqlDialect;
 
 impl UnparserDialect for LanceSqlDialect {
     fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
@@ -156,20 +156,20 @@ pub fn canonicalize_sql_predicate(predicate: &str) -> crate::Result<String> {
 
 /// Prefixes for placeholder strings inserted in place of literals. Chosen to
 /// be extremely unlikely to occur in user data.
-const BINARY_PLACEHOLDER_PREFIX: &str = "__lancedb_binary_placeholder_";
-const STRING_PLACEHOLDER_PREFIX: &str = "__lancedb_string_placeholder_";
+pub const BINARY_PLACEHOLDER_PREFIX: &str = "__lancedb_binary_placeholder_";
+pub const STRING_PLACEHOLDER_PREFIX: &str = "__lancedb_string_placeholder_";
 
-enum LiteralBinding {
+pub enum LiteralBinding {
     String(String),
     Binary(Vec<u8>),
 }
 
-fn bytes_to_hex_sql(bytes: &[u8]) -> String {
+pub fn bytes_to_hex_sql(bytes: &[u8]) -> String {
     let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
     format!("X'{hex}'")
 }
 
-fn string_literals(expr: &Expr) -> HashSet<String> {
+pub fn string_literals(expr: &Expr) -> HashSet<String> {
     let mut literals = HashSet::new();
     let _ = expr.apply(&mut |e: &Expr| {
         if let Expr::Literal(
@@ -186,14 +186,14 @@ fn string_literals(expr: &Expr) -> HashSet<String> {
     literals
 }
 
-fn typed_string_literal(value: String, data_type: DataType) -> Expr {
+pub fn typed_string_literal(value: String, data_type: DataType) -> Expr {
     datafusion_arrow_cast(
         Expr::Literal(ScalarValue::Utf8(Some(value)), None),
         Expr::Literal(ScalarValue::Utf8(Some(data_type.to_string())), None),
     )
 }
 
-fn next_placeholder(
+pub fn next_placeholder(
     prefix: &str,
     user_strings: &HashSet<String>,
     bindings: &HashMap<String, LiteralBinding>,
@@ -208,11 +208,11 @@ fn next_placeholder(
     }
 }
 
-fn escape_string_literal(value: &str) -> String {
+pub fn escape_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn bind_literals(
+pub fn bind_literals(
     sql: &str,
     mut bindings: HashMap<String, LiteralBinding>,
 ) -> crate::Result<String> {
@@ -311,7 +311,7 @@ fn bind_literals(
 // already escaped and emitting the identifier contents unchanged. If the
 // backtick tests in expr/sql.rs, query.rs, or remote/table.rs fail after a
 // DataFusion upgrade, check whether sqlparser's escaping rules changed.
-fn escape_column(mut column: Column) -> Column {
+pub fn escape_column(mut column: Column) -> Column {
     if column.name.contains('`') {
         column.name = column.name.replace('`', "``");
     }
@@ -324,7 +324,7 @@ fn escape_column(mut column: Column) -> Column {
     column
 }
 
-fn is_not(expr: &SqlExpr) -> bool {
+pub fn is_not(expr: &SqlExpr) -> bool {
     matches!(
         expr,
         SqlExpr::UnaryOp {
@@ -335,7 +335,7 @@ fn is_not(expr: &SqlExpr) -> bool {
 }
 
 /// Whether the SQL for `expr` starts with a minus sign.
-fn is_negative(expr: &SqlExpr) -> bool {
+pub fn is_negative(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::UnaryOp {
             op: UnaryOperator::Minus,
@@ -348,7 +348,7 @@ fn is_negative(expr: &SqlExpr) -> bool {
     }
 }
 
-fn parenthesize(expr: &mut SqlExpr) {
+pub fn parenthesize(expr: &mut SqlExpr) {
     let inner = std::mem::replace(expr, SqlExpr::value(Value::Null));
     *expr = SqlExpr::Nested(Box::new(inner));
 }
@@ -363,7 +363,7 @@ fn parenthesize(expr: &mut SqlExpr) {
 /// A minus sign binds tighter than all of these. It also needs parentheses
 /// around an operand that starts with a minus sign, because `--` starts a
 /// comment.
-fn parenthesize_operands(ast: &mut SqlExpr) {
+pub fn parenthesize_operands(ast: &mut SqlExpr) {
     let _ = visit_expressions_mut(ast, |expr| {
         match expr {
             SqlExpr::InList { expr: operand, .. }
@@ -405,7 +405,7 @@ fn parenthesize_operands(ast: &mut SqlExpr) {
     });
 }
 
-fn run_unparser(expr: &Expr) -> crate::Result<String> {
+pub fn run_unparser(expr: &Expr) -> crate::Result<String> {
     let mut ast = unparser::Unparser::new(&LanceSqlDialect)
         .expr_to_sql(expr)
         .map_err(|e| crate::Error::InvalidInput {
@@ -416,7 +416,7 @@ fn run_unparser(expr: &Expr) -> crate::Result<String> {
 }
 
 /// Drops the type of a NULL literal.
-fn untyped_null(expr: Expr) -> Expr {
+pub fn untyped_null(expr: Expr) -> Expr {
     match expr {
         Expr::Literal(value, m) if value.is_null() => Expr::Literal(ScalarValue::Null, m),
         other => other,

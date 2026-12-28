@@ -12,13 +12,13 @@ use tokio::time::{Instant, sleep};
 
 use super::*;
 
-const EXPECTED_CONCURRENCY: usize = 4;
-const SERVICE_DELAY: Duration = Duration::from_millis(25);
-const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(5);
+pub const EXPECTED_CONCURRENCY: usize = 4;
+pub const SERVICE_DELAY: Duration = Duration::from_millis(25);
+pub const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(5);
 
-type GateRelease = (String, oneshot::Sender<()>);
+pub type GateRelease = (String, oneshot::Sender<()>);
 
-fn index_config(name: &str) -> IndexConfig {
+pub fn index_config(name: &str) -> IndexConfig {
     IndexConfig {
         name: name.to_string(),
         index_type: IndexType::BTree,
@@ -35,7 +35,7 @@ fn index_config(name: &str) -> IndexConfig {
     }
 }
 
-fn stats_with_unindexed(num_unindexed_rows: usize) -> IndexStatistics {
+pub fn stats_with_unindexed(num_unindexed_rows: usize) -> IndexStatistics {
     IndexStatistics {
         num_indexed_rows: 10,
         num_unindexed_rows,
@@ -46,7 +46,7 @@ fn stats_with_unindexed(num_unindexed_rows: usize) -> IndexStatistics {
 }
 
 #[derive(Default)]
-struct ConcurrencyTracker {
+pub struct ConcurrencyTracker {
     active: AtomicUsize,
     peak: AtomicUsize,
     started: Mutex<Vec<String>>,
@@ -87,7 +87,7 @@ impl ConcurrencyTracker {
     }
 }
 
-struct InFlightGuard {
+pub struct InFlightGuard {
     tracker: Arc<ConcurrencyTracker>,
     name: String,
     finished: bool,

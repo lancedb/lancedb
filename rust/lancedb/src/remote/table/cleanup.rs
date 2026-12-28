@@ -40,7 +40,7 @@ pub(super) fn statement(
     Ok(sql)
 }
 
-fn string_value(column: &dyn arrow_array::Array, row: usize) -> Option<&str> {
+pub fn string_value(column: &dyn arrow_array::Array, row: usize) -> Option<&str> {
     if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
         return (!array.is_null(row)).then(|| array.value(row));
     }

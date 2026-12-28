@@ -52,7 +52,7 @@ pub struct ListingPage<T> {
     pub page_token: Option<String>,
 }
 
-type FetchPage<T> =
+pub type FetchPage<T> =
     Box<dyn Fn(ListingOptions) -> BoxFuture<'static, Result<ListingPage<T>>> + Send + Sync>;
 
 /// A lazy stream of resources with inspectable pagination state.
@@ -76,7 +76,7 @@ pub struct Listing<T> {
 }
 
 impl<T> Listing<T> {
-    pub(crate) fn new<F, Fut>(options: ListingOptions, fetch: F) -> Self
+    pub fn new<F, Fut>(options: ListingOptions, fetch: F) -> Self
     where
         F: Fn(ListingOptions) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ListingPage<T>>> + Send + 'static,

@@ -50,7 +50,7 @@ impl TableFunctionImpl for FtsTableFunction {
     }
 }
 
-fn extract_string_literal(expr: &Expr, param_name: &str) -> DataFusionResult<String> {
+pub fn extract_string_literal(expr: &Expr, param_name: &str) -> DataFusionResult<String> {
     match expr {
         Expr::Literal(
             ScalarValue::Utf8(Some(s))
@@ -66,7 +66,7 @@ fn extract_string_literal(expr: &Expr, param_name: &str) -> DataFusionResult<Str
     }
 }
 
-fn parse_fts_query(json: &str) -> DataFusionResult<FullTextSearchQuery> {
+pub fn parse_fts_query(json: &str) -> DataFusionResult<FullTextSearchQuery> {
     let query = from_json(json).map_err(|e| {
         DataFusionError::Plan(format!(
             "Invalid FTS query JSON: {}. Expected format: {{\"match\": {{\"column\": \"text\", \"terms\": \"query\"}} }}",

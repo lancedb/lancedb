@@ -51,7 +51,7 @@ async fn test_open() {
 }
 
 #[derive(Debug)]
-struct OpenTableNamespace {
+pub struct OpenTableNamespace {
     table_name: &'static str,
     describes: Mutex<VecDeque<(bool, HashMap<String, String>)>>,
     latest_version: Option<TableVersion>,
@@ -95,7 +95,7 @@ impl LanceNamespace for OpenTableNamespace {
 }
 
 #[derive(Debug)]
-struct ExplicitStorageOptionsProvider;
+pub struct ExplicitStorageOptionsProvider;
 
 #[async_trait::async_trait]
 impl StorageOptionsProvider for ExplicitStorageOptionsProvider {
@@ -635,7 +635,7 @@ async fn test_table_names_may_include_uncommitted_storage() {
 }
 
 #[derive(Debug)]
-struct ParentListGuardStore {
+pub struct ParentListGuardStore {
     inner: Arc<dyn storage::StorageBackend>,
     parent: storage::Path,
     parent_list_calls: Arc<AtomicUsize>,
@@ -751,7 +751,7 @@ impl storage::StorageBackend for ParentListGuardStore {
 }
 
 #[derive(Debug)]
-struct ParentListGuardWrapper {
+pub struct ParentListGuardWrapper {
     parent_list_calls: Arc<AtomicUsize>,
 }
 
@@ -809,7 +809,7 @@ async fn test_open_missing_never_lists_database_parent() {
 
 #[test]
 #[cfg(not(windows))]
-fn test_object_store_path() {
+pub fn test_object_store_path() {
     use std::path::Path as StdPath;
     let p = StdPath::new("s3://bucket/path/to/file");
     let c = p.join("subfile");
@@ -851,7 +851,7 @@ async fn test_count_rows() {
 }
 
 #[derive(Default, Debug)]
-struct NoOpCacheWrapper {
+pub struct NoOpCacheWrapper {
     called: AtomicBool,
 }
 
@@ -905,7 +905,7 @@ async fn test_open_table_options() {
     assert!(wrapper.called());
 }
 
-fn make_test_batches() -> RecordBatch {
+pub fn make_test_batches() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
     RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(0..10))]).unwrap()
 }
@@ -1400,7 +1400,7 @@ async fn test_branch_version_checkout() {
 }
 
 #[test]
-fn test_branch_version_checkout_during_timestamp_lookup() {
+pub fn test_branch_version_checkout_during_timestamp_lookup() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -1744,7 +1744,7 @@ async fn test_list_indices_after_another_client_adds_indexed_column() {
     assert!(indices.iter().any(|index| index.columns == ["w"]));
 }
 
-fn some_sample_data() -> Box<dyn arrow_array::RecordBatchReader + Send> {
+pub fn some_sample_data() -> Box<dyn arrow_array::RecordBatchReader + Send> {
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)])),
         vec![Arc::new(Int32Array::from(vec![1]))],
@@ -1758,7 +1758,7 @@ fn some_sample_data() -> Box<dyn arrow_array::RecordBatchReader + Send> {
 
 /// A single-batch reader holding the given `i` (Int32) values. Lets a test
 /// write distinguishable rows so it can assert data provenance, not row count.
-fn sample_rows(values: Vec<i32>) -> Box<dyn arrow_array::RecordBatchReader + Send> {
+pub fn sample_rows(values: Vec<i32>) -> Box<dyn arrow_array::RecordBatchReader + Send> {
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)])),
         vec![Arc::new(Int32Array::from(values))],

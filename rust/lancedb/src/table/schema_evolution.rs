@@ -460,7 +460,7 @@ pub(crate) async fn execute_add_mixed(
 
 /// The fields `expressions` produce, typed by the planner lance's
 /// `SqlExpressions` transform uses.
-fn sql_output_fields(
+pub fn sql_output_fields(
     dataset: &Dataset,
     expressions: &[(String, String)],
 ) -> Result<Vec<Arc<ArrowField>>> {
@@ -480,10 +480,10 @@ fn sql_output_fields(
         .collect()
 }
 
-type Mapper = dyn Fn(&RecordBatch) -> lance::Result<RecordBatch> + Send + Sync;
+pub type Mapper = dyn Fn(&RecordBatch) -> lance::Result<RecordBatch> + Send + Sync;
 
 /// Hand out `transform` once per fragment. Takes a SQL or UDF transform.
-fn repeatable(transform: NewColumnTransform) -> Box<dyn Fn() -> NewColumnTransform + Send + Sync> {
+pub fn repeatable(transform: NewColumnTransform) -> Box<dyn Fn() -> NewColumnTransform + Send + Sync> {
     match transform {
         NewColumnTransform::SqlExpressions(expressions) => {
             Box::new(move || NewColumnTransform::SqlExpressions(expressions.clone()))
@@ -504,7 +504,7 @@ fn repeatable(transform: NewColumnTransform) -> Box<dyn Fn() -> NewColumnTransfo
 }
 
 /// The top-level columns `transforms` adds.
-pub(crate) fn new_column_names(transforms: &NewColumnTransform) -> Vec<String> {
+pub fn new_column_names(transforms: &NewColumnTransform) -> Vec<String> {
     let names = |schema: &ArrowSchema| {
         schema
             .fields()
@@ -558,7 +558,7 @@ async fn commit_add_columns_on(
 /// Native and SDK embedding configurations refer to top-level columns by name.
 /// Lance's schema evolution preserves this metadata, so reject operations that
 /// would leave those names dangling without loading an embedding function.
-fn ensure_not_embedding_column<'a>(
+pub fn ensure_not_embedding_column<'a>(
     schema: &SchemaRef,
     operation: &str,
     paths: impl IntoIterator<Item = &'a str>,
@@ -753,7 +753,7 @@ pub(crate) async fn execute_drop_columns(
 /// A view's stored columns are the definition's output, which refresh checks
 /// against the view's schema; only its computed columns may be altered or
 /// dropped.
-fn ensure_only_computed_columns_of_a_view<'a>(
+pub fn ensure_only_computed_columns_of_a_view<'a>(
     table: &NativeTable,
     dataset: &Dataset,
     schema: &ArrowSchema,

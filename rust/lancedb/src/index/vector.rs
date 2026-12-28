@@ -303,7 +303,7 @@ impl IvfPqIndexBuilder {
     impl_pq_params_setter!();
 }
 
-pub(crate) fn suggested_num_sub_vectors(dim: u32) -> u32 {
+pub fn suggested_num_sub_vectors(dim: u32) -> u32 {
     if dim.is_multiple_of(16) {
         // Should be more aggressive than this default.
         dim / 16

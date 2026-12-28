@@ -82,7 +82,7 @@ pub enum StorageProvider {
     HuggingFace,
 }
 
-fn is_false(value: &bool) -> bool {
+pub fn is_false(value: &bool) -> bool {
     !*value
 }
 

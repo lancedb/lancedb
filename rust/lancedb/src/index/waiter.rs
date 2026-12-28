@@ -10,12 +10,12 @@ use log::debug;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-const DEFAULT_SLEEP_MS: u64 = 1000;
-pub(crate) const MAX_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+pub const DEFAULT_SLEEP_MS: u64 = 1000;
+pub const MAX_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Maximum number of concurrent `index_stats` calls per polling operation.
-const INDEX_STATS_CONCURRENCY: usize = 4;
+pub const INDEX_STATS_CONCURRENCY: usize = 4;
 
-fn validate_wait_timeout(timeout: Duration) -> Result<()> {
+pub fn validate_wait_timeout(timeout: Duration) -> Result<()> {
     if timeout > MAX_WAIT {
         return Err(Error::InvalidInput {
             message: format!("timeout must be less than {:?}", MAX_WAIT),
@@ -37,7 +37,7 @@ async fn sleep_until_next_poll(start: Instant, timeout: Duration) -> bool {
 
 // Bound in-flight stats reads while preserving caller order so the first failing
 // occurrence always wins over later errors or provisional successes.
-fn ordered_stats<'a, 'n>(
+pub fn ordered_stats<'a, 'n>(
     table: &'a dyn BaseTable,
     names: impl Iterator<Item = &'n str> + Send + 'a,
     limit: usize,
@@ -54,7 +54,7 @@ where
 }
 
 /// Whether an index is complete at the timeout. Logs the statistics if it is not.
-fn is_complete_at_timeout(name: &str, stats: Option<IndexStatistics>, timeout: Duration) -> bool {
+pub fn is_complete_at_timeout(name: &str, stats: Option<IndexStatistics>, timeout: Duration) -> bool {
     match stats {
         Some(s) if s.num_unindexed_rows == 0 => return true,
         Some(s) => debug!(

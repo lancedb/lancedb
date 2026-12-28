@@ -44,7 +44,7 @@ pub struct DirectProjection {
 
 /// Whether `field` or any nested descendant is a blob field whose storage
 /// schema differs from the descriptor struct returned during take.
-fn field_has_blob(field: &LanceField) -> bool {
+pub fn field_has_blob(field: &LanceField) -> bool {
     if field.is_blob() || field.is_blob_v2() {
         return true;
     }
@@ -54,7 +54,7 @@ fn field_has_blob(field: &LanceField) -> bool {
 /// Restrict identity `Select::Dynamic` pairs to plain ASCII identifiers so
 /// SQL parsing, quoting, dotted paths, wildcards, and score columns always fall
 /// back to the planner.
-fn is_safe_identity_identifier(name: &str) -> bool {
+pub fn is_safe_identity_identifier(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -167,14 +167,14 @@ pub fn build_direct_projection(
     }))
 }
 
-struct NamedColumns {
+pub struct NamedColumns {
     fields: Vec<LanceField>,
     has_row_id: bool,
     has_row_addr: bool,
     row_offset_index: Option<usize>,
 }
 
-fn resolve_named_columns(
+pub fn resolve_named_columns(
     dataset_schema: &LanceSchema,
     names: &[&str],
     with_row_id: bool,

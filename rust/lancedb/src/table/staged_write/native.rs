@@ -21,9 +21,9 @@ use crate::{Error, Result};
 
 use super::{AddDataBuilder, AddDataMode, AddResult, StagedWriteId, invalid};
 
-mod journal;
+pub mod journal;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use journal::{
     Disposition, Entry, Journal, Publication, Registration, SessionMarker, Tail, delete_if_present,

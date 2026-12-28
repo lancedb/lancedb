@@ -76,7 +76,7 @@ pub struct QueryDescription {
 }
 
 #[async_trait]
-pub(crate) trait QueryHandle: Send + Sync {
+pub trait QueryHandle: Send + Sync {
     fn id(&self) -> Uuid;
     fn job_id(&self) -> Option<String> {
         None
@@ -113,7 +113,7 @@ impl std::fmt::Debug for Query {
 
 impl Query {
     #[cfg(feature = "remote")]
-    pub(crate) fn new(handle: Arc<dyn QueryHandle>) -> Self {
+    pub fn new(handle: Arc<dyn QueryHandle>) -> Self {
         Self { handle }
     }
 

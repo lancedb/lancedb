@@ -22,14 +22,14 @@ use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
 
 /// Provider context keys prefixed with `headers.` become HTTP headers (prefix
 /// stripped), so this emits the `x-lancedb-min-timestamp` header.
-const MIN_TIMESTAMP_CONTEXT_KEY: &str = "headers.x-lancedb-min-timestamp";
+pub const MIN_TIMESTAMP_CONTEXT_KEY: &str = "headers.x-lancedb-min-timestamp";
 
 /// Per-table freshness baselines (keyed by namespace object id), shared between
 /// the provider that reads them and the table handles that bump them.
 pub type FreshnessBaselines = Arc<Mutex<HashMap<String, SystemTime>>>;
 
 /// `max(baseline, now - interval)`, or `None` when neither constraint applies.
-fn compute_min_timestamp(
+pub fn compute_min_timestamp(
     baseline: Option<SystemTime>,
     interval: Option<Duration>,
     now: SystemTime,
@@ -48,7 +48,7 @@ fn compute_min_timestamp(
 
 /// Advance the baseline to `now`, never backwards, so a concurrent handle's
 /// write can't lower a floor another handle already set.
-fn next_freshness_baseline(prev: Option<SystemTime>, now: SystemTime) -> SystemTime {
+pub fn next_freshness_baseline(prev: Option<SystemTime>, now: SystemTime) -> SystemTime {
     match prev {
         Some(p) => p.max(now),
         None => now,
@@ -79,7 +79,7 @@ impl TableFreshness {
 /// Read ops that can be served stale and so carry the freshness floor.
 /// `list_table_versions` resolves "latest" for managed-versioning tables, so it
 /// is what makes `checkout_latest()` observe a prior write.
-fn is_read_operation(operation: &str) -> bool {
+pub fn is_read_operation(operation: &str) -> bool {
     matches!(
         operation,
         "describe_table" | "list_table_versions" | "query_table" | "list_tables"

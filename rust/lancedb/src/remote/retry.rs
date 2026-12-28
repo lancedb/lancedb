@@ -15,7 +15,7 @@ pub struct RetryCounter<'a> {
 }
 
 impl<'a> RetryCounter<'a> {
-    pub(crate) fn new(config: &'a ResolvedRetryConfig, request_id: String) -> Self {
+    pub fn new(config: &'a ResolvedRetryConfig, request_id: String) -> Self {
         Self {
             request_failures: 0,
             connect_failures: 0,
@@ -622,26 +622,26 @@ pub struct ResolvedRetryConfig {
     pub statuses: Vec<reqwest::StatusCode>,
 }
 
-const DEFAULT_RETRIES: u8 = 3;
-const DEFAULT_CONNECT_RETRIES: u8 = 3;
-const DEFAULT_READ_RETRIES: u8 = 3;
-const DEFAULT_BACKOFF_FACTOR: f32 = 0.25;
-const DEFAULT_BACKOFF_JITTER: f32 = 0.25;
-const DEFAULT_RETRY_STATUSES: [u16; 6] = [409, 429, 500, 502, 503, 504];
+pub const DEFAULT_RETRIES: u8 = 3;
+pub const DEFAULT_CONNECT_RETRIES: u8 = 3;
+pub const DEFAULT_READ_RETRIES: u8 = 3;
+pub const DEFAULT_BACKOFF_FACTOR: f32 = 0.25;
+pub const DEFAULT_BACKOFF_JITTER: f32 = 0.25;
+pub const DEFAULT_RETRY_STATUSES: [u16; 6] = [409, 429, 500, 502, 503, 504];
 
 /// Ceiling for a single retry sleep, applied when the exponential backoff
 /// overflows what a `Duration` can represent. Far above any sleep a sane
 /// configuration produces -- the default factor and retry count peak at a
 /// couple of seconds -- so this only engages where the computation would
 /// otherwise have panicked.
-const MAX_RETRY_SLEEP: Duration = Duration::from_secs(60 * 60);
+pub const MAX_RETRY_SLEEP: Duration = Duration::from_secs(60 * 60);
 
 /// Resolve a retry count from the config value, the environment, or a default.
 ///
 /// An explicit config value always wins; `env` is only consulted when the
 /// caller left the field unset. `env_var` names the variable `env` was read
 /// from, for error messages.
-fn resolve_retries(
+pub fn resolve_retries(
     passed: Option<u8>,
     env_var: &str,
     env: Option<&str>,
@@ -666,7 +666,7 @@ fn resolve_retries(
 ///
 /// Negative and non-finite values are rejected here rather than left to
 /// produce a nonsensical sleep time later in `next_sleep_time`.
-fn resolve_backoff(
+pub fn resolve_backoff(
     passed: Option<f32>,
     env_var: &str,
     env: Option<&str>,
@@ -701,7 +701,7 @@ fn resolve_backoff(
 /// The environment value is a comma-separated list of integers; empty entries
 /// are ignored, so a blank value disables status-based retries just like
 /// passing an empty vector.
-fn resolve_statuses(
+pub fn resolve_statuses(
     passed: Option<Vec<u16>>,
     env_var: &str,
     env: Option<&str>,

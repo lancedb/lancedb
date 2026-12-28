@@ -50,7 +50,7 @@ use super::{
 
 /// Returns true if the given `lance::Error` (anywhere in its source chain) is a
 /// `NamespaceError` with the requested `ErrorCode`.
-fn has_namespace_error_code(err: &lance::Error, target: ErrorCode) -> bool {
+pub fn has_namespace_error_code(err: &lance::Error, target: ErrorCode) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = current {
         if let Some(ns_err) = e.downcast_ref::<NamespaceError>() {
@@ -63,19 +63,19 @@ fn has_namespace_error_code(err: &lance::Error, target: ErrorCode) -> bool {
 
 /// Returns true if the given `lance::Error` (anywhere in its source chain) is a
 /// `NamespaceError::TableAlreadyExists`.
-fn is_table_already_exists_namespace_error(err: &lance::Error) -> bool {
+pub fn is_table_already_exists_namespace_error(err: &lance::Error) -> bool {
     has_namespace_error_code(err, ErrorCode::TableAlreadyExists)
 }
 
 /// Returns true if the given `lance::Error` (anywhere in its source chain) is a
 /// `NamespaceError::TableNotFound`.
-fn is_table_not_found_namespace_error(err: &lance::Error) -> bool {
+pub fn is_table_not_found_namespace_error(err: &lance::Error) -> bool {
     has_namespace_error_code(err, ErrorCode::TableNotFound)
 }
 
 /// Disambiguates whether a `describe_table` response represents a declared-only
 /// stub (no realized manifest yet) vs an existing materialized table.
-fn is_declared_only_describe(desc: &DescribeTableResponse, from_declare_conflict: bool) -> bool {
+pub fn is_declared_only_describe(desc: &DescribeTableResponse, from_declare_conflict: bool) -> bool {
     match desc.is_only_declared {
         Some(only_declared) => only_declared,
         None if from_declare_conflict => !(desc.version.is_some() && desc.schema.is_some()),
@@ -85,7 +85,7 @@ fn is_declared_only_describe(desc: &DescribeTableResponse, from_declare_conflict
 
 /// Object-id delimiter default (matches `RestNamespaceBuilder`'s); overridable
 /// via the `delimiter` property.
-const DEFAULT_NAMESPACE_DELIMITER: &str = "$";
+pub const DEFAULT_NAMESPACE_DELIMITER: &str = "$";
 
 /// A database implementation that uses lance-namespace for table management
 pub struct LanceNamespaceDatabase {
@@ -112,7 +112,7 @@ pub struct LanceNamespaceDatabase {
     delimiter: String,
 }
 
-fn resolve_delimiter(ns_properties: &HashMap<String, String>) -> String {
+pub fn resolve_delimiter(ns_properties: &HashMap<String, String>) -> String {
     ns_properties
         .get("delimiter")
         .cloned()
@@ -158,7 +158,7 @@ impl LanceNamespaceDatabase {
         Ok(self)
     }
 
-    pub(crate) fn with_uri(mut self, uri: impl Into<String>) -> Self {
+    pub fn with_uri(mut self, uri: impl Into<String>) -> Self {
         self.uri = uri.into();
         self
     }

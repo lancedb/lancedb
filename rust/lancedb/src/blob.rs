@@ -65,7 +65,7 @@ pub struct BlobDescriptorSource {
 }
 
 impl BlobDescriptor {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.kind > 5
             || self.source.version == 0
             || self.source.uri.is_empty()
@@ -144,7 +144,7 @@ pub struct BlobFile {
 }
 
 #[derive(Debug)]
-enum BlobFileInner {
+pub enum BlobFileInner {
     Native(lance::dataset::BlobFile),
     #[cfg(feature = "remote")]
     Remote(Box<crate::remote::table::blobs::RemoteBlobFile>),
@@ -415,7 +415,7 @@ pub fn blob(name: impl AsRef<str>, nullable: bool) -> Field {
     blob_with_options(name, nullable, BlobOptions::default())
 }
 
-static BLOB_STORAGE_TYPE: std::sync::LazyLock<DataType> = std::sync::LazyLock::new(|| {
+pub static BLOB_STORAGE_TYPE: std::sync::LazyLock<DataType> = std::sync::LazyLock::new(|| {
     DataType::Struct(
         vec![
             Field::new("data", DataType::LargeBinary, true),
@@ -470,7 +470,7 @@ pub fn is_blob(field: &Field) -> bool {
 }
 
 /// Returns true if `field`, or any field nested under it, is a blob v2 column.
-pub(crate) fn field_tree_has_blob_v2(field: &Field) -> bool {
+pub fn field_tree_has_blob_v2(field: &Field) -> bool {
     if field.is_blob_v2() {
         return true;
     }
@@ -483,7 +483,7 @@ pub(crate) fn field_tree_has_blob_v2(field: &Field) -> bool {
     }
 }
 
-fn field_tree_has_blob(field: &Field) -> bool {
+pub fn field_tree_has_blob(field: &Field) -> bool {
     if field.is_blob() {
         return true;
     }
@@ -497,7 +497,7 @@ fn field_tree_has_blob(field: &Field) -> bool {
 }
 
 /// Collects the dotted paths of row-addressable blob columns under `field`.
-fn collect_blob_paths(field: &Field, prefix: &str, paths: &mut Vec<String>) {
+pub fn collect_blob_paths(field: &Field, prefix: &str, paths: &mut Vec<String>) {
     let path = if prefix.is_empty() {
         field.name().clone()
     } else {
@@ -514,7 +514,7 @@ fn collect_blob_paths(field: &Field, prefix: &str, paths: &mut Vec<String>) {
     }
 }
 
-fn is_list_blob_path(field: &Field, prefix: &str, column: &str, inside_list: bool) -> bool {
+pub fn is_list_blob_path(field: &Field, prefix: &str, column: &str, inside_list: bool) -> bool {
     let path = if prefix.is_empty() {
         field.name().clone()
     } else {
@@ -536,7 +536,7 @@ fn is_list_blob_path(field: &Field, prefix: &str, column: &str, inside_list: boo
 }
 
 /// Give list blob paths a useful error before they reach the row-based reader.
-pub(crate) fn reject_list_blob_column(schema: &Schema, column: &str) -> Result<()> {
+pub fn reject_list_blob_column(schema: &Schema, column: &str) -> Result<()> {
     if schema
         .fields()
         .iter()
@@ -552,14 +552,14 @@ pub(crate) fn reject_list_blob_column(schema: &Schema, column: &str) -> Result<(
 }
 
 /// Returns true if `schema` declares any blob v2 column, including nested ones.
-pub(crate) fn has_blob_columns(schema: &Schema) -> bool {
+pub fn has_blob_columns(schema: &Schema) -> bool {
     schema.fields().iter().any(|f| field_tree_has_blob_v2(f))
 }
 
 /// Row-addressable blob v1 and v2 column paths in `schema`, in declaration order.
 /// Struct-nested blobs use dotted paths (e.g. `info.blob`); list-nested blobs
 /// are omitted because a row id cannot identify an individual list element.
-pub(crate) fn blob_column_names(schema: &Schema) -> Vec<String> {
+pub fn blob_column_names(schema: &Schema) -> Vec<String> {
     let mut paths = Vec::new();
     for field in schema.fields() {
         collect_blob_paths(field, "", &mut paths);
@@ -569,7 +569,7 @@ pub(crate) fn blob_column_names(schema: &Schema) -> Vec<String> {
 
 /// Bumps storage format to at least [`LanceFileVersion::V2_2`] for blob schemas.
 /// Leaves `enable_stable_row_ids` unchanged.
-pub(crate) fn ensure_blob_storage_version(schema: &Schema, params: &mut WriteParams) {
+pub fn ensure_blob_storage_version(schema: &Schema, params: &mut WriteParams) {
     if !has_blob_columns(schema) {
         return;
     }
@@ -587,7 +587,7 @@ pub(crate) fn ensure_blob_storage_version(schema: &Schema, params: &mut WritePar
 }
 
 /// Validate that `column` exists and is a row-addressable blob v1 or v2 column.
-pub(crate) fn ensure_blob_column(
+pub fn ensure_blob_column(
     schema: &lance_core::datatypes::Schema,
     column: &str,
 ) -> Result<()> {
@@ -616,7 +616,7 @@ pub(crate) fn ensure_blob_column(
 /// Stored SQL descriptors only describe blob v2 layouts. Keep legacy v1
 /// support on the row-id fetch APIs instead of broadening descriptor
 /// reopening to a storage format it cannot encode.
-fn ensure_blob_v2_column(schema: &lance_core::datatypes::Schema, column: &str) -> Result<()> {
+pub fn ensure_blob_v2_column(schema: &lance_core::datatypes::Schema, column: &str) -> Result<()> {
     if column.contains('.') || schema.field(column).is_none_or(|field| !field.is_blob_v2()) {
         reject_list_blob_column(&Schema::from(schema), column)?;
     }
@@ -637,7 +637,7 @@ fn ensure_blob_v2_column(schema: &lance_core::datatypes::Schema, column: &str) -
     }
 }
 
-fn missing_blob_row_ids_error(column: &str, requested: usize, missing: &[u64]) -> Error {
+pub fn missing_blob_row_ids_error(column: &str, requested: usize, missing: &[u64]) -> Error {
     let detail = if missing.is_empty() {
         String::new()
     } else {

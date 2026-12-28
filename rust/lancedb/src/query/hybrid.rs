@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 
 /// Column a vector search adds when it runs more than one query vector.
-const QUERY_INDEX: &str = "query_index";
+pub const QUERY_INDEX: &str = "query_index";
 
 /// The `_distance` and `_score` of each row before normalization.
 ///
@@ -86,7 +86,7 @@ impl OriginalScores {
     }
 }
 
-fn query_indices(results: &RecordBatch, batched: bool) -> Option<&Int32Array> {
+pub fn query_indices(results: &RecordBatch, batched: bool) -> Option<&Int32Array> {
     if !batched {
         return None;
     }
@@ -97,7 +97,7 @@ fn query_indices(results: &RecordBatch, batched: bool) -> Option<&Int32Array> {
 
 /// The first value of `column` for each `_rowid` (and `query_index` when `batched`),
 /// matching the occurrence that `Reranker::merge_results` keeps.
-fn scores_by_key(
+pub fn scores_by_key(
     results: &RecordBatch,
     column: &str,
     batched: bool,
@@ -384,7 +384,7 @@ pub fn with_field_name_replaced(schema: &Schema, target: &str, replacement: &str
 ///
 /// Distances between large vectors can overflow to infinity. Those scores are placed
 /// just outside the range of the finite ones, so they keep their order.
-fn bound_infinite_scores(scores: &Float32Array) -> (Float32Array, f32, f32) {
+pub fn bound_infinite_scores(scores: &Float32Array) -> (Float32Array, f32, f32) {
     let bounds = |scores: &Float32Array, keep: fn(f32) -> bool| {
         scores
             .iter()

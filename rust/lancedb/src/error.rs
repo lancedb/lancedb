@@ -10,7 +10,7 @@ use datafusion_common::DataFusionError;
 use serde::Deserialize;
 use snafu::Snafu;
 
-pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Stable resource details carried by a structured remote HTTP error.
 #[cfg(feature = "remote")]
@@ -78,7 +78,7 @@ pub struct RemoteErrorMetadata {
 
 #[cfg(feature = "remote")]
 impl RemoteErrorMetadata {
-    pub(crate) fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+    pub fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
         let header = |name| {
             headers
                 .get(name)
@@ -100,7 +100,7 @@ impl RemoteErrorMetadata {
 
 #[cfg(feature = "remote")]
 #[derive(Deserialize)]
-struct FlightResourceIdentity {
+pub struct FlightResourceIdentity {
     kind: String,
     name: String,
     namespace_path: Vec<String>,
@@ -108,7 +108,7 @@ struct FlightResourceIdentity {
 
 /// Decode the ASCII-safe structured resource metadata used by Flight SQL.
 #[cfg(feature = "remote")]
-pub(crate) fn parse_flight_resource_identity(value: &str) -> Option<RemoteResourceIdentity> {
+pub fn parse_flight_resource_identity(value: &str) -> Option<RemoteResourceIdentity> {
     use base64::Engine as _;
 
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -124,7 +124,7 @@ pub(crate) fn parse_flight_resource_identity(value: &str) -> Option<RemoteResour
 
 #[cfg(feature = "remote")]
 #[derive(Debug, Clone)]
-pub(crate) struct HttpErrorSource {
+pub struct HttpErrorSource {
     message: String,
     details: Option<HttpErrorDetails>,
     metadata: RemoteErrorMetadata,
@@ -133,7 +133,7 @@ pub(crate) struct HttpErrorSource {
 
 #[cfg(feature = "remote")]
 impl HttpErrorSource {
-    pub(crate) fn new(
+    pub fn new(
         message: String,
         response_body: Option<&str>,
         mut metadata: RemoteErrorMetadata,
@@ -166,7 +166,7 @@ impl HttpErrorSource {
         }
     }
 
-    pub(crate) fn namespace_error_code(&self) -> Option<u64> {
+    pub fn namespace_error_code(&self) -> Option<u64> {
         self.namespace_error_code
     }
 }
@@ -183,21 +183,21 @@ impl std::error::Error for HttpErrorSource {}
 
 #[cfg(feature = "remote")]
 #[derive(Deserialize)]
-struct HttpResponseBody {
+pub struct HttpResponseBody {
     error_code: String,
     resource: HttpResponseResource,
 }
 
 #[cfg(feature = "remote")]
 #[derive(Deserialize)]
-struct HttpResponseResource {
+pub struct HttpResponseResource {
     kind: String,
     name: String,
     namespace_path: Vec<String>,
 }
 
 #[cfg(feature = "remote")]
-fn parse_http_error_details(response_body: &str) -> Option<HttpErrorDetails> {
+pub fn parse_http_error_details(response_body: &str) -> Option<HttpErrorDetails> {
     let body: HttpResponseBody = serde_json::from_str(response_body).ok()?;
     Some(HttpErrorDetails {
         error_code: body.error_code,
@@ -210,7 +210,7 @@ fn parse_http_error_details(response_body: &str) -> Option<HttpErrorDetails> {
 // reqwest's Display omits the timeout cause. Add guidance at display time so
 // callers still receive the original typed source and its full error chain.
 #[cfg(feature = "remote")]
-fn http_timeout_hint(source: &(dyn std::error::Error + 'static)) -> &'static str {
+pub fn http_timeout_hint(source: &(dyn std::error::Error + 'static)) -> &'static str {
     match source.downcast_ref::<reqwest::Error>() {
         Some(error) if error.is_timeout() && error.is_connect() => {
             "; connection timed out. Check client_config.timeout_config.connect_timeout \
@@ -228,7 +228,7 @@ fn http_timeout_hint(source: &(dyn std::error::Error + 'static)) -> &'static str
 
 // The SDKs surface only the message, so the way out of a stale handle has to be
 // in it. Some paths refresh the handle themselves, hence "may".
-fn commit_conflict_hint(source: &lance::Error) -> &'static str {
+pub fn commit_conflict_hint(source: &lance::Error) -> &'static str {
     match source.find_root() {
         lance::Error::RetryableCommitConflict { .. } => {
             "; before you retry, call checkout_latest() (checkoutLatest() in Node.js). Then \
@@ -331,7 +331,7 @@ impl Eq for JobFailure {}
 
 impl JobFailure {
     /// A failure whose only known detail is the error that caused it.
-    pub(crate) fn from_source(source: Arc<Error>) -> Self {
+    pub fn from_source(source: Arc<Error>) -> Self {
         Self {
             message: Some(source.to_string()),
             source: Some(source),
@@ -351,7 +351,7 @@ impl Display for JobFailure {
     }
 }
 
-fn server_build_suffix(_source: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+pub fn server_build_suffix(_source: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
     #[cfg(feature = "remote")]
     if let Some(server) = _source
         .downcast_ref::<Error>()
@@ -368,13 +368,13 @@ fn server_build_suffix(_source: &(dyn std::error::Error + Send + Sync + 'static)
 /// The hint is kept in the error source chain so the missing-table
 /// classification and the original failure stay unchanged.
 #[derive(Debug)]
-pub(crate) struct TableNotFoundHint {
+pub struct TableNotFoundHint {
     hint: String,
     source: BoxError,
 }
 
 impl TableNotFoundHint {
-    pub(crate) fn new(hint: impl Into<String>, source: BoxError) -> Self {
+    pub fn new(hint: impl Into<String>, source: BoxError) -> Self {
         Self {
             hint: hint.into(),
             source,
@@ -394,7 +394,7 @@ impl std::error::Error for TableNotFoundHint {
     }
 }
 
-fn table_not_found_hint<'a>(
+pub fn table_not_found_hint<'a>(
     source: &'a (dyn std::error::Error + Send + Sync + 'static),
 ) -> &'a str {
     source
@@ -592,12 +592,12 @@ impl From<DataFusionError> for Error {
 }
 
 /// The first error of ours in an error's source chain.
-fn find_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
+pub fn find_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
     std::iter::successors(Some(error), |error| error.source())
         .find_map(|error| error.downcast_ref::<Error>())
 }
 
-fn find_lance_pagination_error<'a>(
+pub fn find_lance_pagination_error<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a lance::dataset::scanner::PaginationError> {
     std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
@@ -654,7 +654,7 @@ impl From<lance::Error> for Error {
     }
 }
 
-fn has_unsupported_local_filesystem_source(error: &(dyn std::error::Error + 'static)) -> bool {
+pub fn has_unsupported_local_filesystem_source(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     let mut is_local_filesystem = false;
     let mut is_unsupported = false;
@@ -746,7 +746,7 @@ impl Error {
 
     /// Copy supported errors without flattening sources retained by a shared plan
     /// or schema cache.
-    pub(crate) fn clone_shared(&self) -> Option<Self> {
+    pub fn clone_shared(&self) -> Option<Self> {
         if let Some(pagination) = self.pagination_error() {
             return Some(Self::pagination(pagination.clone()));
         }

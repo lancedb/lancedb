@@ -50,7 +50,7 @@ use super::{
 use crate::{Error, Result};
 
 /// The name the source is planned under; never visible to the user.
-const SOURCE: &str = "__source";
+pub const SOURCE: &str = "__source";
 
 /// `ivf_partition(column)`: the partition of the IVF index on `column` that
 /// each vector falls in, assigned by that index's centroids and distance
@@ -68,7 +68,7 @@ pub(super) struct IvfBinding {
 
 /// `bindings` maps a source column to its index; planning runs unbound.
 #[derive(Debug)]
-struct IvfPartition {
+pub struct IvfPartition {
     signature: Signature,
     bindings: HashMap<String, IvfBinding>,
 }
@@ -171,7 +171,7 @@ pub(super) fn session(bindings: HashMap<String, IvfBinding>) -> SessionState {
 
 /// The columns `plan` calls `ivf_partition` on. The argument must be a bare
 /// column: its field is how the bound function finds the column's index.
-fn ivf_columns(plan: &LogicalPlan) -> Result<Vec<String>> {
+pub fn ivf_columns(plan: &LogicalPlan) -> Result<Vec<String>> {
     let mut columns = Vec::new();
     let mut misuse = None;
     plan.apply(|node| {
@@ -317,7 +317,7 @@ pub(super) fn empty_source(source_schema: &SchemaRef) -> Arc<dyn TableSource> {
 /// The query DataFusion runs. `filtered` puts the view's predicate in the
 /// query for a caller whose rows did not come from a Lance scan that already
 /// applied it.
-fn sql(definition: &MaterializedViewDefinition, filtered: bool) -> String {
+pub fn sql(definition: &MaterializedViewDefinition, filtered: bool) -> String {
     let items: Vec<String> = definition
         .projections
         .iter()
@@ -334,7 +334,7 @@ fn sql(definition: &MaterializedViewDefinition, filtered: bool) -> String {
     )
 }
 
-struct Provider<'a> {
+pub struct Provider<'a> {
     state: &'a SessionState,
     source: Arc<dyn TableSource>,
 }

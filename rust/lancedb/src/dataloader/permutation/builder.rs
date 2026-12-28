@@ -35,11 +35,11 @@ pub const BASE_BRANCH_CONFIG_KEY: &str = "base_branch";
 pub const DEFAULT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
 
 /// Rows per batch when the scan reads only row ids.
-const ROW_ID_SCAN_BATCH_ROWS: u32 = 64 * 1024;
+pub const ROW_ID_SCAN_BATCH_ROWS: u32 = 64 * 1024;
 
 /// Where to store the permutation table
 #[derive(Debug, Clone, Default)]
-enum PermutationDestination {
+pub enum PermutationDestination {
     /// The permutation table is a temporary table in memory
     #[default]
     Temporary,

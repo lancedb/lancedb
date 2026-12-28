@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-mod exec;
-mod gather;
-mod projection;
-mod stream;
+pub mod exec;
+pub mod gather;
+pub mod projection;
+pub mod stream;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ pub use projection::{DirectProjection, DirectProjectionOptions, build_direct_pro
 
 /// Maximum distinct keys read once for ordered duplicate takes before switching
 /// to per-chunk deduplication to bound peak payload memory.
-const DEDUP_ONCE_MAX_DISTINCT: usize = 4096;
+pub const DEDUP_ONCE_MAX_DISTINCT: usize = 4096;
 
 /// Build a direct `Dataset::take_rows` or `Dataset::take` execution plan when a
 /// `TakeQuery` request is eligible for the native fast path.
@@ -170,7 +170,7 @@ pub async fn try_create_direct_take_plan(
 ///
 /// Returns `None` if a caller replaced or augmented `request.filter` via
 /// `mut_query()`, in which case we fall back to `Scanner`.
-fn check_default_take_filter(
+pub fn check_default_take_filter(
     filter: Option<&QueryFilter>,
     keys: &[u64],
     expected_col: &str,

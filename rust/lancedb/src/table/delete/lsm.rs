@@ -8,7 +8,7 @@
 //! delegates shard routing, live-row counting, and tombstone appends to
 //! [`crate::table::merge::lsm::execute_lsm_delete`].
 
-mod pk_predicate;
+pub mod pk_predicate;
 
 use arrow_schema::Schema as ArrowSchema;
 use lance::Dataset;

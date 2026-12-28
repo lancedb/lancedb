@@ -51,24 +51,24 @@ use crate::table::{BaseTable, NativeTable, RTEWriteSpec};
 
 /// Spec id of the sole sharding spec installed by [`enable_rte`].
 /// Must match Lance's `InitializeMemWalBuilder` (`SHARDING_SPEC_ID`).
-const SHARDING_SPEC_ID: u32 = 1;
+pub const SHARDING_SPEC_ID: u32 = 1;
 
 /// Transform name recorded by `bucket_sharding`.
-const BUCKET_TRANSFORM: &str = "bucket";
+pub const BUCKET_TRANSFORM: &str = "bucket";
 /// Transform name recorded by `identity_sharding`.
-const IDENTITY_TRANSFORM: &str = "identity";
+pub const IDENTITY_TRANSFORM: &str = "identity";
 /// Transform name recorded by `unsharded`.
-const UNSHARDED_TRANSFORM: &str = "unsharded";
+pub const UNSHARDED_TRANSFORM: &str = "unsharded";
 
 /// Parameter key holding the bucket count on the bucket transform.
-const NUM_BUCKETS_PARAM: &str = "num_buckets";
+pub const NUM_BUCKETS_PARAM: &str = "num_buckets";
 
 /// Private Lance marker for validated MemWAL writer defaults.
-const WRITER_DEFAULTS_VERSION_KEY: &str = "lance:writer_defaults_version";
+pub const WRITER_DEFAULTS_VERSION_KEY: &str = "lance:writer_defaults_version";
 
 /// Fixed namespace UUID for deriving deterministic shard ids. Hardcoded so
 /// derivations stay stable across processes.
-const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_5244_3031);
+pub const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_5244_3031);
 
 // =============================================================================
 // enable_rte
@@ -190,7 +190,7 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
 }
 
 /// Index names for an error message.
-fn index_name_list(indices: &[IndexConfig]) -> String {
+pub fn index_name_list(indices: &[IndexConfig]) -> String {
     if indices.is_empty() {
         return "no indexes".to_string();
     }
@@ -347,7 +347,7 @@ pub(crate) async fn get_rte_spec(table: &NativeTable) -> Result<Option<RTEWriteS
 /// column is resolved from the sharding field's source id back to its schema
 /// name (only bucket / identity carry a column). The public writer defaults
 /// omit Lance's internal version marker.
-fn rte_spec_from_details(
+pub fn rte_spec_from_details(
     details: &MemWalIndexDetails,
     schema: &LanceSchema,
 ) -> Result<RTEWriteSpec> {
@@ -401,7 +401,7 @@ fn rte_spec_from_details(
 ///
 /// `enable_rte` records the shard column by its Lance field id, so the
 /// name is recovered by looking that id up in the current schema.
-fn sharding_column(field: &ShardingField, schema: &LanceSchema) -> Result<String> {
+pub fn sharding_column(field: &ShardingField, schema: &LanceSchema) -> Result<String> {
     let source_id = *field.source_ids.first().ok_or_else(|| Error::Runtime {
         message: "get_rte_spec: sharding field has no source column".to_string(),
     })?;
@@ -431,7 +431,7 @@ pub(crate) async fn close_rte_writers(table: &NativeTable) -> Result<()> {
 // =============================================================================
 
 /// An open writer and the shard it writes to.
-type CachedShardWriter = (Uuid, Arc<ShardWriterEntry>);
+pub type CachedShardWriter = (Uuid, Arc<ShardWriterEntry>);
 
 /// Per-table cache holding the single open RTE `ShardWriter`.
 ///
@@ -444,7 +444,7 @@ type CachedShardWriter = (Uuid, Arc<ShardWriterEntry>);
 /// the writer, so the entry wraps it in `RwLock<Option<ShardWriter>>`.
 #[derive(Default)]
 #[allow(clippy::redundant_pub_crate)]
-pub(crate) struct ShardWriterCache {
+pub struct ShardWriterCache {
     /// `Some` once a writer has been opened for the session.
     slot: Arc<RwLock<Option<CachedShardWriter>>>,
 }
@@ -455,7 +455,7 @@ impl std::fmt::Debug for ShardWriterCache {
     }
 }
 
-struct ShardWriterEntry {
+pub struct ShardWriterEntry {
     /// The `dir_id` of the MemWAL the writer was opened for. Another process
     /// can drop and re-initialize the MemWAL under this one, leaving the cached
     /// writer bound to a directory the index no longer names.
@@ -819,7 +819,7 @@ async fn check_replaced(entry: &ShardWriterEntry, op: &str) -> Result<()> {
 }
 
 /// Error if a cached writer is open for a shard other than the one needed.
-fn check_shard_match(cached: Uuid, wanted: Uuid, op: &str) -> Result<()> {
+pub fn check_shard_match(cached: Uuid, wanted: Uuid, op: &str) -> Result<()> {
     if cached == wanted {
         return Ok(());
     }
@@ -836,7 +836,7 @@ fn check_shard_match(cached: Uuid, wanted: Uuid, op: &str) -> Result<()> {
 
 /// How the installed sharding spec routes rows to shards.
 #[derive(Debug, Clone)]
-enum LsmMode {
+pub enum LsmMode {
     /// Hash-bucket the routing column into `num_buckets` shards.
     Bucket { spec: ShardingSpec },
     /// Shard by the raw value of the routing column.
@@ -848,7 +848,7 @@ enum LsmMode {
 /// Resolved plan for routing a `merge_insert` through the RTE write path.
 #[derive(Debug)]
 #[allow(clippy::redundant_pub_crate)]
-pub(crate) struct LsmPlan {
+pub struct LsmPlan {
     mode: LsmMode,
     /// The `dir_id` of the MemWAL the write targets.
     dir_id: String,
@@ -857,7 +857,7 @@ pub(crate) struct LsmPlan {
 
 /// Outcome of [`lsm_dispatch_decision`].
 #[allow(clippy::redundant_pub_crate)]
-pub(crate) enum LsmDispatch {
+pub enum LsmDispatch {
     /// No RTE write spec applies; use the standard `merge_insert` path.
     Standard,
     /// Route the `merge_insert` through the RTE shard writer.
@@ -926,7 +926,7 @@ pub(crate) async fn lsm_dispatch_decision(
 
 /// Returns true if the builder requests the upsert-only shape the LSM write
 /// path can honor.
-fn is_upsert_only(params: &MergeInsertBuilder) -> bool {
+pub fn is_upsert_only(params: &MergeInsertBuilder) -> bool {
     params.when_matched_update_all
         && params.when_matched_update_all_filt.is_none()
         && params.when_not_matched_insert_all
@@ -935,7 +935,7 @@ fn is_upsert_only(params: &MergeInsertBuilder) -> bool {
 }
 
 /// Read the sharding mode from the MemWAL index details.
-fn resolve_lsm_mode(details: &MemWalIndexDetails) -> Result<LsmMode> {
+pub fn resolve_lsm_mode(details: &MemWalIndexDetails) -> Result<LsmMode> {
     let spec = details
         .sharding_specs
         .first()
@@ -1127,7 +1127,7 @@ pub(crate) async fn execute_lsm_delete(
 }
 
 /// Resolve the target shard for a collected input.
-fn resolve_input_shard(
+pub fn resolve_input_shard(
     mode: &LsmMode,
     schema: &LanceSchema,
     batches: &[RecordBatch],
@@ -1158,7 +1158,7 @@ fn resolve_input_shard(
 /// Compute the target shard id for a non-empty batch. When
 /// `validate_single_shard` is set, every row is checked to route to the same
 /// shard; otherwise only the first row is inspected.
-fn resolve_batch_shard(
+pub fn resolve_batch_shard(
     mode: &LsmMode,
     schema: &LanceSchema,
     batch: &RecordBatch,
@@ -1231,7 +1231,7 @@ fn resolve_batch_shard(
     }
 }
 
-fn evaluate_lsm_shard_values(
+pub fn evaluate_lsm_shard_values(
     batch: &RecordBatch,
     spec: &ShardingSpec,
     schema: &LanceSchema,
@@ -1249,7 +1249,7 @@ fn evaluate_lsm_shard_values(
 }
 
 /// Encode one cell of an identity-sharding column to comparable bytes.
-fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
+pub fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
     if array.is_null(row) {
         return Err(Error::InvalidInput {
             message: "merge_insert: identity sharding does not support null routing values"
@@ -1312,25 +1312,25 @@ fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
 }
 
 /// Deterministic shard id for a bucket index.
-fn bucket_shard_id(bucket: u32) -> Uuid {
+pub fn bucket_shard_id(bucket: u32) -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, format!("bucket-{}", bucket).as_bytes())
 }
 
 /// Deterministic shard id for an identity value.
-fn identity_shard_id(value: &[u8]) -> Uuid {
+pub fn identity_shard_id(value: &[u8]) -> Uuid {
     let mut name = b"identity-".to_vec();
     name.extend_from_slice(value);
     Uuid::new_v5(&SHARD_NAMESPACE, &name)
 }
 
 /// Deterministic shard id for the single unsharded shard.
-fn unsharded_shard_id() -> Uuid {
+pub fn unsharded_shard_id() -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, b"unsharded")
 }
 
 /// Default HNSW build parameters for a MemWAL in-memory vector index,
 /// matching Lance's `mem_wal_hnsw_default` (`m = 16`, `ef_construction = 100`).
-fn default_mem_wal_hnsw_params() -> HnswBuildParams {
+pub fn default_mem_wal_hnsw_params() -> HnswBuildParams {
     HnswBuildParams::default()
         .num_edges(16)
         .ef_construction(100)
@@ -1340,7 +1340,7 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
 /// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
-fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
+pub fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
     let usize_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<usize>().ok());
@@ -1448,7 +1448,7 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
 /// Columns are matched by name; column order in the input is irrelevant.
 /// Unknown and duplicate source fields are rejected rather than silently
 /// dropped.
-fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+pub fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     if batch.schema() == *target {
         return Ok(batch);
     }
@@ -1486,7 +1486,7 @@ fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBa
 ///
 /// The insert/update breakdown is not known until LSM compaction, so only the
 /// total row count is reported.
-fn lsm_merge_result(num_rows: u64) -> MergeResult {
+pub fn lsm_merge_result(num_rows: u64) -> MergeResult {
     MergeResult {
         version: 0,
         num_inserted_rows: 0,
@@ -2179,4 +2179,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod manifest_io_tests;
+pub mod manifest_io_tests;

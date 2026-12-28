@@ -18,9 +18,9 @@ use crate::rerankers::{
     RELEVANCE_SCORE, Reranker, extract_row_ids, first_positions, relevance_score_field,
 };
 
-const WEIGHT_SUM_TOLERANCE: f64 = 1e-6;
+pub const WEIGHT_SUM_TOLERANCE: f64 = 1e-6;
 
-fn validate_weights(weight_vector: f64, weight_fts: f64) -> Result<(f64, f64)> {
+pub fn validate_weights(weight_vector: f64, weight_fts: f64) -> Result<(f64, f64)> {
     if !weight_vector.is_finite() || !(0.0..=1.0).contains(&weight_vector) {
         return Err(Error::InvalidInput {
             message: format!("weight_vector must be between 0.0 and 1.0, got {weight_vector}"),
@@ -469,4 +469,4 @@ impl Reranker for MRRReranker {
 
 #[cfg(test)]
 #[path = "mrr_test.rs"]
-mod tests;
+pub mod tests;

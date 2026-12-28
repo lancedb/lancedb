@@ -54,8 +54,8 @@ use crate::{Error, Result};
 
 /// A map recorded further back than this carries nothing through the
 /// compactions since: the fragments they produced are recomputed instead.
-const MAX_CARRY_FORWARD_VERSIONS: u64 = 1024;
-const CARRY_FORWARD_READ_CONCURRENCY: usize = 16;
+pub const MAX_CARRY_FORWARD_VERSIONS: u64 = 1024;
+pub const CARRY_FORWARD_READ_CONCURRENCY: usize = 16;
 
 /// `{fragment id -> input signature}`.
 pub type SignatureMap = BTreeMap<u32, String>;
@@ -162,7 +162,7 @@ impl FailureEvidence {
 /// signatures. The row state and accepted basis live here so a reader can
 /// never observe one half of a mixed-generation freshness record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct FreshnessState {
+pub struct FreshnessState {
     signatures: SignatureMap,
     row_state: RowStateMap,
     /// Physical offsets with a known current-generation failure status.
@@ -303,13 +303,13 @@ pub struct RowStateToken {
 /// column under an ancestor's id.
 pub type InputFields = BTreeMap<Vec<String>, Vec<i32>>;
 
-fn invalid(message: String) -> Error {
+pub fn invalid(message: String) -> Error {
     Error::InvalidInput { message }
 }
 
 /// FNV-1a over the text, as hex. Stable across processes and versions, which
 /// a signature compared against a stored one has to be.
-fn short_hash(value: &str) -> String {
+pub fn short_hash(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
@@ -408,7 +408,7 @@ impl Bases {
 
 /// `uri` as its store resolves it, with the data directory under a dataset
 /// root. The query part only selects a commit handler, so it is left out.
-fn location(uri: &str, is_dataset_root: bool) -> Result<String> {
+pub fn location(uri: &str, is_dataset_root: bool) -> Result<String> {
     let url = uri_to_url(uri)?;
     let mut location = url[..url::Position::BeforeQuery]
         .trim_end_matches('/')
@@ -470,7 +470,7 @@ pub fn fragment_input_signature(
     Ok(short_hash(&parts.join("|")))
 }
 
-fn signature_of(
+pub fn signature_of(
     dataset: &Dataset,
     fragment_id: u32,
     inputs: &InputFields,
@@ -503,7 +503,7 @@ pub fn signatures_for(
         .collect()
 }
 
-fn field_meta(dataset: &Dataset, column: &str, key: &str) -> Option<String> {
+pub fn field_meta(dataset: &Dataset, column: &str, key: &str) -> Option<String> {
     dataset
         .schema()
         .field(column)
@@ -534,30 +534,30 @@ pub enum StoredRowStates {
 }
 
 /// Directory of freshness sidecars, under the dataset root.
-const SIDECAR_DIR: &str = "_computed";
+pub const SIDECAR_DIR: &str = "_computed";
 /// Metadata value prefix referencing a sidecar by its content digest.
-const SIDECAR_REF: &str = "sidecar:";
-const SIDECAR_MAGIC: &[u8; 4] = b"CSIG";
-const SIDECAR_FORMAT_V1: u8 = 1;
-const SIDECAR_FORMAT_V2: u8 = 2;
-const SIDECAR_FORMAT: u8 = 3;
+pub const SIDECAR_REF: &str = "sidecar:";
+pub const SIDECAR_MAGIC: &[u8; 4] = b"CSIG";
+pub const SIDECAR_FORMAT_V1: u8 = 1;
+pub const SIDECAR_FORMAT_V2: u8 = 2;
+pub const SIDECAR_FORMAT: u8 = 3;
 /// How long an unreferenced sidecar is presumed to be a stamp in flight:
 /// lance's own threshold for unverified files, independent of how much
 /// version history a cleanup keeps.
-const SIDECAR_UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
+pub const SIDECAR_UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
 
 /// The table's root: one `_computed/` per table, shared by main and its
 /// branches, so a branch reads the stamps it was taken with.
-fn dataset_root(dataset: &Dataset) -> Result<Path> {
+pub fn dataset_root(dataset: &Dataset) -> Result<Path> {
     Ok(dataset.branch_location().find_main()?.path)
 }
 
 #[cfg(test)]
-fn sidecar_path(dataset: &Dataset, digest: &str) -> Result<Path> {
+pub fn sidecar_path(dataset: &Dataset, digest: &str) -> Result<Path> {
     computed_path(dataset, &format!("{digest}.sig"))
 }
 
-fn computed_path(dataset: &Dataset, filename: &str) -> Result<Path> {
+pub fn computed_path(dataset: &Dataset, filename: &str) -> Result<Path> {
     Ok(dataset_root(dataset)?.join(SIDECAR_DIR).join(filename))
 }
 
@@ -565,12 +565,12 @@ pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn is_signature_hex(value: &str) -> bool {
+pub fn is_signature_hex(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
-fn encode_legacy_sidecar(map: &SignatureMap) -> Result<Vec<u8>> {
+pub fn encode_legacy_sidecar(map: &SignatureMap) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(9 + map.len() * 12);
     bytes.extend_from_slice(SIDECAR_MAGIC);
     bytes.push(SIDECAR_FORMAT_V1);
@@ -592,7 +592,7 @@ fn encode_legacy_sidecar(map: &SignatureMap) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-fn encode_v2_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
+pub fn encode_v2_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
     let state = state.clone().normalize()?;
     let basis_len = u16::try_from(state.basis.len())
         .map_err(|_| invalid("freshness basis exceeds u16 bytes".to_string()))?;
@@ -628,7 +628,7 @@ fn encode_v2_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn encode_bitmap(bytes: &mut Vec<u8>, bitmap: Option<&RoaringBitmap>) -> Result<()> {
+pub fn encode_bitmap(bytes: &mut Vec<u8>, bitmap: Option<&RoaringBitmap>) -> Result<()> {
     let Some(bitmap) = bitmap.filter(|bitmap| !bitmap.is_empty()) else {
         bytes.extend_from_slice(&0u32.to_le_bytes());
         return Ok(());
@@ -644,7 +644,7 @@ fn encode_bitmap(bytes: &mut Vec<u8>, bitmap: Option<&RoaringBitmap>) -> Result<
     Ok(())
 }
 
-fn decode_bitmap(
+pub fn decode_bitmap(
     cursor: &mut Cursor<&[u8]>,
     malformed: &impl Fn() -> Error,
 ) -> Result<Option<RoaringBitmap>> {
@@ -670,7 +670,7 @@ fn decode_bitmap(
 /// 8-byte signature, dirty-row mode and serialized bitmap. Format 3 appends
 /// failure-coverage and failed-row bitmaps. All integers are little-endian.
 /// Format 1 remains readable as clean row state.
-fn encode_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
+pub fn encode_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
     let state = state.clone().normalize()?;
     let basis_len = u16::try_from(state.basis.len())
         .map_err(|_| invalid("freshness basis exceeds u16 bytes".to_string()))?;
@@ -708,7 +708,7 @@ fn encode_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_legacy_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
+pub fn decode_legacy_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
     let malformed = || invalid("signature sidecar is malformed".to_string());
     if bytes.len() < 9 || &bytes[..4] != SIDECAR_MAGIC || bytes[4] != SIDECAR_FORMAT_V1 {
         return Err(malformed());
@@ -734,7 +734,7 @@ fn decode_legacy_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
     })
 }
 
-fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
+pub fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
     if bytes.len() >= 5 && &bytes[..4] == SIDECAR_MAGIC && bytes[4] == SIDECAR_FORMAT_V1 {
         return decode_legacy_sidecar(bytes);
     }
@@ -804,7 +804,7 @@ fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
     state.normalize()
 }
 
-fn digest_of(bytes: &[u8]) -> String {
+pub fn digest_of(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -987,7 +987,7 @@ async fn referenced_objects(dataset: &Dataset, into: &mut HashSet<String>) -> Re
     Ok(())
 }
 
-enum StoredFreshnessState {
+pub enum StoredFreshnessState {
     Absent,
     Present {
         state: FreshnessState,
@@ -1119,7 +1119,7 @@ pub enum StrictFreshness {
     },
 }
 
-fn incomplete_certificate(column: &str, reason: impl fmt::Display) -> Error {
+pub fn incomplete_certificate(column: &str, reason: impl fmt::Display) -> Error {
     Error::Runtime {
         message: format!(
             "computed column '{column}' has no complete freshness certificate: {reason}"
@@ -1128,7 +1128,7 @@ fn incomplete_certificate(column: &str, reason: impl fmt::Display) -> Error {
 }
 
 /// Changes that can carry freshness through the retained history.
-enum Step {
+pub enum Step {
     Append,
     Compaction {
         after: Box<Dataset>,
@@ -1136,7 +1136,7 @@ enum Step {
     },
 }
 
-struct Rewrite {
+pub struct Rewrite {
     consumed: Vec<u32>,
     produced: Vec<u32>,
     ordered: bool,
@@ -1317,7 +1317,7 @@ pub(crate) async fn compaction_keeps_row_order(dataset: &Dataset, version: u64) 
 /// higher ID, so rewriting a fragment moves its rows behind every later
 /// fragment that was left alone. Groups get their IDs in the order their tasks
 /// finish, so they can also swap places with each other.
-fn keeps_fragment_order(after: &[u32], groups: &[Rewrite]) -> bool {
+pub fn keeps_fragment_order(after: &[u32], groups: &[Rewrite]) -> bool {
     let produced: HashSet<u32> = groups
         .iter()
         .flat_map(|group| group.produced.iter().copied())
@@ -1355,7 +1355,7 @@ fn keeps_fragment_order(after: &[u32], groups: &[Rewrite]) -> bool {
     same_order == after
 }
 
-fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
+pub fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
     match read {
         Ok(value) => Ok(Some(value)),
         Err(lance_core::Error::DatasetNotFound { .. }) => Ok(None),
@@ -1364,7 +1364,7 @@ fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
 }
 
 /// The window can prefetch while replay still applies steps in version order.
-fn buffered_history<T, F: Future<Output = T>>(
+pub fn buffered_history<T, F: Future<Output = T>>(
     versions: RangeInclusive<u64>,
     read: impl FnMut(u64) -> F,
 ) -> impl Stream<Item = T> {
@@ -1375,7 +1375,7 @@ fn buffered_history<T, F: Future<Output = T>>(
 
 /// Historical manifests loaded during replay, including snapshots that cleanup
 /// removed before this read.
-struct Manifests<'a> {
+pub struct Manifests<'a> {
     dataset: &'a Dataset,
     loaded: BTreeMap<u64, Option<Dataset>>,
 }
@@ -1442,13 +1442,13 @@ async fn appended_unfilled(
 }
 
 #[derive(Default)]
-struct CarriedForward {
+pub struct CarriedForward {
     inherited: SignatureMap,
     row_state: RowStateMap,
     failures: FailureEvidence,
 }
 
-fn offsets_in_destination(ranks: &RoaringTreemap, range: Range<u64>) -> RoaringBitmap {
+pub fn offsets_in_destination(ranks: &RoaringTreemap, range: Range<u64>) -> RoaringBitmap {
     if ranks.range_cardinality(range.clone()) == range.end - range.start {
         let mut offsets = RoaringBitmap::new();
         offsets.insert_range(0..(range.end - range.start) as u32);
@@ -2394,7 +2394,7 @@ async fn merge_signatures(
     Ok(state)
 }
 
-struct FreshnessWrite {
+pub struct FreshnessWrite {
     version: u64,
     intent_digest: Option<String>,
 }
@@ -2826,7 +2826,7 @@ async fn row_repair_state(
     Ok(freshness)
 }
 
-fn apply_row_repair(
+pub fn apply_row_repair(
     rows: &mut RowStateMap,
     selections: &BTreeMap<u32, RoaringBitmap>,
     filled_rows: &BTreeMap<u32, RoaringBitmap>,
@@ -3143,7 +3143,7 @@ async fn finish_row_repair_impl(
     Ok(write.version)
 }
 
-fn validate_row_repair_outcomes(
+pub fn validate_row_repair_outcomes(
     selection: &BTreeMap<u32, RoaringBitmap>,
     filled_rows: &BTreeMap<u32, RoaringBitmap>,
     skipped_rows: &BTreeMap<u32, RoaringBitmap>,

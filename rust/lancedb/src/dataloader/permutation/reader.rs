@@ -7,7 +7,7 @@
 //! The `IdView` allows you to create a virtual table that contains only
 //! the rows from a source table that correspond to row IDs stored in a separate table.
 
-mod payload;
+pub mod payload;
 
 use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use crate::dataloader::permutation::builder::{

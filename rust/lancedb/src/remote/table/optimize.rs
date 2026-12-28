@@ -54,12 +54,12 @@ pub(super) fn compaction_sql_options(
     Ok(result)
 }
 
-const UNSUPPORTED_OPTIMIZE: &str = "Compaction on an Enterprise table requires support for OPTIMIZE <table> REWRITE DATA. Upgrade LanceDB Enterprise to a compatible release.";
-const UNSUPPORTED_OPTIONS: &str = "The requested compaction options are not supported by this version of LanceDB Enterprise. Upgrade to a compatible release; requested options will not be removed or retried.";
+pub const UNSUPPORTED_OPTIMIZE: &str = "Compaction on an Enterprise table requires support for OPTIMIZE <table> REWRITE DATA. Upgrade LanceDB Enterprise to a compatible release.";
+pub const UNSUPPORTED_OPTIONS: &str = "The requested compaction options are not supported by this version of LanceDB Enterprise. Upgrade to a compatible release; requested options will not be removed or retried.";
 
 /// The client generates the whole statement, so parser errors indicate a
 /// client/server syntax mismatch. Match option errors without enumerating names.
-fn unsupported_optimize_message(message: &str) -> Option<&'static str> {
+pub fn unsupported_optimize_message(message: &str) -> Option<&'static str> {
     let message = message.to_ascii_lowercase();
     if message.contains("parsererror") {
         Some(UNSUPPORTED_OPTIMIZE)

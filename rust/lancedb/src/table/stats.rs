@@ -160,7 +160,7 @@ pub(crate) async fn stats(table: &NativeTable) -> Result<TableStatistics> {
 
 #[cfg(test)]
 #[allow(deprecated)]
-mod fts_tests;
+pub mod fts_tests;
 
 #[cfg(test)]
 #[allow(deprecated)]

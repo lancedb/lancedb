@@ -20,7 +20,7 @@ use super::inspect::infer_dimension;
 use super::list_cast::cast_with_aligned_lists;
 use crate::error::Result;
 
-fn cast_array<I: ArrowNumericType, O: ArrowNumericType>(
+pub fn cast_array<I: ArrowNumericType, O: ArrowNumericType>(
     arr: &PrimitiveArray<I>,
 ) -> Arc<PrimitiveArray<O>>
 where
@@ -31,7 +31,7 @@ where
     ))
 }
 
-fn cast_float_array<I: ArrowNumericType>(
+pub fn cast_float_array<I: ArrowNumericType>(
     arr: &PrimitiveArray<I>,
     dt: &DataType,
 ) -> std::result::Result<Arc<dyn Array>, ArrowError>
@@ -50,7 +50,7 @@ where
     }
 }
 
-fn coerce_array(
+pub fn coerce_array(
     array: &Arc<dyn Array>,
     field: &Field,
 ) -> std::result::Result<Arc<dyn Array>, ArrowError> {
@@ -158,7 +158,7 @@ fn coerce_array(
     }
 }
 
-fn coerce_schema_batch(
+pub fn coerce_schema_batch(
     batch: RecordBatch,
     schema: Arc<Schema>,
 ) -> std::result::Result<RecordBatch, ArrowError> {

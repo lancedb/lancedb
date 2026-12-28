@@ -17,10 +17,10 @@
 //! let expr = col("price") * lit(1.1);
 //! ```
 
-mod sql;
+pub mod sql;
 
 pub use sql::expr_to_sql_string;
-pub(crate) use sql::{PredicateDialect, canonicalize_sql_predicate};
+pub use sql::{PredicateDialect, canonicalize_sql_predicate};
 
 use arrow_schema::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -70,7 +70,7 @@ pub fn or(left: Expr, right: Expr) -> Expr {
 /// nested deeply enough to exceed the parser recursion limit. Flattening only
 /// the matching associative operator preserves operand order and gives the
 /// result logarithmic depth.
-fn combine_associative(left: Expr, right: Expr, op: Operator) -> Expr {
+pub fn combine_associative(left: Expr, right: Expr, op: Operator) -> Expr {
     let mut pending = vec![right, left];
     let mut operands = Vec::new();
 
@@ -160,7 +160,7 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
 /// Hides timestamp columns from `resolve_expr`, which would cut a literal to the
 /// column's unit and ignore a missing timezone. Lance's optimizer compares the
 /// exact instants.
-struct WithoutTimestamps<'a>(&'a Schema);
+pub struct WithoutTimestamps<'a>(&'a Schema);
 
 impl ColumnTypes for WithoutTimestamps<'_> {
     fn column_type(&self, path: &[&str]) -> Option<DataType> {
@@ -180,7 +180,7 @@ impl ColumnTypes for WithoutTimestamps<'_> {
 ///
 /// A predicate Lance cannot resolve, such as a `Float64` literal on a decimal
 /// column, is left for DataFusion to coerce.
-pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
+pub fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
     let schema = WithoutTimestamps(schema);
     let untyped = expr
         .clone()

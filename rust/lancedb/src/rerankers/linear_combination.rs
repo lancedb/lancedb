@@ -122,7 +122,7 @@ impl LinearCombinationReranker {
     }
 }
 
-fn validate_weight(weight: f32) -> Result<f32> {
+pub fn validate_weight(weight: f32) -> Result<f32> {
     if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
         return Err(Error::InvalidInput {
             message: format!("weight must be between 0 and 1, got {weight}"),
@@ -131,7 +131,7 @@ fn validate_weight(weight: f32) -> Result<f32> {
     Ok(weight)
 }
 
-fn validate_fill(fill: f32) -> Result<f32> {
+pub fn validate_fill(fill: f32) -> Result<f32> {
     if !fill.is_finite() {
         return Err(Error::InvalidInput {
             message: format!("fill must be finite, got {fill}"),
@@ -141,7 +141,7 @@ fn validate_fill(fill: f32) -> Result<f32> {
 }
 
 /// Read an optional numeric score column as `Option<f64>` values per row.
-fn extract_optional_scores(
+pub fn extract_optional_scores(
     batch: &RecordBatch,
     column_name: &str,
     context: &str,
@@ -172,7 +172,7 @@ fn extract_optional_scores(
 }
 
 /// Map each unique `_rowid` (keeping its first occurrence) to its score on one side.
-fn side_scores_by_row_id(
+pub fn side_scores_by_row_id(
     row_ids: &UInt64Array,
     scores: Option<Vec<Option<f64>>>,
     fallback_when_column_absent: f64,
@@ -195,7 +195,7 @@ fn side_scores_by_row_id(
 }
 
 /// For each combined `_rowid`, find its first position in `source`, or `None` if absent.
-fn first_positions_in_side(
+pub fn first_positions_in_side(
     source: &RecordBatch,
     combined_row_ids: &UInt64Array,
 ) -> Result<UInt32Array> {

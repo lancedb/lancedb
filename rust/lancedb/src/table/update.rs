@@ -30,7 +30,7 @@ pub struct UpdateBuilder {
 }
 
 impl UpdateBuilder {
-    pub(crate) fn new(parent: Arc<dyn BaseTable>) -> Self {
+    pub fn new(parent: Arc<dyn BaseTable>) -> Self {
         Self {
             parent,
             filter: None,
@@ -87,7 +87,7 @@ impl UpdateBuilder {
         }
     }
 
-    pub(crate) fn canonicalize_filter(&mut self) -> Result<()> {
+    pub fn canonicalize_filter(&mut self) -> Result<()> {
         self.filter = self
             .filter
             .take()

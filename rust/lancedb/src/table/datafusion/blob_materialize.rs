@@ -42,7 +42,7 @@ use crate::{
     table::AnyQuery,
 };
 
-const HIDDEN_ROW_ADDR: &str = "__lancedb_blob_rowaddr";
+pub const HIDDEN_ROW_ADDR: &str = "__lancedb_blob_rowaddr";
 
 // Expressions such as CASE can retain the descriptor layout while dropping
 // extension metadata. They still require proven provenance before writing.
@@ -50,7 +50,7 @@ pub(super) fn has_descriptor(field: &Field) -> bool {
     contains_layout(field.data_type(), BlobV2Layout::Descriptor)
 }
 
-fn descriptor_for_target(input: &Field, target: &Field) -> bool {
+pub fn descriptor_for_target(input: &Field, target: &Field) -> bool {
     if crate::blob::is_blob(target) {
         return matches!(input.data_type(), DataType::Struct(fields)
             if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Descriptor));
@@ -71,7 +71,7 @@ fn descriptor_for_target(input: &Field, target: &Field) -> bool {
     }
 }
 
-fn contains_layout(data_type: &DataType, layout: BlobV2Layout) -> bool {
+pub fn contains_layout(data_type: &DataType, layout: BlobV2Layout) -> bool {
     match data_type {
         DataType::Struct(fields) => {
             BlobV2Layout::classify(fields) == Some(layout)
@@ -95,7 +95,7 @@ pub(super) fn has_source_scan(input: &Arc<dyn ExecutionPlan>) -> bool {
     deprecated,
     reason = "DataFusion 55 still accepts CoalesceBatchesExec plans"
 )]
-fn preserves_row_identity(input: &Arc<dyn ExecutionPlan>) -> bool {
+pub fn preserves_row_identity(input: &Arc<dyn ExecutionPlan>) -> bool {
     input.downcast_ref::<ProjectionExec>().is_some()
         || input.downcast_ref::<FilterExec>().is_some()
         || input.downcast_ref::<SortExec>().is_some()
@@ -109,7 +109,7 @@ fn preserves_row_identity(input: &Arc<dyn ExecutionPlan>) -> bool {
         || input.downcast_ref::<RepartitionExec>().is_some()
 }
 
-fn provenance_error(detail: impl fmt::Display) -> DataFusionError {
+pub fn provenance_error(detail: impl fmt::Display) -> DataFusionError {
     DataFusionError::Plan(format!(
         "Blob INSERT SELECT requires descriptors from one source table snapshot with an \
          unambiguous row address; {detail}. JOIN, UNION, aggregation, and computed blob \
@@ -246,14 +246,14 @@ impl ExecutionPlan for BlobScanExec {
     }
 }
 
-struct Provenance {
+pub struct Provenance {
     plan: Arc<dyn ExecutionPlan>,
     dataset: Arc<Dataset>,
     // Source field path for each output column, before the hidden address.
     fields: Vec<Option<String>>,
 }
 
-fn source_field(expr: &Arc<dyn PhysicalExpr>, fields: &[Option<String>]) -> Option<String> {
+pub fn source_field(expr: &Arc<dyn PhysicalExpr>, fields: &[Option<String>]) -> Option<String> {
     if let Some(column) = expr.downcast_ref::<Column>() {
         return fields.get(column.index()).cloned().flatten();
     }
@@ -273,7 +273,7 @@ fn source_field(expr: &Arc<dyn PhysicalExpr>, fields: &[Option<String>]) -> Opti
     Some(source)
 }
 
-fn with_provenance(input: Arc<dyn ExecutionPlan>) -> BoxFuture<'static, Result<Provenance>> {
+pub fn with_provenance(input: Arc<dyn ExecutionPlan>) -> BoxFuture<'static, Result<Provenance>> {
     async move {
         if let Some(scan) = input.downcast_ref::<BlobScanExec>() {
             return scan.with_row_address().await;
@@ -327,7 +327,7 @@ fn with_provenance(input: Arc<dyn ExecutionPlan>) -> BoxFuture<'static, Result<P
 
 /// Defer only a container coercion whose Blob leaves retain their named paths.
 /// Descriptor leaves are atomic: casting their members is never provenance.
-fn can_defer_blob_cast(source: &Field, cast_type: &DataType, target: &Field) -> bool {
+pub fn can_defer_blob_cast(source: &Field, cast_type: &DataType, target: &Field) -> bool {
     if crate::blob::is_blob(target) {
         let (DataType::Struct(source), DataType::Struct(cast)) = (source.data_type(), cast_type)
         else {
@@ -505,7 +505,7 @@ pub(super) async fn materialize(
         .map_err(|error| DataFusionError::External(Box::new(error)))
 }
 
-struct MaterializeBlobsExec {
+pub struct MaterializeBlobsExec {
     input: Arc<dyn ExecutionPlan>,
     dataset: Arc<Dataset>,
     rewrite: Arc<BlobV2BatchRewritePlan>,

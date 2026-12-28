@@ -9,7 +9,7 @@ use arrow_array::{Array, LargeBinaryArray};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer};
 use arrow_schema::ArrowError;
 
-fn allocation_error(error: impl std::fmt::Display) -> ArrowError {
+pub fn allocation_error(error: impl std::fmt::Display) -> ArrowError {
     ArrowError::ComputeError(format!("cannot allocate blob result: {error}"))
 }
 

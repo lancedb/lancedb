@@ -15,9 +15,9 @@
 //! client operations, and shared server commit primitives remain available
 //! without it.
 
-mod grouped;
+pub mod grouped;
 pub use grouped::IVF_PARTITION;
-mod query;
+pub mod query;
 pub mod refresh;
 
 use std::collections::HashMap;
@@ -48,23 +48,23 @@ pub use refresh::{RefreshMaterializedViewResult, RefreshMode};
 pub const DEFINITION_META_KEY: &str = "mv.definition";
 
 /// How many views may stand between a view and a plain table.
-const MAX_SOURCE_DEPTH: usize = 32;
+pub const MAX_SOURCE_DEPTH: usize = 32;
 
 /// Field metadata namespace for declarations about schema structure, such as
 /// an unenforced primary key.
-const SCHEMA_DECLARATION_META_PREFIX: &str = "lance-schema:";
+pub const SCHEMA_DECLARATION_META_PREFIX: &str = "lance-schema:";
 
 /// A field's identity in its own schema, which is not the view's.
-const LANCE_FIELD_ID_KEY: &str = "lance:field_id";
+pub const LANCE_FIELD_ID_KEY: &str = "lance:field_id";
 
 /// Schema metadata key holding embedding-function configuration. It describes
 /// columns rather than storage, so a view carries it through.
-const EMBEDDING_FUNCTIONS_META_KEY: &str = "embedding_functions";
+pub const EMBEDDING_FUNCTIONS_META_KEY: &str = "embedding_functions";
 
 /// Schema metadata key holding lancedb's own column definitions, one per
 /// field in schema order. It marks which columns an embedding function
 /// produces, which is what lets a query embed its own text.
-const COLUMN_DEFINITIONS_META_KEY: &str = "lancedb::column_definitions";
+pub const COLUMN_DEFINITIONS_META_KEY: &str = "lancedb::column_definitions";
 
 /// The newest layout this version reads under [`DEFINITION_META_KEY`]:
 /// `{"format": N, "query": "<SQL>"}`, the query as
@@ -76,7 +76,7 @@ const COLUMN_DEFINITIONS_META_KEY: &str = "lancedb::column_definitions";
 pub const DEFINITION_FORMAT: u64 = 2;
 
 /// The format `definition` is written in; see [`DEFINITION_FORMAT`].
-fn format_of(definition: &MaterializedViewDefinition) -> u64 {
+pub fn format_of(definition: &MaterializedViewDefinition) -> u64 {
     if definition.is_grouped() { 2 } else { 1 }
 }
 
@@ -91,7 +91,7 @@ pub const NAMESPACED_SELECT_KIND: &str = "namespaced_select";
 /// Which view outputs each source column is projected to directly. A column
 /// may be projected more than once, so each carries every name the view gives
 /// it, in projection order.
-type Lineage = HashMap<String, Vec<String>>;
+pub type Lineage = HashMap<String, Vec<String>>;
 
 /// One projected output column of a view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,14 +152,14 @@ pub enum LateralSource {
 
 /// The engine's form of a [`ViewLateral`]: the list column it unnests.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ViewUnnest {
+pub struct ViewUnnest {
     pub column: String,
     pub alias: String,
 }
 
 /// The list column refresh unnests for `definition`. `None` when the query
 /// has no lateral item.
-pub(crate) fn physical_unnest(
+pub fn physical_unnest(
     definition: &MaterializedViewDefinition,
 ) -> Result<Option<ViewUnnest>> {
     let Some(lateral) = &definition.lateral else {
@@ -322,7 +322,7 @@ pub fn input_column_name(source_column: &str) -> String {
 /// The structured layout written before [`DEFINITION_FORMAT`]. Read only;
 /// refresh rewrites such a view in the current layout.
 #[derive(Deserialize)]
-struct LegacyDefinition {
+pub struct LegacyDefinition {
     source_table: String,
     #[serde(default)]
     source_namespace: Vec<String>,
@@ -335,7 +335,7 @@ struct LegacyDefinition {
 
 /// Serialize `definition` into the layout stored under
 /// [`DEFINITION_META_KEY`].
-pub(crate) fn definition_to_metadata(definition: &MaterializedViewDefinition) -> Result<String> {
+pub fn definition_to_metadata(definition: &MaterializedViewDefinition) -> Result<String> {
     Ok(definition_metadata_from_sql_with_format(
         &definition.to_sql(),
         format_of(definition),
@@ -345,7 +345,7 @@ pub(crate) fn definition_to_metadata(definition: &MaterializedViewDefinition) ->
 /// The format a raw SQL definition needs when serialized: if it parses as a
 /// [`MaterializedViewDefinition`], use [`format_of`]; broader queries outside
 /// the local grammar stay at format 1.
-fn format_of_sql(sql: &str) -> u64 {
+pub fn format_of_sql(sql: &str) -> u64 {
     MaterializedViewDefinition::from_sql(sql)
         .map(|definition| format_of(&definition))
         .unwrap_or(1)
@@ -375,7 +375,7 @@ pub fn definition_metadata_from_sql_with_defaults(
     .to_string()
 }
 
-fn definition_metadata_from_sql_with_format(sql: &str, format: u64) -> String {
+pub fn definition_metadata_from_sql_with_format(sql: &str, format: u64) -> String {
     serde_json::json!({
         "kind": "query",
         "format": format,
@@ -484,7 +484,7 @@ pub fn read_definition(metadata: &HashMap<String, String>) -> Result<Option<Stor
 /// Refuse a user write to `name` when it is a materialized view, whose rows
 /// only refresh writes. Any stored definition counts, even one this version
 /// cannot read.
-pub(crate) fn ensure_not_a_view(
+pub fn ensure_not_a_view(
     name: &str,
     metadata: &HashMap<String, String>,
     operation: &str,
@@ -499,7 +499,7 @@ pub(crate) fn ensure_not_a_view(
     Ok(())
 }
 
-pub(crate) fn materialized_view_info_from_metadata(
+pub fn materialized_view_info_from_metadata(
     name: &str,
     metadata: &HashMap<String, String>,
 ) -> Result<MaterializedViewInfo> {
@@ -526,7 +526,7 @@ pub(crate) fn materialized_view_info_from_metadata(
 /// refresh time. Empty `projections` selects every column as the schema
 /// stands now.
 #[derive(Debug)]
-pub(crate) struct Planned {
+pub struct Planned {
     /// The definition with every expression in its canonical spelling and
     /// `SELECT *` expanded.
     pub definition: MaterializedViewDefinition,
@@ -538,7 +538,7 @@ pub(crate) struct Planned {
     pub inputs: Vec<String>,
 }
 
-pub(crate) fn plan(
+pub fn plan(
     source_schema: SchemaRef,
     definition: &MaterializedViewDefinition,
 ) -> Result<Planned> {
@@ -711,7 +711,7 @@ pub(crate) fn plan(
 
 /// Check that `filter` is a boolean predicate over `source_schema`, returning
 /// the columns it reads.
-pub(crate) fn plan_filter(source_schema: &SchemaRef, filter: &str) -> Result<Vec<String>> {
+pub fn plan_filter(source_schema: &SchemaRef, filter: &str) -> Result<Vec<String>> {
     let expr = Planner::new(source_schema.clone())
         .parse_filter(filter)
         .map_err(|e| Error::InvalidInput {
@@ -742,7 +742,7 @@ pub(crate) fn plan_filter(source_schema: &SchemaRef, filter: &str) -> Result<Vec
 /// The schema a projection over an unnested view is planned against: the
 /// source's, with the list column replaced by its element type under the
 /// alias.
-pub(crate) fn flattened_schema(
+pub fn flattened_schema(
     source_schema: &ArrowSchema,
     unnest: &ViewUnnest,
 ) -> Result<SchemaRef> {
@@ -786,12 +786,12 @@ pub(crate) fn flattened_schema(
 }
 
 /// The root of a possibly-dotted column path: `metadata.age` -> `metadata`.
-fn root(path: &str) -> &str {
+pub fn root(path: &str) -> &str {
     path.split('.').next().unwrap_or(path)
 }
 
 /// The field a dotted `path` names, walking struct children.
-fn field_at_path(schema: &ArrowSchema, path: &str) -> Option<ArrowField> {
+pub fn field_at_path(schema: &ArrowSchema, path: &str) -> Option<ArrowField> {
     let mut parts = path.split('.');
     let mut field = schema.field_with_name(parts.next()?).ok()?.clone();
     for part in parts {
@@ -805,7 +805,7 @@ fn field_at_path(schema: &ArrowSchema, path: &str) -> Option<ArrowField> {
 
 /// The source column recorded as read for `path`: for an unnested view a
 /// read through the alias is a read of the list column.
-fn recorded_input(unnest: Option<&ViewUnnest>, path: &str) -> String {
+pub fn recorded_input(unnest: Option<&ViewUnnest>, path: &str) -> String {
     match unnest {
         Some(unnest) if root(path) == unnest.alias => unnest.column.clone(),
         _ => path.to_string(),
@@ -817,7 +817,7 @@ fn recorded_input(unnest: Option<&ViewUnnest>, path: &str) -> String {
 /// Embedding configuration rewritten for the view: entries whose columns the
 /// view projects directly are kept under the view's names; the rest describe
 /// a table that does not exist and are dropped.
-fn embedding_config_for_view(raw: &str, lineage: &Lineage) -> Option<String> {
+pub fn embedding_config_for_view(raw: &str, lineage: &Lineage) -> Option<String> {
     // Every representation the writers use: the Python bindings name the
     // destination `vector_column`, the Rust definition `dest_column`, and the
     // Node bindings spell both halves in camelCase.
@@ -857,7 +857,7 @@ fn embedding_config_for_view(raw: &str, lineage: &Lineage) -> Option<String> {
 /// Lancedb's column definitions rewritten for the view: positional, one per
 /// view field. Directly projected embedding columns keep their definition
 /// under the view's names; everything else is physical. `None` = no key.
-fn column_definitions_for_view(
+pub fn column_definitions_for_view(
     raw: &str,
     source_schema: &ArrowSchema,
     view_fields: &[ArrowField],
@@ -899,7 +899,7 @@ fn column_definitions_for_view(
 /// The embedding `output` inherits, renamed to the view's columns. `None`
 /// unless the view projects both the function's input and its output
 /// directly: anything else advertises a column the view cannot recompute.
-fn embedding_for_output(
+pub fn embedding_for_output(
     output: &str,
     embeddings: &HashMap<&str, &EmbeddingDefinition>,
     sources: &HashMap<&str, &str>,
@@ -919,7 +919,7 @@ fn embedding_for_output(
 /// The source field a projection reads directly, if it reads one: a bare
 /// column, or a path of struct field accesses over one. Anything computed
 /// produces a new value and has no source field.
-fn projected_field<'a>(
+pub fn projected_field<'a>(
     expr: &datafusion_expr::Expr,
     schema: &'a ArrowSchema,
 ) -> Option<&'a ArrowField> {
@@ -936,7 +936,7 @@ fn projected_field<'a>(
 }
 
 /// The dotted path a projection reads directly, root first.
-fn projected_path(expr: &datafusion_expr::Expr) -> Option<Vec<String>> {
+pub fn projected_path(expr: &datafusion_expr::Expr) -> Option<Vec<String>> {
     let mut path = Vec::new();
     let mut node = expr;
     loop {
@@ -968,13 +968,13 @@ fn projected_path(expr: &datafusion_expr::Expr) -> Option<Vec<String>> {
 /// `field` without the metadata that declares how a column is written, at
 /// every depth; descriptive metadata (blob markers) stays. A view is written
 /// by refresh alone, and its always-nullable fields contradict declarations.
-fn is_declaration(key: &str) -> bool {
+pub fn is_declaration(key: &str) -> bool {
     key.starts_with(SCHEMA_DECLARATION_META_PREFIX)
         || key == LANCE_FIELD_ID_KEY
         || crate::table::computed_columns::is_declaration_key(key)
 }
 
-pub(crate) fn without_declarations(field: &ArrowField) -> ArrowField {
+pub fn without_declarations(field: &ArrowField) -> ArrowField {
     let metadata: HashMap<String, String> = field
         .metadata()
         .iter()
@@ -1007,7 +1007,7 @@ pub(crate) fn without_declarations(field: &ArrowField) -> ArrowField {
     ArrowField::new(field.name(), data_type, field.is_nullable()).with_metadata(metadata)
 }
 
-fn resolve_inputs(
+pub fn resolve_inputs(
     schema: &ArrowSchema,
     expr: &datafusion_expr::Expr,
     error: impl Fn(String) -> Error,
@@ -1024,7 +1024,7 @@ fn resolve_inputs(
 }
 
 /// Project the root fields of `columns`, deduplicated, in schema order.
-fn project_schema(schema: &ArrowSchema, columns: &[String]) -> SchemaRef {
+pub fn project_schema(schema: &ArrowSchema, columns: &[String]) -> SchemaRef {
     let roots: std::collections::HashSet<&str> = columns.iter().map(|c| root(c)).collect();
     let fields: Vec<ArrowField> = schema
         .fields()
@@ -1369,7 +1369,7 @@ async fn ensure_no_source_cycle(
 
 /// Column definitions are positional over the view schema: carry each
 /// field's entry to its place in `fields`, physical for a field that had none.
-fn rewrite_column_definitions(
+pub fn rewrite_column_definitions(
     metadata: &mut HashMap<String, String>,
     previous: &ArrowSchema,
     fields: &[ArrowField],
@@ -1631,12 +1631,12 @@ pub struct CreateMaterializedViewBuilder {
     gpu_count: Option<u32>,
 }
 
-enum MaterializedViewInput {
+pub enum MaterializedViewInput {
     Source(String),
     Query(String),
 }
 
-fn source_sql_identifier(
+pub fn source_sql_identifier(
     namespace_path: &[String],
     source: &str,
     namespace_in_schema_position: bool,
@@ -2060,7 +2060,7 @@ pub struct RefreshMaterializedViewOptions {
 }
 
 impl RefreshMaterializedViewOptions {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.total_cpu_millis.is_none()
             && self.total_memory_bytes.is_none()
             && self.total_gpu_count.is_none()
@@ -2068,7 +2068,7 @@ impl RefreshMaterializedViewOptions {
             && self.gpu_count.is_none()
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let invalid = |message: &str| Error::InvalidInput {
             message: message.into(),
         };
@@ -2097,7 +2097,7 @@ impl RefreshMaterializedViewOptions {
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn sql_clause(&self, full: bool) -> Result<String> {
+    pub fn sql_clause(&self, full: bool) -> Result<String> {
         self.validate()?;
         let mut values = Vec::new();
         if full {

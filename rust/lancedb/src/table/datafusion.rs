@@ -8,9 +8,9 @@ pub mod bad_vector_values;
 pub mod reject_nan {
     pub use super::bad_vector_values::reject_nan_vectors;
 }
-mod blob_coerce;
-mod blob_materialize;
-mod blob_nulls;
+pub mod blob_coerce;
+pub mod blob_materialize;
+pub mod blob_nulls;
 pub mod cast;
 pub mod insert;
 pub mod scannable_exec;
@@ -423,12 +423,12 @@ impl BaseTableAdapter {
         self
     }
 
-    pub(crate) fn with_use_scalar_index(mut self, use_scalar_index: Option<bool>) -> Self {
+    pub fn with_use_scalar_index(mut self, use_scalar_index: Option<bool>) -> Self {
         self.use_scalar_index = use_scalar_index;
         self
     }
 
-    pub(crate) fn with_scan_memory_options(mut self, options: &QueryExecutionOptions) -> Self {
+    pub fn with_scan_memory_options(mut self, options: &QueryExecutionOptions) -> Self {
         self.scan_memory_options
             .copy_scan_memory_bounds_from(options);
         self
@@ -458,7 +458,7 @@ impl BaseTableAdapter {
     }
 }
 
-fn blob_scan_error() -> DataFusionError {
+pub fn blob_scan_error() -> DataFusionError {
     DataFusionError::Plan(
         "Blob v2 scans require BlobSchema::Read; use a separate read adapter for blob fields"
             .into(),

@@ -234,7 +234,7 @@ impl IntoPolars for SendableRecordBatchStream {
 }
 
 #[cfg(feature = "serde")]
-fn struct_tracing_options() -> serde_arrow::schema::TracingOptions {
+pub fn struct_tracing_options() -> serde_arrow::schema::TracingOptions {
     // serde_arrow defaults to 64-bit offsets (LargeUtf8, LargeList, LargeBinary).
     // Use the 32-bit types that the rest of LanceDB and pyarrow produce.
     serde_arrow::schema::TracingOptions::default()

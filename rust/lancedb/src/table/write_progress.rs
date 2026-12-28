@@ -99,7 +99,7 @@ impl std::fmt::Debug for WriteProgressTracker {
     }
 }
 
-pub(crate) struct WriteProgressTracker {
+pub struct WriteProgressTracker {
     rows_and_bytes: std::sync::Mutex<(usize, usize)>,
     /// Wire bytes tracked separately by the insert layer. When set (> 0),
     /// this takes precedence over the in-memory bytes from `rows_and_bytes`.
@@ -275,7 +275,7 @@ impl WriteProgressTracker {
 }
 
 /// RAII guard that decrements the active task count when dropped.
-pub(crate) struct ActiveTaskGuard(Arc<WriteProgressTracker>);
+pub struct ActiveTaskGuard(Arc<WriteProgressTracker>);
 
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
@@ -291,7 +291,7 @@ impl Drop for ActiveTaskGuard {
 /// This requests the final callback; it is only emitted once every tracked
 /// writer has left its guard, so a cancelled write cannot report `done=true`
 /// while background tasks are still running.
-pub(crate) struct FinishOnDrop(pub Option<Arc<WriteProgressTracker>>);
+pub struct FinishOnDrop(pub Option<Arc<WriteProgressTracker>>);
 
 impl Drop for FinishOnDrop {
     fn drop(&mut self) {

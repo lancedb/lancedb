@@ -457,13 +457,13 @@ pub struct StageableLocalTarget {
 }
 
 #[cfg(unix)]
-fn stat_identity(st: &rustix::fs::Stat) -> (u64, u64) {
+pub fn stat_identity(st: &rustix::fs::Stat) -> (u64, u64) {
     #[allow(clippy::unnecessary_cast)]
     (st.st_dev as u64, st.st_ino as u64)
 }
 
 #[cfg(unix)]
-fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) {
+pub fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
     use std::os::fd::AsFd;
 
@@ -504,13 +504,13 @@ fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) {
 }
 
 #[cfg(unix)]
-fn default_unix_dir_mode() -> rustix::fs::Mode {
+pub fn default_unix_dir_mode() -> rustix::fs::Mode {
     use rustix::fs::Mode;
     Mode::RWXU | Mode::RWXG | Mode::RWXO
 }
 
 #[cfg(unix)]
-fn default_unix_file_mode() -> rustix::fs::Mode {
+pub fn default_unix_file_mode() -> rustix::fs::Mode {
     rustix::fs::Mode::from_raw_mode(0o666)
 }
 
@@ -518,7 +518,7 @@ fn default_unix_file_mode() -> rustix::fs::Mode {
 /// requiring read (`r`) permission when the OS supports `O_PATH`
 /// (Linux/FreeBSD).
 #[cfg(unix)]
-fn open_dir_anchor(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+pub fn open_dir_anchor(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -537,7 +537,7 @@ fn open_dir_anchor(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 /// shared parent directory is never recursively traversed. Publication
 /// verifies `(dev, ino)` before calling `renameat` (within POSIX's name-based
 /// `renameat`/`unlinkat` semantics).
-struct StagingDirGuard {
+pub struct StagingDirGuard {
     path: PathBuf,
     #[cfg(unix)]
     parent_fd: Option<std::os::fd::OwnedFd>,
@@ -550,7 +550,7 @@ struct StagingDirGuard {
     disarmed: bool,
 }
 
-enum GuardedRenameError {
+pub enum GuardedRenameError {
     #[cfg(unix)]
     IdentityChanged(std::io::Error),
     RenameFailed(std::io::Error),
@@ -750,7 +750,7 @@ impl Drop for StagingDirGuard {
     }
 }
 
-fn format_staging_uri(scheme: Option<&str>, staging_path: &Path) -> Result<String> {
+pub fn format_staging_uri(scheme: Option<&str>, staging_path: &Path) -> Result<String> {
     match scheme {
         Some(scheme) => {
             // Build a properly percent-encoded `file://` URL from the filesystem path
@@ -787,11 +787,11 @@ fn format_staging_uri(scheme: Option<&str>, staging_path: &Path) -> Result<Strin
     }
 }
 
-fn supported_local_scheme(scheme: &str) -> bool {
+pub fn supported_local_scheme(scheme: &str) -> bool {
     matches!(scheme, "file" | "file+uring" | "file+direct")
 }
 
-fn parse_plain_local_uri_inner(uri: &str, allow_query: bool) -> Option<(Option<String>, PathBuf)> {
+pub fn parse_plain_local_uri_inner(uri: &str, allow_query: bool) -> Option<(Option<String>, PathBuf)> {
     if !allow_query && uri.contains('?') {
         return None;
     }
@@ -845,11 +845,11 @@ fn parse_plain_local_uri_inner(uri: &str, allow_query: bool) -> Option<(Option<S
     }
 }
 
-fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
+pub fn parse_plain_local_uri(uri: &str) -> Option<(Option<String>, PathBuf)> {
     parse_plain_local_uri_inner(uri, false)
 }
 
-fn scheme_from_db_uri(db_uri: &str) -> Option<String> {
+pub fn scheme_from_db_uri(db_uri: &str) -> Option<String> {
     match url::Url::parse(db_uri) {
         Ok(url) if url.scheme().len() == 1 && cfg!(windows) => None,
         Ok(url) if supported_local_scheme(url.scheme()) => Some(url.scheme().to_string()),
@@ -1059,7 +1059,7 @@ pub fn parse_local_fsync(write_params: &WriteParams) -> Result<bool> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PublishPhase {
+pub enum PublishPhase {
     InProgress,
     Publishing,
     Cancelled,
@@ -1072,7 +1072,7 @@ enum PublishPhase {
 /// `Publishing` is never lost if the in-flight commit attempt hits a
 /// `CommitConflict` and would otherwise retry.
 #[derive(Debug)]
-struct PublishGate {
+pub struct PublishGate {
     cancelled: AtomicBool,
     phase: std::sync::Mutex<PublishPhase>,
 }
@@ -1117,7 +1117,7 @@ impl PublishGate {
     }
 }
 
-struct CancelOnDrop {
+pub struct CancelOnDrop {
     gate: Arc<PublishGate>,
     cancel_tx: watch::Sender<bool>,
     disarmed: bool,
@@ -1138,13 +1138,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn cancelled_error() -> Error {
+pub fn cancelled_error() -> Error {
     Error::Runtime {
         message: "create_table was cancelled before publication".to_string(),
     }
 }
 
-struct CancellableScannable {
+pub struct CancellableScannable {
     inner: Option<Box<dyn Scannable>>,
     schema: SchemaRef,
     cancel_rx: watch::Receiver<bool>,
@@ -1178,7 +1178,7 @@ impl Scannable for CancellableScannable {
     }
 }
 
-fn wrap_stream_with_cancel(
+pub fn wrap_stream_with_cancel(
     stream: SendableRecordBatchStream,
     schema: SchemaRef,
     cancel_rx: watch::Receiver<bool>,
@@ -1213,9 +1213,9 @@ fn wrap_stream_with_cancel(
 /// Maximum total Blob V2 payload bytes materialized per `transform_batch` call
 /// during collision replay, preventing a large descriptor batch from allocating
 /// gigabytes in a single `LargeBinaryBuilder`.
-const MAX_BLOB_V2_REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_BLOB_V2_REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
-fn is_committed_manifest_filename(name: &str) -> bool {
+pub fn is_committed_manifest_filename(name: &str) -> bool {
     if name.starts_with('.') {
         return false;
     }
@@ -1225,7 +1225,7 @@ fn is_committed_manifest_filename(name: &str) -> bool {
 
 /// Detects an in-flight `object_store::local` `PutMode::Create` staging file
 /// for a manifest (e.g. `1.manifest#1` or `18446744073709551614.manifest#1`).
-fn is_object_store_manifest_staging_filename(name: &str) -> bool {
+pub fn is_object_store_manifest_staging_filename(name: &str) -> bool {
     let Some((base, suffix)) = name.rsplit_once('#') else {
         return false;
     };
@@ -1234,7 +1234,7 @@ fn is_object_store_manifest_staging_filename(name: &str) -> bool {
         && is_committed_manifest_filename(base)
 }
 
-const INITIAL_VERSION_LOCK_FILENAME: &str = ".lancedb_v1.lock";
+pub const INITIAL_VERSION_LOCK_FILENAME: &str = ".lancedb_v1.lock";
 
 /// Handle to a verified `<final_dir>/_versions` directory used during initial
 /// manifest recovery.
@@ -1245,7 +1245,7 @@ const INITIAL_VERSION_LOCK_FILENAME: &str = ".lancedb_v1.lock";
 /// and `fsync`) executes strictly against that directory file descriptor so a
 /// symlink at `_versions` or `.lancedb_v1.lock` can never redirect publication
 /// outside the table directory.
-struct VerifiedVersionsDir {
+pub struct VerifiedVersionsDir {
     #[cfg(unix)]
     dir_fd: std::os::fd::OwnedFd,
     #[cfg(not(unix))]
@@ -1500,7 +1500,7 @@ impl VerifiedVersionsDir {
     }
 }
 
-fn v1_conflict_error(_strict_create_only: bool, base_path_str: String) -> CommitError {
+pub fn v1_conflict_error(_strict_create_only: bool, base_path_str: String) -> CommitError {
     // Always return structured `DatasetAlreadyExists` for version-1 creation
     // conflicts (both `Create` and initial-create `Overwrite`). In Lance
     // v16.0.0-beta.11+, `CommitError::CommitConflict` during cross-scheme V1/V2
@@ -1511,7 +1511,7 @@ fn v1_conflict_error(_strict_create_only: bool, base_path_str: String) -> Commit
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct UnverifiedManifestFingerprint {
+pub struct UnverifiedManifestFingerprint {
     filename: String,
     bytes: Vec<u8>,
 }
@@ -1533,7 +1533,7 @@ struct UnverifiedManifestFingerprint {
 ///   transient post-publication `head` recovery for unrelated commits and
 ///   `version > 1` writes when `local_fsync=false`.
 #[derive(Debug, Default)]
-struct UnverifiedV1Manifests {
+pub struct UnverifiedV1Manifests {
     has_any: std::sync::atomic::AtomicBool,
     entries: std::sync::Mutex<HashMap<ObjectPath, HashSet<UnverifiedManifestFingerprint>>>,
 }
@@ -2104,7 +2104,7 @@ async fn commit_initial_version_atomic_versions(
 /// can never produce a mixed `_versions` directory in any publish order.
 /// For `manifest.version > 1`, delegates directly to `self.inner`.
 #[derive(Debug)]
-struct AtomicInitialVersionCommitHandler {
+pub struct AtomicInitialVersionCommitHandler {
     inner: Arc<dyn CommitHandler>,
     strict_create_only: bool,
     local_fsync: bool,
@@ -2440,7 +2440,7 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
 /// - Shares `PublishGate` with `CancelOnDrop` so cancellation before commit or
 ///   during a conflicting attempt prevents any subsequent retry from publishing.
 #[derive(Debug)]
-struct ReplayCommitHandler {
+pub struct ReplayCommitHandler {
     inner: Arc<dyn CommitHandler>,
     create_only: bool,
     final_dir: PathBuf,
@@ -2761,7 +2761,7 @@ impl CommitHandler for ReplayCommitHandler {
     }
 }
 
-fn effective_read_params(
+pub fn effective_read_params(
     write_params: &WriteParams,
     session: &Arc<lance::session::Session>,
 ) -> ReadParams {
@@ -2800,11 +2800,11 @@ async fn reopen_published_table(
     })
 }
 
-fn field_contains_blob_v2(field: &lance_core::datatypes::Field) -> bool {
+pub fn field_contains_blob_v2(field: &lance_core::datatypes::Field) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_contains_blob_v2)
 }
 
-fn estimate_blob_v2_row_payload_bytes(
+pub fn estimate_blob_v2_row_payload_bytes(
     array: &dyn Array,
     field: &lance_core::datatypes::Field,
     row: usize,
@@ -3101,14 +3101,14 @@ async fn build_staged_replay_stream(
 }
 
 #[derive(Debug, Clone)]
-struct CreatedDir {
+pub struct CreatedDir {
     path: PathBuf,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
-struct CreatedParentChain {
+pub struct CreatedParentChain {
     /// Directories actually created by THIS call (deepest-first), used strictly
     /// for identity-verified cleanup on failure so a concurrent writer's
     /// ancestor is never deleted.
@@ -3135,7 +3135,7 @@ impl CreatedParentChain {
 /// this call with their Unix `(dev, ino)` identity) from durability scope
 /// (`fsync_dirs` + original `first_existing`, covering any concurrent
 /// `AlreadyExists` ancestor whose parent may not have been `fsync`ed yet).
-fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
+pub fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
     if dir.try_exists().map_err(|e| Error::Other {
         message: format!("Failed to inspect directory '{}': {}", dir.display(), e),
         source: Some(e.into()),
@@ -3191,7 +3191,7 @@ fn ensure_dir_all_tracking_ancestors(dir: &Path) -> Result<CreatedParentChain> {
     create_missing_ancestors_step_by_step(to_create, first_existing)
 }
 
-fn create_missing_ancestors_step_by_step(
+pub fn create_missing_ancestors_step_by_step(
     to_create: Vec<PathBuf>,
     first_existing: Option<PathBuf>,
 ) -> Result<CreatedParentChain> {
@@ -3271,7 +3271,7 @@ fn create_missing_ancestors_step_by_step(
 /// after publishing inside `published_dir` so all newly created ancestors and
 /// the first pre-existing ancestor are durable on disk.
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
-fn dirs_to_fsync_chain(
+pub fn dirs_to_fsync_chain(
     published_dir: &Path,
     created_dirs: &[PathBuf],
     first_existing: Option<&Path>,
@@ -3293,14 +3293,14 @@ fn dirs_to_fsync_chain(
 }
 
 #[cfg(unix)]
-fn fsync_dir_chain(dirs: &[PathBuf]) -> std::io::Result<()> {
+pub fn fsync_dir_chain(dirs: &[PathBuf]) -> std::io::Result<()> {
     for dir in dirs {
         std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
 
-fn cleanup_empty_created_parents(created_parents: &[CreatedDir]) {
+pub fn cleanup_empty_created_parents(created_parents: &[CreatedDir]) {
     for entry in created_parents {
         #[cfg(unix)]
         {
@@ -3353,7 +3353,7 @@ fn cleanup_empty_created_parents(created_parents: &[CreatedDir]) {
     }
 }
 
-enum PublishRenameOutcome {
+pub enum PublishRenameOutcome {
     Published,
     #[cfg(unix)]
     PublishedWithPermissionError(std::io::Error),
@@ -3373,7 +3373,7 @@ enum PublishRenameOutcome {
 /// `set_permissions` strictly AFTER `rename` so an unpublished `.lancedb_staging_*`
 /// directory never has broadened permissions.
 #[cfg(unix)]
-fn publish_staging_dir_with_permissions<R, F>(
+pub fn publish_staging_dir_with_permissions<R, F>(
     src: &Path,
     expected_identity: Option<(u64, u64)>,
     rename_fn: R,
@@ -3442,7 +3442,7 @@ where
 }
 
 #[cfg(not(unix))]
-fn publish_staging_dir(src: &Path, dst: &Path) -> PublishRenameOutcome {
+pub fn publish_staging_dir(src: &Path, dst: &Path) -> PublishRenameOutcome {
     match std::fs::rename(src, dst) {
         Ok(()) => PublishRenameOutcome::Published,
         Err(rename_err) => PublishRenameOutcome::RenameFailed(rename_err),

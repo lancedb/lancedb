@@ -78,13 +78,13 @@ impl From<LancePaginationError> for PaginationError {
 }
 
 impl Error {
-    pub(crate) fn pagination(error: PaginationError) -> Self {
+    pub fn pagination(error: PaginationError) -> Self {
         Self::External {
             source: Box::new(error),
         }
     }
 
-    pub(crate) fn pagination_unsupported(reason: impl Into<String>) -> Self {
+    pub fn pagination_unsupported(reason: impl Into<String>) -> Self {
         Self::pagination(PaginationError::Unsupported {
             reason: reason.into(),
         })

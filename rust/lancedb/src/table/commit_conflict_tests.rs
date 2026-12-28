@@ -15,7 +15,7 @@ use crate::table::ColumnAlteration;
 use crate::table::optimize::{CompactionOptions, OptimizeAction};
 use crate::{Error, Result, Table, connect};
 
-fn rows(ids: [i32; 3]) -> RecordBatch {
+pub fn rows(ids: [i32; 3]) -> RecordBatch {
     let column = Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef;
     RecordBatch::try_from_iter_with_nullable(["id", "a"].map(|name| (name, column.clone(), true)))
         .unwrap()

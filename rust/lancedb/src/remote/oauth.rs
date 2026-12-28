@@ -40,14 +40,14 @@ use url::Url;
 use crate::error::{Error, Result};
 use crate::remote::client::HeaderProvider;
 
-const DEFAULT_REFRESH_BUFFER_SECS: u64 = 300;
-const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
-const DEFAULT_CALLBACK_PORT: u16 = 8400;
-const AUTHORIZATION_CALLBACK_TIMEOUT_SECS: u64 = 300;
-const AZURE_IMDS_ENDPOINT: &str = "http://169.254.169.254/metadata/identity/oauth2/token";
-const AZURE_IMDS_API_VERSION: &str = "2018-02-01";
+pub const DEFAULT_REFRESH_BUFFER_SECS: u64 = 300;
+pub const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
+pub const DEFAULT_CALLBACK_PORT: u16 = 8400;
+pub const AUTHORIZATION_CALLBACK_TIMEOUT_SECS: u64 = 300;
+pub const AZURE_IMDS_ENDPOINT: &str = "http://169.254.169.254/metadata/identity/oauth2/token";
+pub const AZURE_IMDS_API_VERSION: &str = "2018-02-01";
 
-fn oauth_url_uses_secure_transport(url: &Url) -> bool {
+pub fn oauth_url_uses_secure_transport(url: &Url) -> bool {
     url.scheme() == "https"
         || (url.scheme() == "http"
             && match url.host() {
@@ -58,7 +58,7 @@ fn oauth_url_uses_secure_transport(url: &Url) -> bool {
             })
 }
 
-fn validate_oauth_url(value: &str, name: &str) -> Result<Url> {
+pub fn validate_oauth_url(value: &str, name: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|e| Error::InvalidInput {
         message: format!("Invalid OAuth {name}: {e}"),
     })?;
@@ -71,19 +71,19 @@ fn validate_oauth_url(value: &str, name: &str) -> Result<Url> {
     }
 }
 
-fn authorization_prompt(url: &Url) -> String {
+pub fn authorization_prompt(url: &Url) -> String {
     format!("Open this URL to authenticate with OAuth: {url}")
 }
 
-fn device_prompt(verification_uri: &str, user_code: &str) -> String {
+pub fn device_prompt(verification_uri: &str, user_code: &str) -> String {
     format!("To authenticate with OAuth, visit {verification_uri} and enter code {user_code}")
 }
 
-fn write_oauth_prompt(mut output: impl std::io::Write, prompt: &str) {
+pub fn write_oauth_prompt(mut output: impl std::io::Write, prompt: &str) {
     let _ = writeln!(output, "{prompt}");
 }
 
-fn show_oauth_prompt(prompt: &str) {
+pub fn show_oauth_prompt(prompt: &str) {
     write_oauth_prompt(std::io::stderr().lock(), prompt);
 }
 
@@ -281,7 +281,7 @@ impl ClientAuthMethod {
     }
 }
 
-fn resolve_client_auth_method(
+pub fn resolve_client_auth_method(
     method: Option<ClientAuthMethod>,
     client_secret: Option<&str>,
 ) -> Result<ClientAuthMethod> {
@@ -380,7 +380,7 @@ impl std::fmt::Debug for OAuthConfig {
 // -- OIDC Discovery --
 
 #[derive(Clone, Debug, Deserialize)]
-struct OidcDiscovery {
+pub struct OidcDiscovery {
     token_endpoint: String,
     authorization_endpoint: Option<String>,
     device_authorization_endpoint: Option<String>,
@@ -395,7 +395,7 @@ struct OidcDiscovery {
 /// handling: `expires_in` may be an integer, an integer-valued float, or a
 /// numeric string, and `token_type` is optional.
 #[derive(Deserialize)]
-pub(crate) struct TokenResponse {
+pub struct TokenResponse {
     pub(crate) access_token: AccessToken,
     #[serde(default)]
     pub(crate) refresh_token: Option<RefreshToken>,
@@ -407,7 +407,7 @@ pub(crate) struct TokenResponse {
     pub(crate) token_type: Option<BasicTokenType>,
 }
 
-const BEARER: BasicTokenType = BasicTokenType::Bearer;
+pub const BEARER: BasicTokenType = BasicTokenType::Bearer;
 
 impl oauth2::TokenResponse for TokenResponse {
     type TokenType = BasicTokenType;
@@ -469,7 +469,7 @@ impl std::fmt::Debug for TokenResponse {
     }
 }
 
-fn deserialize_optional_u64_or_string<'de, D>(
+pub fn deserialize_optional_u64_or_string<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
 where
@@ -523,9 +523,9 @@ where
 
 /// Upper bound applied when an identity provider returns an `expires_in`
 /// duration too large to represent as a platform `Instant` (~100 years).
-const MAX_TOKEN_TTL_SECS: u64 = 100 * 365 * 24 * 3600;
+pub const MAX_TOKEN_TTL_SECS: u64 = 100 * 365 * 24 * 3600;
 
-struct TokenState {
+pub struct TokenState {
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_at: Option<Instant>,
@@ -565,7 +565,7 @@ impl TokenState {
 }
 
 #[async_trait]
-pub(crate) trait TokenSource: Send + Sync + std::fmt::Debug {
+pub trait TokenSource: Send + Sync + std::fmt::Debug {
     async fn fetch_token(&self) -> Result<TokenResponse>;
 
     async fn refresh_token(&self, _refresh_token: &str) -> Result<RefreshResult> {
@@ -574,7 +574,7 @@ pub(crate) trait TokenSource: Send + Sync + std::fmt::Debug {
 }
 
 #[derive(Debug)]
-pub(crate) enum RefreshResult {
+pub enum RefreshResult {
     Refreshed(TokenResponse),
     Reauthenticate,
     Unsupported,
@@ -584,7 +584,7 @@ pub(crate) enum RefreshResult {
 
 /// Errors raised by [`OAuthHttpClient`].
 #[derive(Debug)]
-enum OAuthHttpError {
+pub enum OAuthHttpError {
     /// The request could not be built (invalid method, URL, or headers).
     Build(String),
     /// The request failed at the transport layer. This includes redirects
@@ -626,7 +626,7 @@ impl std::error::Error for OAuthHttpError {
 }
 
 #[derive(Clone)]
-struct OAuthHttpClient {
+pub struct OAuthHttpClient {
     inner: Client,
 }
 
@@ -697,7 +697,7 @@ impl<'c> oauth2::AsyncHttpClient<'c> for OAuthHttpClient {
 
 // -- OAuth client construction --
 
-type OauthClient<HasAuthUrl, HasDeviceAuthUrl, HasTokenUrl> = oauth2::Client<
+pub type OauthClient<HasAuthUrl, HasDeviceAuthUrl, HasTokenUrl> = oauth2::Client<
     oauth2::basic::BasicErrorResponse,
     TokenResponse,
     StandardTokenIntrospectionResponse<oauth2::EmptyExtraTokenFields, BasicTokenType>,
@@ -710,17 +710,17 @@ type OauthClient<HasAuthUrl, HasDeviceAuthUrl, HasTokenUrl> = oauth2::Client<
     HasTokenUrl,
 >;
 
-type BaseOauthClient = OauthClient<EndpointNotSet, EndpointNotSet, EndpointNotSet>;
+pub type BaseOauthClient = OauthClient<EndpointNotSet, EndpointNotSet, EndpointNotSet>;
 
-type TokenEndpointClient = OauthClient<EndpointNotSet, EndpointNotSet, EndpointSet>;
+pub type TokenEndpointClient = OauthClient<EndpointNotSet, EndpointNotSet, EndpointSet>;
 
-fn token_error_context<T: oauth2::ErrorResponse>(context: &str, response: &T) -> String {
+pub fn token_error_context<T: oauth2::ErrorResponse>(context: &str, response: &T) -> String {
     // StandardErrorResponse's Display renders only the provider's error code,
     // description, and error URI; it never includes credential material.
     format!("{context} failed: {response}")
 }
 
-fn map_token_error(
+pub fn map_token_error(
     error: RequestTokenError<OAuthHttpError, oauth2::basic::BasicErrorResponse>,
     context: &str,
 ) -> Error {
@@ -741,7 +741,7 @@ fn map_token_error(
     }
 }
 
-fn map_device_token_error(
+pub fn map_device_token_error(
     error: RequestTokenError<OAuthHttpError, oauth2::DeviceCodeErrorResponse>,
 ) -> Error {
     match error {
@@ -768,7 +768,7 @@ fn map_device_token_error(
     }
 }
 
-struct OidcClient {
+pub struct OidcClient {
     issuer_url: String,
     client_id: String,
     client_secret: Option<String>,
@@ -961,7 +961,7 @@ impl OidcClient {
     }
 }
 
-struct ClientCredentialsSource {
+pub struct ClientCredentialsSource {
     oidc: OidcClient,
 }
 
@@ -1022,7 +1022,7 @@ impl TokenSource for ClientCredentialsSource {
 }
 
 #[derive(Debug)]
-struct ResolvedRedirect {
+pub struct ResolvedRedirect {
     uri: String,
     bind_addr: SocketAddr,
     callback_path: String,
@@ -1095,19 +1095,19 @@ impl ResolvedRedirect {
 }
 
 #[derive(Debug)]
-struct AuthorizationRequest {
+pub struct AuthorizationRequest {
     url: Url,
     state: String,
     code_verifier: Option<PkceCodeVerifier>,
 }
 
 #[derive(Debug, PartialEq)]
-enum AuthorizationCallback {
+pub enum AuthorizationCallback {
     Code(String),
     ProviderError(String),
 }
 
-struct AuthorizationCodeSource {
+pub struct AuthorizationCodeSource {
     oidc: OidcClient,
     options: AuthorizationCodeOptions,
     redirect: ResolvedRedirect,
@@ -1296,16 +1296,16 @@ impl TokenSource for AuthorizationCodeSource {
 /// A minimal OAuth error body, used to sniff retryable `temporarily_unavailable`
 /// responses in [`OAuthHttpClient`]. Unknown fields are ignored.
 #[derive(Debug, Deserialize)]
-struct OAuthErrorResponse {
+pub struct OAuthErrorResponse {
     error: String,
 }
 
-struct DeviceCodeSource {
+pub struct DeviceCodeSource {
     oidc: OidcClient,
     use_pkce: bool,
 }
 
-struct DeviceAuthorization {
+pub struct DeviceAuthorization {
     response: StandardDeviceAuthorizationResponse,
     verifier: Option<PkceCodeVerifier>,
 }
@@ -1446,7 +1446,7 @@ impl TokenSource for DeviceCodeSource {
     }
 }
 
-fn launch_browser(url: Url) {
+pub fn launch_browser(url: Url) {
     drop(tokio::task::spawn_blocking(move || {
         if let Some(browser) = std::env::var_os("LANCEDB_OAUTH_BROWSER") {
             match Command::new(browser).arg(url.as_str()).status() {
@@ -1505,7 +1505,7 @@ async fn read_authorization_callback(
     parse_authorization_callback(request, expected_path, expected_state)
 }
 
-fn parse_authorization_callback(
+pub fn parse_authorization_callback(
     request: &str,
     expected_path: &str,
     expected_state: &str,
@@ -1577,7 +1577,7 @@ async fn write_callback_response(stream: &mut TcpStream, success: bool) {
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
-struct AzureImdsSource {
+pub struct AzureImdsSource {
     client_id: Option<String>,
     resource: String,
     http_client: Client,
@@ -1663,7 +1663,7 @@ impl TokenSource for AzureImdsSource {
 ///
 /// Shared by [`OAuthHeaderProvider`] and
 /// [`OAuthSession`](crate::remote::OAuthSession).
-pub(crate) fn build_token_source(config: &OAuthConfig) -> Result<Box<dyn TokenSource>> {
+pub fn build_token_source(config: &OAuthConfig) -> Result<Box<dyn TokenSource>> {
     if matches!(config.flow, OAuthFlow::AzureManagedIdentity { .. })
         && (config.resource.is_some() || config.audience.is_some())
     {

@@ -39,10 +39,10 @@ use super::duplicate_pairs::{
 };
 use crate::table::{NativeTableExt, datafusion::BaseTableAdapter};
 
-const REPRESENTATIVE_SORT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
-const MATERIALIZE_BATCH_ROWS: usize = 1024;
+pub const REPRESENTATIVE_SORT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+pub const MATERIALIZE_BATCH_ROWS: usize = 1024;
 
-fn edge_schema() -> SchemaRef {
+pub fn edge_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("a", DataType::UInt64, false),
         Field::new("b", DataType::UInt64, false),
@@ -268,7 +268,7 @@ impl VectorQueryTable {
     }
 }
 
-fn sample_rank(seed: u64, ordinal: u64) -> u64 {
+pub fn sample_rank(seed: u64, ordinal: u64) -> u64 {
     let mut value = seed.wrapping_add(ordinal).wrapping_add(0x9E3779B97F4A7C15);
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94D049BB133111EB);

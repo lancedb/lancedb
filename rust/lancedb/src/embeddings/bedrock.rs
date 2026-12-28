@@ -23,7 +23,7 @@ pub enum BedrockEmbeddingModel {
 }
 
 #[derive(Clone, Copy)]
-enum EmbeddingInput {
+pub enum EmbeddingInput {
     Document,
     Query,
 }
@@ -236,7 +236,7 @@ impl BedrockEmbeddingFunction {
 /// runtime. This keeps the synchronous-over-async bridge in
 /// [`BedrockEmbeddingFunction::compute_inner`] from panicking on runtime
 /// configurations that cannot support `block_in_place`.
-fn current_multi_thread_handle() -> Result<Handle> {
+pub fn current_multi_thread_handle() -> Result<Handle> {
     let handle = Handle::try_current().map_err(|e| Error::Runtime {
         message: format!("Bedrock embedding must be called from within a Tokio runtime: {e}"),
     })?;
@@ -256,7 +256,7 @@ fn current_multi_thread_handle() -> Result<Handle> {
 
 /// Returns the vectors of a response to a request with `expected_count` texts, in their order.
 /// `first_index` is the position of the request's first text in the whole input, for errors.
-fn parse_bedrock_embeddings(
+pub fn parse_bedrock_embeddings(
     model: &BedrockEmbeddingModel,
     response_json: &Value,
     first_index: usize,
@@ -314,7 +314,7 @@ fn parse_bedrock_embeddings(
 /// Returns a typed [`Error::Runtime`] (rather than panicking) when the value is
 /// not a non-empty array of numbers or a number is non-finite after conversion
 /// to `f32`, so malformed provider responses degrade gracefully.
-fn json_array_to_f32(value: &Value, field: &str) -> Result<Vec<f32>> {
+pub fn json_array_to_f32(value: &Value, field: &str) -> Result<Vec<f32>> {
     let arr = value.as_array().ok_or_else(|| Error::Runtime {
         message: format!("Missing or non-array '{field}' field in Bedrock response"),
     })?;

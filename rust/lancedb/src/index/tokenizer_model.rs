@@ -16,8 +16,8 @@ use tempfile::{NamedTempFile, tempdir_in};
 use crate::{Error, Result};
 
 // The largest supported dictionary archive is 50 MiB.
-const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
-const LINDERA_FILES: &[&str] = &[
+pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub const LINDERA_FILES: &[&str] = &[
     "dict.da",
     "dict.vals",
     "dict.words",
@@ -36,12 +36,12 @@ pub struct Model<'a> {
 }
 
 // Match jieba-rs 0.10.3 and the compiled dictionary format of Lindera 3.0.7.
-const JIEBA: Model = Model {
+pub const JIEBA: Model = Model {
     name: "jieba/default",
     url: "https://raw.githubusercontent.com/messense/jieba-rs/c62e0df1f9dcc2cc1e014711c5aa4561ae260538/jieba/src/data/dict.txt",
     digest: "139519822fe8ab9e10d9d07e68ea0451045380aedaf54ecc51e2a28c6b42a13f",
 };
-const MODELS: &[Model] = &[
+pub const MODELS: &[Model] = &[
     JIEBA,
     Model {
         name: "lindera/ipadic",
@@ -61,7 +61,7 @@ const MODELS: &[Model] = &[
 ];
 
 impl Model<'static> {
-    pub(crate) fn for_name(name: &str) -> Option<Self> {
+    pub fn for_name(name: &str) -> Option<Self> {
         // An explicit model home is managed by the caller. It may hold a
         // custom dictionary under the same name as one of the defaults.
         if std::env::var_os(LANCE_LANGUAGE_MODEL_HOME_ENV_KEY).is_some() {
@@ -75,7 +75,7 @@ impl Model<'static> {
         MODELS.iter().find(|model| model.name == name).copied()
     }
 
-    pub(crate) fn for_params(params: &InvertedIndexParams) -> Result<Option<Self>> {
+    pub fn for_params(params: &InvertedIndexParams) -> Result<Option<Self>> {
         let details = lance_index::pbold::InvertedIndexDetails::try_from(params)?;
         Ok(details.base_tokenizer.as_deref().and_then(Self::for_name))
     }
@@ -88,7 +88,7 @@ impl Model<'static> {
             })?
     }
 
-    pub(crate) fn ensure(self) -> Result<()> {
+    pub fn ensure(self) -> Result<()> {
         let (Some(home), Some(cache)) = (language_model_home(), dirs::cache_dir()) else {
             return Ok(());
         };

@@ -334,7 +334,7 @@ pub(super) fn build_field_exprs(
 
 /// Match `CastExpr`'s planning rules. Arrow's predicate rejects nested struct
 /// evolution, while DataFusion fills missing nullable fields by name.
-fn can_cast_write_types(input: &DataType, target: &DataType) -> bool {
+pub fn can_cast_write_types(input: &DataType, target: &DataType) -> bool {
     can_cast_types(input, target)
         || (requires_nested_struct_cast(input, target)
             && has_all_required_struct_children(input, target)
@@ -345,7 +345,7 @@ fn can_cast_write_types(input: &DataType, target: &DataType) -> bool {
 /// DataFusion validates missing struct children and supplied-child nullability
 /// together. Writes relax the latter for the cast and restore it afterward, so
 /// retain only the missing required-child check against the declared schema.
-fn has_all_required_struct_children(input: &DataType, target: &DataType) -> bool {
+pub fn has_all_required_struct_children(input: &DataType, target: &DataType) -> bool {
     match (input, target) {
         (DataType::Struct(input), DataType::Struct(target)) => target.iter().all(|target_field| {
             input.find(target_field.name()).map_or_else(
@@ -381,7 +381,7 @@ fn has_all_required_struct_children(input: &DataType, target: &DataType) -> bool
     }
 }
 
-fn write_projection_field(input: &Field, target: &FieldRef) -> FieldRef {
+pub fn write_projection_field(input: &Field, target: &FieldRef) -> FieldRef {
     let primary_key_keys = [
         LANCE_UNENFORCED_PRIMARY_KEY,
         LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
@@ -404,7 +404,7 @@ fn write_projection_field(input: &Field, target: &FieldRef) -> FieldRef {
     }
 }
 
-fn align_list_cast_input(
+pub fn align_list_cast_input(
     input: Arc<dyn PhysicalExpr>,
     field: &FieldRef,
     target: &DataType,
@@ -431,7 +431,7 @@ fn align_list_cast_input(
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct AlignListCastUdf {
+pub struct AlignListCastUdf {
     signature: Signature,
     alignment: AlignListCast,
 }
@@ -459,7 +459,7 @@ impl ScalarUDFImpl for AlignListCastUdf {
 // read each child without applying the parent's validity, so a null input struct would come
 // back non-null with its masked children exposed. Move the input's null buffer onto the
 // rebuilt struct.
-fn restore_struct_validity(
+pub fn restore_struct_validity(
     rebuilt: Arc<dyn PhysicalExpr>,
     input_expr: Arc<dyn PhysicalExpr>,
     input_field: &FieldRef,
@@ -495,7 +495,7 @@ fn restore_struct_validity(
     ))
 }
 
-static RESTORE_VALIDITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
+pub static RESTORE_VALIDITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
     LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(RestoreValidityUdf::new())));
 
 /// Returns its first argument, a struct, carrying the null buffer of its second.
@@ -509,7 +509,7 @@ static RESTORE_VALIDITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
 /// older Lance file formats reject for a non-nullable child, even where the parent masks it.
 /// Children therefore have to survive the round trip byte for byte.
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct RestoreValidityUdf {
+pub struct RestoreValidityUdf {
     signature: Signature,
 }
 
@@ -582,7 +582,7 @@ impl ScalarUDFImpl for RestoreValidityUdf {
 ///
 /// Such a child can hold any placeholder, like the empty list PyArrow writes for a
 /// vector, and the cast would fail on a value that the parent hides anyway.
-fn mask_hidden_values(
+pub fn mask_hidden_values(
     child: Arc<dyn PhysicalExpr>,
     child_field: &FieldRef,
     ancestors: &[Arc<dyn PhysicalExpr>],
@@ -609,12 +609,12 @@ fn mask_hidden_values(
     ))
 }
 
-static MASK_HIDDEN_VALUES_UDF: LazyLock<Arc<ScalarUDF>> =
+pub static MASK_HIDDEN_VALUES_UDF: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(ScalarUDF::from(MaskHiddenValuesUdf::new())));
 
 /// Returns its first argument with a null wherever any other argument is null.
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct MaskHiddenValuesUdf {
+pub struct MaskHiddenValuesUdf {
     signature: Signature,
 }
 
@@ -653,7 +653,7 @@ impl ScalarUDFImpl for MaskHiddenValuesUdf {
     }
 }
 
-fn list_item_field(data_type: &DataType) -> Option<&FieldRef> {
+pub fn list_item_field(data_type: &DataType) -> Option<&FieldRef> {
     match data_type {
         DataType::List(item)
         | DataType::LargeList(item)
@@ -664,11 +664,11 @@ fn list_item_field(data_type: &DataType) -> Option<&FieldRef> {
     }
 }
 
-fn has_field_extension(field: &Field) -> bool {
+pub fn has_field_extension(field: &Field) -> bool {
     field.extension_type_name().is_some() || field.extension_type_metadata().is_some()
 }
 
-fn has_nested_extension(data_type: &DataType) -> bool {
+pub fn has_nested_extension(data_type: &DataType) -> bool {
     match data_type {
         DataType::Dictionary(_, values) => has_nested_extension(values),
         DataType::RunEndEncoded(ends, values) => {
@@ -687,7 +687,7 @@ pub(super) fn has_explicit_extension(field: &Field) -> bool {
     has_field_extension(field) || has_nested_extension(field.data_type())
 }
 
-fn validate_field_extension(input: &Field, target: &Field, path: &str) -> Result<()> {
+pub fn validate_field_extension(input: &Field, target: &Field, path: &str) -> Result<()> {
     let input_name = input.extension_type_name();
     let input_metadata = input.extension_type_metadata();
     let target_name = target.extension_type_name();
@@ -726,7 +726,7 @@ fn validate_field_extension(input: &Field, target: &Field, path: &str) -> Result
     Ok(())
 }
 
-fn unmapped_extension(path: &str) -> Error {
+pub fn unmapped_extension(path: &str) -> Error {
     Error::InvalidInput {
         message: format!(
             "conflicting Arrow extension for field '{path}': the cast would discard a declared extension"
@@ -754,7 +754,7 @@ pub fn validate_schema_cast_extensions(input: &Schema, target: &Schema) -> Resul
     Ok(())
 }
 
-fn validate_mapped_field(
+pub fn validate_mapped_field(
     input: &Field,
     target: &Field,
     path: &str,
@@ -772,7 +772,7 @@ fn validate_mapped_field(
 
 /// Follow the same child mapping as the physical cast. DataFusion's nested
 /// kernel recurses by name, whereas Arrow can fall back to struct positions.
-fn validate_cast_types(
+pub fn validate_cast_types(
     input: &DataType,
     output: &DataType,
     target: &Field,
@@ -917,7 +917,7 @@ fn validate_cast_types(
 }
 
 /// `data_type` with every field nested inside it marked nullable.
-fn relax_nested_nullability(data_type: &DataType) -> DataType {
+pub fn relax_nested_nullability(data_type: &DataType) -> DataType {
     fn relax_field(field: &FieldRef) -> FieldRef {
         Arc::new(
             field
@@ -941,7 +941,7 @@ fn relax_nested_nullability(data_type: &DataType) -> DataType {
     }
 }
 
-static RESTORE_NULLABILITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> = LazyLock::new(|| {
+pub static RESTORE_NULLABILITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> = LazyLock::new(|| {
     Arc::new(datafusion_expr::ScalarUDF::from(
         RestoreNullabilityUdf::new(),
     ))
@@ -951,7 +951,7 @@ static RESTORE_NULLABILITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> = Lazy
 /// argument only in the nullability of nested fields. Arrow validates the result, so a null
 /// in a non-nullable child (not masked by a null parent) fails at execution time.
 #[derive(Debug, Hash, PartialEq, Eq)]
-struct RestoreNullabilityUdf {
+pub struct RestoreNullabilityUdf {
     signature: Signature,
 }
 
@@ -984,7 +984,7 @@ impl ScalarUDFImpl for RestoreNullabilityUdf {
 }
 
 // The storage type arrow.json would use for `input`, or None if it cannot hold JSON text.
-fn arrow_json_storage_type(input: &DataType) -> Option<DataType> {
+pub fn arrow_json_storage_type(input: &DataType) -> Option<DataType> {
     match input {
         // arrow.json only recognises Utf8 and LargeUtf8 storage, so a view has to be cast.
         DataType::Utf8 | DataType::Utf8View => Some(DataType::Utf8),
@@ -1000,7 +1000,7 @@ fn arrow_json_storage_type(input: &DataType) -> Option<DataType> {
 /// field exactly, `ARROW:extension:metadata` included. PyArrow exports every extension field
 /// with that key (empty for JSON), while a schema built in Rust omits it, so the relabelled
 /// field mirrors the table field's metadata rather than carrying a fixed set of keys.
-fn arrow_json_field(table_field: &Field, storage: &DataType) -> Field {
+pub fn arrow_json_field(table_field: &Field, storage: &DataType) -> Field {
     let mut metadata = table_field.metadata().clone();
     metadata.insert(
         ARROW_EXT_NAME_KEY.to_string(),
@@ -1018,7 +1018,7 @@ fn arrow_json_field(table_field: &Field, storage: &DataType) -> Field {
 ///
 /// Check the original fields before attaching the destination metadata. A cast to
 /// LargeBinary can attach the `lance.json` marker without encoding the bytes.
-fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
+pub fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
     if input.data_type() == &DataType::Null || !has_json_fields(target) {
         return Ok(None);
     }
@@ -1120,7 +1120,7 @@ fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
     Ok(Some(target.clone().with_data_type(data_type)))
 }
 
-fn json_struct_write_fields(
+pub fn json_struct_write_fields(
     input: &Fields,
     target: &Fields,
     match_by_name: bool,
@@ -1148,7 +1148,7 @@ fn json_struct_write_fields(
 // The field's metadata is attached to the literal itself, because DataFusion derives the
 // projection's output schema from `PhysicalExpr::return_field` rather than from the field we
 // return alongside the expression.
-fn null_literal(field: &FieldRef) -> Result<Arc<dyn PhysicalExpr>> {
+pub fn null_literal(field: &FieldRef) -> Result<Arc<dyn PhysicalExpr>> {
     let scalar = ScalarValue::try_new_null(field.data_type()).map_err(|e| Error::InvalidInput {
         message: format!(
             "cannot build null literal for column '{}' of type {}: {e}",

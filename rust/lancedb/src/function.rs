@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::secrets::SecretBinding;
 use crate::{Error, Result};
 
-mod retry;
+pub mod retry;
 pub use retry::{
     FunctionErrorClassification, FunctionErrorPolicy, FunctionErrorRule, FunctionRetryPolicy,
 };
@@ -47,9 +47,9 @@ pub struct GpuClass {
     pub ephemeral_storage_bytes: Option<u64>,
 }
 
-pub(crate) const GPU_CLASS_NAME_ERROR: &str = "gpu_class must be a lowercase name of at most 63 letters, digits, or hyphens, and cannot start or end with a hyphen";
+pub const GPU_CLASS_NAME_ERROR: &str = "gpu_class must be a lowercase name of at most 63 letters, digits, or hyphens, and cannot start or end with a hyphen";
 
-pub(crate) fn validate_gpu_class_name(name: &str) -> Result<()> {
+pub fn validate_gpu_class_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
         || name.starts_with('-')
@@ -65,13 +65,13 @@ pub(crate) fn validate_gpu_class_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn invalid_json(error: impl std::fmt::Display) -> Error {
+pub fn invalid_json(error: impl std::fmt::Display) -> Error {
     Error::InvalidInput {
         message: format!("invalid remote Function JSON: {error}"),
     }
 }
 
-fn write_canonical_json(value: &Value, output: &mut String) -> serde_json::Result<()> {
+pub fn write_canonical_json(value: &Value, output: &mut String) -> serde_json::Result<()> {
     match value {
         Value::Object(map) => {
             output.push('{');
@@ -102,18 +102,18 @@ fn write_canonical_json(value: &Value, output: &mut String) -> serde_json::Resul
     Ok(())
 }
 
-fn canonical_json<T: Serialize>(value: &T) -> Result<String> {
+pub fn canonical_json<T: Serialize>(value: &T) -> Result<String> {
     let value = serde_json::to_value(value).map_err(invalid_json)?;
     let mut output = String::new();
     write_canonical_json(&value, &mut output).map_err(invalid_json)?;
     Ok(output)
 }
 
-fn from_json<T: DeserializeOwned>(json: &str) -> Result<T> {
+pub fn from_json<T: DeserializeOwned>(json: &str) -> Result<T> {
     serde_json::from_str(json).map_err(invalid_json)
 }
 
-pub(crate) fn validate_literal(value: &Value) -> Result<()> {
+pub fn validate_literal(value: &Value) -> Result<()> {
     match value {
         Value::Number(number) if number.is_f64() => Err(Error::InvalidInput {
             message: "floating-point Function literals are not part of the Slice 1 canonical wire contract"
@@ -125,7 +125,7 @@ pub(crate) fn validate_literal(value: &Value) -> Result<()> {
     }
 }
 
-fn has_unknown_keys(value: &Value, allowed: &[&str]) -> bool {
+pub fn has_unknown_keys(value: &Value, allowed: &[&str]) -> bool {
     value
         .as_object()
         .is_some_and(|object| object.keys().any(|key| !allowed.contains(&key.as_str())))
@@ -133,7 +133,7 @@ fn has_unknown_keys(value: &Value, allowed: &[&str]) -> bool {
 
 /// Every field a [`FunctionVersionRef`] document may carry. An application or
 /// binding with any other key comes from a newer contract.
-pub(crate) const FUNCTION_VERSION_REF_FIELDS: &[&str] = &[
+pub const FUNCTION_VERSION_REF_FIELDS: &[&str] = &[
     "name",
     "namespace_path",
     "object_id",
@@ -142,7 +142,7 @@ pub(crate) const FUNCTION_VERSION_REF_FIELDS: &[&str] = &[
     "manifest_digest",
 ];
 
-fn application_has_unknown_nested_fields(value: &Value) -> bool {
+pub fn application_has_unknown_nested_fields(value: &Value) -> bool {
     let Some(application) = value.as_object() else {
         return false;
     };
@@ -433,7 +433,7 @@ impl PythonRuntimeSpec {
 }
 
 #[derive(Deserialize)]
-struct PythonRuntimeV1Wire {
+pub struct PythonRuntimeV1Wire {
     #[serde(default)]
     gpus_per_worker: Option<Value>,
     python_version: String,
@@ -447,7 +447,7 @@ struct PythonRuntimeV1Wire {
 }
 
 #[derive(Deserialize)]
-struct PythonRuntimeV2Wire {
+pub struct PythonRuntimeV2Wire {
     #[serde(default)]
     gpus_per_worker: Option<std::num::NonZeroU32>,
     python_version: String,
@@ -658,7 +658,7 @@ pub struct FunctionImage {
     pub models: Vec<HuggingFaceModel>,
 }
 
-fn deserialize_object_version<'de, D: Deserializer<'de>>(
+pub fn deserialize_object_version<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
@@ -673,7 +673,7 @@ fn deserialize_object_version<'de, D: Deserializer<'de>>(
 /// A positive, finite per-call deadline reported by the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(transparent)]
-struct RowTimeoutSeconds(f64);
+pub struct RowTimeoutSeconds(f64);
 
 impl Eq for RowTimeoutSeconds {}
 
@@ -698,7 +698,7 @@ impl<'de> Deserialize<'de> for RowTimeoutSeconds {
 // Function inspection includes this build setting alongside the SDK's authored
 // runtime spec. Keep it on the readback model so registration keeps its own wire shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RequestedPythonRuntime {
+pub struct RequestedPythonRuntime {
     spec: PythonRuntimeSpec,
     index_url: Option<String>,
 }
@@ -1056,7 +1056,7 @@ pub struct FunctionArtifactRequest {
     pub adapter: PythonAdapterSpec,
 }
 
-fn deserialize_batch_size<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+pub fn deserialize_batch_size<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1066,7 +1066,7 @@ where
     Ok(value)
 }
 
-fn deserialize_row_timeout<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+pub fn deserialize_row_timeout<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1076,7 +1076,7 @@ where
     Ok(value)
 }
 
-fn deserialize_total_cpu_millis<'de, D>(
+pub fn deserialize_total_cpu_millis<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
 where
@@ -1090,7 +1090,7 @@ where
     Ok(value)
 }
 
-fn deserialize_total_memory_bytes<'de, D>(
+pub fn deserialize_total_memory_bytes<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
 where
@@ -1104,7 +1104,7 @@ where
     Ok(value)
 }
 
-fn deserialize_total_gpu_count<'de, D>(
+pub fn deserialize_total_gpu_count<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u32>, D::Error>
 where
@@ -1114,7 +1114,7 @@ where
         .map_err(|error| de::Error::custom(format!("total_gpu_count: {error}")))
 }
 
-fn deserialize_max_concurrency<'de, D>(
+pub fn deserialize_max_concurrency<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u32>, D::Error>
 where
@@ -1126,28 +1126,28 @@ where
     Ok(value)
 }
 
-fn validate_batch_size_value(value: Option<u32>) -> std::result::Result<(), &'static str> {
+pub fn validate_batch_size_value(value: Option<u32>) -> std::result::Result<(), &'static str> {
     if value == Some(0) {
         return Err("batch_size must be between 1 and u32::MAX");
     }
     Ok(())
 }
 
-fn validate_max_concurrency_value(value: Option<u32>) -> std::result::Result<(), &'static str> {
+pub fn validate_max_concurrency_value(value: Option<u32>) -> std::result::Result<(), &'static str> {
     if value == Some(0) {
         return Err("max_concurrency must be between 1 and u32::MAX");
     }
     Ok(())
 }
 
-fn validate_row_timeout_value(value: Option<f64>) -> std::result::Result<(), &'static str> {
+pub fn validate_row_timeout_value(value: Option<f64>) -> std::result::Result<(), &'static str> {
     if value.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
         return Err("row_timeout_seconds must be positive and finite");
     }
     Ok(())
 }
 
-fn is_false(value: &bool) -> bool {
+pub fn is_false(value: &bool) -> bool {
     !*value
 }
 
@@ -1248,7 +1248,7 @@ pub struct FunctionRegistrationRequest {
     pub refresh_lock: bool,
 }
 
-fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
+pub fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<PythonRuntimeSpec, D::Error> {
     let document = Value::deserialize(deserializer)?;
@@ -1618,7 +1618,7 @@ impl FunctionBinding {
         &self.literal_inputs
     }
 
-    pub(crate) fn validate_inputs(&self) -> Result<()> {
+    pub fn validate_inputs(&self) -> Result<()> {
         let mut parameters = std::collections::HashSet::new();
         for parameter in self
             .inputs

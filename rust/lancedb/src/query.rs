@@ -59,31 +59,31 @@ use crate::{
 };
 
 pub mod fast_search;
-mod hybrid;
-mod metadata;
+pub mod hybrid;
+pub mod metadata;
 #[doc(hidden)]
 pub mod metadata_reader;
-mod pagination;
+pub mod pagination;
 #[cfg(test)]
-mod pagination_tests;
+pub mod pagination_tests;
 pub use lance::dataset::scanner::{
     HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
 };
 pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
 #[cfg(feature = "remote")]
-pub(crate) use pagination::ValidatedPagination;
+pub use pagination::ValidatedPagination;
 pub use pagination::{PaginationError, QueryPage};
-pub(crate) use pagination::{PaginationRequest, collect_query_page, validate_pagination_request};
-pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
+pub use pagination::{PaginationRequest, collect_query_page, validate_pagination_request};
+pub mod wal_fusion; // WAL-PK-FUSION: delete with the module.
 
-pub(crate) const DEFAULT_TOP_K: usize = 10;
+pub const DEFAULT_TOP_K: usize = 10;
 
 /// Minimum number of rows each side of a hybrid query fetches before the
 /// default RRF fusion. Fusion needs a candidate window larger than the page
 /// it returns: with only `limit + offset` rows per side, asking for fewer
 /// results can return a different top result instead of a shorter list.
 /// Python uses the same value (`DEFAULT_HYBRID_RANK_WINDOW`).
-const DEFAULT_HYBRID_RANK_WINDOW: usize = 50;
+pub const DEFAULT_HYBRID_RANK_WINDOW: usize = 50;
 
 /// Sets the limit and offset of the two legs of a hybrid query.
 ///
@@ -101,7 +101,7 @@ const DEFAULT_HYBRID_RANK_WINDOW: usize = 50;
 /// so a query that worked with `limit + offset` rows keeps working. Other
 /// index types ignore `ef`. A caller's `limit + offset` that is already above
 /// `ef` leaves `ef` alone, so it fails as it would without the floor.
-fn set_hybrid_leg_window(
+pub fn set_hybrid_leg_window(
     fts: &mut QueryRequest,
     vector: &mut VectorQueryRequest,
     limit: usize,
@@ -946,14 +946,14 @@ impl QueryExecutionOptions {
         self
     }
 
-    pub(crate) fn has_scan_memory_bounds(&self) -> bool {
+    pub fn has_scan_memory_bounds(&self) -> bool {
         self.io_buffer_size.is_some()
             || self.batch_readahead.is_some()
             || self.fragment_readahead.is_some()
             || self.batch_size_bytes.is_some()
     }
 
-    pub(crate) fn validate_scan_memory_bounds(&self) -> Result<()> {
+    pub fn validate_scan_memory_bounds(&self) -> Result<()> {
         if self.io_buffer_size == Some(0) {
             return Err(Error::InvalidInput {
                 message: "io_buffer_size must be greater than 0".to_string(),
@@ -977,7 +977,7 @@ impl QueryExecutionOptions {
         Ok(())
     }
 
-    pub(crate) fn reject_scan_memory_bounds_for(&self, context: &str) -> Result<()> {
+    pub fn reject_scan_memory_bounds_for(&self, context: &str) -> Result<()> {
         self.validate_scan_memory_bounds()?;
         if self.has_scan_memory_bounds() {
             return Err(Error::NotSupported {
@@ -989,7 +989,7 @@ impl QueryExecutionOptions {
         Ok(())
     }
 
-    pub(crate) fn copy_scan_memory_bounds_from(&mut self, other: &Self) {
+    pub fn copy_scan_memory_bounds_from(&mut self, other: &Self) {
         self.io_buffer_size = other.io_buffer_size;
         self.batch_readahead = other.batch_readahead;
         self.fragment_readahead = other.fragment_readahead;
@@ -1018,7 +1018,7 @@ pub enum AnalyzePlanDistributedMetrics {
 
 impl AnalyzePlanDistributedMetrics {
     #[cfg(feature = "remote")]
-    pub(crate) fn as_query_param(self) -> &'static str {
+    pub fn as_query_param(self) -> &'static str {
         match self {
             Self::Aggregate => "aggregate",
             Self::PerWorker => "per_worker",
@@ -1211,7 +1211,7 @@ pub trait ExecutableQuery {
 ///
 /// A plan reads JSON columns as they are stored (`lance.json`), but query results
 /// contain them as text (`arrow.json`).
-fn result_schema(schema: SchemaRef) -> SchemaRef {
+pub fn result_schema(schema: SchemaRef) -> SchemaRef {
     if !schema.fields().iter().any(|field| has_json_fields(field)) {
         return schema;
     }
@@ -1237,7 +1237,7 @@ pub enum QueryFilter {
     Datafusion(Expr),
 }
 
-fn wrap_sql_operand(sql: &str) -> String {
+pub fn wrap_sql_operand(sql: &str) -> String {
     if sql
         .rsplit('\n')
         .next()
@@ -1260,7 +1260,7 @@ fn wrap_sql_operand(sql: &str) -> String {
 /// lowered to SQL (via [`crate::expr::expr_to_sql_string`]) and the filters are
 /// combined as SQL strings. Substrait filters cannot be combined and return an
 /// error.
-fn and_filters(existing: QueryFilter, new: QueryFilter) -> Result<QueryFilter> {
+pub fn and_filters(existing: QueryFilter, new: QueryFilter) -> Result<QueryFilter> {
     match (existing, new) {
         (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => Ok(QueryFilter::Sql(format!(
             "{} AND {}",
@@ -1435,7 +1435,7 @@ pub struct QueryRequest {
 }
 
 #[derive(Clone)]
-pub(crate) struct QueryDatabase(pub(crate) Arc<dyn Database>);
+pub struct QueryDatabase(pub(crate) Arc<dyn Database>);
 
 impl fmt::Debug for QueryDatabase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1480,7 +1480,7 @@ impl Default for QueryRequest {
     }
 }
 
-fn is_row_id_sql_identity(sql: &str) -> bool {
+pub fn is_row_id_sql_identity(sql: &str) -> bool {
     let trimmed = sql.trim();
     trimmed == ROW_ID
         || trimmed
@@ -1493,7 +1493,7 @@ fn is_row_id_sql_identity(sql: &str) -> bool {
             .is_some_and(|s| s == ROW_ID)
 }
 
-fn is_row_id_expr_identity(expr: &datafusion_expr::Expr) -> bool {
+pub fn is_row_id_expr_identity(expr: &datafusion_expr::Expr) -> bool {
     matches!(
         expr,
         datafusion_expr::Expr::Column(column)
@@ -1501,7 +1501,7 @@ fn is_row_id_expr_identity(expr: &datafusion_expr::Expr) -> bool {
     )
 }
 
-fn alias_non_identity_row_id_projection(
+pub fn alias_non_identity_row_id_projection(
     select: &mut Select,
     reserved: &[String],
 ) -> Option<String> {
@@ -1548,7 +1548,7 @@ fn alias_non_identity_row_id_projection(
     Some(alias)
 }
 
-fn rename_batch_column(batch: RecordBatch, from: &str, to: &str) -> Result<RecordBatch> {
+pub fn rename_batch_column(batch: RecordBatch, from: &str, to: &str) -> Result<RecordBatch> {
     let schema = batch.schema();
     let fields: Vec<Arc<arrow_schema::Field>> = schema
         .fields()
@@ -1591,7 +1591,7 @@ impl QueryRequest {
         }
     }
 
-    pub(crate) fn has_take(&self) -> bool {
+    pub fn has_take(&self) -> bool {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
     }
 
@@ -1600,7 +1600,7 @@ impl QueryRequest {
     /// [`Select`]. Non-identity expressions aliased to `_rowid` (such as
     /// `Select::expr_projection(&[(ROW_ID, lit(0_u64))])`) are not treated as
     /// requests for the system `_rowid` column.
-    pub(crate) fn requests_row_id(&self) -> bool {
+    pub fn requests_row_id(&self) -> bool {
         self.with_row_id
             || match &self.select {
                 Select::All => false,
@@ -1652,7 +1652,7 @@ impl QueryRequest {
         }
     }
 
-    pub(crate) fn add_sql_filter(&mut self, filter: &str) {
+    pub fn add_sql_filter(&mut self, filter: &str) {
         self.prepared_subquery = None;
         let canonical = match crate::expr::canonicalize_sql_predicate(filter) {
             Ok(filter) => filter,
@@ -1670,7 +1670,7 @@ impl QueryRequest {
     /// If the new filter cannot be combined with the existing one (because they
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
-    pub(crate) fn add_filter(&mut self, new: QueryFilter) {
+    pub fn add_filter(&mut self, new: QueryFilter) {
         match new {
             QueryFilter::Sql(filter) => self.add_sql_filter(&filter),
             other => {
@@ -1724,7 +1724,7 @@ impl QueryRequest {
     /// Return an error if combining filters failed (see [`Self::add_filter`]).
     ///
     /// This must be called by every backend before executing a query.
-    pub(crate) fn check_filter(&self) -> Result<()> {
+    pub fn check_filter(&self) -> Result<()> {
         if let Some(message) = &self.filter_error {
             return Err(Error::InvalidInput {
                 message: message.clone(),
@@ -1791,14 +1791,14 @@ impl Query {
         self
     }
 
-    pub(crate) fn new(parent: Arc<dyn BaseTable>) -> Self {
+    pub fn new(parent: Arc<dyn BaseTable>) -> Self {
         Self {
             parent,
             request: QueryRequest::default(),
         }
     }
 
-    pub(crate) fn with_database(mut self, database: Option<Arc<dyn Database>>) -> Self {
+    pub fn with_database(mut self, database: Option<Arc<dyn Database>>) -> Self {
         self.request.database = database.map(QueryDatabase);
         self
     }
@@ -1806,7 +1806,7 @@ impl Query {
     /// Helper method to convert the query to a VectorQuery with a `query_vector`
     /// of None.  This retrofits to some existing inner paths that work with a
     /// single query object for both vector and plain queries.
-    pub(crate) fn into_vector(self) -> VectorQuery {
+    pub fn into_vector(self) -> VectorQuery {
         VectorQuery::new(self)
     }
 
@@ -2153,7 +2153,7 @@ impl Default for VectorQueryRequest {
 }
 
 impl VectorQueryRequest {
-    pub(crate) fn resolve_vector_column(
+    pub fn resolve_vector_column(
         &self,
         schema: &lance_core::datatypes::Schema,
         dimension: usize,
@@ -2168,7 +2168,7 @@ impl VectorQueryRequest {
         Ok((column, vector_type, element_type))
     }
 
-    pub(crate) fn validate_rerank_batch(&self, is_batch: bool) -> Result<()> {
+    pub fn validate_rerank_batch(&self, is_batch: bool) -> Result<()> {
         if is_batch && self.base.reranker.is_some() && self.base.full_text_search.is_none() {
             return Err(Error::NotSupported {
                 message:
@@ -2179,7 +2179,7 @@ impl VectorQueryRequest {
         Ok(())
     }
 
-    pub(crate) fn validate_query_parallelism(&self) -> Result<()> {
+    pub fn validate_query_parallelism(&self) -> Result<()> {
         if let Some(parallelism) = self.query_parallelism
             && parallelism < -1
         {
@@ -2190,7 +2190,7 @@ impl VectorQueryRequest {
         Ok(())
     }
 
-    pub(crate) fn validate_search_effort(&self) -> Result<()> {
+    pub fn validate_search_effort(&self) -> Result<()> {
         if let Some(effort) = self.search_effort
             && (!effort.is_finite() || !(0.0..=1.0).contains(&effort))
         {
@@ -2230,7 +2230,7 @@ impl VectorQueryRequest {
         }
     }
 
-    pub(crate) fn with_single_query_vector(&self, query_vector: Arc<dyn Array>) -> Self {
+    pub fn with_single_query_vector(&self, query_vector: Arc<dyn Array>) -> Self {
         let Self {
             base,
             column,
@@ -3298,12 +3298,12 @@ impl VectorQuery {
     }
 }
 
-enum SingleSearch<'a> {
+pub enum SingleSearch<'a> {
     Vector,
     FullText(&'a FullTextSearchQuery),
 }
 
-fn prepare_single_search_rerank_candidates(
+pub fn prepare_single_search_rerank_candidates(
     request: &mut QueryRequest,
     default_limit: Option<usize>,
     clear_reranker: bool,
@@ -3326,7 +3326,7 @@ fn prepare_single_search_rerank_candidates(
     }
 }
 
-struct SingleSearchRerank<'a> {
+pub struct SingleSearchRerank<'a> {
     reranker: &'a dyn Reranker,
     search: SingleSearch<'a>,
     limit: Option<usize>,
@@ -3435,7 +3435,7 @@ impl SingleSearchRerank<'_> {
     }
 }
 
-fn single_batch_stream(batch: RecordBatch, max_batch_length: usize) -> SendableRecordBatchStream {
+pub fn single_batch_stream(batch: RecordBatch, max_batch_length: usize) -> SendableRecordBatchStream {
     let schema = batch.schema();
     if max_batch_length == 0 || batch.num_rows() <= max_batch_length {
         return Box::pin(SimpleRecordBatchStream::new(
@@ -3592,7 +3592,7 @@ impl HasQuery for VectorQuery {
     }
 }
 
-fn take_occurrences(indices: &[u64]) -> HashMap<u64, usize> {
+pub fn take_occurrences(indices: &[u64]) -> HashMap<u64, usize> {
     let mut occurrences = HashMap::with_capacity(indices.len());
     for index in indices {
         *occurrences.entry(*index).or_insert(0) += 1;
@@ -3600,7 +3600,7 @@ fn take_occurrences(indices: &[u64]) -> HashMap<u64, usize> {
     occurrences
 }
 
-fn restore_take_batches(
+pub fn restore_take_batches(
     batch: RecordBatch,
     indices: &[u64],
     occurrences: &HashMap<u64, usize>,
@@ -3708,7 +3708,7 @@ fn restore_take_batches(
 }
 
 #[cfg(test)]
-fn restore_take_batch(
+pub fn restore_take_batch(
     batch: RecordBatch,
     indices: &[u64],
     ordering_column: &str,
@@ -3736,7 +3736,7 @@ fn restore_take_batch(
 /// gathering requested occurrences in bounded batches. Pagination remains above it
 /// so it applies to occurrences.
 #[derive(Debug)]
-struct TakeRestoreExec {
+pub struct TakeRestoreExec {
     input: Arc<dyn ExecutionPlan>,
     indices: Vec<u64>,
     occurrences: Arc<HashMap<u64, usize>>,
@@ -3949,7 +3949,7 @@ pub struct TakeQuery {
     request: QueryRequest,
 }
 
-struct TakeLookup {
+pub struct TakeLookup {
     request: QueryRequest,
     indices: Vec<u64>,
     ordering_column: String,
@@ -3963,7 +3963,7 @@ struct TakeLookup {
 /// Take queries restore rows in the requested offset or row-id order, so an
 /// explicit storage-order requirement cannot be honored. Check this before the
 /// lookup strips the take selectors and hands the inner request to a scan.
-pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> {
+pub fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> {
     if request.scan_in_order == Some(true) {
         return Err(Error::InvalidInput {
             message: "scan_in_order(true) conflicts with take by row id or offset, which \
@@ -3975,7 +3975,7 @@ pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> 
 }
 
 /// Check what needs no table, so that an invalid take fails before any I/O.
-fn validate_take_request(request: &QueryRequest, preserve_order: bool) -> Result<()> {
+pub fn validate_take_request(request: &QueryRequest, preserve_order: bool) -> Result<()> {
     validate_take_scan_in_order(request)?;
     request.check_filter()?;
     // Row-id takes ignore the flag, see `prepare_take_lookup`.
@@ -4012,7 +4012,7 @@ impl TakeQuery {
     }
 
     /// The request [`Self::from_offsets`] runs, for callers without a shared table.
-    pub(crate) fn offsets_request(offsets: Vec<u64>) -> QueryRequest {
+    pub fn offsets_request(offsets: Vec<u64>) -> QueryRequest {
         let mut seen = HashSet::with_capacity(offsets.len());
         let in_list: Vec<Expr> = offsets
             .iter()

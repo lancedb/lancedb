@@ -30,7 +30,7 @@ pub struct UnsupportedMetadata {
 }
 
 impl Error {
-    pub(crate) fn metadata_unsupported(message: impl Into<String>) -> Self {
+    pub fn metadata_unsupported(message: impl Into<String>) -> Self {
         Self::External {
             source: Box::new(UnsupportedMetadata {
                 message: message.into(),
@@ -107,7 +107,7 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
-    pub(crate) fn from_batches(batches: SendableRecordBatchStream) -> Self {
+    pub fn from_batches(batches: SendableRecordBatchStream) -> Self {
         Self {
             schema: batches.schema(),
             batches: Some(batches),
@@ -121,7 +121,7 @@ impl QueryResult {
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn from_remote(
+    pub fn from_remote(
         batches: SendableRecordBatchStream,
         next_page_token: Option<String>,
     ) -> Self {
@@ -132,7 +132,7 @@ impl QueryResult {
         result
     }
 
-    pub(crate) fn from_embedded_with_deadline(
+    pub fn from_embedded_with_deadline(
         result: scanner::QueryResult,
         options: QueryExecutionOptions,
         deadline_instant: Option<tokio::time::Instant>,

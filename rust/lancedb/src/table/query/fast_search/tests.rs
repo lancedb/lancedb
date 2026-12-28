@@ -20,10 +20,10 @@ use crate::query::fast_search::FastSearchExt;
 use crate::query::{ExecutableQuery, QueryBase, VectorQuery};
 use crate::{DistanceType, Error, Table, connect};
 
-const QUERY: &[f32] = &[1.0, 0.0, 0.0, 0.0];
+pub const QUERY: &[f32] = &[1.0, 0.0, 0.0, 0.0];
 
 /// Id 0 is nearest to QUERY by L2, id 1 by cosine, and id 2 by dot.
-fn distinct_metric_batch() -> RecordBatch {
+pub fn distinct_metric_batch() -> RecordBatch {
     let rows = [
         [1.0, 0.1, 0.0, 0.0],
         [0.2, 0.0, 0.0, 0.0],
@@ -83,7 +83,7 @@ async fn create_indexes(table: &Table, column: &str, indexes: &[(&str, DistanceT
     }
 }
 
-fn search(table: &Table) -> VectorQuery {
+pub fn search(table: &Table) -> VectorQuery {
     table.vector_search(QUERY).unwrap().limit(1)
 }
 

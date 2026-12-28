@@ -43,3 +43,7 @@ target
 
 # Vale styles installed by `vale sync`
 /.vale/
+
+# Java nativebridge bindings
+!bindings/java/native/lib/*.so
+!bindings/java/lancedb-native/src/main/resources/org/bytedeco/lancedb/*/*.so

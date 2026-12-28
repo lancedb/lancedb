@@ -15,7 +15,7 @@ use super::gather::{
     dedup_with_positions, fetch_distinct_row_ids_with_positions, fetch_physical_offsets,
 };
 
-fn output_stream(
+pub fn output_stream(
     schema: arrow_schema::SchemaRef,
     stream: impl Stream<Item = Result<RecordBatch, DataFusionError>> + Send + 'static,
 ) -> SendableRecordBatchStream {

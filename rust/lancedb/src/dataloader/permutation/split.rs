@@ -40,7 +40,7 @@ pub const SPLIT_ID_COLUMN: &str = "split_id";
 pub(super) const SAMPLE_WEIGHT_COLUMN: &str = "sample_weight";
 
 /// Maximum number of `u64` elements a `Vec<u64>` can represent (`isize::MAX / size_of::<u64>()`).
-const MAX_U64_VEC_LEN: u64 = (isize::MAX as u64) / (std::mem::size_of::<u64>() as u64);
+pub const MAX_U64_VEC_LEN: u64 = (isize::MAX as u64) / (std::mem::size_of::<u64>() as u64);
 
 /// Strategy for assigning rows to splits
 #[derive(Debug, Clone, Default)]
@@ -847,7 +847,7 @@ impl Splitter {
 
     /// Returns `true` if every row emitted by [`Self::apply`] is guaranteed to have the same
     /// `split_id` (`0`), so even a subsequent shuffle cannot disturb `split_id` ordering.
-    pub(crate) fn has_single_split(&self) -> bool {
+    pub fn has_single_split(&self) -> bool {
         match &self.strategy {
             SplitStrategy::NoSplit => true,
             SplitStrategy::Sequential { sizes }
@@ -870,7 +870,7 @@ impl Splitter {
     /// `Fixed(n)` when `n` does not divide `num_samples` evenly, or explicit
     /// `counts`/`ratios` that do not use every sample) and `sampled_rows` only
     /// ever emits exactly what `to_counts` returns.
-    pub(crate) fn try_output_row_count(&self, num_rows: u64) -> Result<u64> {
+    pub fn try_output_row_count(&self, num_rows: u64) -> Result<u64> {
         match &self.strategy {
             SplitStrategy::Bootstrap {
                 num_samples, sizes, ..
@@ -948,7 +948,7 @@ impl Default for SplitSizes {
 }
 
 impl SplitSizes {
-    pub(crate) fn is_single_split(&self) -> bool {
+    pub fn is_single_split(&self) -> bool {
         match self {
             Self::Percentages(percentages) => percentages.len() <= 1,
             Self::Counts(counts) => counts.len() <= 1,
@@ -1188,7 +1188,7 @@ impl SplitSizes {
         Ok(counts)
     }
 
-    pub(crate) fn checked_total_rows(&self, num_rows: u64) -> Result<u64> {
+    pub fn checked_total_rows(&self, num_rows: u64) -> Result<u64> {
         match self {
             Self::Percentages(percentages) => {
                 let counts = Self::percentages_to_counts(percentages, num_rows)?;
@@ -1227,7 +1227,7 @@ impl SplitSizes {
         }
     }
 
-    pub(crate) fn try_to_counts(&self, num_rows: u64) -> Result<Vec<u64>> {
+    pub fn try_to_counts(&self, num_rows: u64) -> Result<Vec<u64>> {
         let sizes = match self {
             Self::Percentages(percentages) => Self::percentages_to_counts(percentages, num_rows)?,
             Self::Counts(counts) => {

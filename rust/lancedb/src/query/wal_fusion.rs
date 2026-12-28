@@ -43,17 +43,17 @@ use crate::error::{Error, Result};
 /// a code, because the refusal arrives as a generic 400; if the server ever
 /// rewords it the fallback stops firing and hybrid on an RTE table goes back
 /// to erroring visibly, which is loud rather than silently wrong.
-const WAL_ROW_ID_REFUSAL: &str = "does not support with_row_id";
+pub const WAL_ROW_ID_REFUSAL: &str = "does not support with_row_id";
 
 /// Whether `error` is the server declining `_rowid` because the table is
 /// RTE-backed, as opposed to any other failure the query might hit.
-fn is_wal_row_id_refusal(error: &Error) -> bool {
+pub fn is_wal_row_id_refusal(error: &Error) -> bool {
     error.to_string().contains(WAL_ROW_ID_REFUSAL)
 }
 
 /// Why a hybrid query on an RTE table cannot hand back `_rowid`, raised
 /// whether the refusal was anticipated or came back from the server.
-fn wal_row_id_unsupported() -> Error {
+pub fn wal_row_id_unsupported() -> Error {
     Error::NotSupported {
         message: "hybrid search on an RTE table cannot return _rowid: the fresh tier has no \
                   stable row id, and the ids the fusion joins on are synthesized from the \
@@ -108,7 +108,7 @@ where
 /// handle. Being late to notice keeps the query on the primary key, which on a
 /// base table is still a valid read; the window is what stops that lasting.
 #[cfg(feature = "remote")]
-const MEMORY_TTL: Duration = Duration::from_secs(30);
+pub const MEMORY_TTL: Duration = Duration::from_secs(30);
 
 /// A table's memory of having refused `_rowid`, backing
 /// [`BaseTable::hybrid_pk_fusion_learned`](crate::table::BaseTable::hybrid_pk_fusion_learned)
@@ -285,7 +285,7 @@ impl PkFusion {
 /// position order, then fields carrying only the legacy boolean marker, in
 /// declaration order. Only top-level fields are considered, which is every
 /// field a supported key dtype can live on.
-fn pk_columns(schema: &arrow_schema::Schema) -> Vec<String> {
+pub fn pk_columns(schema: &arrow_schema::Schema) -> Vec<String> {
     let mut keyed: Vec<(bool, u32, usize, &str)> = schema
         .fields()
         .iter()
@@ -325,7 +325,7 @@ fn pk_columns(schema: &arrow_schema::Schema) -> Vec<String> {
 /// Writing it under the [`ROW_ID`] name is what lets every reranker, including
 /// third-party implementations that hardcode the name, run unmodified. The
 /// column never reaches the caller: the hybrid query drops it before returning.
-fn stamp_surrogate_row_ids(batches: &mut [RecordBatch], pk_columns: &[String]) -> Result<()> {
+pub fn stamp_surrogate_row_ids(batches: &mut [RecordBatch], pk_columns: &[String]) -> Result<()> {
     if pk_columns.is_empty() {
         return Err(Error::InvalidInput {
             message: "hybrid search on an RTE table needs an unenforced primary key to \

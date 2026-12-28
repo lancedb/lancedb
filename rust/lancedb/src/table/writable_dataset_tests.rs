@@ -21,7 +21,7 @@ use crate::table::schema_evolution::{FieldMetadataUpdate, MetadataUpdate};
 use crate::table::{ColumnAlteration, RTEWriteSpec};
 
 #[derive(Debug)]
-struct CheckoutOnListVersionsNamespace {
+pub struct CheckoutOnListVersionsNamespace {
     inner: Arc<dyn lance_namespace::LanceNamespace>,
     checkout_armed: Arc<AtomicBool>,
     handle: Arc<tokio::sync::Mutex<Option<Table>>>,
@@ -186,7 +186,7 @@ async fn setup_race_table(
     (dir, table, other, checkout_armed, handle_slot)
 }
 
-fn assert_checked_out_error(err: crate::Error) {
+pub fn assert_checked_out_error(err: crate::Error) {
     assert!(
         matches!(&err, crate::Error::InvalidInput { message } if message.contains("checked out")),
         "{err:?}"

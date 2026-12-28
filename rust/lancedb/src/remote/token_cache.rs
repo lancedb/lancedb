@@ -72,11 +72,11 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 use crate::remote::oauth::{OAuthConfig, OAuthFlow, RefreshResult, TokenResponse, TokenSource};
 
-const CACHE_RECORD_VERSION: u32 = 1;
-const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 30;
-const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub const CACHE_RECORD_VERSION: u32 = 1;
+pub const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 30;
+pub const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-fn now_unix_secs() -> u64 {
+pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -143,7 +143,7 @@ impl TokenCacheOptions {
 }
 
 #[cfg(unix)]
-fn default_cache_dir() -> Option<PathBuf> {
+pub fn default_cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -163,7 +163,7 @@ fn default_cache_dir() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn default_cache_dir() -> Option<PathBuf> {
+pub fn default_cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)?;
@@ -174,7 +174,7 @@ fn default_cache_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn default_cache_dir() -> Option<PathBuf> {
+pub fn default_cache_dir() -> Option<PathBuf> {
     None
 }
 
@@ -183,7 +183,7 @@ fn default_cache_dir() -> Option<PathBuf> {
 /// Only the refresh token is persisted. The metadata mirrors the cache key so
 /// `status` can report what a record belongs to without exposing secrets.
 #[derive(Serialize, Deserialize)]
-struct CachedTokenRecord {
+pub struct CachedTokenRecord {
     version: u32,
     issuer_url: String,
     client_id: String,
@@ -215,11 +215,11 @@ impl std::fmt::Debug for CachedTokenRecord {
     }
 }
 
-fn canonicalize_issuer(issuer_url: &str) -> String {
+pub fn canonicalize_issuer(issuer_url: &str) -> String {
     issuer_url.trim_end_matches('/').to_string()
 }
 
-fn canonicalize_scopes(scopes: &[String]) -> Vec<String> {
+pub fn canonicalize_scopes(scopes: &[String]) -> Vec<String> {
     let mut canonical: Vec<String> = scopes
         .iter()
         .map(|scope| scope.trim().to_string())
@@ -234,7 +234,7 @@ fn canonicalize_scopes(scopes: &[String]) -> Vec<String> {
 /// persist: client credentials have no refresh token to store, and Azure
 /// managed identity is machine identity that must not enter a user token
 /// cache (rejected separately with an explicit error).
-fn flow_key(flow: &OAuthFlow) -> Option<&'static str> {
+pub fn flow_key(flow: &OAuthFlow) -> Option<&'static str> {
     match flow {
         OAuthFlow::AuthorizationCode(_) => Some("authorization_code"),
         OAuthFlow::DeviceCode(_) => Some("device_code"),
@@ -242,7 +242,7 @@ fn flow_key(flow: &OAuthFlow) -> Option<&'static str> {
     }
 }
 
-fn client_auth_key(client_secret: Option<&str>) -> &'static str {
+pub fn client_auth_key(client_secret: Option<&str>) -> &'static str {
     if client_secret.is_some() {
         "confidential"
     } else {
@@ -253,7 +253,7 @@ fn client_auth_key(client_secret: Option<&str>) -> &'static str {
 /// Identity of one cached session: canonical issuer, client, scopes, resource,
 /// audience, flow, and client-auth mode, plus the hashed filename derived from it.
 #[derive(Clone, Debug)]
-struct CacheKey {
+pub struct CacheKey {
     issuer_url: String,
     client_id: String,
     scopes: Vec<String>,
@@ -317,7 +317,7 @@ impl CacheKey {
     }
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+pub fn hex_sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -332,7 +332,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// The lock is an advisory exclusive lock on a per-key file. The operating
 /// system releases it when the owning process exits, so crashes cannot strand
 /// a stale lock.
-struct LockGuard {
+pub struct LockGuard {
     #[allow(dead_code)]
     file: std::fs::File,
 }
@@ -605,7 +605,7 @@ impl TokenCache {
     }
 }
 
-fn prepare_cache_dir(dir: &Path) -> Result<()> {
+pub fn prepare_cache_dir(dir: &Path) -> Result<()> {
     if dir.is_dir() {
         #[cfg(unix)]
         {
@@ -654,7 +654,7 @@ fn prepare_cache_dir(dir: &Path) -> Result<()> {
     })
 }
 
-fn read_record(path: &Path, dir_owner: u32) -> Result<Option<CachedTokenRecord>> {
+pub fn read_record(path: &Path, dir_owner: u32) -> Result<Option<CachedTokenRecord>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -727,7 +727,7 @@ fn read_record(path: &Path, dir_owner: u32) -> Result<Option<CachedTokenRecord>>
     Ok(Some(record))
 }
 
-fn write_record(dir: &Path, path: &Path, payload: &[u8]) -> Result<()> {
+pub fn write_record(dir: &Path, path: &Path, payload: &[u8]) -> Result<()> {
     let random_suffix: String = {
         use rand::Rng;
         let mut rng = rand::rng();
@@ -771,7 +771,7 @@ fn write_record(dir: &Path, path: &Path, payload: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn set_owner_only_permissions(file: &std::fs::File, path: &Path) {
+pub fn set_owner_only_permissions(file: &std::fs::File, path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
         debug!("Could not restrict permissions on {}: {e}", path.display());

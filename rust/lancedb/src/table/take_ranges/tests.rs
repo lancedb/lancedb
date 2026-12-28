@@ -21,13 +21,13 @@ use super::*;
 use crate::connect;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub enum Kind {
     Embedded,
     #[cfg(feature = "remote")]
     Remote,
 }
 
-fn ids(range: Range<i32>) -> RecordBatch {
+pub fn ids(range: Range<i32>) -> RecordBatch {
     let ids = Arc::new(Int32Array::from_iter_values(range)) as arrow_array::ArrayRef;
     RecordBatch::try_from_iter([("id", ids)]).unwrap()
 }
@@ -46,7 +46,7 @@ async fn embedded() -> Table {
     table
 }
 
-fn live_ids() -> Vec<i32> {
+pub fn live_ids() -> Vec<i32> {
     (0..30).filter(|id| ![3, 4, 12, 25].contains(id)).collect()
 }
 
@@ -54,7 +54,7 @@ fn live_ids() -> Vec<i32> {
 /// as a server that promises no order may.
 #[cfg(feature = "remote")]
 #[derive(Default)]
-struct Server {
+pub struct Server {
     versions: Mutex<Vec<RecordBatch>>,
     queries: Mutex<Vec<serde_json::Value>>,
     /// Offsets left out of every answer.
@@ -153,7 +153,7 @@ async fn open(kind: Kind) -> Table {
     }
 }
 
-fn request(ranges: &[Range<u64>]) -> TakeRangesRequest {
+pub fn request(ranges: &[Range<u64>]) -> TakeRangesRequest {
     TakeRangesRequest {
         ranges: ranges.to_vec(),
         select: Select::columns(&["id"]),
@@ -173,7 +173,7 @@ async fn read(table: &Table, ranges: &[Range<u64>]) -> Result<Vec<i32>> {
     collect(table.base_table().take_ranges(request(ranges)).await).await
 }
 
-fn expected(ranges: &[Range<u64>]) -> Vec<i32> {
+pub fn expected(ranges: &[Range<u64>]) -> Vec<i32> {
     let live = live_ids();
     ranges
         .iter()
@@ -343,7 +343,7 @@ async fn embedded_projections_match_offset_takes() {
 }
 
 /// Four JSON documents in a column called `name`, as text.
-fn documents(name: &str) -> RecordBatch {
+pub fn documents(name: &str) -> RecordBatch {
     let field = Field::new(name, DataType::Utf8, true).with_metadata(HashMap::from([(
         ARROW_EXT_NAME_KEY.to_string(),
         ARROW_JSON_EXT_NAME.to_string(),
@@ -425,7 +425,7 @@ async fn embedded_reads_mix_short_long_and_overlapping_ranges() {
 }
 
 #[test]
-fn short_ranges_share_a_take_and_long_ones_do_not() {
+pub fn short_ranges_share_a_take_and_long_ones_do_not() {
     let short = |start| start..start + 1000;
     let ranges_of = |takes: Vec<Vec<Piece>>| {
         let ranges = |take: Vec<Piece>| take.into_iter().map(|p| p.offsets).collect();
@@ -445,7 +445,7 @@ fn short_ranges_share_a_take_and_long_ones_do_not() {
 
 /// 64 windows of 256 images of 200 KB are 3.3 GB. One batch can address 2 GiB.
 #[test]
-fn takes_of_variable_width_columns_stay_below_the_offset_limit() {
+pub fn takes_of_variable_width_columns_stay_below_the_offset_limit() {
     let windows = (0..64).map(|i| i * 256..(i + 1) * 256).collect::<Vec<_>>();
     assert_eq!(group_ranges(&windows, None).len(), 1);
 
@@ -462,7 +462,7 @@ fn takes_of_variable_width_columns_stay_below_the_offset_limit() {
 }
 
 #[test]
-fn only_types_with_32_bit_offsets_limit_a_take() {
+pub fn only_types_with_32_bit_offsets_limit_a_take() {
     let list = |item| DataType::new_list(item, true);
     let vector = |item| DataType::new_fixed_size_list(item, 2, true);
     let image = Field::new("bytes", DataType::Binary, true);
@@ -486,7 +486,7 @@ fn only_types_with_32_bit_offsets_limit_a_take() {
 
 /// A take that arrives in several batches overflows with an error that splits it.
 #[test]
-fn batches_that_overflow_together_are_split() {
+pub fn batches_that_overflow_together_are_split() {
     let list = |items: usize| {
         let item = Arc::new(Field::new("item", DataType::Null, true));
         let offsets = OffsetBuffer::from_lengths([items]);
@@ -500,7 +500,7 @@ fn batches_that_overflow_together_are_split() {
     check_offsets(&[&half, &over.slice(0, 0)]).unwrap();
 }
 
-fn ids_at(offsets: impl Iterator<Item = u64>) -> RecordBatch {
+pub fn ids_at(offsets: impl Iterator<Item = u64>) -> RecordBatch {
     let ids = Arc::new(UInt64Array::from_iter_values(offsets)) as arrow_array::ArrayRef;
     RecordBatch::try_from_iter([("id", ids)]).unwrap()
 }
@@ -658,7 +658,7 @@ async fn large_values_do_not_overflow(#[case] data_type: DataType) {
 }
 
 #[test]
-fn takes_pack_small_ranges_and_split_large_ones() {
+pub fn takes_pack_small_ranges_and_split_large_ones() {
     let takes = split_into_takes(&whole_pieces(&[0..3, 5..5, 10..20, 7..8]), 4);
     let rows = takes
         .iter()

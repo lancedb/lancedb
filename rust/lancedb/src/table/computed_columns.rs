@@ -258,7 +258,7 @@ impl ComputedColumnOptions {
 ///
 /// A refresh computes every member from one snapshot, so no member may read
 /// another: it would read the placeholder, not the new value.
-pub(crate) fn with_output_group(schema: &ArrowSchema, group: &str) -> Result<ArrowSchema> {
+pub fn with_output_group(schema: &ArrowSchema, group: &str) -> Result<ArrowSchema> {
     let members = schema
         .fields()
         .iter()
@@ -297,7 +297,7 @@ pub(crate) fn with_output_group(schema: &ArrowSchema, group: &str) -> Result<Arr
 
 /// The SQL computed columns a refresh of `column` fills, in schema order:
 /// every member of its output group, or `column` alone.
-pub(crate) fn output_group_members(schema: &ArrowSchema, column: &str) -> Vec<String> {
+pub fn output_group_members(schema: &ArrowSchema, column: &str) -> Vec<String> {
     let group = schema
         .field_with_name(column)
         .ok()
@@ -424,7 +424,7 @@ pub struct ComputedColumn {
 }
 
 /// Build the field metadata recording a SQL binding.
-fn computed_column_metadata(expression: &str, inputs: &[String]) -> HashMap<String, String> {
+pub fn computed_column_metadata(expression: &str, inputs: &[String]) -> HashMap<String, String> {
     HashMap::from([
         (COMPUTED_COLUMN_META_KEY.to_string(), "true".to_string()),
         (KIND_META_KEY.to_string(), SQL_KIND.to_string()),
@@ -463,7 +463,7 @@ pub fn function_computed_column_metadata(
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct FunctionBindingEnvelope {
+pub struct FunctionBindingEnvelope {
     version: u32,
     bindings: Vec<Value>,
 }
@@ -520,7 +520,7 @@ pub fn function_bindings(schema: &ArrowSchema) -> Result<Vec<FunctionBinding>> {
         .collect()
 }
 
-fn function_binding_envelope(schema: &ArrowSchema) -> Result<Option<FunctionBindingEnvelope>> {
+pub fn function_binding_envelope(schema: &ArrowSchema) -> Result<Option<FunctionBindingEnvelope>> {
     let Some(raw) = schema.metadata().get(FUNCTION_BINDINGS_META_KEY) else {
         return Ok(None);
     };
@@ -565,7 +565,7 @@ fn function_binding_envelope(schema: &ArrowSchema) -> Result<Option<FunctionBind
 /// Validate metadata before a schema mutation. Read-only access remains
 /// possible for older datasets, while incomplete or newer contracts cannot be
 /// silently rewritten by this client.
-pub(crate) fn ensure_supported_function_metadata(schema: &ArrowSchema) -> Result<()> {
+pub fn ensure_supported_function_metadata(schema: &ArrowSchema) -> Result<()> {
     let raw_bindings = function_binding_envelope(schema)?
         .map(|envelope| envelope.bindings)
         .unwrap_or_default();
@@ -724,7 +724,7 @@ pub(crate) fn ensure_supported_function_metadata(schema: &ArrowSchema) -> Result
 /// Refuse `operation` only when a path in `touched` names a column a Function
 /// binding depends on: an input's root, an output, or the assignment column.
 /// A binding stores those columns' exact Arrow fields, so editing one strands it.
-pub(crate) fn ensure_not_function_bound<S: AsRef<str>>(
+pub fn ensure_not_function_bound<S: AsRef<str>>(
     schema: &ArrowSchema,
     operation: &str,
     touched: impl IntoIterator<Item = S>,
@@ -736,7 +736,7 @@ pub(crate) fn ensure_not_function_bound<S: AsRef<str>>(
 /// [`ensure_not_function_bound`] against an explicit set of bindings, for a
 /// caller that is retiring some of the schema's own in the same operation and
 /// must be checked against what survives it.
-pub(crate) fn ensure_not_bound_by<S: AsRef<str>>(
+pub fn ensure_not_bound_by<S: AsRef<str>>(
     bindings: &[FunctionBinding],
     operation: &str,
     touched: impl IntoIterator<Item = S>,
@@ -760,7 +760,7 @@ pub(crate) fn ensure_not_bound_by<S: AsRef<str>>(
 }
 
 /// Every column `bindings` depend on, inputs taken at their root.
-fn protected_roots(bindings: &[FunctionBinding]) -> Result<BTreeSet<String>> {
+pub fn protected_roots(bindings: &[FunctionBinding]) -> Result<BTreeSet<String>> {
     let mut protected = BTreeSet::new();
     for binding in bindings {
         for path in binding.input_columns() {
@@ -961,7 +961,7 @@ pub fn computed_columns(schema: &ArrowSchema) -> Vec<ComputedColumn> {
 
 #[cfg(any(feature = "remote", test))]
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FunctionOutputTarget {
+pub struct FunctionOutputTarget {
     pub result_field: String,
     pub output_name: String,
     pub output_ordinal: u32,
@@ -969,7 +969,7 @@ pub(crate) struct FunctionOutputTarget {
 
 #[cfg(any(feature = "remote", test))]
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FunctionInputTarget {
+pub struct FunctionInputTarget {
     pub parameter: String,
     pub field_path: String,
     pub arrow_type: String,
@@ -978,7 +978,7 @@ pub(crate) struct FunctionInputTarget {
 
 #[cfg(any(feature = "remote", test))]
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FunctionDeclarationPlan {
+pub struct FunctionDeclarationPlan {
     pub application: FunctionApplication,
     pub binding_metadata_version: u32,
     pub input_bindings: Vec<FunctionInputTarget>,
@@ -987,13 +987,13 @@ pub(crate) struct FunctionDeclarationPlan {
     pub outputs: Vec<FunctionOutputTarget>,
 }
 
-fn invalid_function(message: impl Into<String>) -> Error {
+pub fn invalid_function(message: impl Into<String>) -> Error {
     Error::InvalidInput {
         message: message.into(),
     }
 }
 
-fn reject_unknown_object_fields(value: &Value, allowed: &[&str], context: &str) -> Result<()> {
+pub fn reject_unknown_object_fields(value: &Value, allowed: &[&str], context: &str) -> Result<()> {
     let object = value.as_object().ok_or_else(|| {
         invalid_function(format!(
             "invalid Function binding metadata: {context} must be an object"
@@ -1015,7 +1015,7 @@ fn reject_unknown_object_fields(value: &Value, allowed: &[&str], context: &str) 
     }
 }
 
-fn ensure_known_binding_shape(value: &Value) -> Result<()> {
+pub fn ensure_known_binding_shape(value: &Value) -> Result<()> {
     reject_unknown_object_fields(
         value,
         &[
@@ -1105,12 +1105,12 @@ fn ensure_known_binding_shape(value: &Value) -> Result<()> {
     Ok(())
 }
 
-struct ResolvedFieldPath<'a> {
+pub struct ResolvedFieldPath<'a> {
     root: &'a ArrowField,
     leaf: &'a ArrowField,
 }
 
-fn resolve_field_path<'a>(schema: &'a ArrowSchema, path: &str) -> Result<ResolvedFieldPath<'a>> {
+pub fn resolve_field_path<'a>(schema: &'a ArrowSchema, path: &str) -> Result<ResolvedFieldPath<'a>> {
     let parts = lance_core::datatypes::parse_field_path(path).map_err(|e| {
         invalid_function(format!("invalid Function input field path '{path}': {e}"))
     })?;
@@ -1182,7 +1182,7 @@ pub fn function_input_is_computed(root: &ArrowField, path: &str) -> Result<bool>
 /// except that a computed source never passes a null (see
 /// [`function_input_is_computed`]).
 #[cfg(any(feature = "remote", test))]
-fn function_input_nullability(resolved: &ResolvedFieldPath<'_>, path: &str) -> Result<bool> {
+pub fn function_input_nullability(resolved: &ResolvedFieldPath<'_>, path: &str) -> Result<bool> {
     Ok(!function_input_is_computed(resolved.root, path)? && resolved.leaf.is_nullable())
 }
 
@@ -1221,7 +1221,7 @@ pub fn computed_function_inputs(
 /// Refuse a schema whose computed columns read each other in a cycle: no
 /// refresh order could fill any column on it. A declaration can only read
 /// columns that already exist, so only a schema supplied whole can hold one.
-fn ensure_computed_inputs_acyclic(
+pub fn ensure_computed_inputs_acyclic(
     schema: &ArrowSchema,
     bindings: &[FunctionBinding],
 ) -> Result<()> {
@@ -1284,7 +1284,7 @@ fn ensure_computed_inputs_acyclic(
     Ok(())
 }
 
-fn canonical_input_arrow_type(field: &JsonArrowField) -> Result<String> {
+pub fn canonical_input_arrow_type(field: &JsonArrowField) -> Result<String> {
     let is_blob_v2 = field
         .metadata
         .as_ref()
@@ -1308,7 +1308,7 @@ fn canonical_input_arrow_type(field: &JsonArrowField) -> Result<String> {
     }
 }
 
-fn has_supported_blob_v2_layout(field: &ArrowField) -> bool {
+pub fn has_supported_blob_v2_layout(field: &ArrowField) -> bool {
     field.is_blob_v2()
         && matches!(
             field.data_type(),
@@ -1317,7 +1317,7 @@ fn has_supported_blob_v2_layout(field: &ArrowField) -> bool {
 }
 
 /// Blob v2 under a collection is accepted only where `collection_blobs` is set (outputs).
-fn validate_function_blob_nesting(
+pub fn validate_function_blob_nesting(
     field: &ArrowField,
     inside_collection: bool,
     collection_blobs: bool,
@@ -1354,7 +1354,7 @@ fn validate_function_blob_nesting(
 
 /// `fixed_size_list<item, size>` -> (`item`, `size`); the comma must sit outside
 /// any nested `<...>`.
-fn split_fixed_size_list(raw: &str) -> Option<(&str, i32)> {
+pub fn split_fixed_size_list(raw: &str) -> Option<(&str, i32)> {
     let inner = raw.strip_prefix("fixed_size_list<")?.strip_suffix('>')?;
     let mut depth = 0_u32;
     let mut separator = None;
@@ -1371,7 +1371,7 @@ fn split_fixed_size_list(raw: &str) -> Option<(&str, i32)> {
     (size > 0).then_some((item.trim(), size))
 }
 
-fn parse_output_arrow_type(raw: &str) -> Result<JsonArrowDataType> {
+pub fn parse_output_arrow_type(raw: &str) -> Result<JsonArrowDataType> {
     fn parse(raw: &str) -> Result<JsonArrowDataType> {
         let raw = raw.trim();
         if raw.starts_with('{') {
@@ -1431,7 +1431,7 @@ fn parse_output_arrow_type(raw: &str) -> Result<JsonArrowDataType> {
     Ok(data_type)
 }
 
-fn function_output_field(name: &str, nullable: bool, raw: &str) -> Result<JsonArrowField> {
+pub fn function_output_field(name: &str, nullable: bool, raw: &str) -> Result<JsonArrowField> {
     let field = if raw == FUNCTION_BLOB_V2_TYPE {
         lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![crate::blob(
             name, nullable,
@@ -1460,7 +1460,7 @@ fn function_output_field(name: &str, nullable: bool, raw: &str) -> Result<JsonAr
 /// Comparing those by type alone keeps this agreeing with the server, which
 /// draws the same distinction and is what accepted the column when it was
 /// declared.
-fn function_output_field_matches(
+pub fn function_output_field_matches(
     expected: &ArrowField,
     actual: &ArrowField,
     compare_identity: bool,
@@ -1479,7 +1479,7 @@ fn function_output_field_matches(
     }
 }
 
-fn function_output_type_matches(expected: &DataType, actual: &DataType) -> bool {
+pub fn function_output_type_matches(expected: &DataType, actual: &DataType) -> bool {
     if expected == actual {
         return true;
     }
@@ -1512,7 +1512,7 @@ fn function_output_type_matches(expected: &DataType, actual: &DataType) -> bool 
 /// Only a nullable scalar result needs a marker to distinguish a computed NULL
 /// from an unfilled row. A non-nullable result, a whole named-struct column,
 /// and a Blob v2 value keep their existing rejection.
-fn nullable_scalar_allows_assignment(output: &OutputMapping) -> Result<bool> {
+pub fn nullable_scalar_allows_assignment(output: &OutputMapping) -> Result<bool> {
     if !output.nullable || output.arrow_type == FUNCTION_BLOB_V2_TYPE {
         return Ok(false);
     }
@@ -1522,7 +1522,7 @@ fn nullable_scalar_allows_assignment(output: &OutputMapping) -> Result<bool> {
     Ok(!matches!(data_type, DataType::Struct(_)))
 }
 
-fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding) -> Result<()> {
+pub fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding) -> Result<()> {
     binding.validate_inputs()?;
     let mut input_fields = Vec::with_capacity(binding.inputs().len());
     for input in binding.inputs() {
@@ -1749,7 +1749,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
 /// serialized. Input paths and the complete sibling output schema are fixed in
 /// one plan.
 #[cfg(any(feature = "remote", test))]
-pub(crate) fn plan_function_application(
+pub fn plan_function_application(
     schema: &ArrowSchema,
     application: &FunctionApplication,
     output_name: Option<&str>,
@@ -1762,7 +1762,7 @@ pub(crate) fn plan_function_application(
 /// All output types are known from the registered signatures. Resolve inputs
 /// against the complete set so an application can read a later sibling.
 #[cfg(any(feature = "remote", test))]
-pub(crate) fn plan_function_bindings(
+pub fn plan_function_bindings(
     schema: &ArrowSchema,
     bindings: &[(FunctionApplication, Option<String>)],
 ) -> Result<Vec<FunctionDeclarationPlan>> {
@@ -1802,7 +1802,7 @@ pub(crate) fn plan_function_bindings(
 }
 
 #[cfg(any(feature = "remote", test))]
-fn plan_function_outputs(
+pub fn plan_function_outputs(
     schema: &ArrowSchema,
     application: &FunctionApplication,
     output_name: Option<&str>,
@@ -1955,7 +1955,7 @@ fn plan_function_outputs(
 }
 
 #[cfg(any(feature = "remote", test))]
-fn plan_function_inputs(
+pub fn plan_function_inputs(
     schema: &ArrowSchema,
     new_outputs: &HashSet<String>,
     application: &FunctionApplication,
@@ -2054,7 +2054,7 @@ fn plan_function_inputs(
 ///
 /// Paths are compared at their root: a declaration reading `metadata` is
 /// invalidated by a change to `metadata.age` just as surely.
-pub(crate) fn ensure_not_an_input(
+pub fn ensure_not_an_input(
     schema: &SchemaRef,
     paths: &[&str],
     session: Option<&SessionContext>,
@@ -2065,7 +2065,7 @@ pub(crate) fn ensure_not_an_input(
 /// [`ensure_not_an_input`] where `removed` names columns whose own
 /// declarations the same operation deletes. A reader that is going away
 /// cannot be stranded by dropping what it reads, so a group drops together.
-pub(crate) fn ensure_not_an_input_of(
+pub fn ensure_not_an_input_of(
     schema: &SchemaRef,
     paths: &[&str],
     removed: &[&str],
@@ -2131,7 +2131,7 @@ pub(crate) fn ensure_not_an_input_of(
 /// Reject a write that supplies values for a computed column directly:
 /// only refresh materializes one, and only refresh decides what it
 /// recomputes.
-pub(crate) fn ensure_not_written<'a>(
+pub fn ensure_not_written<'a>(
     schema: &ArrowSchema,
     written: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
@@ -2165,7 +2165,7 @@ pub(crate) fn ensure_not_written<'a>(
 
 /// Reject a batch holding values for a computed column. Null slots are the
 /// declared state, so planner-padded placeholders pass.
-pub(crate) fn ensure_batch_writes_no_computed_values(
+pub fn ensure_batch_writes_no_computed_values(
     declared: &[String],
     batch: &arrow_array::RecordBatch,
 ) -> Result<()> {
@@ -2184,7 +2184,7 @@ pub(crate) fn ensure_batch_writes_no_computed_values(
     Ok(())
 }
 
-fn assignment_column_names(schema: &ArrowSchema) -> HashSet<String> {
+pub fn assignment_column_names(schema: &ArrowSchema) -> HashSet<String> {
     let mut names: HashSet<String> = function_bindings(schema)
         .unwrap_or_default()
         .into_iter()
@@ -2213,7 +2213,7 @@ fn assignment_column_names(schema: &ArrowSchema) -> HashSet<String> {
 /// member reads another member of the same group, no SQL declaration reads
 /// an internal Function assignment column, and the dependency graph is
 /// acyclic.
-pub(crate) fn ensure_declarations_are_planned(
+pub fn ensure_declarations_are_planned(
     schema: &ArrowSchema,
     session: Option<&SessionContext>,
 ) -> Result<()> {
@@ -2324,7 +2324,7 @@ pub(crate) fn ensure_declarations_are_planned(
 
 /// Reject fields carrying declaration metadata that did not come through
 /// [`plan`]. One authority for creation, overwrite and raw transforms.
-pub(crate) fn ensure_no_foreign_declarations<'a>(
+pub fn ensure_no_foreign_declarations<'a>(
     fields: impl IntoIterator<Item = &'a Arc<ArrowField>>,
 ) -> Result<()> {
     for field in fields {
@@ -2333,7 +2333,7 @@ pub(crate) fn ensure_no_foreign_declarations<'a>(
     Ok(())
 }
 
-fn ensure_no_foreign_declaration(field: &ArrowField) -> Result<()> {
+pub fn ensure_no_foreign_declaration(field: &ArrowField) -> Result<()> {
     if field.metadata().keys().any(|k| is_declaration_key(k)) {
         return Err(Error::InvalidInput {
             message: format!(
@@ -2352,7 +2352,7 @@ fn ensure_no_foreign_declaration(field: &ArrowField) -> Result<()> {
 /// whole at declare time, and rewriting any piece of it -- the flag, the
 /// kind, the expression, the inputs -- would bypass that validation or move
 /// a binding out from under a refresh. Drop the column and declare it again.
-pub(crate) fn is_declaration_key(key: &str) -> bool {
+pub fn is_declaration_key(key: &str) -> bool {
     key == COMPUTED_COLUMN_META_KEY
         || key.starts_with("computed_column.")
         || key.starts_with("computed_refresh.")
@@ -2364,7 +2364,7 @@ pub(crate) fn is_declaration_key(key: &str) -> bool {
 /// -- and lance's cast rewrites the field without its metadata, so the
 /// declaration silently stops being one. Dropping and redeclaring is the
 /// coherent way to change a computed column's type.
-pub(crate) fn ensure_not_retyped(schema: &ArrowSchema, paths: &[&str]) -> Result<()> {
+pub fn ensure_not_retyped(schema: &ArrowSchema, paths: &[&str]) -> Result<()> {
     for declaration in computed_columns(schema) {
         for path in paths {
             if declaration.name == root(path) {
@@ -2383,7 +2383,7 @@ pub(crate) fn ensure_not_retyped(schema: &ArrowSchema, paths: &[&str]) -> Result
 
 /// The top-level column a path addresses, by the grammar lance resolves it
 /// with, so a quoted spelling names the same column as a bare one.
-pub(crate) fn field_root(path: &str) -> Result<String> {
+pub fn field_root(path: &str) -> Result<String> {
     parse_field_path(path)
         .map_err(|e| Error::InvalidInput {
             message: format!("invalid column path '{path}': {e}"),
@@ -2398,7 +2398,7 @@ pub(crate) fn field_root(path: &str) -> Result<String> {
 /// The column a path names when it names the whole column, and `None` when it
 /// addresses a field inside one. Retiring a binding takes the whole output;
 /// a path into one is left to the ordinary guard to refuse.
-pub(crate) fn whole_column(path: &str) -> Result<Option<String>> {
+pub fn whole_column(path: &str) -> Result<Option<String>> {
     let mut segments = parse_field_path(path)
         .map_err(|e| Error::InvalidInput {
             message: format!("invalid column path '{path}': {e}"),
@@ -2412,12 +2412,12 @@ pub(crate) fn whole_column(path: &str) -> Result<Option<String>> {
 
 /// [`field_root`], falling back to the text before the first dot for a
 /// spelling lance would not resolve.
-pub(crate) fn root(path: &str) -> String {
+pub fn root(path: &str) -> String {
     field_root(path).unwrap_or_else(|_| path.split('.').next().unwrap_or(path).to_string())
 }
 
 /// A declaration's expression bound to a schema, ready to evaluate.
-pub(crate) struct BoundExpression {
+pub struct BoundExpression {
     /// The columns the expression names, as written; nested inputs keep
     /// their dotted path.
     pub inputs: Vec<String>,
@@ -2438,14 +2438,14 @@ pub(crate) struct BoundExpression {
 }
 
 /// Plans against `session`'s functions when given, else Lance's defaults.
-fn session_planner(schema: SchemaRef, session: Option<&SessionContext>) -> Planner {
+pub fn session_planner(schema: SchemaRef, session: Option<&SessionContext>) -> Planner {
     match session {
         Some(session) => Planner::new_with_session(schema, session.clone()),
         None => Planner::new(schema),
     }
 }
 
-fn is_direct_field_projection(expr: &Expr) -> bool {
+pub fn is_direct_field_projection(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) => true,
         Expr::ScalarFunction(function)
@@ -2461,7 +2461,7 @@ fn is_direct_field_projection(expr: &Expr) -> bool {
     }
 }
 
-fn projected_blob_field(schema: &ArrowSchema, expr: &Expr) -> Result<Option<ArrowField>> {
+pub fn projected_blob_field(schema: &ArrowSchema, expr: &Expr) -> Result<Option<ArrowField>> {
     if !is_direct_field_projection(expr) {
         return Ok(None);
     }
@@ -2473,7 +2473,7 @@ fn projected_blob_field(schema: &ArrowSchema, expr: &Expr) -> Result<Option<Arro
     Ok(field.is_blob_v2().then_some(field))
 }
 
-fn collect_blob_paths(field: &ArrowField, parent: &[String], paths: &mut Vec<Vec<String>>) {
+pub fn collect_blob_paths(field: &ArrowField, parent: &[String], paths: &mut Vec<Vec<String>>) {
     let mut path = parent.to_vec();
     path.push(field.name().clone());
     if field.is_blob_v2() {
@@ -2494,7 +2494,7 @@ fn collect_blob_paths(field: &ArrowField, parent: &[String], paths: &mut Vec<Vec
     }
 }
 
-fn schema_blob_paths(schema: &ArrowSchema) -> Vec<Vec<String>> {
+pub fn schema_blob_paths(schema: &ArrowSchema) -> Vec<Vec<String>> {
     let mut paths = Vec::new();
     for field in schema.fields() {
         collect_blob_paths(field, &[], &mut paths);
@@ -2502,7 +2502,7 @@ fn schema_blob_paths(schema: &ArrowSchema) -> Vec<Vec<String>> {
     paths
 }
 
-fn transform_blob_field(
+pub fn transform_blob_field(
     field: &ArrowField,
     parent: &[String],
     materialized: &HashSet<Vec<String>>,
@@ -2548,7 +2548,7 @@ fn transform_blob_field(
         .with_metadata(field.metadata().clone())
 }
 
-fn blob_runtime_schema(schema: &ArrowSchema, materialized: &HashSet<Vec<String>>) -> SchemaRef {
+pub fn blob_runtime_schema(schema: &ArrowSchema, materialized: &HashSet<Vec<String>>) -> SchemaRef {
     Arc::new(ArrowSchema::new_with_metadata(
         schema
             .fields()
@@ -2559,7 +2559,7 @@ fn blob_runtime_schema(schema: &ArrowSchema, materialized: &HashSet<Vec<String>>
     ))
 }
 
-fn referenced_blob_paths(schema: &ArrowSchema, inputs: &[String]) -> Result<Vec<Vec<String>>> {
+pub fn referenced_blob_paths(schema: &ArrowSchema, inputs: &[String]) -> Result<Vec<Vec<String>>> {
     let input_paths = inputs
         .iter()
         .map(|input| {
@@ -2588,7 +2588,7 @@ fn referenced_blob_paths(schema: &ArrowSchema, inputs: &[String]) -> Result<Vec<
 /// simplifier can fold a referenced column out entirely (`true OR x > 0`),
 /// and the guard protecting the stored SQL has to see every column the text
 /// names, not just the ones the simplified form still reads.
-pub(crate) fn bind(
+pub fn bind(
     schema: SchemaRef,
     column: &str,
     expression: &str,
@@ -2715,7 +2715,7 @@ pub(crate) fn bind(
 /// batch may declare `a` and then `b = a + 1` in one commit. Refresh order
 /// then matters, and refresh enforces it: `b` is refused while `a` still has
 /// unfilled rows.
-fn plan_declarations(
+pub fn plan_declarations(
     schema: SchemaRef,
     columns: &[(String, String)],
     session: Option<&SessionContext>,
@@ -2776,7 +2776,7 @@ fn plan_declarations(
     Ok(fields)
 }
 
-pub(crate) fn plan(
+pub fn plan(
     schema: SchemaRef,
     columns: &[(String, String)],
     session: Option<&SessionContext>,
@@ -2831,7 +2831,7 @@ pub fn validate_declarations(
 /// column, which is why this is internal and
 /// [`AddColumnsBuilder::computed`](super::AddColumnsBuilder::computed) is the
 /// public way in.
-pub(crate) fn declare(
+pub fn declare(
     schema: SchemaRef,
     columns: &[(String, String)],
     session: Option<&SessionContext>,
@@ -2865,7 +2865,7 @@ pub(super) async fn add_foreign_kind(table: &crate::Table, name: &str, kind: &st
 /// and the stream refuses any batch with values in a computed column, whose
 /// values come from refresh alone. One boundary for every way a table is
 /// created.
-pub(crate) fn admit_create_source<S: lance_datafusion::utils::StreamingWriteSource>(
+pub fn admit_create_source<S: lance_datafusion::utils::StreamingWriteSource>(
     batches: S,
     session: Option<&SessionContext>,
 ) -> Result<UnfilledDeclarations<S>> {
@@ -2882,7 +2882,7 @@ pub(crate) fn admit_create_source<S: lance_datafusion::utils::StreamingWriteSour
 }
 
 /// A write source whose computed columns must arrive unfilled.
-pub(crate) struct UnfilledDeclarations<S> {
+pub struct UnfilledDeclarations<S> {
     inner: S,
     declared: Vec<String>,
 }

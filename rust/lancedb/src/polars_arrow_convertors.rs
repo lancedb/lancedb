@@ -24,7 +24,7 @@ use std::{mem, sync::Arc};
 /// See: https://lists.apache.org/thread/w88tpz76ox8h3rxkjl4so6rg3f1rv7wt for the
 /// differences in the types.
 pub const POLARS_ARROW_FLAVOR: bool = false;
-const IS_ARRAY_NULLABLE: bool = true;
+pub const IS_ARRAY_NULLABLE: bool = true;
 
 /// Converts a Polars DataFrame schema to an Arrow RecordBatch schema.
 pub fn convert_polars_df_schema_to_arrow_rb_schema(
@@ -95,7 +95,7 @@ pub fn convert_polars_arrow_array_to_arrow_rs_array(
 }
 
 /// Converts an arrow-rs Arrow array to a polars-arrow Arrow array.
-fn convert_arrow_rs_array_to_polars_arrow_array(
+pub fn convert_arrow_rs_array_to_polars_arrow_array(
     arrow_rs_array: &Arc<dyn arrow_array::Array>,
     polars_arrow_dtype: polars::datatypes::ArrowDataType,
 ) -> Result<Box<dyn polars_arrow::array::Array>> {
@@ -105,7 +105,7 @@ fn convert_arrow_rs_array_to_polars_arrow_array(
     Ok(unsafe { polars_arrow::ffi::import_array_from_c(polars_c_array, polars_arrow_dtype) }?)
 }
 
-fn convert_polars_arrow_field_to_arrow_rs_field(
+pub fn convert_polars_arrow_field_to_arrow_rs_field(
     polars_arrow_field: polars_arrow::datatypes::Field,
 ) -> Result<arrow_schema::Field> {
     let polars_c_schema = polars_arrow::ffi::export_field_to_c(&polars_arrow_field);
@@ -120,7 +120,7 @@ fn convert_polars_arrow_field_to_arrow_rs_field(
     ))
 }
 
-fn convert_arrow_rs_field_to_polars_arrow_field(
+pub fn convert_arrow_rs_field_to_polars_arrow_field(
     arrow_rs_field: &arrow_schema::Field,
 ) -> Result<polars_arrow::datatypes::Field> {
     let arrow_rs_dtype = arrow_rs_field.data_type();

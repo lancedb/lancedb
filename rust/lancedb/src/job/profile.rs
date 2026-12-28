@@ -91,7 +91,7 @@ pub struct FunctionProfile {
 }
 
 impl FunctionProfile {
-    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+    pub fn same_capture(&self, other: &Self) -> bool {
         self.profile_id == other.profile_id
             && self.job_id == other.job_id
             && self.worker_id == other.worker_id
@@ -101,7 +101,7 @@ impl FunctionProfile {
             && self.duration_seconds == other.duration_seconds
     }
 
-    pub(crate) fn valid_for(&self, job_id: &str, profile_id: Option<&str>) -> bool {
+    pub fn valid_for(&self, job_id: &str, profile_id: Option<&str>) -> bool {
         self.job_id == job_id
             && !self.profile_id.is_empty()
             && self.profile_id.len() <= 256
@@ -154,7 +154,7 @@ impl FunctionProfileOptions {
         self
     }
 
-    pub(crate) fn duration_seconds(&self) -> f64 {
+    pub fn duration_seconds(&self) -> f64 {
         self.duration
             .unwrap_or_else(|| {
                 Duration::from_secs(if self.kind == FunctionProfileKind::Gpu {
@@ -166,7 +166,7 @@ impl FunctionProfileOptions {
             .as_secs_f64()
     }
 
-    pub(crate) fn validate(&self, worker_id: &str) -> Result<()> {
+    pub fn validate(&self, worker_id: &str) -> Result<()> {
         if worker_id.is_empty() || worker_id.len() > 256 {
             return Err(Error::InvalidInput {
                 message: "worker_id must contain between 1 and 256 bytes".into(),

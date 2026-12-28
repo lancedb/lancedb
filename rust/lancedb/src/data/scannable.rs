@@ -96,7 +96,7 @@ pub trait Scannable: Send {
     }
 }
 
-fn validate_split_max_rows(max_rows: usize) -> Result<()> {
+pub fn validate_split_max_rows(max_rows: usize) -> Result<()> {
     if max_rows == 0 {
         return Err(Error::InvalidInput {
             message: "max_rows must be greater than 0".to_string(),
@@ -158,7 +158,7 @@ impl Scannable for RecordBatch {
 /// The write plan binds column expressions to positions in the declared schema.
 /// A later batch may list the same fields in another order. Match by name
 /// before exposing it to a positional consumer, and reject incompatible fields.
-fn align_batch_stream(
+pub fn align_batch_stream(
     schema: SchemaRef,
     stream: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
 ) -> SendableRecordBatchStream {
@@ -169,7 +169,7 @@ fn align_batch_stream(
     Box::pin(SimpleRecordBatchStream { schema, stream })
 }
 
-fn align_batch_to_schema(
+pub fn align_batch_to_schema(
     batch: RecordBatch,
     expected: &SchemaRef,
     batch_number: usize,
@@ -318,9 +318,9 @@ impl Scannable for Vec<RecordBatch> {
 /// count: two very large batches would otherwise pin an unbounded amount of
 /// memory. The budget is released when the consumer receives a batch, so one
 /// batch may be in flight downstream on top of this limit.
-const READER_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+pub const READER_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
-struct ByteBudget {
+pub struct ByteBudget {
     limit: usize,
     used: std::sync::Mutex<usize>,
     available: std::sync::Condvar,
@@ -360,7 +360,7 @@ impl ByteBudget {
     }
 }
 
-struct ByteBudgetGuard {
+pub struct ByteBudgetGuard {
     budget: Arc<ByteBudget>,
     charge: usize,
 }
@@ -622,7 +622,7 @@ impl StreamingWriteSource for Box<dyn Scannable> {
 
 tokio::task_local! {
     // A blocking worker inherits the runtime flavor even though it can block.
-    pub(crate) static BLOCKING_EMBEDDING_WRITE: ();
+    pub static BLOCKING_EMBEDDING_WRITE: ();
 }
 
 /// A scannable that applies embeddings to the stream.
@@ -763,7 +763,7 @@ pub fn scannable_with_embeddings(
 
 /// [`scannable_with_embeddings`] for an append, or for an overwrite, where the
 /// output schema replaces the table's.
-pub(crate) fn scannable_with_embeddings_for_write(
+pub fn scannable_with_embeddings_for_write(
     inner: Box<dyn Scannable>,
     table_definition: &TableDefinition,
     registry: Option<&Arc<dyn EmbeddingRegistry>>,
@@ -828,7 +828,7 @@ pub(crate) fn scannable_with_embeddings_for_write(
 
 /// A wrapper that buffers the first RecordBatch from a Scannable so we can
 /// inspect it (e.g. to estimate data size) without losing it.
-pub(crate) struct PeekedScannable {
+pub struct PeekedScannable {
     inner: Box<dyn Scannable>,
     peeked: Option<RecordBatch>,
     /// The first item from the stream, if it was an error. Stored so we can
@@ -943,7 +943,7 @@ impl Scannable for PeekedScannable {
 /// [`RecordBatch::get_array_memory_size`] counts the whole allocation behind
 /// every buffer. Columns decoded from Arrow IPC share one allocation, and a
 /// slice keeps its parent's, so it can report many times the real size.
-pub(crate) fn sample_batch_bytes(batch: &RecordBatch) -> usize {
+pub fn sample_batch_bytes(batch: &RecordBatch) -> usize {
     deep_copy_batch_payload_size(batch).unwrap_or_else(|_| batch.get_array_memory_size())
 }
 
@@ -957,7 +957,7 @@ pub(crate) fn sample_batch_bytes(batch: &RecordBatch) -> usize {
 ///
 /// Targets roughly 1 million rows or 64 MiB per partition, capped at
 /// `max_partitions` (typically the number of available CPU cores).
-pub(crate) fn estimate_write_partitions(
+pub fn estimate_write_partitions(
     sample_bytes: usize,
     sample_rows: usize,
     total_rows_hint: Option<usize>,

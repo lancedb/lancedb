@@ -283,7 +283,7 @@ pub(super) fn coerce_blob_list_expr(
 }
 
 #[derive(Debug, Clone)]
-struct CoerceBlobList {
+pub struct CoerceBlobList {
     source: Arc<dyn PhysicalExpr>,
     input_item: FieldRef,
     item_expr: Arc<dyn PhysicalExpr>,
@@ -464,7 +464,7 @@ impl PhysicalExpr for CoerceBlobList {
     }
 }
 
-fn ancestor_nulls(
+pub fn ancestor_nulls(
     ancestors: &[Arc<dyn PhysicalExpr>],
     batch: &RecordBatch,
 ) -> datafusion_common::Result<Option<NullBuffer>> {
@@ -476,7 +476,7 @@ fn ancestor_nulls(
     Ok(nulls)
 }
 
-fn expand_list_nulls(
+pub fn expand_list_nulls(
     nulls: Option<&NullBuffer>,
     lengths: impl Iterator<Item = usize>,
     item_count: usize,
@@ -500,7 +500,7 @@ fn expand_list_nulls(
 /// rebuilds a bare field -- which would drop the `lance.blob.v2` extension
 /// metadata and stop the column being recognised as a blob at all.
 #[derive(Debug, Clone)]
-struct AbsentBlobIsNull {
+pub struct AbsentBlobIsNull {
     source: Arc<dyn PhysicalExpr>,
     built: Arc<dyn PhysicalExpr>,
     field: FieldRef,
@@ -605,13 +605,13 @@ impl PhysicalExpr for AbsentBlobIsNull {
     }
 }
 
-enum BlobInputShape<'a> {
+pub enum BlobInputShape<'a> {
     Bytes,
     String,
     Struct(&'a Fields),
 }
 
-fn typed_null(data_type: &DataType) -> Result<Arc<dyn PhysicalExpr>> {
+pub fn typed_null(data_type: &DataType) -> Result<Arc<dyn PhysicalExpr>> {
     let scalar = ScalarValue::try_from(data_type).map_err(|e| Error::InvalidInput {
         message: format!("cannot build null literal for blob child type {data_type}: {e}"),
     })?;

@@ -19,7 +19,7 @@ pub(in crate::remote) fn quote_identifier(name: &str) -> String {
 }
 
 #[derive(serde::Deserialize)]
-struct MaterializedViewMetadata {
+pub struct MaterializedViewMetadata {
     query: String,
 }
 
@@ -109,7 +109,7 @@ impl SqlClient {
     }
 }
 
-fn is_already_exists_status(row: &ReceiptRow) -> Result<bool> {
+pub fn is_already_exists_status(row: &ReceiptRow) -> Result<bool> {
     Ok(row
         .utf8_value("status", "materialized-view submission status is not UTF-8")?
         .flatten()

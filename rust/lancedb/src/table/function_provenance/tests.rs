@@ -22,7 +22,7 @@ async fn table(uri: &str, rows: u32, stable: bool) -> Dataset {
     .unwrap()
 }
 
-fn producer(dataset: &Dataset, job: &str) -> Producer {
+pub fn producer(dataset: &Dataset, job: &str) -> Producer {
     Producer {
         object_id: "model".into(),
         manifest_digest: format!("digest-{job}"),

@@ -85,13 +85,13 @@ pub fn fts_query_reranker_text(query: &FtsQuery) -> String {
 }
 
 /// column name for reranker relevance score
-pub(crate) const RELEVANCE_SCORE: &str = "_relevance_score";
+pub const RELEVANCE_SCORE: &str = "_relevance_score";
 
-pub(crate) fn relevance_score_field() -> Field {
+pub fn relevance_score_field() -> Field {
     Field::new(RELEVANCE_SCORE, DataType::Float32, false)
 }
 
-pub(crate) fn extract_row_ids<'a>(
+pub fn extract_row_ids<'a>(
     batch: &'a RecordBatch,
     context: &str,
 ) -> Result<&'a UInt64Array> {
@@ -323,7 +323,7 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
 }
 
 /// For each of `row_ids`, the position of its first row in `batch`, or null.
-pub(crate) fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Result<UInt32Array> {
+pub fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Result<UInt32Array> {
     let mut positions = HashMap::new();
     for (position, row_id) in extract_row_ids(batch, "rerank input")?
         .values()
@@ -341,7 +341,7 @@ pub(crate) fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Res
 
 /// The vector fields followed by the FTS-only fields. A field missing from one
 /// side becomes nullable.
-fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
+pub fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
     let mut fields = Vec::with_capacity(vector.fields().len() + 1);
     for field in vector.fields() {
         match fts.field_with_name(field.name()) {
@@ -374,7 +374,7 @@ fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
     Ok(Arc::new(Schema::new_with_metadata(fields, metadata)))
 }
 
-fn align_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+pub fn align_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let columns = schema
         .fields()
         .iter()

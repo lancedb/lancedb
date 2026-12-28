@@ -58,7 +58,7 @@ pub struct RefreshMaterializedViewResult {
     pub version: u64,
 }
 
-fn refresh_lock(uri: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub fn refresh_lock(uri: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         OnceLock::new();
     LOCKS
@@ -283,9 +283,9 @@ async fn replace_fragments(dataset: Dataset, stream: SendableRecordBatchStream) 
     Ok(committed)
 }
 
-const REFRESH_TOKEN_ID: u64 = u64::MAX;
+pub const REFRESH_TOKEN_ID: u64 = u64::MAX;
 
-fn refresh_conflict_filter(dataset: &Dataset) -> Result<KeyExistenceFilter> {
+pub fn refresh_conflict_filter(dataset: &Dataset) -> Result<KeyExistenceFilter> {
     let field_id = dataset
         .schema()
         .fields
@@ -415,7 +415,7 @@ pub(super) fn to_view_batch(
     Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
 }
 
-struct UnnestPlan {
+pub struct UnnestPlan {
     column: String,
     raw_inputs: Vec<String>,
     read_schema: SchemaRef,
@@ -517,7 +517,7 @@ impl UnnestPlan {
     }
 }
 
-fn unnest_generic_list<O: arrow_array::OffsetSizeTrait>(
+pub fn unnest_generic_list<O: arrow_array::OffsetSizeTrait>(
     list: &arrow_array::GenericListArray<O>,
 ) -> Result<(arrow_array::UInt32Array, arrow_array::ArrayRef)> {
     use arrow_array::{Array, UInt32Array, UInt64Array};
@@ -541,7 +541,7 @@ fn unnest_generic_list<O: arrow_array::OffsetSizeTrait>(
     Ok((UInt32Array::from(repeat), elements))
 }
 
-fn unnest_batch(batch: &RecordBatch, list_column: &str) -> Result<RecordBatch> {
+pub fn unnest_batch(batch: &RecordBatch, list_column: &str) -> Result<RecordBatch> {
     use arrow_array::{LargeListArray, ListArray};
     use arrow_select::take::take;
 

@@ -35,7 +35,7 @@ use crate::query::{
 };
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 /// Most rows one offset take asks for. Bounds the request, which lists every
 /// offset, and the rows buffered to restore their order.
@@ -43,22 +43,22 @@ mod tests;
 /// Also bounds the takes of an Embedded table that read text, binary or list
 /// columns. Each take returns one batch, whose 32-bit offsets address 2 GiB per
 /// column, so values averaging up to 512 KiB always fit.
-const MAX_ROWS_PER_TAKE: u64 = 4096;
+pub const MAX_ROWS_PER_TAKE: u64 = 4096;
 
 /// Offset takes in flight at once.
-const CONCURRENT_TAKES: usize = 4;
+pub const CONCURRENT_TAKES: usize = 4;
 
 /// An Embedded table reads a range of at least this many rows in a take of its own.
 ///
 /// Shorter ranges share takes, which merges their requests. On object storage that
 /// is faster than one take per range, while long ranges are faster on their own.
-const LONG_RANGE_ROWS: u64 = 1024;
+pub const LONG_RANGE_ROWS: u64 = 1024;
 
 /// Rows of short ranges after which an Embedded table starts another take.
-const MAX_SHARED_TAKE_ROWS: u64 = 16 * 1024;
+pub const MAX_SHARED_TAKE_ROWS: u64 = 16 * 1024;
 
 /// Takes an Embedded table has in flight at once.
-const CONCURRENT_EMBEDDED_TAKES: usize = 64;
+pub const CONCURRENT_EMBEDDED_TAKES: usize = 64;
 
 /// Contiguous ranges of row offsets to read from one version of a table.
 ///
@@ -77,12 +77,12 @@ pub struct TakeRangesRequest {
 
 /// Part of a requested range, with the range's position in the request.
 #[derive(Debug, Clone)]
-struct Piece {
+pub struct Piece {
     range: usize,
     offsets: Range<u64>,
 }
 
-fn missing_rows(position: usize, range: &Range<u64>, reason: String) -> Error {
+pub fn missing_rows(position: usize, range: &Range<u64>, reason: String) -> Error {
     Error::InvalidInput {
         message: format!(
             "range {position} (offsets {}..{}) names rows that do not exist: {reason}",
@@ -91,7 +91,7 @@ fn missing_rows(position: usize, range: &Range<u64>, reason: String) -> Error {
     }
 }
 
-fn whole_pieces(ranges: &[Range<u64>]) -> Vec<Piece> {
+pub fn whole_pieces(ranges: &[Range<u64>]) -> Vec<Piece> {
     let piece = |(range, offsets): (usize, &Range<u64>)| Piece {
         range,
         offsets: offsets.clone(),
@@ -99,7 +99,7 @@ fn whole_pieces(ranges: &[Range<u64>]) -> Vec<Piece> {
     ranges.iter().enumerate().map(piece).collect()
 }
 
-fn count_rows(pieces: &[Piece]) -> u64 {
+pub fn count_rows(pieces: &[Piece]) -> u64 {
     pieces
         .iter()
         .map(|piece| piece.offsets.end - piece.offsets.start)
@@ -107,7 +107,7 @@ fn count_rows(pieces: &[Piece]) -> u64 {
 }
 
 /// Pack pieces, in order, into takes of at most `max_rows` offsets.
-fn split_into_takes(pieces: &[Piece], max_rows: u64) -> Vec<Vec<Piece>> {
+pub fn split_into_takes(pieces: &[Piece], max_rows: u64) -> Vec<Vec<Piece>> {
     let mut takes = Vec::new();
     let mut take = Vec::new();
     let mut room = max_rows;
@@ -136,7 +136,7 @@ fn split_into_takes(pieces: &[Piece], max_rows: u64) -> Vec<Vec<Piece>> {
 
 /// Group ranges, in order, into the takes an Embedded table runs, each of at most
 /// `max_rows` rows if given.
-fn group_ranges(ranges: &[Range<u64>], max_rows: Option<u64>) -> Vec<Vec<Piece>> {
+pub fn group_ranges(ranges: &[Range<u64>], max_rows: Option<u64>) -> Vec<Vec<Piece>> {
     let mut pieces = whole_pieces(ranges);
     if let Some(max_rows) = max_rows {
         let split = |piece: &Piece| split_into_takes(std::slice::from_ref(piece), max_rows);
@@ -167,7 +167,7 @@ fn group_ranges(ranges: &[Range<u64>], max_rows: Option<u64>) -> Vec<Vec<Piece>>
 }
 
 /// Whether a batch of this type addresses its values with 32-bit offsets.
-fn has_offsets(data_type: &DataType) -> bool {
+pub fn has_offsets(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => true,
         DataType::FixedSizeList(item, _) | DataType::LargeList(item) => {
@@ -261,7 +261,7 @@ pub fn check_offsets(arrays: &[&dyn Array]) -> std::result::Result<(), ArrowErro
 /// Whether a take may have failed because its values need more than 32-bit offsets.
 ///
 /// Arrow and Lance report some overflows by panicking, so a panic counts too.
-fn may_be_too_large(error: &Error) -> bool {
+pub fn may_be_too_large(error: &Error) -> bool {
     // Lance keeps only the message of an Arrow error, or of a panic in its tasks.
     let message = error.to_string();
     [

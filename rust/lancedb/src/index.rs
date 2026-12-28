@@ -29,12 +29,12 @@ use self::{
 };
 
 pub mod scalar;
-pub(crate) mod tokenizer_model;
+pub mod tokenizer_model;
 pub mod vector;
 pub mod waiter;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum AutoIndex {
+pub enum AutoIndex {
     IvfPq(DistanceType),
     IvfFlat(DistanceType),
     BTree,
@@ -43,7 +43,7 @@ pub(crate) enum AutoIndex {
 impl AutoIndex {
     /// Lance indexes multivectors by cosine distance only, and binary vectors
     /// by hamming distance and without PQ only.
-    pub(crate) fn resolve(field: &Field) -> Option<Self> {
+    pub fn resolve(field: &Field) -> Option<Self> {
         match field.data_type() {
             data_type if !supported_vector_data_type(data_type) => {
                 supports_btree_field(field).then_some(Self::BTree)
@@ -58,7 +58,7 @@ impl AutoIndex {
     }
 
     /// The index to build, with default parameters.
-    pub(crate) fn into_index(self) -> Index {
+    pub fn into_index(self) -> Index {
         match self {
             Self::IvfPq(distance_type) => {
                 Index::IvfPq(IvfPqIndexBuilder::default().distance_type(distance_type))
@@ -70,7 +70,7 @@ impl AutoIndex {
         }
     }
 
-    pub(crate) fn unsupported_message(field: &Field) -> String {
+    pub fn unsupported_message(field: &Field) -> String {
         format!(
             "there are no indices supported for the field `{}` with the data type {}",
             field.name(),
@@ -314,7 +314,7 @@ pub struct IndexBuilder {
 }
 
 impl IndexBuilder {
-    pub(crate) fn new(parent: Arc<dyn BaseTable>, columns: Vec<String>, index: Index) -> Self {
+    pub fn new(parent: Arc<dyn BaseTable>, columns: Vec<String>, index: Index) -> Self {
         Self {
             parent,
             index,
@@ -551,7 +551,7 @@ pub enum IndexType {
 }
 
 impl IndexType {
-    pub(crate) fn from_description(
+    pub fn from_description(
         description: &dyn lance_index::traits::IndexDescription,
     ) -> Self {
         let index_type = description.index_type().parse().unwrap_or(Self::Unknown);
@@ -687,14 +687,14 @@ pub struct IndexConfig {
 
 #[skip_serializing_none]
 #[derive(Debug, Deserialize)]
-pub(crate) struct IndexMetadata {
+pub struct IndexMetadata {
     pub metric_type: Option<DistanceType>,
 }
 
 // Deserializes the JSON returned by Dataset::index_statistics().
 #[skip_serializing_none]
 #[derive(Debug, Deserialize)]
-pub(crate) struct IndexStatisticsImpl {
+pub struct IndexStatisticsImpl {
     pub num_indexed_rows: usize,
     pub num_unindexed_rows: usize,
     pub indices: Vec<IndexMetadata>,

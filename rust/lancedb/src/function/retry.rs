@@ -39,7 +39,7 @@ pub struct FunctionErrorRule {
 // An untagged struct variant accepts a JSON object instead of a positional array.
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum ClassificationObject {
+pub enum ClassificationObject {
     Object {
         #[serde(default)]
         retryable: Vec<FunctionErrorRule>,
@@ -64,7 +64,7 @@ impl From<ClassificationObject> for FunctionErrorClassification {
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum RuleObject {
+pub enum RuleObject {
     Object {
         exception_type: Option<String>,
         message_contains: Option<String>,

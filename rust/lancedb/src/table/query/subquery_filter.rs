@@ -58,14 +58,14 @@ use crate::{
 
 use super::subquery_names::{bind_columns, written_table_name};
 
-fn field_has_blob_v2(field: &lance_core::datatypes::Field) -> bool {
+pub fn field_has_blob_v2(field: &lance_core::datatypes::Field) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_has_blob_v2)
 }
 
 /// Mirror `LanceTableProvider`'s field-metadata restoration so bounded
 /// subquery eligibility scans preserve top-level and nested Blob v2 field
 /// annotations exposed to SQL (for example `arrow_metadata(...)`).
-fn restore_field_metadata(
+pub fn restore_field_metadata(
     input: Arc<dyn ExecutionPlan>,
     original: &arrow_schema::Schema,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -170,7 +170,7 @@ fn restore_field_metadata(
 }
 
 #[derive(Debug)]
-struct BoundedDatasetProvider {
+pub struct BoundedDatasetProvider {
     inner: LanceTableProvider,
     dataset: Arc<Dataset>,
     options: QueryExecutionOptions,
@@ -324,7 +324,7 @@ pub(super) fn parse_predicate(sql: &str) -> Option<Expr> {
 // DataFusion can lose UNKNOWN when it lowers membership embedded in a
 // Boolean expression to a mark join. A positive top-level conjunct only
 // retains matches, so FALSE and UNKNOWN are equivalent there.
-fn validate_membership_predicate(predicate: &Expr) -> Result<()> {
+pub fn validate_membership_predicate(predicate: &Expr) -> Result<()> {
     use datafusion::sql::sqlparser::ast::BinaryOperator;
 
     fn positive_conjuncts(expr: &Expr) -> usize {
@@ -357,7 +357,7 @@ fn validate_membership_predicate(predicate: &Expr) -> Result<()> {
 
 /// Replace membership tests with Boolean columns for Lance's scalar planner.
 /// Keep the subqueries intact for DataFusion, which resolves their own scopes.
-struct MembershipSlots<'a> {
+pub struct MembershipSlots<'a> {
     sql: &'a str,
     schema: &'a Schema,
     names: Vec<String>,
@@ -408,7 +408,7 @@ impl VisitorMut for MembershipSlots<'_> {
 // SQLParser's formatter also treats a backslash as an escape, which Lance's
 // tokenizer does not. Double quotes in decoded literals before rendering them
 // so a value such as a backslash followed by an apostrophe round-trips.
-fn render_scalar_sql(mut expr: Expr) -> String {
+pub fn render_scalar_sql(mut expr: Expr) -> String {
     struct EscapeQuotes;
     impl VisitorMut for EscapeQuotes {
         type Break = ();

@@ -26,7 +26,7 @@ use crate::query::{ExecutableQuery, QueryBase};
 use crate::rerankers::{RELEVANCE_SCORE, Reranker, linear_combination};
 
 #[test]
-fn test_validation_and_builders() {
+pub fn test_validation_and_builders() {
     let default = MRRReranker::default();
     assert_eq!(default.weight_vector(), 0.5);
     assert_eq!(default.weight_fts(), 0.5);
@@ -527,7 +527,7 @@ async fn test_mrr_single_mode_not_supported() {
 }
 
 #[test]
-fn test_mrr_multivector_consensus_dedup_and_return_score() {
+pub fn test_mrr_multivector_consensus_dedup_and_return_score() {
     let ranking = |ids: Vec<u64>, names: Vec<&str>, dists: Vec<f32>| {
         RecordBatch::try_from_iter([
             (ROW_ID, Arc::new(UInt64Array::from(ids)) as ArrayRef),
@@ -682,7 +682,7 @@ fn test_mrr_multivector_consensus_dedup_and_return_score() {
 }
 
 #[test]
-fn test_mrr_multivector_preserves_user_score_column() {
+pub fn test_mrr_multivector_preserves_user_score_column() {
     let ranking = |ids: Vec<u64>, scores: Vec<i32>, dists: Vec<f32>| {
         RecordBatch::try_from_iter([
             (ROW_ID, Arc::new(UInt64Array::from(ids)) as ArrayRef),

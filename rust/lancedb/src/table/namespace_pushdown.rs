@@ -40,7 +40,7 @@ use crate::utils::resolve_lance_fts_field_path;
 use crate::{Error, Result};
 
 /// How long a failed write may wait to learn whether it committed.
-const WRITE_ERROR_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WRITE_ERROR_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl NativeTable {
     pub(super) fn namespace_for_pushdown(
@@ -494,7 +494,7 @@ impl NativeTable {
 ///
 /// A lost connection or an unreadable reply has no namespace error code, or one
 /// of these two. Every other code means that the namespace refused the write.
-fn may_have_committed(error: &lance::Error) -> bool {
+pub fn may_have_committed(error: &lance::Error) -> bool {
     find_namespace_error(error)
         .map(NamespaceError::code)
         .is_none_or(|code| matches!(code, ErrorCode::ServiceUnavailable | ErrorCode::Internal))
@@ -514,7 +514,7 @@ async fn write_ipc(mut stream: SendableRecordBatchStream) -> Result<Bytes> {
     Ok(writer.into_inner()?.into())
 }
 
-fn fts_index_request(
+pub fn fts_index_request(
     column: String,
     params: &InvertedIndexParams,
 ) -> Result<CreateTableIndexRequest> {
@@ -550,7 +550,7 @@ fn fts_index_request(
     )
 }
 
-fn vector_index_request(
+pub fn vector_index_request(
     column: String,
     index_type: &str,
     field: &arrow_schema::Field,
@@ -593,7 +593,7 @@ fn vector_index_request(
     build_index_request(column, index_type, options, defaults, supported)
 }
 
-fn build_index_request(
+pub fn build_index_request(
     column: String,
     index_type: &str,
     options: Value,
@@ -622,13 +622,13 @@ fn build_index_request(
     index_options_json(serde_json::from_value(request))
 }
 
-fn index_options_json<T>(result: serde_json::Result<T>) -> Result<T> {
+pub fn index_options_json<T>(result: serde_json::Result<T>) -> Result<T> {
     result.map_err(|error| Error::InvalidInput {
         message: format!("invalid CreateTableIndex options: {error}"),
     })
 }
 
-fn merge_filter(filter: Option<MergeFilter>) -> Result<Option<String>> {
+pub fn merge_filter(filter: Option<MergeFilter>) -> Result<Option<String>> {
     match filter {
         Some(MergeFilter::Sql(sql)) => Ok(Some(sql)),
         Some(MergeFilter::Expr(_)) => Err(unsupported_option(
@@ -639,13 +639,13 @@ fn merge_filter(filter: Option<MergeFilter>) -> Result<Option<String>> {
     }
 }
 
-fn response_version(version: Option<i64>) -> Option<u64> {
+pub fn response_version(version: Option<i64>) -> Option<u64> {
     version
         .filter(|version| *version > 0)
         .map(|version| version as u64)
 }
 
-fn nonnegative(count: i64) -> u64 {
+pub fn nonnegative(count: i64) -> u64 {
     u64::try_from(count).unwrap_or_default()
 }
 

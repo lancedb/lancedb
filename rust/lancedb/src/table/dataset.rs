@@ -37,7 +37,7 @@ pub struct DatasetConsistencyWrapper {
 
 /// The current dataset and whether it is pinned to a specific version.
 #[derive(Debug, Clone)]
-struct DatasetState {
+pub struct DatasetState {
     dataset: Arc<Dataset>,
     /// The handle's branch, independent of the branch of a pinned snapshot.
     tracking_branch: Option<String>,
@@ -62,7 +62,7 @@ impl DatasetState {
 }
 
 #[derive(Debug, Clone)]
-enum ConsistencyMode {
+pub enum ConsistencyMode {
     /// Only update table state when explicitly asked.
     Lazy,
     /// Always check for a new version on every read.
@@ -109,7 +109,7 @@ impl DatasetConsistencyWrapper {
     }
 
     /// Attach the read-freshness baseline that [`update()`](Self::update) raises.
-    pub(crate) fn with_freshness(mut self, freshness: Option<TableFreshness>) -> Self {
+    pub fn with_freshness(mut self, freshness: Option<TableFreshness>) -> Self {
         self.freshness = freshness;
         self
     }
@@ -207,7 +207,7 @@ impl DatasetConsistencyWrapper {
     }
 
     /// The RTE `ShardWriter` cache co-located with this dataset.
-    pub(crate) fn shard_writer(&self) -> &Arc<ShardWriterCache> {
+    pub fn shard_writer(&self) -> &Arc<ShardWriterCache> {
         &self.shard_writer
     }
 
@@ -249,7 +249,7 @@ impl DatasetConsistencyWrapper {
     }
 
     /// The dataset this handle holds now, without a check for a newer version.
-    pub(crate) fn cached(&self) -> Result<Arc<Dataset>> {
+    pub fn cached(&self) -> Result<Arc<Dataset>> {
         Ok(self.state.lock()?.dataset.clone())
     }
 
@@ -934,13 +934,13 @@ async fn validate_branch_identity(
     Ok(())
 }
 
-fn read_only_error() -> Error {
+pub fn read_only_error() -> Error {
     Error::InvalidInput {
         message: "table cannot be modified when a specific version is checked out".into(),
     }
 }
 
-fn branch_switched_error(expected: Option<&str>, actual: Option<&str>) -> Error {
+pub fn branch_switched_error(expected: Option<&str>, actual: Option<&str>) -> Error {
     Error::InvalidInput {
         message: format!(
             "table handle switched from branch '{}' to '{}' while mutation was in progress; \
@@ -976,7 +976,7 @@ async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>>
     Ok(new_arc)
 }
 
-fn unwrap_shared_error(arc: Arc<Error>) -> Error {
+pub fn unwrap_shared_error(arc: Arc<Error>) -> Error {
     match Arc::try_unwrap(arc) {
         Ok(err) => err,
         Err(arc) => Error::Runtime {

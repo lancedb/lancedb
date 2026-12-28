@@ -16,7 +16,7 @@ use crate::{
 use lance_namespace::models::JsonArrowSchema;
 use std::sync::Arc;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct ViewDefinition {
+pub struct ViewDefinition {
     name: String,
     namespace: Vec<String>,
     query: String,
@@ -44,7 +44,7 @@ impl ViewDefinition {
     }
 }
 
-fn created_view_definition(
+pub fn created_view_definition(
     batches: Vec<arrow_array::RecordBatch>,
     namespace: Vec<String>,
 ) -> Result<ViewDefinition> {
@@ -68,13 +68,13 @@ fn created_view_definition(
 }
 
 #[derive(serde::Deserialize)]
-struct ViewMetadata {
+pub struct ViewMetadata {
     name: String,
     query: String,
     schema: JsonArrowSchema,
 }
 
-fn view_definition(metadata: ViewMetadata, namespace: Vec<String>) -> Result<ViewDefinition> {
+pub fn view_definition(metadata: ViewMetadata, namespace: Vec<String>) -> Result<ViewDefinition> {
     let ViewMetadata {
         name,
         query,

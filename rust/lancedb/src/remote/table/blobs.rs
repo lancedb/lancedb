@@ -3,7 +3,7 @@
 
 //! Cloud blob column listing, whole-byte fetch, and seekable HTTP byte-range handles.
 
-mod aggregate;
+pub mod aggregate;
 
 use aggregate::BlobAccumulator;
 use arrow_buffer::{Buffer, OffsetBuffer};
@@ -47,21 +47,21 @@ use super::{
 
 // The Cloud route rejects larger row-id lists. Its separate 64 MiB byte limit
 // is handled by splitting a rejected request below.
-const MAX_FETCH_BLOBS_ROW_IDS: usize = 1024;
-const ROW_OFFSET: &str = "_rowoffset";
-const MAX_FETCH_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_FETCH_BLOBS_ROW_IDS: usize = 1024;
+pub const ROW_OFFSET: &str = "_rowoffset";
+pub const MAX_FETCH_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 // Refresh shortly before expiry so a request does not start with a URL that
 // expires while it is being signed and sent.
-const BLOB_PRESIGN_REFRESH_SKEW: Duration = Duration::from_secs(30);
+pub const BLOB_PRESIGN_REFRESH_SKEW: Duration = Duration::from_secs(30);
 // Retry after a rolling upgrade without probing an older node on every open.
-const BLOB_METADATA_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const DIRECT_RANGE_PART_SIZE: usize = 16 * 1024 * 1024;
+pub const BLOB_METADATA_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+pub const DIRECT_RANGE_PART_SIZE: usize = 16 * 1024 * 1024;
 
-fn is_blob_locations_unavailable(error: &Error) -> bool {
+pub fn is_blob_locations_unavailable(error: &Error) -> bool {
     error.status_code() == Some(StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn is_fetch_blobs_byte_limit_error(error: &Error) -> bool {
+pub fn is_fetch_blobs_byte_limit_error(error: &Error) -> bool {
     matches!(error, Error::Http {
         source,
         status_code: Some(StatusCode::BAD_REQUEST),
@@ -71,14 +71,14 @@ fn is_fetch_blobs_byte_limit_error(error: &Error) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum RangeRequestMode {
+pub enum RangeRequestMode {
     SizeProbe,
     DataRead,
     MetadataRead,
 }
 
 #[async_trait::async_trait]
-trait BlobRangeRequester: Send + Sync + std::fmt::Debug {
+pub trait BlobRangeRequester: Send + Sync + std::fmt::Debug {
     async fn request_range(
         &self,
         range: Range<u64>,
@@ -88,7 +88,7 @@ trait BlobRangeRequester: Send + Sync + std::fmt::Debug {
 }
 
 #[async_trait::async_trait]
-trait BlobRangeReader: Send + Sync + std::fmt::Debug {
+pub trait BlobRangeReader: Send + Sync + std::fmt::Debug {
     async fn read_blob_range(
         &self,
         range: Range<u64>,
@@ -115,7 +115,7 @@ impl<T: BlobRangeRequester> BlobRangeReader for T {
 
 /// Keep the connection slot until the response body has been consumed or dropped.
 #[derive(Debug)]
-struct BlobRangeResponse {
+pub struct BlobRangeResponse {
     request_id: String,
     response: Response,
     _permit: Option<OwnedSemaphorePermit>,
@@ -176,7 +176,7 @@ impl From<(String, Response)> for BlobRangeResponse {
 }
 
 #[derive(Debug)]
-struct TableBlobRangeRequester<S: HttpSend> {
+pub struct TableBlobRangeRequester<S: HttpSend> {
     client: RestfulLanceDbClient<S>,
     path: String,
     version: Option<u64>,
@@ -283,7 +283,7 @@ impl<S: HttpSend> BlobRangeRequester for TableBlobRangeRequester<S> {
 }
 
 #[derive(Debug)]
-struct RemoteBlobState {
+pub struct RemoteBlobState {
     cursor: u64,
     buffer_size: usize,
 }
@@ -298,7 +298,7 @@ impl Default for RemoteBlobState {
 }
 
 #[derive(Debug, Default)]
-struct RemoteBlobBuffer {
+pub struct RemoteBlobBuffer {
     start: u64,
     bytes: Bytes,
 }
@@ -363,7 +363,7 @@ impl RemoteBlobFile {
         Ok(())
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
@@ -528,7 +528,7 @@ impl RemoteBlobFile {
         Ok(state.cursor)
     }
 
-    pub(crate) fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         self.size
     }
 }
@@ -596,7 +596,7 @@ async fn read_blob_body(
     Ok(Bytes::from(bytes))
 }
 
-fn cached_prefix(buffer: &RemoteBlobBuffer, cursor: u64, length: usize) -> Bytes {
+pub fn cached_prefix(buffer: &RemoteBlobBuffer, cursor: u64, length: usize) -> Bytes {
     let Some(offset) = cursor.checked_sub(buffer.start) else {
         return Bytes::new();
     };
@@ -610,11 +610,11 @@ fn cached_prefix(buffer: &RemoteBlobBuffer, cursor: u64, length: usize) -> Bytes
     buffer.bytes.slice(offset..end)
 }
 
-fn remote_blob_error(error: impl std::fmt::Display) -> lance_core::Error {
+pub fn remote_blob_error(error: impl std::fmt::Display) -> lance_core::Error {
     lance_core::Error::io(format!("remote blob read failed: {error}"))
 }
 
-fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.strip_prefix("bytes ")?;
     let (range, total) = value.split_once('/')?;
     let (start, end) = range.split_once('-')?;
@@ -622,14 +622,14 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// Parse the total from an unsatisfied-range header, `bytes */{total}`.
-fn parse_unsatisfied_content_range(value: &str) -> Option<u64> {
+pub fn parse_unsatisfied_content_range(value: &str) -> Option<u64> {
     value.strip_prefix("bytes */")?.parse().ok()
 }
 
 /// Validate a partial response against the requested range and blob size.
 ///
 /// Reject `200 OK` because it may contain the entire object.
-fn validate_partial_response(
+pub fn validate_partial_response(
     response: &Response,
     expected: Range<u64>,
     size: u64,
@@ -640,7 +640,7 @@ fn validate_partial_response(
 /// Validate a direct object-store response whose `Content-Range` uses physical
 /// offsets in a shared sidecar. The object may be larger than the logical blob;
 /// only its total must cover the full logical value.
-fn validate_physical_content_range(
+pub fn validate_physical_content_range(
     response: &Response,
     expected: Range<u64>,
     base_offset: u64,
@@ -658,7 +658,7 @@ fn validate_physical_content_range(
     validate_content_range(response, start, end - 1, minimum_total, false)
 }
 
-fn validate_content_range(
+pub fn validate_content_range(
     response: &Response,
     expected_start: u64,
     expected_end: u64,
@@ -694,7 +694,7 @@ fn validate_content_range(
 }
 
 #[derive(Deserialize)]
-struct BlobLocationSource {
+pub struct BlobLocationSource {
     url: String,
     #[serde(default)]
     expires_at_unix_secs: Option<u64>,
@@ -712,7 +712,7 @@ impl BlobLocationSource {
 }
 
 #[derive(Hash, PartialEq, Eq)]
-enum BlobLocationSnapshot {
+pub enum BlobLocationSnapshot {
     Guarded(String),
     Descriptor {
         uri: String,
@@ -722,7 +722,7 @@ enum BlobLocationSnapshot {
 }
 
 #[derive(Hash, PartialEq, Eq)]
-struct BlobLocationScope {
+pub struct BlobLocationScope {
     table: String,
     column: String,
     branch: Option<String>,
@@ -731,10 +731,10 @@ struct BlobLocationScope {
     headers: [u8; 32],
 }
 
-type CachedBlobLocationKey = (Arc<BlobLocationScope>, u64);
+pub type CachedBlobLocationKey = (Arc<BlobLocationScope>, u64);
 
 #[derive(Clone)]
-struct CachedBlobLocation {
+pub struct CachedBlobLocation {
     source: Arc<BlobLocationSource>,
     offset: u64,
     size: u64,
@@ -750,7 +750,7 @@ impl Default for BlobLocationCache {
     }
 }
 
-fn blob_location_header_digest(headers: &header::HeaderMap) -> [u8; 32] {
+pub fn blob_location_header_digest(headers: &header::HeaderMap) -> [u8; 32] {
     // Per-request tracing must not fragment the authorization-sensitive cache.
     let mut entries: Vec<_> = headers
         .iter()
@@ -769,7 +769,7 @@ fn blob_location_header_digest(headers: &header::HeaderMap) -> [u8; 32] {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum BlobLocationItem {
+pub enum BlobLocationItem {
     Presigned {
         source_index: usize,
         offset: u64,
@@ -784,7 +784,7 @@ enum BlobLocationItem {
     },
 }
 
-struct ResolvedBlobLocations {
+pub struct ResolvedBlobLocations {
     sources: Vec<Arc<BlobLocationSource>>,
     items: Vec<Option<BlobLocationItem>>,
     version: u64,
@@ -792,14 +792,14 @@ struct ResolvedBlobLocations {
 }
 
 #[derive(Deserialize)]
-struct BlobLocationsBody {
+pub struct BlobLocationsBody {
     sources: Vec<BlobLocationSource>,
     items: Vec<Option<BlobLocationItem>>,
 }
 
 /// One pinned table/column position used to resolve or refresh Blob locations.
 #[derive(Clone)]
-struct BlobLocationsContext<S: HttpSend> {
+pub struct BlobLocationsContext<S: HttpSend> {
     client: RestfulLanceDbClient<S>,
     identifier: String,
     table_name: String,
@@ -1121,7 +1121,7 @@ impl<S: HttpSend> BlobLocationsContext<S> {
     }
 }
 
-fn blob_location_snapshot(
+pub fn blob_location_snapshot(
     response: &Response,
     request_id: &str,
     expected_version: Option<u64>,
@@ -1160,7 +1160,7 @@ fn blob_location_snapshot(
     Ok((version, identity.to_owned()))
 }
 
-fn decode_inline_data(data_base64: &str, expected_size: u64) -> Result<Bytes> {
+pub fn decode_inline_data(data_base64: &str, expected_size: u64) -> Result<Bytes> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64)
@@ -1180,7 +1180,7 @@ fn decode_inline_data(data_base64: &str, expected_size: u64) -> Result<Bytes> {
 }
 
 #[derive(Clone)]
-enum PresignedBlobState {
+pub enum PresignedBlobState {
     Presigned {
         source: Arc<BlobLocationSource>,
         base_offset: u64,
@@ -1191,7 +1191,7 @@ enum PresignedBlobState {
     Proxy,
 }
 
-struct PresignedBlobRangeRequester<S: HttpSend> {
+pub struct PresignedBlobRangeRequester<S: HttpSend> {
     context: BlobLocationsContext<S>,
     row_id: u64,
     logical_size: u64,
@@ -1515,7 +1515,7 @@ impl<S: HttpSend> BlobRangeReader for PresignedBlobRangeRequester<S> {
     }
 }
 
-fn unix_now_secs() -> u64 {
+pub fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
@@ -3705,7 +3705,7 @@ impl<S: HttpSend> RemoteTable<S> {
 
 /// Snapshot passed from descriptor selection to location resolution and byte reads.
 #[derive(Clone)]
-struct BlobFileSnapshot {
+pub struct BlobFileSnapshot {
     read: ReadSnapshot,
     identity: Option<String>,
     // Legacy row-ID queries lack the snapshot and metadata-only probe contract.
@@ -3745,7 +3745,7 @@ impl BlobFileSnapshot {
 
 /// What a blob v2 descriptor says about a row's size.
 #[derive(Debug, Clone, Copy)]
-enum DescriptorSize {
+pub enum DescriptorSize {
     Null,
     /// The metadata-only route resolves lengths without returning storage kinds.
     Proxy(u64),
@@ -3760,13 +3760,13 @@ enum DescriptorSize {
 
 /// A resolved handle candidate. `requester` is `None` only when the server
 /// resolved a non-null descriptor to null, which is a protocol error.
-struct ResolvedBlobHandle {
+pub struct ResolvedBlobHandle {
     size: u64,
     requester: Option<Arc<dyn BlobRangeReader>>,
 }
 
 /// A row's resolved backing object for a large range request.
-enum BlobRangeLocation {
+pub enum BlobRangeLocation {
     Null,
     Presigned {
         source: Arc<BlobLocationSource>,
@@ -3778,7 +3778,7 @@ enum BlobRangeLocation {
 
 /// Blob kinds that M1 may read directly. Inline bytes stay on the proxy route,
 /// and External URIs keep their existing authority and lifecycle.
-fn is_direct_blob_kind(kind: BlobKind) -> bool {
+pub fn is_direct_blob_kind(kind: BlobKind) -> bool {
     matches!(
         kind,
         BlobKind::Dedicated | BlobKind::Packed | BlobKind::Managed | BlobKind::ManagedWithBase
@@ -3786,7 +3786,7 @@ fn is_direct_blob_kind(kind: BlobKind) -> bool {
 }
 
 /// The `kind` and `size` children of a blob v2 descriptor array.
-struct BlobDescriptorSizes<'a> {
+pub struct BlobDescriptorSizes<'a> {
     descriptors: &'a StructArray,
     kinds: &'a UInt8Array,
     sizes: &'a UInt64Array,
@@ -3818,7 +3818,7 @@ impl<'a> BlobDescriptorSizes<'a> {
 
 /// Resolve a flat or dotted nested column and its enclosing struct arrays from
 /// a projected batch. Returns `Ok(None)` when the path is missing from `batch`.
-fn resolve_projected_column<'a>(
+pub fn resolve_projected_column<'a>(
     batch: &'a RecordBatch,
     column: &str,
 ) -> Result<
@@ -3862,7 +3862,7 @@ fn resolve_projected_column<'a>(
 }
 
 /// Resolve a descriptor and its containing structs from a projected batch.
-fn offset_blob_descriptors<'a>(
+pub fn offset_blob_descriptors<'a>(
     batch: &'a RecordBatch,
     column: &str,
 ) -> Result<(BlobDescriptorSizes<'a>, Vec<&'a StructArray>)> {
@@ -3881,14 +3881,14 @@ fn offset_blob_descriptors<'a>(
     Ok((descriptors, parents))
 }
 
-enum BatchValue {
+pub enum BatchValue {
     Unresolved,
     Null,
     Owned(Bytes),
     Proxy(usize),
 }
 
-fn finish_mixed_batch(
+pub fn finish_mixed_batch(
     slots: Vec<BatchValue>,
     proxy_array: Option<LargeBinaryArray>,
     proxy_count: usize,
@@ -3956,7 +3956,7 @@ fn finish_mixed_batch(
     Ok(builder.finish())
 }
 
-fn insert_blob_range_locations(
+pub fn insert_blob_range_locations(
     locations: &mut HashMap<u64, BlobRangeLocation>,
     chunk: &[u64],
     resolved: &ResolvedBlobLocations,
@@ -4052,7 +4052,7 @@ async fn probe_blob_metadata_size(requester: &impl BlobRangeRequester) -> Result
         })
 }
 
-fn blob_response_version(response: &Response, request_id: &str) -> Result<u64> {
+pub fn blob_response_version(response: &Response, request_id: &str) -> Result<u64> {
     response
         .headers()
         .get(&VERSION_HEADER)
@@ -4157,7 +4157,7 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
 }
 
 #[cfg(test)]
-mod freshness_tests;
+pub mod freshness_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8754,6 +8754,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod concurrency_test;
+pub mod concurrency_test;
 #[cfg(test)]
-mod multichunk_test;
+pub mod multichunk_test;

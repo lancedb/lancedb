@@ -32,13 +32,13 @@ pub enum AlignListCast {
 }
 
 impl AlignListCast {
-    pub(crate) fn new(from: &DataType, to: &DataType) -> Option<Self> {
+    pub fn new(from: &DataType, to: &DataType) -> Option<Self> {
         Self::new_with_mapping(from, to, false)
     }
 
     /// Plan alignment for DataFusion's nested cast, which matches struct
     /// children by name and fills missing destination children with nulls.
-    pub(crate) fn new_for_datafusion(from: &DataType, to: &DataType) -> Option<Self> {
+    pub fn new_for_datafusion(from: &DataType, to: &DataType) -> Option<Self> {
         Self::new_with_mapping(from, to, true)
     }
 
@@ -174,7 +174,7 @@ impl AlignListCast {
             .collect()
     }
 
-    pub(crate) fn prepare(&self, array: ArrayRef) -> Result<ArrayRef, ArrowError> {
+    pub fn prepare(&self, array: ArrayRef) -> Result<ArrayRef, ArrowError> {
         self.prepare_values(array, None)
     }
 
@@ -379,7 +379,7 @@ pub fn strict_cast_with_aligned_lists(
     cast_with_options(array, to, &options)
 }
 
-fn cast_with_options(
+pub fn cast_with_options(
     array: &ArrayRef,
     to: &DataType,
     options: &CastOptions,

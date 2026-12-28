@@ -35,33 +35,33 @@ use crate::remote::client::{ClientConfig, TlsConfig};
 use crate::remote::retry::ResolvedRetryConfig;
 use crate::sql::{Query, QueryDescription, QueryHandle, QueryStatus};
 
-mod function;
+pub mod function;
 pub(super) mod materialized_view;
-mod objects;
+pub mod objects;
 pub(super) use objects::description;
 pub(super) mod receipt;
-mod secret;
+pub mod secret;
 pub(super) use secret::SecretWriteOperation;
-mod stream;
-mod view;
+pub mod stream;
+pub mod view;
 
-const PREWARM_AZURE_HINT_CAPABILITY: &str = "lancedb.prewarm.azure_storage_account_name";
+pub const PREWARM_AZURE_HINT_CAPABILITY: &str = "lancedb.prewarm.azure_storage_account_name";
 
 use stream::{StreamingQuery, StreamingQueryHandle, Submission};
 
-const DEFAULT_SQL_PORT: u16 = 10025;
-const DEFAULT_SQL_TLS_PORT: u16 = 10026;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
-const AUTOMATIC_CANCELLATION_TIMEOUT: Duration = Duration::from_secs(5);
-const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(1);
-const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_SQL_TIMEOUT: Duration = Duration::from_secs(99_999_999 * 60 * 60);
-const MAX_SQL_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
-const SQL_JOB_ID_METADATA_KEY: &str = "x-lancedb-sql-job-id";
-const TERMINAL_QUERY_RETENTION: Duration = Duration::from_secs(300);
-const ABANDONED_QUERY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-const FUNCTION_SQL_ENDPOINT_HINT: &str = "\nFunction registration requires Flight SQL. \
+pub const DEFAULT_SQL_PORT: u16 = 10025;
+pub const DEFAULT_SQL_TLS_PORT: u16 = 10026;
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
+pub const AUTOMATIC_CANCELLATION_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(1);
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub const MAX_SQL_TIMEOUT: Duration = Duration::from_secs(99_999_999 * 60 * 60);
+pub const MAX_SQL_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
+pub const SQL_JOB_ID_METADATA_KEY: &str = "x-lancedb-sql-job-id";
+pub const TERMINAL_QUERY_RETENTION: Duration = Duration::from_secs(300);
+pub const ABANDONED_QUERY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+pub const FUNCTION_SQL_ENDPOINT_HINT: &str = "\nFunction registration requires Flight SQL. \
     If your cluster publishes a Flight SQL endpoint, pass its URI as sql_host_override \
     and verify that your client can reach it. If no endpoint is published, check the \
     Public SQL or PrivateLink SQL setting for your network.";
@@ -72,20 +72,20 @@ pub(super) struct SqlClient {
     queries: Arc<QueryRegistry>,
 }
 
-struct SubmittedQuery {
+pub struct SubmittedQuery {
     query: Query,
     materialized_view_job_handle_supported: bool,
 }
 
 #[derive(Clone, Copy)]
-enum SqlSubmission {
+pub enum SqlSubmission {
     Query,
     FunctionRegistration,
     MaterializedViewJob,
 }
 
 #[derive(Clone)]
-struct SqlClientInner {
+pub struct SqlClientInner {
     database: String,
     database_prefix: Option<String>,
     api_key: String,
@@ -98,26 +98,26 @@ struct SqlClientInner {
     endpoint_hint: &'static str,
 }
 
-struct SqlConnection {
+pub struct SqlConnection {
     // FlightClient does not expose its transport. Cancellation retains the channel so it can
     // install a per-call interceptor that records whether a request was dispatched.
     channel: Channel,
     client: FlightServiceClient<Channel>,
 }
 
-struct ResultEndpointStream {
+pub struct ResultEndpointStream {
     stream: FlightRecordBatchStream,
     request_id: String,
     read_timeout: Duration,
     job_id: Option<String>,
 }
 
-struct PollResult {
+pub struct PollResult {
     info: PollInfo,
     job_id: Option<String>,
 }
 
-struct PreparedSqlResult {
+pub struct PreparedSqlResult {
     schema: SchemaRef,
     next_endpoint: usize,
     endpoint_stream: Option<ResultEndpointStream>,
@@ -133,18 +133,18 @@ impl ResultEndpointStream {
     }
 }
 
-enum CancelOutcome {
+pub enum CancelOutcome {
     Status(CancelStatus),
     NotFound(String),
 }
 
-struct CancelAttempt {
+pub struct CancelAttempt {
     dispatched: Arc<AtomicBool>,
     unresolved: Arc<AtomicBool>,
     resolved: bool,
 }
 
-struct ResultStartGuard<'a> {
+pub struct ResultStartGuard<'a> {
     started: &'a AtomicBool,
     committed: bool,
 }
@@ -827,7 +827,7 @@ impl SqlClientInner {
 
 /// A submitted query as the connection remembers it.
 #[derive(Clone)]
-enum RegisteredQuery {
+pub enum RegisteredQuery {
     Polled(Arc<RemoteQuery>),
     Streamed(Arc<StreamingQuery>),
 }
@@ -857,7 +857,7 @@ impl RegisteredQuery {
     }
 }
 
-struct QueryRegistry {
+pub struct QueryRegistry {
     queries: StdMutex<HashMap<Uuid, RegisteredQuery>>,
 }
 
@@ -890,7 +890,7 @@ impl QueryRegistry {
     }
 }
 
-struct RemoteQuery {
+pub struct RemoteQuery {
     id: Uuid,
     job_id: StdMutex<Option<String>>,
     client: Arc<SqlClientInner>,
@@ -912,7 +912,7 @@ struct RemoteQuery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueryLifecycle {
+pub enum QueryLifecycle {
     Running,
     Ready,
     Cancelling,
@@ -1578,7 +1578,7 @@ impl RemoteQuery {
     }
 }
 
-struct CancelQueryOnDrop(Arc<RemoteQuery>);
+pub struct CancelQueryOnDrop(Arc<RemoteQuery>);
 
 impl Drop for CancelQueryOnDrop {
     fn drop(&mut self) {
@@ -1586,7 +1586,7 @@ impl Drop for CancelQueryOnDrop {
     }
 }
 
-struct RemoteQueryHandle {
+pub struct RemoteQueryHandle {
     query: Arc<RemoteQuery>,
     result_started: AtomicBool,
 }
@@ -1697,13 +1697,13 @@ impl QueryHandle for RemoteQueryHandle {
     }
 }
 
-fn sql_result_timeout() -> Error {
+pub fn sql_result_timeout() -> Error {
     Error::Runtime {
         message: "SQL query result timed out".to_string(),
     }
 }
 
-fn sql_result_stream<G: Send + 'static>(
+pub fn sql_result_stream<G: Send + 'static>(
     receiver: mpsc::Receiver<Result<RecordBatch>>,
     schema: SchemaRef,
     deadline: Option<tokio::time::Instant>,
@@ -1740,7 +1740,7 @@ fn sql_result_stream<G: Send + 'static>(
     Box::pin(SimpleRecordBatchStream::new(stream, schema))
 }
 
-fn query_description(
+pub fn query_description(
     id: Uuid,
     job_id: Option<String>,
     poll_info: &PollInfo,
@@ -1765,7 +1765,7 @@ fn query_description(
     })
 }
 
-fn sql_job_id_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+pub fn sql_job_id_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
     metadata
         .get(SQL_JOB_ID_METADATA_KEY)
         .and_then(|value| value.to_str().ok())
@@ -1773,7 +1773,7 @@ fn sql_job_id_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<S
         .map(str::to_owned)
 }
 
-fn sql_job_id_from_schema(schema: &Schema) -> Option<String> {
+pub fn sql_job_id_from_schema(schema: &Schema) -> Option<String> {
     schema
         .metadata()
         .get(SQL_JOB_ID_METADATA_KEY)
@@ -1795,7 +1795,7 @@ pub(super) fn attach_sql_job_id(
     Box::pin(SimpleRecordBatchStream::new(stream, schema))
 }
 
-fn query_expiration(poll_info: &PollInfo) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+pub fn query_expiration(poll_info: &PollInfo) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     poll_info
         .expiration_time
         .as_ref()
@@ -1811,12 +1811,12 @@ fn query_expiration(poll_info: &PollInfo) -> Result<Option<chrono::DateTime<chro
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SqlTarget {
+pub struct SqlTarget {
     uri: String,
     tls: bool,
 }
 
-fn resolve_sql_host_override(
+pub fn resolve_sql_host_override(
     host_override: Option<&str>,
     sql_host_override: Option<&str>,
     endpoint_hint: &str,
@@ -1857,7 +1857,7 @@ fn resolve_sql_host_override(
     })
 }
 
-fn normalize_sql_host_override(uri: &str) -> Result<SqlTarget> {
+pub fn normalize_sql_host_override(uri: &str) -> Result<SqlTarget> {
     let parsed = url::Url::parse(uri).map_err(|err| Error::InvalidInput {
         message: format!("Invalid sql_host_override: {err}"),
     })?;
@@ -1893,7 +1893,7 @@ fn normalize_sql_host_override(uri: &str) -> Result<SqlTarget> {
     })
 }
 
-fn explicit_port(uri: &str) -> Option<u16> {
+pub fn explicit_port(uri: &str) -> Option<u16> {
     let authority = uri.split_once("://")?.1.split(['/', '?', '#']).next()?;
     let suffix = if authority.starts_with('[') {
         authority.split_once(']')?.1.strip_prefix(':')?
@@ -1903,7 +1903,7 @@ fn explicit_port(uri: &str) -> Option<u16> {
     suffix.parse().ok()
 }
 
-fn validate_endpoint_url(parsed: &url::Url, name: &str) -> Result<()> {
+pub fn validate_endpoint_url(parsed: &url::Url, name: &str) -> Result<()> {
     if parsed.host_str().is_none() {
         return Err(Error::InvalidInput {
             message: format!("{name} must include a hostname"),
@@ -1923,7 +1923,7 @@ fn validate_endpoint_url(parsed: &url::Url, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn endpoint_uri(scheme: &str, host: &str, port: u16) -> String {
+pub fn endpoint_uri(scheme: &str, host: &str, port: u16) -> String {
     if host.contains(':') {
         let host = host
             .strip_prefix('[')
@@ -1978,7 +1978,7 @@ async fn connect_channel(
         })
 }
 
-fn tls_config(config: Option<&TlsConfig>) -> Result<ClientTlsConfig> {
+pub fn tls_config(config: Option<&TlsConfig>) -> Result<ClientTlsConfig> {
     let mut tls = ClientTlsConfig::new().with_enabled_roots();
     if let Some(config) = config {
         if !config.assert_hostname {
@@ -2013,7 +2013,7 @@ fn tls_config(config: Option<&TlsConfig>) -> Result<ClientTlsConfig> {
     Ok(tls)
 }
 
-fn client_with_headers(
+pub fn client_with_headers(
     client: FlightServiceClient<Channel>,
     headers: &HeaderMap,
 ) -> Result<FlightClient> {
@@ -2031,14 +2031,14 @@ fn client_with_headers(
     Ok(client)
 }
 
-fn merge_headers(destination: &mut HeaderMap, source: &HashMap<String, String>) -> Result<()> {
+pub fn merge_headers(destination: &mut HeaderMap, source: &HashMap<String, String>) -> Result<()> {
     for (key, value) in source {
         insert_header(destination, key, value)?;
     }
     Ok(())
 }
 
-fn insert_header(headers: &mut HeaderMap, key: &str, value: &str) -> Result<()> {
+pub fn insert_header(headers: &mut HeaderMap, key: &str, value: &str) -> Result<()> {
     let key = HeaderName::from_bytes(key.as_bytes()).map_err(|err| Error::InvalidInput {
         message: format!("Invalid SQL metadata key {key:?}: {err}"),
     })?;
@@ -2049,7 +2049,7 @@ fn insert_header(headers: &mut HeaderMap, key: &str, value: &str) -> Result<()> 
     Ok(())
 }
 
-fn validate_namespace_path(path: &[String]) -> Result<()> {
+pub fn validate_namespace_path(path: &[String]) -> Result<()> {
     for component in path {
         if component.is_empty()
             || !component.is_ascii()
@@ -2064,14 +2064,14 @@ fn validate_namespace_path(path: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn poll_retry_delay(config: &ResolvedRetryConfig, retry_count: u8) -> Duration {
+pub fn poll_retry_delay(config: &ResolvedRetryConfig, retry_count: u8) -> Duration {
     let exponent = i32::from(retry_count.saturating_sub(1).min(16));
     let backoff = config.backoff_factor * 2.0_f32.powi(exponent);
     let jitter = rand::random::<f32>() * config.backoff_jitter;
     Duration::from_secs_f32((backoff + jitter).clamp(MIN_POLL_INTERVAL.as_secs_f32(), 60.0))
 }
 
-fn cancellation_status_is_ambiguous(code: tonic::Code) -> bool {
+pub fn cancellation_status_is_ambiguous(code: tonic::Code) -> bool {
     matches!(
         code,
         tonic::Code::Cancelled
@@ -2083,7 +2083,7 @@ fn cancellation_status_is_ambiguous(code: tonic::Code) -> bool {
     )
 }
 
-fn resolve_timeout(
+pub fn resolve_timeout(
     configured: Option<Duration>,
     env_name: &str,
     default: Option<Duration>,
@@ -2120,7 +2120,7 @@ async fn with_overall_timeout<T>(
     }
 }
 
-fn sql_error(request_id: &str, error: impl std::fmt::Display) -> Error {
+pub fn sql_error(request_id: &str, error: impl std::fmt::Display) -> Error {
     Error::Runtime {
         message: format!("SQL error (request_id={request_id}): {error}"),
     }
@@ -2184,4 +2184,4 @@ pub(super) fn sql_status_error(request_id: &str, status: &tonic::Status) -> Erro
 
 #[cfg(test)]
 #[path = "sql_test.rs"]
-mod tests;
+pub mod tests;
