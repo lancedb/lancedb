@@ -334,7 +334,7 @@ pub async fn take_offsets(
 }
 
 /// Collect the stream into one batch, checking offset widths before concatenating.
-pub(crate) async fn collect_batch(stream: SendableRecordBatchStream) -> Result<RecordBatch> {
+pub async fn collect_batch(stream: SendableRecordBatchStream) -> Result<RecordBatch> {
     let schema = stream.schema();
     let batches = stream.try_collect::<Vec<_>>().await?;
     Ok(match batches.as_slice() {
