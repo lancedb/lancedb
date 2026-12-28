@@ -153,10 +153,70 @@ def _arrow_from_list(data: list) -> pa.Table:
     if isinstance(data[0], pa.RecordBatch):
         return pa.Table.from_batches(data)
 
-    table = pa.Table.from_pylist(data)
+    table = _infer_table(data)
     # The inferred types tell which columns may hold NumPy times.
     rows = _rows_without_unit_multipliers(data, table.schema)
-    return table if rows is data else pa.Table.from_pylist(rows)
+    return table if rows is data else _infer_table(rows)
+
+
+def _promote_uint64_vectors(values, *, multi: bool, name=None):
+    """Return a replacement column only if an unsigned vector would wrap."""
+    result = None
+    for i, value in enumerate(values):
+        if name is not None:
+            value = value.get(name)
+        if multi and isinstance(value, (list, tuple, np.ndarray)):
+            promoted = _promote_uint64_vectors(value, multi=False)
+            if promoted is None:
+                continue
+        elif (
+            isinstance(value, np.ndarray)
+            and value.dtype.kind == "u"
+            and value.itemsize == 8
+            and value.size
+            and int(value.max()) >= 2**63
+        ):
+            promoted = value.astype(np.float64)
+        else:
+            continue
+        if result is None:
+            result = (
+                [row.get(name) for row in values] if name is not None else list(values)
+            )
+        result[i] = promoted
+    return result
+
+
+def _infer_table(data: Any) -> pa.Table:
+    """Infer Arrow types for dict rows or a DataFrame, preserving unsigned vectors."""
+    is_rows = isinstance(data, list)
+    table = (
+        pa.Table.from_pylist(data)
+        if is_rows
+        else pa.Table.from_pandas(data, preserve_index=False)
+    )
+    # PyArrow can read uint64 arrays through int64 when inferring a floating
+    # list, turning 2**64 - 1 into -1.0. Only rebuild affected floating lists
+    # so integer-only columns keep their full precision.
+    names = list(data[0]) if is_rows and data else []
+    for i, field in enumerate(table.schema):
+        if not pa.types.is_list(field.type):
+            continue
+        item = field.type.value_type
+        multi = pa.types.is_list(item)
+        if not pa.types.is_floating(item.value_type if multi else item):
+            continue
+        if is_rows:
+            promoted = _promote_uint64_vectors(data, multi=multi, name=names[i])
+        else:
+            values = data.iloc[:, i]
+            if values.dtype != object:
+                continue
+            promoted = _promote_uint64_vectors(values, multi=multi)
+        if promoted is not None:
+            column = pa.array(promoted, type=field.type, from_pandas=not is_rows)
+            table = table.set_column(i, field, column)
+    return table
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:

@@ -86,6 +86,7 @@ from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
     _empty_table_for_schema,
+    _infer_table,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
     to_arrow,
@@ -1074,7 +1075,7 @@ def _blob_input_to_arrow(
             return None
         values = {name: [row.get(name) for row in data] for name in names}
         rows = [{**row, **{name: None for name in names}} for row in data]
-        table = pa.Table.from_pylist(rows)
+        table = _infer_table(rows)
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         names = {
             field.name
@@ -1092,8 +1093,8 @@ def _blob_input_to_arrow(
             ]
             for name in names
         }
-        table = pa.Table.from_pandas(
-            data.assign(**{name: None for name in names}), preserve_index=False
+        table = _infer_table(
+            data.assign(**{name: None for name in names})
         ).replace_schema_metadata(None)
     else:
         return None
@@ -1761,13 +1762,9 @@ def _rows_to_arrow(
             use_target_for_nulls=use_target_for_nulls,
         )
         if table is None and (map_values or keep_nanoseconds or uint64_names):
-            table = (
-                pa.Table.from_pylist(rest)
-                if is_rows
-                else pa.Table.from_pandas(
-                    rest, preserve_index=False
-                ).replace_schema_metadata(None)
-            )
+            table = _infer_table(rest)
+            if is_frame:
+                table = table.replace_schema_metadata(None)
         return rest, map_values, table
 
     try:
@@ -1822,9 +1819,7 @@ def _rows_to_reader(
         )
         if table is not None:
             return table
-        if isinstance(data, list):
-            return pa.Table.from_pylist(data)
-        return pa.Table.from_pandas(data, preserve_index=False)
+        return _infer_table(data)
 
     table = convert(data)
     # The converted types tell which columns may hold NumPy times.
