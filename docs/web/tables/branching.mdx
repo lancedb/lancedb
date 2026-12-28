@@ -61,6 +61,9 @@ the end of this page lays out when to reach for each.
 <Note>
 Branches are supported on local and namespace-backed tables in LanceDB Embedded,
 as well as on LanceDB Enterprise tables.
+On an Embedded table with [RTE](/ingestion/realtime-write) enabled, creating a
+branch fails while the RTE holds rows that have not been merged into the base
+table, because the branch would lack them.
 </Note>
 
 ## Connect to a table {#connect-to-a-table}

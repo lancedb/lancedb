@@ -1601,11 +1601,18 @@ impl BaseTable for NativeTable {
         name: &str,
         from: lance::dataset::refs::Ref,
     ) -> Result<Arc<dyn BaseTable>> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
         Self::validate_branch_name(name, "branch name")?;
         if let lance::dataset::refs::Ref::Version(Some(from_branch), _) = &from {
             Self::validate_branch_name(from_branch, "from_ref")?;
         }
         let mut ds = (*self.dataset.get().await?).clone();
+        // A branch starts with an empty MemWAL, so it would lack unmerged rows.
+        let source = ds.checkout_version(from.clone()).await?;
+        if let Some(details) = source.mem_wal_index_details().await? {
+            merge::lsm::ensure_mem_wal_merged(&source, &details).await?;
+        }
         let branch_ds = ds.create_branch(name, from, None).await?;
         self.bump_freshness();
         let dataset = dataset::DatasetConsistencyWrapper::new_latest(

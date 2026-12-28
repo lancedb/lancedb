@@ -243,7 +243,11 @@ pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
 /// Reading the WAL tip catches rows a live writer in another process has
 /// acknowledged but not flushed. A write that lands after this check is not
 /// caught.
-async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) -> Result<()> {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) async fn ensure_mem_wal_merged(
+    dataset: &Dataset,
+    details: &MemWalIndexDetails,
+) -> Result<()> {
     let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
     if shard_ids.is_empty() {
         return Ok(());
@@ -311,9 +315,9 @@ async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) 
     }
     Err(Error::InvalidInput {
         message: format!(
-            "disable_rte: the RTE holds rows that have not been merged into the base \
-             table and would be lost if it were removed ({}); disable_rte is only \
-             allowed before any rows have been written through the RTE",
+            "the RTE holds rows that have not been merged into the base table ({}); \
+             disable_rte would lose them and a new branch would lack them, so both are \
+             only allowed before any rows have been written through the RTE",
             pending.join("; ")
         ),
     })
