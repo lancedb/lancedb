@@ -449,6 +449,17 @@ def test_rrf_accepts_finite_k():
     )
 
 
+@pytest.mark.parametrize("k", [np.int8(60), np.uint8(60)])
+def test_rrf_numpy_integer_k_does_not_overflow_at_later_ranks(k):
+    results = pa.table({"id": range(200)})
+
+    reranked = RRFReranker(K=k).rerank_vector("query", results)
+
+    assert reranked["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / (60 + rank) for rank in range(1, 201)]
+    )
+
+
 def test_rrf_reranker(tmp_path):
     reranker = RRFReranker()
     _run_test_hybrid_reranker(reranker, tmp_path)
