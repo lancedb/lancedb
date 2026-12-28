@@ -93,10 +93,15 @@ signature, runtime, optional secret bindings, and result stability produced by
 the SDK's registration request. Omit its `name` property because the SQL
 identifier supplies it. Escape apostrophes in the JSON as doubled apostrophes.
 
+{/*
+Draft until both the Python SDK and LanceDB Enterprise support this option
+in published releases.
+
 The optional top-level JSON field `inline_init_timeout_seconds` limits cold
 initialization for inline Python calls. It accepts an integer from 1 to 1200
 seconds and defaults to 1200. It is independent of `row_timeout_seconds`
 and the refresh initialization timeout.
+*/}
 
 By default, the command waits for its internal image-build job to publish the
 version, then returns one UTF-8 `definition` column containing FunctionVersion
