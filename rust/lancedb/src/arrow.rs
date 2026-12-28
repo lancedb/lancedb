@@ -721,8 +721,12 @@ mod serde_tests {
 #[cfg(all(test, feature = "polars"))]
 mod tests {
     use super::SendableRecordBatchStream;
+    use crate::Error;
     use crate::arrow::{IntoPolars, PolarsDataFrameRecordBatchReader, SimpleRecordBatchStream};
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
     use polars::df;
+    use std::sync::Arc;
 
     fn get_record_batch_reader_from_polars() -> Box<dyn arrow_array::RecordBatchReader + Send> {
         let df1 = df!("string" => &["ab"], "int" => &[1], "float" => &[1.0]).unwrap();
@@ -789,6 +793,35 @@ mod tests {
                 ("int".to_owned(), polars::prelude::DataType::Int32),
                 ("float".to_owned(), polars::prelude::DataType::Float64)
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn into_polars_rejects_duplicate_field_names() {
+        let int_field = |name| Field::new(name, DataType::Int32, true);
+        let int_column = |value| Arc::new(Int32Array::from(vec![value])) as ArrayRef;
+        // The trailing unique column would be mislabeled if the duplicate were
+        // merged away, rather than just dropped.
+        let schema = Arc::new(Schema::new(vec![
+            int_field("x"),
+            int_field("x"),
+            int_field("y"),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![int_column(1), int_column(2), int_column(3)],
+        )
+        .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(SimpleRecordBatchStream {
+            schema,
+            stream: futures::stream::iter(vec![Ok(batch)]),
+        });
+
+        let result = stream.into_polars().await;
+
+        assert!(
+            matches!(&result, Err(Error::InvalidInput { message }) if message.contains("\"x\"")),
+            "expected an error naming the duplicate column, got {result:?}"
         );
     }
 }

@@ -15,9 +15,9 @@
 ///
 /// The Polars Rust API changes between minor releases. This module sticks to
 /// the subset that is the same across every version allowed in Cargo.toml.
-use crate::error::Result;
+use crate::error::{Error, Result};
 use polars::prelude::{Column, CompatLevel, DataFrame, Series};
-use std::{mem, sync::Arc};
+use std::{collections::HashSet, mem, sync::Arc};
 
 /// When interpreting Polars dataframes as polars-arrow record batches,
 /// one must decide whether to use Arrow string/binary view types
@@ -49,9 +49,25 @@ pub fn convert_polars_df_fields_to_arrow_rb_schema(
 }
 
 /// Converts an Arrow RecordBatch schema to a Polars DataFrame schema.
+///
+/// Returns an error if two fields share a name. Arrow allows that, but a Polars
+/// schema is keyed by name and would silently merge them.
 pub fn convert_arrow_rb_schema_to_polars_df_schema(
     arrow_schema: &arrow_schema::Schema,
 ) -> Result<polars::prelude::Schema> {
+    let mut names = HashSet::with_capacity(arrow_schema.fields().len());
+    for field in arrow_schema.fields() {
+        if !names.insert(field.name()) {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Cannot convert to a Polars DataFrame: duplicate column name {:?}. \
+                     Polars requires unique column names.",
+                    field.name()
+                ),
+            });
+        }
+    }
+
     let polars_df_fields: Result<Vec<polars::prelude::Field>> = arrow_schema
         .fields()
         .iter()
@@ -70,7 +86,8 @@ pub fn convert_arrow_rb_to_polars_df(
 ) -> Result<DataFrame> {
     let mut columns: Vec<Column> = Vec::with_capacity(arrow_rb.num_columns());
 
-    for (column, (name, polars_df_dtype)) in arrow_rb.columns().iter().zip(polars_schema.iter()) {
+    for (i, column) in arrow_rb.columns().iter().enumerate() {
+        let (name, polars_df_dtype) = polars_schema.try_get_at_index(i)?;
         let polars_arrow_dtype = polars_df_dtype.to_arrow(POLARS_COMPAT_LEVEL);
         let polars_array =
             convert_arrow_rs_array_to_polars_arrow_array(column, polars_arrow_dtype)?;
