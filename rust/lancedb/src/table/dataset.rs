@@ -637,7 +637,7 @@ impl DatasetConsistencyWrapper {
     ///
     /// Namespace dispatch must use
     /// [`capture_snapshot_selectors`](Self::capture_snapshot_selectors)
-    /// instead, so the selectors and their branch identity come from
+    /// instead, so the selectors and their snapshot identity come from
     /// the same sample; this pair alone carries no identity.
     pub fn snapshot_selectors(&self) -> (Option<String>, Option<u64>) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -10254,7 +10254,7 @@ class LanceTable(Table):
     def _capture_snapshot_selectors(
         self, pinned_version: Optional[int] = None
     ) -> tuple[Optional[str], Optional[int], Optional[tuple]]:
-        """Capture outgoing selectors and branch identity atomically.
+        """Capture outgoing selectors and snapshot identity atomically.
 
         Returns ``(branch, version, guard)`` from one native
         dataset-state sample, so a concurrent checkout cannot tear
@@ -10265,7 +10265,7 @@ class LanceTable(Table):
         that lands mid-request before rows or a count are exposed.
         The guard is None for live reads. When native
         bindings are absent (Enterprise), the Python pin mirror
-        supplies the selectors and no local branch identity exists to
+        supplies the selectors and no local snapshot identity exists to
         guard.
         """
         capture = getattr(self._table, "_capture_snapshot_selectors", None)
@@ -10351,7 +10351,7 @@ class LanceTable(Table):
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        # Selectors and branch identity come from one atomic capture:
+        # Selectors and snapshot identity come from one atomic capture:
         # a forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation,
         # and sampling the two separately would let a concurrent
@@ -11995,7 +11995,7 @@ class AsyncTable:
     async def _capture_snapshot_selectors(
         self, pinned_version: Optional[int] = None
     ) -> tuple[Optional[str], Optional[int], Optional[tuple]]:
-        """Capture outgoing selectors and branch identity atomically.
+        """Capture outgoing selectors and snapshot identity atomically.
 
         Returns ``(branch, version, guard)`` from one native
         dataset-state sample, so a concurrent checkout cannot tear
@@ -12006,7 +12006,7 @@ class AsyncTable:
         that lands mid-request before rows or a count are exposed.
         The guard is None for live reads. When native
         bindings are absent (Enterprise), the Python pin mirror
-        supplies the selectors and no local branch identity exists to
+        supplies the selectors and no local snapshot identity exists to
         guard.
         """
         capture = getattr(self._inner, "_capture_snapshot_selectors", None)
@@ -13853,7 +13853,7 @@ class AsyncTable:
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        # Selectors and branch identity come from one atomic capture:
+        # Selectors and snapshot identity come from one atomic capture:
         # a forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation,
         # and sampling the two separately would let a concurrent

@@ -2396,7 +2396,7 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 /// server-side); `version` is set only for an explicitly checked-out
 /// version, so live handles read the branch's latest.
 ///
-/// Selectors and branch identity come from one atomic capture
+/// Selectors and snapshot identity come from one atomic capture
 /// (`DatasetConsistencyWrapper::capture_snapshot_selectors`), so a
 /// concurrent checkout cannot tear them: sampling the pair and the
 /// identity separately would let a checkout land between the samples
