@@ -736,8 +736,7 @@ async fn cold_read_legacy_unversioned_writer_config_defaults_recovers_cleanly() 
         Ok(stream) => stream
             .try_collect::<Vec<RecordBatch>>()
             .await
-            .err()
-            .expect("unversioned max_unflushed_memtable_bytes=1 must be enforced on cold read"),
+            .expect_err("unversioned max_unflushed_memtable_bytes=1 must be enforced on cold read"),
     };
     assert!(
         err.to_string().contains("max_resident_bytes"),
