@@ -5973,6 +5973,12 @@ def _empty_hybrid_results(
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
+    index = combined_schema.get_field_index("_doc_index")
+    if index >= 0 and "_doc_index" not in vector_results.column_names:
+        # Non-empty results have it nullable: hits that only the vector search
+        # finds have no matching element.
+        field = combined_schema.field(index).with_nullable(True)
+        combined_schema = combined_schema.set(index, field)
     empty = _empty_table_for_schema(combined_schema)
     empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:

@@ -422,6 +422,11 @@ def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score)
         assert set(one_sided.schema.names) == set(result.schema.names)
         assert one_sided.schema.field("_doc_index") == result.schema.field("_doc_index")
 
+    neither_match = search("missing").distance_range(lower_bound=100.0)
+    assert len(neither_match.to_arrow()) == 0
+    assert neither_match.to_arrow().schema.equals(result.schema, check_metadata=True)
+    assert neither_match.output_schema().equals(result.schema, check_metadata=True)
+
 
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):
