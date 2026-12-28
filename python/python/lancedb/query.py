@@ -4775,7 +4775,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
         """
-        if nprobes <= 0:
+        if isinstance(nprobes, (bool, np.bool_)) or not nprobes > 0:
             raise ValueError("Invalid input, nprobes must be greater than 0")
         self._nprobes = nprobes
         return self
@@ -6818,7 +6818,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
-        if nprobes <= 0:
+        if isinstance(nprobes, (bool, np.bool_)) or not nprobes > 0:
             raise ValueError("Invalid input, nprobes must be greater than 0")
         self._nprobes = nprobes
         return self
@@ -9670,6 +9670,8 @@ class AsyncVectorQueryBase:
         value. Explicit minimum or maximum settings can override their respective
         bounds.
         """
+        if isinstance(nprobes, (bool, np.bool_)) or not nprobes > 0:
+            raise ValueError("Invalid input, nprobes must be greater than 0")
         self._inner.nprobes(nprobes)
         return self
 
