@@ -1687,7 +1687,7 @@ async fn cached_writer_persistence_failure_not_masked_by_peer_takeover() {
 
     // (e) Unpersisted non-durable batch + PersistenceFailure: PersistenceFailure takes precedence.
     {
-        let (_dir, db, first, tracker, _details) = setup_tracked_unsharded_table(&[
+        let (_dir, db, first, tracker, details) = setup_tracked_unsharded_table(&[
             ("durable_write", "false"),
             ("max_wal_flush_interval_ms", "20"),
             ("max_wal_persist_retries", "0"),
@@ -1697,7 +1697,8 @@ async fn cached_writer_persistence_failure_not_masked_by_peer_takeover() {
         upsert_id_value(&first, schema.clone(), vec![2], vec![20])
             .await
             .unwrap();
-        // Force a flush so row 2 is durable, then fail writes for row 3's background WAL flush.
+        // Force a flush so row 2 is durable, then deterministically pause row 3's
+        // background WAL PUT so row 3 acknowledges cleanly before failing its PUT.
         first
             .as_native()
             .unwrap()
@@ -1705,11 +1706,21 @@ async fn cached_writer_persistence_failure_not_masked_by_peer_takeover() {
             .shard_writer()
             .force_freeze_active_for_test()
             .await;
+        let own_shard = first
+            .as_native()
+            .unwrap()
+            .dataset
+            .shard_writer()
+            .cached_shard_id(&details.dir_id)
+            .await
+            .unwrap();
 
-        tracker.fail_writes(true);
+        let wal_put_pause = tracker.pause_next_wal_put(own_shard);
         upsert_id_value(&first, schema.clone(), vec![3], vec![30])
             .await
             .unwrap();
+        wal_put_pause.wait_arrived().await;
+        wal_put_pause.release_with_error();
 
         // Wait deterministically until the background WAL flusher latches PersistenceFailure.
         let mut latched = false;
@@ -1726,7 +1737,6 @@ async fn cached_writer_persistence_failure_not_masked_by_peer_takeover() {
             latched,
             "expected background WAL flusher to latch PersistenceFailure"
         );
-        tracker.fail_writes(false);
 
         let second = db.open_table("items").execute().await.unwrap();
         upsert_id_value(&second, schema, vec![4], vec![40])
@@ -1744,10 +1754,78 @@ async fn cached_writer_persistence_failure_not_masked_by_peer_takeover() {
 }
 
 #[tokio::test]
+async fn cached_writer_rejected_non_durable_write_does_not_block_concurrent_reads() {
+    let (_dir, db, first, tracker, details) = setup_tracked_unsharded_table(&[
+        ("durable_write", "false"),
+        ("max_wal_flush_interval_ms", "60000"),
+    ])
+    .await;
+    let schema = id_value_schema();
+    upsert_id_value(&first, schema.clone(), vec![2], vec![20])
+        .await
+        .unwrap();
+    // Flush all local batches so storage fallback is valid after peer takeover.
+    first
+        .as_native()
+        .unwrap()
+        .dataset
+        .shard_writer()
+        .force_freeze_active_for_test()
+        .await;
+    let own_shard = first
+        .as_native()
+        .unwrap()
+        .dataset
+        .shard_writer()
+        .cached_shard_id(&details.dir_id)
+        .await
+        .unwrap();
+
+    let second = db.open_table("items").execute().await.unwrap();
+    upsert_id_value(&second, schema.clone(), vec![3], vec![30])
+        .await
+        .unwrap();
+    second.close_rte_writers().await.unwrap();
+
+    // First read latches `peer_fenced` and recovers all 3 rows.
+    let initial_rows = query_id_values(&first).await.unwrap();
+    assert_eq!(initial_rows.len(), 3);
+
+    // Pause the rejected write's `writer.check_fenced()` manifest refresh on storage.
+    let reject_pause = tracker.pause_next_shard_body_read(own_shard);
+    let rejected_write = {
+        let first = first.clone();
+        let schema = schema.clone();
+        tokio::spawn(async move { upsert_id_value(&first, schema, vec![4], vec![40]).await })
+    };
+    reject_pause.wait_arrived().await;
+
+    // Concurrent read MUST succeed while the rejected write awaits its fence check.
+    let concurrent_rows = query_id_values(&first).await.unwrap();
+    assert_eq!(concurrent_rows.get(&1), Some(&10));
+    assert_eq!(concurrent_rows.get(&2), Some(&20));
+    assert_eq!(concurrent_rows.get(&3), Some(&30));
+    assert_eq!(concurrent_rows.len(), 3);
+
+    reject_pause.release();
+    let write_err = rejected_write
+        .await
+        .unwrap()
+        .expect_err("rejected non-durable write must still fail with peer fencing");
+    assert!(
+        write_err.to_string().contains("fenced") || write_err.to_string().contains("epoch"),
+        "expected fence error on rejected write, got: {write_err}"
+    );
+}
+
+#[tokio::test]
 async fn cached_writer_wal_only_non_durable_writes_succeed() {
-    let (_dir, db, first, _tracker, details) =
-        setup_tracked_unsharded_table(&[("enable_memtable", "false"), ("durable_write", "false")])
-            .await;
+    let (_dir, db, first, _tracker, details) = setup_tracked_unsharded_table(&[
+        ("enable_memtable", "false"),
+        ("durable_write", "false"),
+        ("max_wal_flush_interval_ms", "60000"),
+    ])
+    .await;
     let schema = id_value_schema();
 
     // Write succeeds without touching `memtable_stats()` or `active_memtable_ref()`.

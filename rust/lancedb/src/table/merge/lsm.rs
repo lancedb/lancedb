@@ -624,26 +624,29 @@ impl ShardWriterEntry {
             && !columns(&self.schema).eq(columns(dataset.schema()))
     }
 
-    async fn check_write_admission(&self, writer: &ShardWriter, prefix: &str) -> Result<()> {
-        if !self.is_peer_fenced() {
-            return Ok(());
+    async fn reject_fenced_write(&self, writer: &ShardWriter, prefix: &str) -> Error {
+        if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+            return err;
         }
-        check_terminal_poison(writer, prefix, false).await?;
         match writer.check_fenced().await {
             Err(fence_err) => {
-                check_terminal_poison(writer, prefix, false).await?;
-                Err(Error::Runtime {
+                if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+                    return err;
+                }
+                Error::Runtime {
                     message: format!("{prefix}: {fence_err}"),
-                })
+                }
             }
             Ok(()) => {
-                check_terminal_poison(writer, prefix, false).await?;
-                Err(Error::Runtime {
+                if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+                    return err;
+                }
+                Error::Runtime {
                     message: format!(
                         "{prefix}: shard {} writer was already fenced by a peer",
                         writer.shard_id()
                     ),
-                })
+                }
             }
         }
     }
@@ -654,10 +657,18 @@ impl ShardWriterEntry {
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "merge_insert: shard writer was closed before this write".to_string(),
         })?;
-        let _in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
+        let in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
             .then(|| InFlightWriteGuard::enter(&self.in_flight_non_durable_writes));
-        self.check_write_admission(writer, "merge_insert: shard writer put failed")
-            .await?;
+        if self.is_peer_fenced() {
+            // Preserve the SeqCst increment-then-check Dekker ordering, then release the
+            // guard immediately before awaiting storage diagnostics so rejected writes
+            // never block concurrent storage-recovery reads.
+            drop(in_flight);
+            return Err(self
+                .reject_fenced_write(writer, "merge_insert: shard writer put failed")
+                .await);
+        }
+        let _in_flight = in_flight;
         writer.put(batches).await.map_err(|e| Error::Runtime {
             message: format!("merge_insert: shard writer put failed: {}", e),
         })?;
@@ -669,10 +680,15 @@ impl ShardWriterEntry {
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "delete: shard writer was closed before this write".to_string(),
         })?;
-        let _in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
+        let in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
             .then(|| InFlightWriteGuard::enter(&self.in_flight_non_durable_writes));
-        self.check_write_admission(writer, "delete: shard writer delete failed")
-            .await?;
+        if self.is_peer_fenced() {
+            drop(in_flight);
+            return Err(self
+                .reject_fenced_write(writer, "delete: shard writer delete failed")
+                .await);
+        }
+        let _in_flight = in_flight;
         writer.delete(keys).await.map_err(|e| Error::Runtime {
             message: format!("delete: shard writer delete failed: {}", e),
         })?;
