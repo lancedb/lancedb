@@ -155,7 +155,10 @@ export class OAuthHeaderProvider extends HeaderProvider {
   /**
    * Initialize the OAuth provider.
    * @param tokenFetcher - Function to fetch new tokens. Should return object with 'accessToken' and optionally 'expiresIn'.
-   * @param refreshBufferSeconds - Seconds before expiry to refresh token. Default 300 (5 minutes).
+   * @param refreshBufferSeconds - How many seconds before expiry to refresh
+   * the token. Must be finite and non-negative. Defaults to 300 (5 minutes).
+   * @throws `TypeError` if `tokenFetcher` is not a function.
+   * @throws `RangeError` if `refreshBufferSeconds` is not a finite, non-negative number.
    */
   constructor(
     tokenFetcher: () => Promise<TokenResponse> | TokenResponse,
