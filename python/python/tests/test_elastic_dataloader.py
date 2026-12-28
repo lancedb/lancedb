@@ -2343,17 +2343,63 @@ def test_transform_parallelism_must_be_positive(lance_table, transform_paralleli
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("transform_queue_depth", [0, -1])
-def test_transform_queue_depth_must_be_positive(lance_table, transform_queue_depth):
-    """transform_queue_depth=0 or negative must raise ValueError."""
-    with pytest.raises(
-        ValueError, match="transform_queue_depth must be greater than 0"
-    ):
-        StreamingDataset(
-            lance_table,
-            num_splits=NUM_SPLITS,
-            transform_queue_depth=transform_queue_depth,
-        )
+@pytest.mark.parametrize(
+    "name", ["io_queue_depth", "transform_queue_depth", "prefetch_batches"]
+)
+@pytest.mark.parametrize("depth", [0, -1])
+def test_queue_depth_must_be_positive(lance_table, name, depth):
+    setting = "io_queue_depth" if name == "prefetch_batches" else name
+    with pytest.raises(ValueError, match=f"{setting} must be greater than 0"):
+        StreamingDataset(lance_table, num_splits=NUM_SPLITS, **{name: depth})
+
+
+@pytest.mark.parametrize(
+    "name", ["io_queue_depth", "transform_queue_depth", "prefetch_batches"]
+)
+@pytest.mark.parametrize(
+    "depth",
+    [
+        True,
+        False,
+        np.bool_(True),
+        1.0,
+        1.5,
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        "auto",
+    ],
+)
+def test_queue_depth_requires_integer(lance_table, name, depth):
+    setting = "io_queue_depth" if name == "prefetch_batches" else name
+    with pytest.raises(TypeError, match=f"{setting} must be a positive integer"):
+        StreamingDataset(lance_table, num_splits=NUM_SPLITS, **{name: depth})
+
+
+def test_io_queue_depth_rejects_none(lance_table):
+    with pytest.raises(TypeError, match="io_queue_depth must be a positive integer"):
+        StreamingDataset(lance_table, num_splits=NUM_SPLITS, io_queue_depth=None)
+
+
+class _IndexDepth:
+    def __index__(self):
+        return 4
+
+
+@pytest.mark.parametrize(
+    "name", ["io_queue_depth", "transform_queue_depth", "prefetch_batches"]
+)
+@pytest.mark.parametrize("depth", [4, np.int64(4), _IndexDepth()])
+def test_queue_depth_normalizes_integer_like_values(lance_table, name, depth):
+    options = {"io_queue_depth": 1, name: depth}
+    ds = StreamingDataset(lance_table, num_splits=NUM_SPLITS, **options)
+    stored = (
+        ds._transform_queue_depth
+        if name == "transform_queue_depth"
+        else ds._io_queue_depth
+    )
+    assert type(stored) is int
+    assert stored == 4
 
 
 @pytest.mark.parametrize("transform_queue_depth", [1, 2, 4])

@@ -1436,6 +1436,18 @@ def _check_rank_pair(rank: Optional[int], world_size: Optional[int]) -> None:
         )
 
 
+def _validate_queue_depth(name: str, value: Any) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a positive integer, got a boolean")
+    try:
+        depth = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be a positive integer, got {value!r}") from None
+    if depth <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+    return depth
+
+
 def _splits_for_rank(
     rank: int, world_size: int, num_splits: int, split_ranks: Optional[tuple[int, ...]]
 ) -> list[int]:
@@ -2175,7 +2187,7 @@ class StreamingDataset(IterableDataset):
         at the cost of more memory and threads, but I/O stops running ahead
         once this many batches are buffered, applying backpressure when the
         transform stage (or ``transform_queue_depth``) is the bottleneck.
-        Must be greater than zero.  Defaults to ``DEFAULT_PREFETCH_BATCHES``
+        Must be a positive integer.  Defaults to ``DEFAULT_PREFETCH_BATCHES``
         (4).  In 2-phase mode (``block_size`` set) this also sizes each split's
         background block-prefetch depth.
     columns:
@@ -2562,7 +2574,8 @@ class StreamingDataset(IterableDataset):
         already-buffered rows for a split reaches
         ``transform_queue_depth * read_batch_size``, no new transforms are
         submitted for that split until there is room for another batch.
-        A small explicit value also limits how many transforms run at once.
+        Explicit depths must be positive integers.  A small depth also limits
+        how many transforms run at once.
         If omitted, each DataLoader worker (or the main process without
         workers) uses ``max(4, ceil(transform_parallelism / owned_splits) + 1)``,
         where ``owned_splits`` is the number of splits it reads.  This lets every
@@ -2790,8 +2803,7 @@ class StreamingDataset(IterableDataset):
             shuffle_seed = random.randrange(2**32)
         # Reject an unsupported topology before reading the table.
         _splits_for_rank(rank, world_size, num_splits, self._split_ranks)
-        if io_queue_depth <= 0:
-            raise ValueError("io_queue_depth must be greater than 0")
+        io_queue_depth = _validate_queue_depth("io_queue_depth", io_queue_depth)
         if block_size is not None and block_size <= 1:
             raise ValueError("block_size must be greater than 1")
         if block_size is None:
@@ -2920,8 +2932,10 @@ class StreamingDataset(IterableDataset):
                 )
         if transform_queue_depth is _UNSET:
             transform_queue_depth = cast(Any, "auto")
-        elif transform_queue_depth is not None and transform_queue_depth <= 0:
-            raise ValueError("transform_queue_depth must be greater than 0")
+        elif transform_queue_depth is not None:
+            transform_queue_depth = _validate_queue_depth(
+                "transform_queue_depth", transform_queue_depth
+            )
         if policy_fingerprint is not None:
             if not isinstance(policy_fingerprint, str):
                 raise TypeError(
