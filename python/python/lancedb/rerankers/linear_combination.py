@@ -146,12 +146,23 @@ class LinearCombinationReranker(Reranker):
             # Hits that only the vector search finds have no matching element.
             field = results.schema.field(index).with_nullable(True)
             results = results.set_column(index, field, results.column(index))
+        existing_names = set(results.column_names)
+        new_fields: list[pa.Field] = []
+        new_arrays: list[pa.Array] = []
+        num_rows = len(results)
         for field in empty.schema:
-            if field.name not in handled and field.name not in results.column_names:
-                results = results.append_column(
-                    field.with_nullable(True),
-                    pa.nulls(len(results), type=field.type),
-                )
+            if field.name not in handled and field.name not in existing_names:
+                existing_names.add(field.name)
+                new_fields.append(field.with_nullable(True))
+                new_arrays.append(pa.nulls(num_rows, type=field.type))
+        if new_fields:
+            return pa.Table.from_arrays(
+                [*results.columns, *new_arrays],
+                schema=pa.schema(
+                    [*results.schema, *new_fields],
+                    metadata=results.schema.metadata,
+                ),
+            )
         return results
 
     @staticmethod
