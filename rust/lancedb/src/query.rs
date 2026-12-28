@@ -2469,8 +2469,11 @@ impl VectorQuery {
         Ok(self)
     }
 
-    /// Set the distance range for vector search,
-    /// only rows with distances in the range [lower_bound, upper_bound) will be returned
+    /// Return only rows with distances in `[lower_bound, upper_bound)`.
+    ///
+    /// Namespace queries reject non-finite bounds. To leave either side
+    /// unbounded, use `None` in Rust or Python and `undefined` in TypeScript
+    /// in place of positive or negative infinity.
     pub fn distance_range(mut self, lower_bound: Option<f32>, upper_bound: Option<f32>) -> Self {
         self.request.lower_bound = lower_bound;
         self.request.upper_bound = upper_bound;
