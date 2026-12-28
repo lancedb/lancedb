@@ -1662,6 +1662,32 @@ def test_hybrid_without_hits_with_nested_extension_column(mem_db):
     assert query.to_arrow().num_rows == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reranker", [RRFReranker, LinearCombinationReranker])
+async def test_hybrid_output_schema_with_nested_extension_column(tmp_path, reranker):
+    tensor = pa.fixed_shape_tensor(pa.float32(), [2])
+    storage = pa.array([[1.0, 2.0], [3.0, 4.0]], type=tensor.storage_type)
+    nested = pa.StructArray.from_arrays(
+        [pa.ExtensionArray.from_storage(tensor, storage)], names=["t"]
+    )
+    vectors = pa.array([[0.0, 0.0], [1.0, 1.0]], type=pa.list_(pa.float32(), 2))
+    data = pa.table({"text": ["apple", "banana"], "vector": vectors, "nested": nested})
+    table = lancedb.connect(tmp_path).create_table("docs", data)
+    table.create_index("text", config=FTS())
+
+    query = table.search(query_type="hybrid", vector_column_name="vector")
+    query = query.vector([0.0, 0.0]).text("apple").rerank(reranker())
+    schema = query.to_arrow().schema
+    assert schema.field("nested").type == nested.type
+    assert query.output_schema().equals(schema, check_metadata=True)
+
+    async_table = await (await lancedb.connect_async(tmp_path)).open_table("docs")
+    query = async_table.vector_search([0.0, 0.0]).column("vector")
+    query = query.nearest_to_text("apple").rerank(reranker())
+    schema = (await query.to_arrow()).schema
+    assert (await query.output_schema()).equals(schema, check_metadata=True)
+
+
 def test_partition_by_query_index_edge_cases():
     # Empty table returns empty dict.
     empty = pa.table(

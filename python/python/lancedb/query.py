@@ -6439,8 +6439,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         start = monotonic() if late_materialize and timeout is not None else None
         if schema_only:
             # Fuse empty legs that carry the planned leg schemas.
-            fts_results = fts_query.output_schema().empty_table()
-            vector_results = vector_query.output_schema().empty_table()
+            fts_results = _empty_table_for_schema(fts_query.output_schema())
+            vector_results = _empty_table_for_schema(vector_query.output_schema())
         elif (
             isinstance(self._where, str)
             and _uses_sql_subquery_filter(self._where)
@@ -10247,7 +10247,7 @@ async def _execute_hybrid_leg_arrow(
     schema_only: bool = False,
 ) -> pa.Table:
     if schema_only:
-        return (await leg.output_schema()).empty_table()
+        return _empty_table_for_schema(await leg.output_schema())
     if leg._uses_builtin_to_arrow():
         return await leg._to_arrow_prepared(timeout=timeout, schema=schema)
     return await leg.to_arrow(timeout=timeout)
