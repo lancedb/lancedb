@@ -1034,7 +1034,7 @@ pub(crate) async fn execute_merge_insert(
         .writable_dataset_on_branch(expected_branch.as_deref())
         .await?;
     let target_schema = ArrowSchema::from(dataset.schema());
-    let source_schema = prepared_merge_source_schema(&prepared);
+    let prepared_source_schema = prepared_merge_source_schema(&prepared);
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -1046,9 +1046,14 @@ pub(crate) async fn execute_merge_insert(
         (true, Some(MergeFilter::Sql(filt))) => {
             builder.when_matched(WhenMatched::update_if(&dataset, &filt)?)
         }
-        (true, Some(MergeFilter::Expr(expr))) => builder.when_matched(WhenMatched::update_if_expr(
-            resolve_merge_filter_expr(&expr, &target_schema, source_schema.as_ref(), false)?,
-        )),
+        (true, Some(MergeFilter::Expr(expr))) => {
+            builder.when_matched(WhenMatched::update_if_expr(resolve_merge_filter_expr(
+                &expr,
+                &target_schema,
+                prepared_source_schema.as_ref(),
+                false,
+            )?))
+        }
     };
     if params.when_not_matched_insert_all {
         builder.when_not_matched(lance::dataset::WhenNotMatched::InsertAll);
