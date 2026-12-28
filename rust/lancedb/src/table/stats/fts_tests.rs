@@ -11,12 +11,12 @@ use arrow_array::record_batch;
 use futures::stream::BoxStream;
 use lance::dataset::ReadParams;
 use lance::index::DatasetIndexExt;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    list::PaginatedListStore,
+use lance::io::{BackendWrapper, StorageParams};
+use lance_io::storage::Path;
+use lance_io::storage::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, StorageBackend,
 };
 use tempfile::tempdir;
 
@@ -43,26 +43,18 @@ impl Drop for InFlightGuard<'_> {
 #[derive(Debug)]
 struct ConcurrencyProbeWrapper(Arc<ConcurrencyProbeState>);
 
-impl WrappingObjectStore for ConcurrencyProbeWrapper {
-    fn wrap(&self, _prefix: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ConcurrencyProbeWrapper {
+    fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ConcurrencyProbeStore {
             inner,
             state: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct ConcurrencyProbeStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     state: Arc<ConcurrencyProbeState>,
 }
 
@@ -72,26 +64,8 @@ impl fmt::Display for ConcurrencyProbeStore {
     }
 }
 
-#[async_trait::async_trait]
-impl ObjectStore for ConcurrencyProbeStore {
-    async fn put_opts(
-        &self,
-        path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(path, payload, options).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        path: &Path,
-        options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
-    }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+impl ConcurrencyProbeStore {
+    async fn observe_read(&self, path: &Path) -> Option<InFlightGuard<'_>> {
         let should_delay =
             if path.as_ref().contains("_indices/") && path.as_ref().ends_with("metadata.lance") {
                 self.state.seen_paths.lock().unwrap().insert(path.clone())
@@ -103,35 +77,80 @@ impl ObjectStore for ConcurrencyProbeStore {
             self.state
                 .max_in_flight
                 .fetch_max(current, Ordering::SeqCst);
-            let _guard = InFlightGuard(&self.state.in_flight);
+            let guard = InFlightGuard(&self.state.in_flight);
             tokio::time::sleep(Duration::from_millis(50)).await;
-            self.inner.get_opts(path, options).await
+            Some(guard)
         } else {
-            self.inner.get_opts(path, options).await
+            None
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for ConcurrencyProbeStore {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> storage::Result<PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
+        let _guard = self.observe_read(path).await;
+        self.inner.get_opts(path, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        let _guard = self.observe_read(path).await;
+        self.inner.get_ranges(path, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, storage::Result<Path>>,
+    ) -> BoxStream<'static, storage::Result<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> storage::Result<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -140,7 +159,7 @@ impl ObjectStore for ConcurrencyProbeStore {
         from: &Path,
         to: &Path,
         options: RenameOptions,
-    ) -> object_store::Result<()> {
+    ) -> storage::Result<()> {
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -190,12 +209,7 @@ async fn test_stats_with_multiple_fts_indices_skips_fts_reads() {
         .unwrap();
     let io_tracker = {
         let dataset = fresh.as_native().unwrap().dataset.get().await.unwrap();
-        dataset
-            .object_store(None)
-            .await
-            .unwrap()
-            .io_tracker()
-            .clone()
+        dataset.storage(None).await.unwrap().io_tracker().clone()
     };
     io_tracker.incremental_stats();
 
@@ -273,9 +287,9 @@ async fn test_list_indices_parallel_fts_bounded_and_missing_fallback() {
 
     let state = Arc::new(ConcurrencyProbeState::default());
     let read_params = ReadParams {
-        store_options: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             io_parallelism: Some(2),
-            object_store_wrapper: Some(Arc::new(ConcurrencyProbeWrapper(state.clone()))),
+            backend_wrappers: vec![Arc::new(ConcurrencyProbeWrapper(state.clone()))],
             ..Default::default()
         }),
         ..Default::default()
@@ -311,7 +325,7 @@ async fn test_list_indices_parallel_fts_bounded_and_missing_fallback() {
         .unwrap()
         .open_table("snapshot")
         .lance_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(2),
                 ..Default::default()
             }),
@@ -319,9 +333,9 @@ async fn test_list_indices_parallel_fts_bounded_and_missing_fallback() {
         })
         .with_base_store_params(
             source,
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(ConcurrencyProbeWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(ConcurrencyProbeWrapper(probe.clone()))],
                 ..Default::default()
             },
         )
@@ -357,7 +371,7 @@ async fn test_list_indices_parallel_fts_bounded_and_missing_fallback() {
     let table = conn
         .open_table("test_list_indices_fts_parallel")
         .lance_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(2),
                 ..Default::default()
             }),

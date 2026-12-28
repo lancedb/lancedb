@@ -34,13 +34,13 @@ use lance::dataset::transaction::{Operation, UpdateMode};
 use lance::index::DatasetIndexExt;
 use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
-use lance_io::object_store::{ObjectStore, uri_to_url};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
     ledger::{FragReuseLedger, Mapping},
 };
-use object_store::path::Path;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -811,8 +811,8 @@ fn digest_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn store(dataset: &Dataset) -> Result<std::sync::Arc<ObjectStore>> {
-    Ok(dataset.object_store(None).await?)
+async fn store(dataset: &Dataset) -> Result<std::sync::Arc<Storage>> {
+    Ok(dataset.storage(None).await?)
 }
 
 /// Write `state` as a sidecar and return the metadata value referencing it.
@@ -855,7 +855,7 @@ pub(super) async fn read_computed_object(
     let store = store(dataset).await?;
     let bytes = match store.read_one_all(&own).await {
         Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => {
+        Err(lance_io::storage::Error::NotFound { .. }) => {
             let bytes = read_sidecar_through_bases(dataset, &filename).await?;
             if let Err(error) = store.put(&own, &bytes).await {
                 log::warn!(
@@ -895,13 +895,13 @@ async fn read_sidecar_through_bases(dataset: &Dataset, filename: &str) -> Result
         let root = Path::from_iter(path.parts().take(count.saturating_sub(below_root)));
         let location = root.join(SIDECAR_DIR).join(filename);
         match dataset
-            .object_store(Some(base.id))
+            .storage(Some(base.id))
             .await?
             .read_one_all(&location)
             .await
         {
             Ok(bytes) => return Ok(bytes),
-            Err(error) if error.is_not_found() => continue,
+            Err(lance_io::storage::Error::NotFound { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -1191,7 +1191,7 @@ async fn read_rewrite_order(after: &Dataset, rewrites: &mut [Rewrite]) -> Result
                     })?;
                     let path = base.join(file.path.as_str());
                     Ok(after
-                        .object_store(None)
+                        .storage(None)
                         .await?
                         .open(&path)
                         .await?
@@ -1284,6 +1284,75 @@ async fn step_at(dataset: &Dataset, version: u64) -> Result<Option<Step>> {
         after: Box::new(after),
         groups: rewrites,
     }))
+}
+
+/// Whether `version` is a compaction that left every row at the same scan
+/// position. Anything that cannot be confirmed counts as a change.
+///
+/// Only `version` is read, so the one before it may already be cleaned up.
+pub(crate) async fn compaction_keeps_row_order(dataset: &Dataset, version: u64) -> Result<bool> {
+    let Some(Step::Compaction { after, groups }) = step_at(dataset, version).await? else {
+        return Ok(false);
+    };
+    // Only a version 1 fragment reuse index can record a stable partition,
+    // which moves rows between the fragments of one group.
+    let may_be_partitioned = after
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await?
+        .is_some_and(|index| index.index_version > 0);
+    if may_be_partitioned && groups.iter().any(|group| !group.ordered) {
+        return Ok(false);
+    }
+    let fragments: Vec<u32> = after
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect();
+    Ok(keeps_fragment_order(&fragments, &groups))
+}
+
+/// Whether each group's new fragments sit where its old ones were.
+///
+/// A manifest lists its fragments by ID and a rewritten fragment gets a new,
+/// higher ID, so rewriting a fragment moves its rows behind every later
+/// fragment that was left alone. Groups get their IDs in the order their tasks
+/// finish, so they can also swap places with each other.
+fn keeps_fragment_order(after: &[u32], groups: &[Rewrite]) -> bool {
+    let produced: HashSet<u32> = groups
+        .iter()
+        .flat_map(|group| group.produced.iter().copied())
+        .collect();
+    let mut before: Vec<u32> = after
+        .iter()
+        .copied()
+        .filter(|id| !produced.contains(id))
+        .chain(
+            groups
+                .iter()
+                .flat_map(|group| group.consumed.iter().copied()),
+        )
+        .collect();
+    before.sort_unstable();
+    let by_first_consumed: HashMap<u32, &Rewrite> = groups
+        .iter()
+        .filter_map(|group| Some((*group.consumed.first()?, group)))
+        .collect();
+
+    let mut same_order = Vec::with_capacity(after.len());
+    let mut rest = before.as_slice();
+    while let [first, others @ ..] = rest {
+        if let Some(group) = by_first_consumed.get(first) {
+            let Some(others) = rest.strip_prefix(group.consumed.as_slice()) else {
+                return false;
+            };
+            same_order.extend_from_slice(&group.produced);
+            rest = others;
+        } else {
+            same_order.push(*first);
+            rest = others;
+        }
+    }
+    same_order == after
 }
 
 fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
@@ -2996,6 +3065,13 @@ async fn finish_row_repair_impl(
             ));
         }
     };
+    if field_meta(dataset, column, DEFINITION_VERSION_META_KEY).as_deref()
+        != Some(definition_version)
+    {
+        return Err(invalid(
+            "row repair definition version changed before finalization".to_string(),
+        ));
+    }
     if state.basis != token.basis {
         return Err(invalid(
             "row repair token does not match the current dirty intent".to_string(),
@@ -5063,6 +5139,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_row_repair_rejects_changed_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .update_field_metadata()
+            .update(
+                COLUMN,
+                [(DEFINITION_VERSION_META_KEY, Some(def_v2.as_str()))],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let version_after_def_change = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err(
+            "finish_row_repair must reject finalization when stored definition version changed",
+        );
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        let noop_error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &BTreeMap::new(),
+            &selected,
+            None,
+        )
+        .await
+        .expect_err("no-op replay must also reject when stored definition version changed");
+        assert!(
+            matches!(noop_error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{noop_error}"
+        );
+        assert_eq!(dataset.version().version, version_after_def_change);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v2.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
+    async fn finish_row_repair_rejects_mismatched_caller_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        let version_before = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v2,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err("finish_row_repair must not promote a token to a different definition version");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        assert_eq!(dataset.version().version, version_before);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v1.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
     async fn recovery_rejects_a_restore_after_publication_verification() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(dir.path().to_str().unwrap()).await;
@@ -5661,7 +5859,7 @@ mod tests {
             .await
             .unwrap();
         let path = predecessor.manifest_location().path.clone();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&path).await.unwrap();
         let dataset = Dataset::open(uri).await.unwrap();
         assert!(matches!(
@@ -6488,5 +6686,92 @@ mod tests {
             sidecar_names(&dataset).await,
             vec![format!("{}.sig", mains.strip_prefix(SIDECAR_REF).unwrap())]
         );
+    }
+
+    /// Each group is `(old fragments, new fragments)`.
+    #[rstest::rstest]
+    #[case::nothing_rewritten(&[0, 1], vec![], true)]
+    #[case::all_into_one(&[3], vec![(vec![0, 1, 2], vec![3])], true)]
+    #[case::all_into_several(&[3, 4], vec![(vec![0, 1, 2], vec![3, 4])], true)]
+    #[case::last_fragments(&[0, 1, 4], vec![(vec![2, 3], vec![4])], true)]
+    #[case::groups_in_order(&[0, 5, 6], vec![(vec![1, 2], vec![5]), (vec![3, 4], vec![6])], true)]
+    #[case::groups_listed_backwards(&[5, 6], vec![(vec![2, 3], vec![6]), (vec![0, 1], vec![5])], true)]
+    #[case::group_without_rows_left(&[1, 2], vec![(vec![0], vec![])], true)]
+    #[case::first_fragment(&[1, 2], vec![(vec![0], vec![2])], false)]
+    #[case::middle_fragments(&[0, 3, 4], vec![(vec![1, 2], vec![4])], false)]
+    #[case::later_group_got_lower_id(&[4, 5], vec![(vec![0, 1], vec![5]), (vec![2, 3], vec![4])], false)]
+    #[case::fragment_between_groups_kept(&[2, 5, 6], vec![(vec![0, 1], vec![5]), (vec![3, 4], vec![6])], false)]
+    #[case::group_skips_a_fragment(&[1, 3], vec![(vec![0, 2], vec![3])], false)]
+    #[case::group_merged_backwards(&[2], vec![(vec![1, 0], vec![2])], false)]
+    #[case::new_fragments_backwards(&[1, 2], vec![(vec![0], vec![2, 1])], false)]
+    fn fragment_order_after_compaction(
+        #[case] after: &[u32],
+        #[case] groups: Vec<(Vec<u32>, Vec<u32>)>,
+        #[case] keeps_order: bool,
+    ) {
+        let groups: Vec<Rewrite> = groups
+            .into_iter()
+            .map(|(consumed, produced)| Rewrite {
+                consumed,
+                produced,
+                ordered: false,
+            })
+            .collect();
+        assert_eq!(keeps_fragment_order(after, &groups), keeps_order);
+    }
+
+    /// The answer matches what a scan returns.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn compaction_row_order_matches_scan(
+        #[values(false, true)] stable_row_ids: bool,
+        #[values(false, true)] defer_index_remap: bool,
+        #[values(0, 1)] rewritten: i32,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = arrow_array::record_batch!((
+            "id",
+            Int32,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        ))
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.path().to_str().unwrap(),
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Only the fragment that lost rows is worth rewriting.
+        let first = rewritten * 8;
+        dataset
+            .delete(&format!("id IN ({first}, {})", first + 1))
+            .await
+            .unwrap();
+        let keeps_order = compaction_keeps_row_order(&dataset, dataset.version_id())
+            .await
+            .unwrap();
+        assert!(!keeps_order, "a delete is not a compaction");
+
+        let before = dataset.scan().try_into_batch().await.unwrap();
+        let options = lance::dataset::optimize::CompactionOptions {
+            target_rows_per_fragment: 6,
+            defer_index_remap,
+            ..Default::default()
+        };
+        lance::dataset::optimize::compact_files(&mut dataset, options, None)
+            .await
+            .unwrap();
+        let after = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(before == after, rewritten == 1);
+        let keeps_order = compaction_keeps_row_order(&dataset, dataset.version_id())
+            .await
+            .unwrap();
+        assert_eq!(keeps_order, rewritten == 1);
     }
 }

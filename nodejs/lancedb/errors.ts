@@ -14,6 +14,8 @@
  * {@link LanceError} shows how to branch with `instanceof`.
  */
 
+import { holdHandle } from "./handle";
+
 const HEADER = /^LanceError (\{.*\})(?:\n|$)/;
 const MAX_CAUSE_DEPTH = 8;
 /** Per-load marker so one SDK load does not wrap the same function twice. */
@@ -750,7 +752,9 @@ function replaceFunction(owner: object, key: string, fn: AnyFn): void {
       // Native promises are created in Node's realm. `instanceof Promise` is
       // false when the caller is running in another realm, such as Jest.
       if (isThenable(result)) {
-        return Promise.resolve(result).then((value) => value, fail);
+        return Promise.resolve(result)
+          .finally(holdHandle(this))
+          .then((value) => value, fail);
       }
       return result;
     } catch (error) {

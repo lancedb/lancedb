@@ -6,7 +6,7 @@ For general contribution guidelines, see [CONTRIBUTING.md](https://github.com/la
 ## Project layout
 
 The Typescript package is a wrapper around the Rust library, `lancedb`. We use
-the [napi-rs](https://napi.rs/) library to create the bindings between Rust and
+the [napi-rs](https://github.com/napi-rs/napi-rs) library to create the bindings between Rust and
 Typescript.
 
 * `src/`: Rust bindings source code

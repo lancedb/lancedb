@@ -366,7 +366,12 @@ Rows are streamed as they are yielded, so one input row's output is never
 held in memory whole, unlike a Function that returns a `list`. A
 table-returning Function is called in `FROM`; it cannot be bound as a
 computed column. It runs once per row, is not retried after a failure, and
-does not support async generators, Blob inputs or `BlobWriter` rows.
+does not support async generators or `BlobWriter` rows.
+
+A table-returning Function takes Blob v2 inputs the way a row Function does.
+Annotate the parameter `bytes` to receive the whole payload, or `BlobReader`
+to read it incrementally while the generator runs; see
+[Read and produce blobs](#blobs).
 
 Table-returning Functions need a LanceDB Enterprise server and Function
 worker images that support them; an SDK upgrade alone does not enable them.

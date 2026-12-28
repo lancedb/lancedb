@@ -72,6 +72,11 @@ class CrossEncoderReranker(Reranker):
     def __str__(self):
         return f"CrossEncoderReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"model_name", "device", "trust_remote_code", "kwargs"}:
+            vars(self).pop("model", None)
+
     @cached_property
     def model(self):
         sbert = attempt_import_or_raise("sentence_transformers")

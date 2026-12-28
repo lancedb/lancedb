@@ -19,6 +19,7 @@ import {
 import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
+import { closeHandle, withHandle } from "./handle";
 import { Job } from "./job";
 import { Listing, ListingOptions, validateListingOptions } from "./listing";
 import {
@@ -100,10 +101,11 @@ export interface CreateTableOptions {
    *
    * If the data is an Arrow table, its columns keep the types they have there,
    * also if this schema declares others.  Build the Arrow columns with the types
-   * you want to store.  Arrays of records are converted to this schema: a
-   * field that no record sets is null, and a struct that a record leaves out
-   * gets null children.  Pass `null` for an optional struct whose children
-   * are not nullable.
+   * you want to store.  The exception is a vector column whose missing vectors an
+   * embedding function fills in: it can be converted to a `FixedSizeList`.  Arrays
+   * of records are converted to this schema: a field that no record sets is null,
+   * and a struct that a record leaves out gets null children.  Pass `null` for an
+   * optional struct whose children are not nullable.
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
@@ -300,7 +302,9 @@ export abstract class Connection {
    *
    * It is safe to call this method multiple times.
    *
-   * Any attempt to use the connection after it is closed will result in an error.
+   * Calls that are still running finish normally, and the resources are released
+   * after the last of them. Any attempt to use the connection after it is closed
+   * will result in an error.
    */
   abstract close(): void;
 
@@ -664,6 +668,23 @@ export abstract class Connection {
    * The returned {@link Job} answers for its own state, specification,
    * result, failure and event history, so there is no separate
    * connection-level call for any of them.
+   *
+   * For a column refresh, including one started through SQL, `wait()` resolves
+   * to a {@link RefreshColumnJobResult}. Pass that type explicitly: the default
+   * `void` hides the row counts.
+   *
+   * `wait()` rejects if a finished refresh has a missing or malformed result.
+   * Callers that only need completion can catch the rejection and check that
+   * {@link Job.status} returns `"finished"`.
+   *
+   * @example
+   * ```ts
+   * const job = await db.openJob<RefreshColumnJobResult>(jobId);
+   * const result = await job.wait();
+   * if (result.rowsFailed > 0n) {
+   *   console.log(`${result.rowsFailed} rows failed to refresh`);
+   * }
+   * ```
    */
   abstract openJob<T = void>(jobId: string): Promise<Job<T>>;
 
@@ -703,7 +724,7 @@ export abstract class Connection {
 
 /** @hideconstructor */
 export class LocalConnection extends Connection {
-  readonly inner: LanceDbConnection;
+  inner: LanceDbConnection;
 
   /** @hidden */
   constructor(inner: LanceDbConnection) {
@@ -716,7 +737,7 @@ export class LocalConnection extends Connection {
   }
 
   close(): void {
-    this.inner.close();
+    this.inner = bindErrorTranslator(closeHandle(this.inner));
   }
 
   display(): string {
@@ -994,19 +1015,18 @@ export class LocalConnection extends Connection {
     if (data === undefined) {
       throw new Error("data is required");
     }
-    const { buf, mode } = await parseTableData(data, options);
-
-    const storageOptions = this.getStorageOptions(options);
-
-    const innerTable = await this.inner.createTable(
-      name,
-      buf,
-      mode,
-      namespacePath ?? [],
-      storageOptions,
-      options?.writeParams,
-      options?.allowExternalBlobOutsideBases,
-    );
+    const innerTable = await withHandle(this.inner, async (inner) => {
+      const { buf, mode } = await parseTableData(data, options);
+      return inner.createTable(
+        name,
+        buf,
+        mode,
+        namespacePath ?? [],
+        this.getStorageOptions(options),
+        options?.writeParams,
+        options?.allowExternalBlobOutsideBases,
+      );
+    });
 
     return new LocalTable(innerTable);
   }
@@ -1052,14 +1072,15 @@ export class LocalConnection extends Connection {
 
     const storageOptions = this.getStorageOptions(createOptions);
     const table = makeEmptyTable(schema, metadata);
-    const buf = await fromTableToBuffer(table);
-    const innerTable = await this.inner.createEmptyTable(
-      name,
-      buf,
-      mode,
-      namespacePath ?? [],
-      storageOptions,
-      createOptions?.writeParams,
+    const innerTable = await withHandle(this.inner, async (inner) =>
+      inner.createEmptyTable(
+        name,
+        await fromTableToBuffer(table),
+        mode,
+        namespacePath ?? [],
+        storageOptions,
+        createOptions?.writeParams,
+      ),
     );
     return new LocalTable(innerTable);
   }

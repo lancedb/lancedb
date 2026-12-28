@@ -588,10 +588,14 @@ async fn wait_for_any_index_stops_at_first_ready_candidate() {
             })
         })),
     );
-    wait_for_any_index(&table, &["first", "second"], Duration::from_secs(1))
-        .await
-        .unwrap();
-    assert_eq!(*calls.lock().unwrap(), vec!["first"]);
+    // Without time to wait, only the last check runs, and it stops there too.
+    for timeout in [Duration::from_secs(1), Duration::ZERO] {
+        calls.lock().unwrap().clear();
+        wait_for_any_index(&table, &["first", "second"], timeout)
+            .await
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec!["first"]);
+    }
 
     // Timeout diagnostics for any-name waits stay serial.
     let diag_tracker = Arc::new(ConcurrencyTracker::default());

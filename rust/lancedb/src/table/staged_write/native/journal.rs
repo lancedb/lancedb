@@ -5,13 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::TryStreamExt;
-use lance_io::object_store::ObjectStore as LanceObjectStore;
+use lance_io::storage::{Error as StorageError, Path, PutMode, Storage};
 use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
 };
-use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
@@ -96,7 +94,7 @@ pub(super) enum Registration {
 /// when an operation started before finalization recreates a deleted slot.
 #[derive(Clone, Debug)]
 pub(super) struct Journal {
-    pub(super) store: Arc<dyn ObjectStore>,
+    pub(super) store: Arc<Storage>,
     pub(super) prefix: Path,
 }
 
@@ -164,7 +162,7 @@ impl Journal {
 
     async fn active_tail(&self) -> Result<Tail> {
         let prefix = self.prefix.clone().join("journal");
-        let mut entries = self.store.list(Some(&prefix));
+        let mut entries = self.store.list_objects(Some(&prefix));
         let mut last = None;
         while let Some(meta) = entries.try_next().await? {
             let slot = meta
@@ -293,11 +291,11 @@ impl Journal {
     }
 
     async fn read<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
-        match self.store.get(path).await {
+        match self.store.read_object(path).await {
             Ok(found) => serde_json::from_slice(&found.bytes().await?)
                 .map(Some)
                 .map_err(metadata_error),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(StorageError::NotFound { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -306,7 +304,7 @@ impl Journal {
         let payload = serde_json::to_vec(&value).map_err(metadata_error)?;
         match self
             .store
-            .put_opts(path, payload.into(), PutMode::Create.into())
+            .put_payload_opts(path, payload.into(), PutMode::Create.into())
             .await
         {
             Ok(_) => Ok(value),
@@ -334,7 +332,7 @@ impl Journal {
             let prefix = self.prefix.clone().join(directory);
             let paths: Vec<_> = self
                 .store
-                .list(Some(&prefix))
+                .list_objects(Some(&prefix))
                 .map_ok(|meta| meta.location)
                 .try_collect()
                 .await?;
@@ -352,9 +350,9 @@ fn metadata_error(error: serde_json::Error) -> Error {
     }
 }
 
-pub(super) async fn delete_if_present(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<()> {
+pub(super) async fn delete_if_present(store: &Storage, path: &Path) -> Result<()> {
     match store.delete(path).await {
-        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Ok(()) | Err(StorageError::NotFound { .. }) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
@@ -402,7 +400,7 @@ impl CommitHandler for Publication {
     async fn resolve_latest_location(
         &self,
         base: &Path,
-        store: &LanceObjectStore,
+        store: &Storage,
     ) -> lance::Result<ManifestLocation> {
         self.inner.resolve_latest_location(base, store).await
     }
@@ -411,7 +409,7 @@ impl CommitHandler for Publication {
         &self,
         base: &Path,
         version: u64,
-        store: &dyn ObjectStore,
+        store: &Storage,
     ) -> lance::Result<ManifestLocation> {
         self.inner
             .resolve_version_location(base, version, store)
@@ -423,7 +421,7 @@ impl CommitHandler for Publication {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base: &Path,
-        store: &LanceObjectStore,
+        store: &Storage,
         writer: ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<ManifestTransaction>,

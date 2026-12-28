@@ -148,6 +148,16 @@ def test_ollama_query_embeddings(ollama_embeddings):
     assert requests[0]["input"] == ["hello"]
 
 
+def test_ollama_default_host_reads_ollama_host_env(monkeypatch):
+    pytest.importorskip("ollama")
+    monkeypatch.setenv("OLLAMA_HOST", "http://ollama.internal:8080")
+    function = get_registry().get("ollama").create()
+    client = function._ollama_client
+    assert str(client._client.base_url) == "http://ollama.internal:8080"
+    assert function.endpoints() == []
+    client._client.close()
+
+
 def test_ollama_accepts_null_client_kwargs(monkeypatch):
     pytest.importorskip("ollama")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")

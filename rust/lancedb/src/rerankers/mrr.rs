@@ -172,8 +172,7 @@ impl MRRReranker {
     /// Existing `_relevance_score` columns are replaced. With
     /// `deduplicate`, the first occurrence supplies the output columns.
     /// Otherwise each occurrence is returned with the same fused score. When
-    /// `return_score` is [`ReturnScore::Relevance`], `_distance` and `_score`
-    /// are dropped.
+    /// `return_score` is [`ReturnScore::Relevance`], `_distance` is dropped.
     ///
     /// Collect each search into one ordered batch so ranks continue across
     /// stream batches and restart only for the next search.
@@ -253,10 +252,7 @@ impl MRRReranker {
                 .fields()
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, field)| {
-                    let name = field.name().as_str();
-                    (name != DIST_COL && name != SCORE_COL).then_some(idx)
-                })
+                .filter_map(|(idx, field)| (field.name().as_str() != DIST_COL).then_some(idx))
                 .collect(),
         };
 

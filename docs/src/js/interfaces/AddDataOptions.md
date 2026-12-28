@@ -35,6 +35,8 @@ mode: "append" | "overwrite";
 If "append" (the default) then the new data will be added to the table
 
 If "overwrite" then the new data will replace the existing data in the table.
+Data without rows empties the table: `[]` keeps the table's schema, and an
+Arrow table brings its own.
 
 ***
 

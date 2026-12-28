@@ -11,10 +11,12 @@ Supported multimodal models:
 ### Video Support (voyage-multimodal-3.5)
 
 The `voyage-multimodal-3.5` model supports video input through:
-- Video URLs (`.mp4`, `.webm`, `.mov`, `.avi`, `.mkv`, `.m4v`, `.gif`)
+- Video URLs (`.mp4`, `.webm`, `.mov`, `.avi`, `.mkv`, `.m4v`)
 - Video file paths
 
 Constraints: Max 20MB video size.
+
+GIFs are sent as images, not as video. For a GIF file path, only the first frame is used.
 
 Supported parameters (to be passed in `create` method) are:
 

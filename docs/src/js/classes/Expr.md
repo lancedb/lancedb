@@ -202,6 +202,48 @@ Test membership in a list of values.
 
 ***
 
+### isNotNull()
+
+```ts
+isNotNull(): Expr
+```
+
+Test whether this expression is not null.
+
+#### Returns
+
+[`Expr`](Expr.md)
+
+#### Example
+
+```ts
+import { col } from "@lancedb/lancedb";
+const expr = col("a").isNotNull();
+```
+
+***
+
+### isNull()
+
+```ts
+isNull(): Expr
+```
+
+Test whether this expression is null.
+
+#### Returns
+
+[`Expr`](Expr.md)
+
+#### Example
+
+```ts
+import { col } from "@lancedb/lancedb";
+const expr = col("a").isNull();
+```
+
+***
+
 ### lower()
 
 ```ts

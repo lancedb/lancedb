@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use arrow_schema::Field;
+use arrow_schema::{DataType, Field};
 use chrono::{DateTime, Utc};
 use lance::index::IndexBuildProgress;
 use lance::index::scalar::IndexDetails;
@@ -33,20 +33,40 @@ pub(crate) mod tokenizer_model;
 pub mod vector;
 pub mod waiter;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum AutoIndex {
-    IvfPq,
+    IvfPq(DistanceType),
+    IvfFlat(DistanceType),
     BTree,
 }
 
 impl AutoIndex {
+    /// Lance indexes multivectors by cosine distance only, and binary vectors
+    /// by hamming distance and without PQ only.
     pub(crate) fn resolve(field: &Field) -> Option<Self> {
-        if supported_vector_data_type(field.data_type()) {
-            Some(Self::IvfPq)
-        } else if supports_btree_field(field) {
-            Some(Self::BTree)
-        } else {
-            None
+        match field.data_type() {
+            data_type if !supported_vector_data_type(data_type) => {
+                supports_btree_field(field).then_some(Self::BTree)
+            }
+            DataType::FixedSizeList(item, _) if item.data_type() == &DataType::UInt8 => {
+                Some(Self::IvfFlat(DistanceType::Hamming))
+            }
+            DataType::List(item) => (Self::resolve(item) == Some(Self::IvfPq(DistanceType::L2)))
+                .then_some(Self::IvfPq(DistanceType::Cosine)),
+            _ => Some(Self::IvfPq(DistanceType::L2)),
+        }
+    }
+
+    /// The index to build, with default parameters.
+    pub(crate) fn into_index(self) -> Index {
+        match self {
+            Self::IvfPq(distance_type) => {
+                Index::IvfPq(IvfPqIndexBuilder::default().distance_type(distance_type))
+            }
+            Self::IvfFlat(distance_type) => {
+                Index::IvfFlat(IvfFlatIndexBuilder::default().distance_type(distance_type))
+            }
+            Self::BTree => Index::BTree(BTreeIndexBuilder::default()),
         }
     }
 
@@ -62,6 +82,14 @@ impl AutoIndex {
 /// Supported index types.
 #[derive(Debug, Clone)]
 pub enum Index {
+    /// Picks the index from the type of the column:
+    ///
+    /// * vectors of floats: [`Index::IvfPq`] with [`DistanceType::L2`]
+    /// * multivectors, which are lists of such vectors: [`Index::IvfPq`] with
+    ///   [`DistanceType::Cosine`]
+    /// * binary vectors, which are vectors of `UInt8`: [`Index::IvfFlat`] with
+    ///   [`DistanceType::Hamming`]
+    /// * scalar columns: [`Index::BTree`]
     Auto,
     /// A `BTree` index is an sorted index on scalar columns.
     /// This index is good for scalar columns with mostly distinct values and does best when
@@ -464,6 +492,14 @@ impl IndexBuilder {
     ///
     /// The job may already be complete when returned, and callers must not
     /// assume the index exists until [`Job::wait`] resolves.
+    ///
+    /// Avoid sharing one table handle across concurrent time-travel checkouts
+    /// and index creation. In Rust, Python, and TypeScript, a `checkout` that
+    /// races preparation can cause submission to fail because the handle is
+    /// pinned read-only, while a `checkout` after preparation captures the
+    /// writable snapshot lets the background build finish on its original
+    /// snapshot while the handle remains pinned to the checked-out version.
+    /// Open separate table handles when mixing time-travel reads with writes.
     pub async fn execute_async(self) -> Result<Job> {
         self.parent.clone().create_index_async(self).await
     }
@@ -685,8 +721,7 @@ pub struct IndexStatistics {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutoIndex, Field, IndexType};
-    use arrow_schema::DataType;
+    use super::{AutoIndex, DataType, DistanceType, Field, IndexType};
     use std::sync::Arc;
 
     #[test]
@@ -717,8 +752,12 @@ mod tests {
 
     #[test]
     fn test_resolve_auto_index() {
+        let list = |item| DataType::List(Arc::new(Field::new("item", item, true)));
         let vector =
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 16);
+        let multivector = list(vector.clone());
+        let binary =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), 16);
         for (data_type, expected) in [
             (DataType::Int32, Some(AutoIndex::BTree)),
             (DataType::Utf8, Some(AutoIndex::BTree)),
@@ -727,11 +766,17 @@ mod tests {
             (DataType::Binary, Some(AutoIndex::BTree)),
             (DataType::LargeBinary, Some(AutoIndex::BTree)),
             (DataType::Null, None),
-            (vector.clone(), Some(AutoIndex::IvfPq)),
+            (vector.clone(), Some(AutoIndex::IvfPq(DistanceType::L2))),
             (
-                DataType::List(Arc::new(Field::new("item", vector, true))),
-                Some(AutoIndex::IvfPq),
+                multivector.clone(),
+                Some(AutoIndex::IvfPq(DistanceType::Cosine)),
             ),
+            (list(multivector), None),
+            (
+                binary.clone(),
+                Some(AutoIndex::IvfFlat(DistanceType::Hamming)),
+            ),
+            (list(binary), None),
             (
                 DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
                 None,

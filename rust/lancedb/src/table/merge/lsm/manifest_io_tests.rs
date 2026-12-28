@@ -20,10 +20,7 @@ async fn ensure_mem_wal_merged_first_occurrence_concurrency_and_error_order() {
     );
     let table = open_table_with_tracker(&db, tracker.clone(), Some(2)).await;
     let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
-    assert_eq!(
-        dataset.object_store(None).await.unwrap().io_parallelism(),
-        2
-    );
+    assert_eq!(dataset.storage(None).await.unwrap().io_parallelism(), 2);
 
     // Public `table.disable_rte()` rejects unmerged shards with sorted diagnostics.
     tracker.reset();

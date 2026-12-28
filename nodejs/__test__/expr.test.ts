@@ -3,14 +3,22 @@
 
 import * as http from "http";
 import type { AddressInfo } from "net";
+import * as vm from "vm";
 import * as tmp from "tmp";
 
 import { type Table, blob, connect } from "../lancedb";
 import {
   Table as ArrowTable,
+  DateDay,
+  DateMillisecond,
   Field,
   Int64,
   Schema,
+  TimestampMicrosecond,
+  TimestampMillisecond,
+  TimestampNanosecond,
+  TimestampSecond,
+  Uint64,
   Utf8,
   tableToIPC,
 } from "../lancedb/arrow";
@@ -79,6 +87,44 @@ describe("expr", () => {
       "rejects %s as an explicit integer literal",
       (value) => expect(() => litInt(value)).toThrow(RangeError),
     );
+
+    it.each([
+      [5n, "5"],
+      [-9_007_199_254_740_991n, "-9007199254740991"],
+      [9_007_199_254_740_993n, "arrow_cast('9007199254740993', 'Int64')"],
+      [-(1n << 63n), "arrow_cast('-9223372036854775808', 'Int64')"],
+      [(1n << 64n) - 1n, "arrow_cast('18446744073709551615', 'UInt64')"],
+    ])("preserves every digit of the bigint %s", (value, sql) => {
+      expect(lit(value).toSql()).toBe(sql);
+      expect(col("id").eq(value).toSql()).toBe(`(id = ${sql})`);
+    });
+
+    it.each([-(1n << 63n) - 1n, 1n << 64n])(
+      "rejects the bigint %s, which no 64-bit integer can hold",
+      (value) => expect(() => lit(value)).toThrow(RangeError),
+    );
+  });
+
+  describe("date literals", () => {
+    const sql = `arrow_cast(1709210096789, 'Timestamp(ms, "UTC")')`;
+
+    it("creates a UTC timestamp", () => {
+      const date = new Date("2024-02-29T12:34:56.789Z");
+      expect(lit(date).toSql()).toBe(sql);
+      expect(col("ts").lt(date).toSql()).toBe(`(ts < ${sql})`);
+    });
+
+    it("accepts a Date from another realm", () => {
+      const date = vm.runInNewContext("new Date(1709210096789)");
+      expect(date instanceof Date).toBe(false);
+      expect(col("ts").lt(date).toSql()).toBe(`(ts < ${sql})`);
+    });
+
+    it("rejects an Invalid Date", () => {
+      const date = new Date("yesterday");
+      expect(() => lit(date)).toThrow(RangeError);
+      expect(() => col("ts").eq(date)).toThrow("Invalid Date");
+    });
   });
 
   describe("Expr operators", () => {
@@ -170,6 +216,63 @@ describe("expr", () => {
     });
   });
 
+  describe("null checks", () => {
+    it("serializes null predicates", () => {
+      expect(col("s").isNull().toSql()).toBe("s IS NULL");
+      expect(col("s").isNotNull().toSql()).toBe("s IS NOT NULL");
+    });
+
+    it("composes null predicates", () => {
+      expect(col("s").isNull().or(col("id").eq(1)).toSql()).toBe(
+        "(s IS NULL OR (id = 1))",
+      );
+      expect(col("s").isNotNull().and(col("id").gt(1)).toSql()).toBe(
+        "(s IS NOT NULL AND (id > 1))",
+      );
+    });
+
+    it("continues to reject null equality literals", () => {
+      expect(() => col("s").eq(null as unknown as Expr)).toThrow(TypeError);
+    });
+
+    it("filters and projects null predicates in Embedded queries", async () => {
+      const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("nulls", [
+        { id: 1, s: "a" },
+        { id: 2, s: null },
+        { id: 3, s: "b" },
+        { id: 4, s: null },
+      ]);
+
+      try {
+        const nullRows = await table.query().where(col("s").isNull()).toArray();
+        expect(nullRows.map((row) => row.id)).toEqual([2, 4]);
+
+        const notNullRows = await table
+          .query()
+          .where(col("s").isNotNull().and(col("id").gt(1)))
+          .toArray();
+        expect(notNullRows.map((row) => row.id)).toEqual([3]);
+
+        const projected = await table
+          .query()
+          .select({ id: col("id"), missing: col("s").isNull() })
+          .toArray();
+        expect(projected.map((row) => [row.id, row.missing])).toEqual([
+          [1, false],
+          [2, true],
+          [3, false],
+          [4, true],
+        ]);
+      } finally {
+        table.close();
+        db.close();
+        tmpDir.removeCallback();
+      }
+    });
+  });
+
   describe("func", () => {
     it("lower", () => {
       expect(func("lower", col("name")).toSql()).toBe("lower(`name`)");
@@ -235,6 +338,128 @@ describe("expr", () => {
       }
     });
 
+    it.each([
+      ["Int64", new Int64(), -(1n << 63n)],
+      ["Uint64", new Uint64(), (1n << 64n) - 1n],
+    ])(
+      "filters by the %s values that queries return",
+      async (_, type, bound) => {
+        const ids = await db.createTable(
+          "ids",
+          [2n, 9_007_199_254_740_992n, 9_007_199_254_740_993n, bound].map(
+            (id) => ({ id }),
+          ),
+          { schema: new Schema([new Field("id", type)]), mode: "overwrite" },
+        );
+        try {
+          const rows = await ids.query().toArray();
+          expect(rows).toHaveLength(4);
+          for (const { id } of rows) {
+            const matches = await ids.query().where(col("id").eq(id)).toArray();
+            expect(matches.map((row) => row.id)).toEqual([id]);
+          }
+          const values = [rows[0].id, rows[2].id];
+          const matches = await ids
+            .query()
+            .where(col("id").isIn(values))
+            .toArray();
+          expect(matches.map((row) => row.id)).toEqual(values);
+        } finally {
+          ids.close();
+        }
+      },
+    );
+
+    const midnights = ["1901-01-01", "1970-01-01", "2024-02-29"];
+    const instants = [
+      "0001-01-01T00:00:00.001Z",
+      "1969-12-31T23:59:59.999Z",
+      "2024-02-29T12:34:56.789Z",
+      "+012024-01-01T00:00:00.000Z",
+    ];
+    it.each([
+      ["TimestampSecond", new TimestampSecond(), midnights],
+      ["TimestampMillisecond", new TimestampMillisecond(), instants],
+      ["TimestampMicrosecond", new TimestampMicrosecond(), instants],
+      ["TimestampNanosecond", new TimestampNanosecond(), midnights],
+      ["UTC", new TimestampMicrosecond("UTC"), instants],
+      [
+        "America/New_York",
+        new TimestampMillisecond("America/New_York"),
+        instants,
+      ],
+      ["+02:00", new TimestampMillisecond("+02:00"), instants],
+      ["DateDay", new DateDay(), midnights],
+      ["DateMillisecond", new DateMillisecond(), midnights],
+    ])("filters a %s column by a Date", async (_, type, texts) => {
+      const dates = texts.map((text) => new Date(text));
+      const table = await db.createTable(
+        "dates",
+        dates.map((at, id) => ({ id: BigInt(id), at })),
+        {
+          schema: new Schema([
+            new Field("id", new Int64()),
+            new Field("at", type),
+          ]),
+          mode: "overwrite",
+        },
+      );
+      const ids = async (filter: Expr) => {
+        const rows = await table.query().where(filter).toArray();
+        return rows.map(({ id }) => Number(id));
+      };
+      try {
+        const all = [...dates.keys()];
+        for (const [id, date] of dates.entries()) {
+          expect(await ids(col("at").eq(date))).toEqual([id]);
+          expect(await ids(col("at").lt(date))).toEqual(all.slice(0, id));
+          expect(await ids(col("at").gte(date))).toEqual(all.slice(id));
+        }
+        expect(await ids(col("at").isIn(dates.slice(1)))).toEqual(all.slice(1));
+      } finally {
+        table.close();
+      }
+    });
+
+    it.each([
+      ["DateDay", new DateDay(), "Date32"],
+      ["DateMillisecond", new DateMillisecond(), "Date64"],
+    ])(
+      "uses the index of a %s column with a cast Date",
+      async (_, type, cast) => {
+        const dates = [
+          "0001-01-01T00:00:00Z",
+          "2024-02-29T00:00:00Z",
+          "+012024-01-01T00:00:00Z",
+        ].map((text) => new Date(text));
+        const table = await db.createTable(
+          "indexed_dates",
+          dates.map((at, id) => ({ id, at })),
+          {
+            schema: new Schema([
+              new Field("id", new Int64()),
+              new Field("at", type),
+            ]),
+            mode: "overwrite",
+          },
+        );
+        try {
+          await table.createIndex("at");
+          for (const [id, date] of dates.entries()) {
+            const query = table
+              .query()
+              .where(col("at").eq(lit(date).cast(cast)));
+            expect(await query.explainPlan()).toContain("ScalarIndexQuery");
+            expect(
+              (await query.toArray()).map((row) => Number(row.id)),
+            ).toEqual([id]);
+          }
+        } finally {
+          table.close();
+        }
+      },
+    );
+
     it("filters with gt on camelCase column", async () => {
       const results = await table
         .query()
@@ -270,6 +495,42 @@ describe("expr", () => {
         escaped.close();
       }
     });
+  });
+
+  describe("long logical chains", () => {
+    let tmpDir: tmp.DirResult;
+    beforeEach(() => {
+      tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    });
+    afterEach(() => tmpDir.removeCallback());
+
+    it.each(["and", "or"] as const)(
+      "supports more than 1,000 conditions joined with %s()",
+      async (operator) => {
+        const db = await connect(tmpDir.name);
+        const table = await db.createTable("chain", [
+          { id: 0, value: "unchanged" },
+          { id: 1, value: "unchanged" },
+        ]);
+        let predicate = col("id").eq(lit(1));
+        for (let i = 0; i < 1024; i++) {
+          predicate = predicate[operator](col("id").eq(lit(1)));
+        }
+
+        const sql = predicate.toSql();
+        expect(sql.split(` ${operator.toUpperCase()} `)).toHaveLength(1025);
+        const rows = await table.query().where(predicate).toArray();
+        expect(rows.map((row) => row.id)).toEqual([1]);
+        expect(await table.countRows(sql)).toBe(1);
+
+        await table.update({ where: sql, values: { value: "updated" } });
+        expect(await table.countRows("value = 'updated'")).toBe(1);
+
+        await table.delete(sql);
+        expect(await table.countRows()).toBe(1);
+      },
+      60_000,
+    );
   });
 
   describe("select", () => {

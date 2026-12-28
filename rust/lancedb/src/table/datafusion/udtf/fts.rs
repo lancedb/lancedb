@@ -52,8 +52,12 @@ impl TableFunctionImpl for FtsTableFunction {
 
 fn extract_string_literal(expr: &Expr, param_name: &str) -> DataFusionResult<String> {
     match expr {
-        Expr::Literal(ScalarValue::Utf8(Some(s)), _) => Ok(s.clone()),
-        Expr::Literal(ScalarValue::LargeUtf8(Some(s)), _) => Ok(s.clone()),
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+            _,
+        ) => Ok(s.clone()),
         _ => plan_err!(
             "Parameter '{}' must be a string literal, got: {:?}",
             param_name,
@@ -2038,5 +2042,24 @@ mod tests {
         // Verify it parses correctly with our from_json
         let parsed = from_json(&json).unwrap();
         assert_eq!(query, parsed);
+    }
+
+    #[test]
+    fn test_extract_string_literal_accepts_all_arrow_string_views() {
+        for scalar in [
+            ScalarValue::Utf8(Some("foo".into())),
+            ScalarValue::LargeUtf8(Some("foo".into())),
+            ScalarValue::Utf8View(Some("foo".into())),
+        ] {
+            let expr = Expr::Literal(scalar, None);
+            assert_eq!(extract_string_literal(&expr, "table_name").unwrap(), "foo");
+        }
+        assert!(
+            extract_string_literal(
+                &Expr::Literal(ScalarValue::Utf8View(None), None),
+                "table_name"
+            )
+            .is_err()
+        );
     }
 }

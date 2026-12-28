@@ -198,6 +198,9 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
       throw new Error("VoyageAI API key is required");
     }
 
+    if (options?.model !== undefined && typeof options.model !== "string") {
+      throw new Error("VoyageAI model must be a string");
+    }
     if (options?.baseUrl !== undefined && typeof options.baseUrl !== "string") {
       throw new Error("VoyageAI baseUrl must be a string");
     }
@@ -226,11 +229,10 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   #modelSpec(): VoyageModelSpec {
-    const spec = VOYAGE_MODELS[this.#modelName];
-    if (!spec) {
+    if (!Object.hasOwn(VOYAGE_MODELS, this.#modelName)) {
       throw new Error(`Model ${this.#modelName} not supported`);
     }
-    return spec;
+    return VOYAGE_MODELS[this.#modelName];
   }
 
   #isMultimodal(spec: VoyageModelSpec): boolean {
@@ -258,7 +260,11 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
-    return embedNonNullTexts(data, (texts) => this.#embed(texts, "document"));
+    // Voyage AI rejects the whole request if any input is an empty string.
+    const texts = data.map((text) => (text === "" ? null : text)) as string[];
+    return embedNonNullTexts(texts, (present) =>
+      this.#embed(present, "document"),
+    );
   }
 
   async computeQueryEmbeddings(data: string): Promise<number[]> {

@@ -91,20 +91,25 @@ for step, batch in enumerate(dataloader):
 
 - `dataset` must be a `StreamingDataset` (subclasses that override `__iter__` are not supported).
 - `in_order = True` is required so that consumer-committed checkpoints stay deterministic.
-- `persistent_workers = True` is not supported, because prefetched worker copies cannot be restored from parent-committed state.
 - `drop_last = True` is not supported, because incomplete tails discarded by worker replicas cannot be checkpointed topology-independently.
 
 With more than one worker, call `state_dict()` at a complete logical step boundary where every split assigned to the
 rank has the same consumed-sample count. Calling it mid-step raises `RuntimeError` asking you to consume more batches
 first.
 
+To train for several epochs without restarting the workers, see
+[Keep workers running between epochs](/training/data-loading#persistent-workers). To resume such a run, create the
+dataset and loader, call `loader.set_epoch(state["epoch"])`, then `dataset.load_state_dict(state)`, and start the epoch
+loop at that epoch. This order works for every kind of dataset, including one with a `permutation_table`. Calling
+`set_epoch()` again with the same epoch keeps the loaded position.
+
 ## Checkpoint Provenance and Policy Fingerprints {#checkpoint-provenance}
 
-`state_dict()` records `checkpoint_version` (currently `2`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
+`state_dict()` records `checkpoint_version` (`2`, or `3` when `reshuffle_splits_per_epoch=False`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
 
 - Base-table identity: `table_id`, `table_uri_fingerprint`, `table_generation`, `table_version`, and `table_branch`.
 - Selection and schema: `filter`, `columns`, and `output_schema_fingerprint`.
-- Ordering and plan identity: `num_splits`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `plan_mode`, `on_transform_error`, plus plan-specific fields (`perm_fingerprint`, `plan_base_version`, `plan_base_branch`, or `block_size` settings).
+- Ordering and plan identity: `num_splits`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `plan_mode`, `on_transform_error`, plus plan-specific fields (`perm_fingerprint`, `plan_base_version`, `plan_base_branch`, `block_size` settings, or `reshuffle_splits_per_epoch` when it is `False`).
 - Optional application policy: `policy_fingerprint`.
 
 Pass `policy_fingerprint` to `StreamingDataset` when you want checkpoints to also enforce application-level settings that LanceDB cannot derive itself (for example transform versions, duration limits, tail/padding policy, gradient accumulation steps, or strict worker/topology pinning):

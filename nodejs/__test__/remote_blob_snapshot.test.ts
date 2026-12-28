@@ -337,6 +337,15 @@ describe("remote blob query snapshot", () => {
     },
   );
 
+  it("fetches the blobs of a running query after the table is closed", async () => {
+    await withSnapshotServer("overwrite", async (table, requests) => {
+      const running = table.query().toArray({ blobMode: "bytes" });
+      table.close();
+      expect(Buffer.from((await running)[0].image).toString()).toBe("A");
+      expect(fetchRequests(requests)).toHaveLength(1);
+    });
+  });
+
   it("still recognizes extension-marked Blob results", async () => {
     await withSnapshotServer(
       "overwrite",

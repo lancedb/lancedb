@@ -5,6 +5,7 @@ import copy
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 import numpy as np
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -36,17 +37,20 @@ class OllamaEmbeddings(TextEmbeddingFunction):
 
     https://github.com/ollama/ollama/blob/main/docs/api.md#generate-embeddings
     https://ollama.com/blog/embedding-models
+
+    When `host` is not set, the Ollama client uses the `OLLAMA_HOST`
+    environment variable, or `http://localhost:11434` if it is unset.
     """
 
     name: str = "nomic-embed-text"
-    host: str = DEFAULT_OLLAMA_HOST
+    host: Optional[str] = None
     options: Optional[dict] = None  # type = ollama.Options
     keep_alive: Optional[Union[float, str]] = None
-    ollama_client_kwargs: Optional[dict] = {}
+    ollama_client_kwargs: Optional[dict] = Field(default={}, repr=False)
 
     def endpoints(self) -> List[str]:
         urls = []
-        if self.host.rstrip("/") != DEFAULT_OLLAMA_HOST:
+        if self.host is not None and self.host.rstrip("/") != DEFAULT_OLLAMA_HOST:
             urls.append(self.host)
         # These kwargs go to the underlying httpx client, where a proxy would
         # see every request.
@@ -141,7 +145,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         # invalidate it. Exclude it from deep copies and pickle like SDK clients.
         return (*super()._cached_property_names(), "_ollama_client")
 
-    def _client_config(self) -> tuple[str, dict]:
+    def _client_config(self) -> tuple[Optional[str], dict]:
         return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})
 
     @property

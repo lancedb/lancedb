@@ -41,7 +41,12 @@ from lancedb.embeddings import get_registry
 from pydantic import BaseModel
 
 # --8<-- [end:import-pydantic-basemodel]
+from datetime import datetime
+
+import pyarrow.compute as pc
 import pytest
+from datafusion import col, lit, udf
+from lancedb.index import BTree, NGram
 
 
 # --8<-- [start:class-Content]
@@ -384,6 +389,75 @@ async def test_register_async_table(tmp_path):
     await table.add([{"id": 2}])
     rows = ctx.sql("SELECT id FROM items ORDER BY id").to_arrow_table()
     assert rows["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("where", "ids", "uses_index"),
+    [
+        ("contains(name, 'alp')", [1, 3], True),
+        ("st['a'] = 3", [3], True),
+        ("st['a'] = 2 OR contains(name, 'alp')", [1, 2, 3], True),
+        ("NOT (st['a'] + 1 = 3)", [1, 3], False),
+        ("st['a'] + 1 = 4 LIMIT 1", [3], False),
+        ("date_trunc('day', ts) >= TIMESTAMP '2024-01-02'", [2, 3], False),
+        ("EXTRACT(DAY FROM ts) = 1 AND upper(name) = 'ALPHA'", [1], False),
+        ("add(st['a'], 1) IN (2, 4)", [1, 3], False),
+    ],
+)
+def test_sql_filter_functions(tmp_path, where, ids, uses_index):
+    rows = [
+        {"id": 1, "name": "alpha", "st": {"a": 1}, "ts": datetime(2024, 1, 1, 9)},
+        {"id": 2, "name": "beta", "st": {"a": 2}, "ts": datetime(2024, 1, 2, 9)},
+        {"id": 3, "name": "alps", "st": {"a": 3}, "ts": datetime(2024, 1, 3, 9)},
+    ]
+    table = lancedb.connect(tmp_path).create_table("items", rows[:2])
+    table.create_index("st.a", config=BTree())
+    table.create_index("name", config=NGram())
+    # The index does not cover this row, so Lance also evaluates the filter itself.
+    table.add(rows[2:])
+
+    ctx = SessionContext()
+    ctx.register_table("items", table)
+    ctx.register_udf(udf(pc.add, [pa.int64()] * 2, pa.int64(), "immutable", "add"))
+    query = f"SELECT id FROM items WHERE {where}"
+
+    assert sorted(ctx.sql(query).to_arrow_table()["id"].to_pylist()) == ids
+    # Another session can share the table through a catalog.
+    other = SessionContext()
+    other.register_catalog_provider("owner", ctx.catalog("datafusion"))
+    other.register_udf(udf(pc.add, [pa.int64()] * 2, pa.int64(), "immutable", "add"))
+    shared = other.sql(query.replace("items", "owner.public.items")).to_arrow_table()
+    assert sorted(shared["id"].to_pylist()) == ids
+    # Lance finds a scalar index by function name, so the filter must reach it.
+    plan = str(ctx.sql(f"EXPLAIN {query}").to_pydict()["plan"])
+    assert ("ScalarIndexExec" in plan) == uses_index
+
+
+@pytest.mark.parametrize("name", ["is_beta", "contains", "digest", "split_part"])
+def test_sql_filter_keeps_the_given_function(tmp_path, name):
+    rows = [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+    table = lancedb.connect(tmp_path).create_table("items", rows)
+    # DataFusion passes the function by name if it can't serialize it.
+    ctx = SessionContext().with_python_udf_inlining(enabled=False)
+    ctx.register_table("items", table)
+
+    def register(value):
+        function = udf(
+            lambda names, _: pc.equal(names, value),
+            [pa.string()] * 2,
+            pa.bool_(),
+            "immutable",
+            name,
+        )
+        ctx.register_udf(function)
+        return function
+
+    register("alpha")
+    items = ctx.table("items")
+    is_beta = register("beta")
+
+    rows = items.filter(is_beta(col("name"), lit("alp"))).to_arrow_table()
+    assert rows["id"].to_pylist() == [2]
 
 
 def test_datafusion_version_guard(tmp_path, monkeypatch):

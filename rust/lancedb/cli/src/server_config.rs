@@ -853,6 +853,24 @@ fn create_config_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create config directory: {:?}", path))
 }
 
+/// Copy the keys of a saved config that this version of the CLI doesn't know,
+/// such as the settings of a newer version. `known` holds the saved keys it does
+/// know, so that a removed profile or setting isn't brought back.
+fn keep_unknown_keys(saved: &toml::Table, known: &toml::Table, config: &mut toml::Table) {
+    use toml::Value::Table;
+    for (key, value) in saved {
+        match (value, known.get(key), config.get_mut(key)) {
+            (Table(saved), Some(Table(known)), Some(Table(config))) => {
+                keep_unknown_keys(saved, known, config);
+            }
+            (_, None, None) => {
+                config.insert(key.clone(), value.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Config {
     /// The database a client uses without `--database`: the default profile's, else the username.
     pub fn default_database(&self) -> String {
@@ -960,7 +978,14 @@ impl Config {
     /// mode 0600, even when replacing a permissive file. Newly created parent
     /// directories are private; existing custom parent directories are unchanged.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let contents = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        let mut table = toml::Table::try_from(self).context("Failed to serialize config")?;
+        if let Ok(saved) = fs::read_to_string(path) {
+            if let Ok(known) = toml::from_str::<Self>(&saved) {
+                let known = toml::Table::try_from(known)?;
+                keep_unknown_keys(&toml::from_str(&saved)?, &known, &mut table);
+            }
+        }
+        let contents = toml::to_string_pretty(&table).context("Failed to serialize config")?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

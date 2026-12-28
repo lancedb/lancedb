@@ -12,7 +12,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::blob::blob_field as blob;
 use lance::dataset::WriteParams;
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
@@ -2437,8 +2437,8 @@ async fn created_bases_read_back_with_scoped_storage_options() -> Result<()> {
         .open_table("videos")
         .storage_options(storage_options)
         .base_store_params([
-            (base_a, ObjectStoreParams::default()),
-            (base_b, ObjectStoreParams::default()),
+            (base_a, StorageParams::default()),
+            (base_b, StorageParams::default()),
         ])
         .execute()
         .await?;

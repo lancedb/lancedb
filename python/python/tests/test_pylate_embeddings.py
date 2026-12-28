@@ -265,6 +265,10 @@ def test_pylate_colbertv2_projection_and_normalization():
         np.array([[float("nan"), 0.0]]),
         np.array([[float("inf"), 0.0]]),
         np.array([[1e100, 0.0]]),
+        np.ma.masked_array([[1.0, 2.0]], mask=[[False, True]]),
+        [np.ma.masked_array([1.0, 2.0], mask=[False, True])],
+        [[True, 0.5]],
+        [np.array([True, False]), np.array([1.0, 2.0])],
     ],
 )
 def test_pylate_rejects_invalid_token_matrices(
@@ -314,3 +318,161 @@ def test_pylate_copy_restores_encoder_settings(fake_pylate):
     assert restored.revision == encoder["revision"] == "v2"
     assert restored.query_length == encoder["query_length"] == 32
     assert original.safe_model_dump()["revision"] == "v1"
+
+
+def test_pylate_deepcopy_pickle_and_deep_model_copy_skip_cached_model(fake_pylate):
+    import copy
+    import pickle
+    import threading
+
+    func = PylateEmbeddings.create(query_length=16)
+    loaded = func.embedding_model
+    loaded._unpicklable_lock = threading.Lock()
+    assert len(fake_pylate.loads) == 1
+
+    deep_copied = copy.deepcopy(func)
+    assert "_embedding_model" not in deep_copied.__dict__
+    assert deep_copied.embedding_model is not loaded
+
+    model_deep = func.model_copy(deep=True)
+    assert "_embedding_model" not in model_deep.__dict__
+    assert model_deep.embedding_model is not loaded
+
+    restored = pickle.loads(pickle.dumps(func))
+    assert "_embedding_model" not in restored.__dict__
+    assert restored.embedding_model is not loaded
+    assert func.embedding_model is loaded
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", "org/other-colbert"),
+        ("device", "cuda"),
+        ("trust_remote_code", True),
+        ("revision", "v2"),
+        ("query_length", 64),
+        ("document_length", 256),
+    ],
+)
+def test_pylate_mutation_invalidates_cached_model(fake_pylate, field, value):
+    func = PylateEmbeddings.create()
+    first = func.embedding_model
+    setattr(func, field, value)
+    assert "_embedding_model" not in func.__dict__
+    reloaded = func.embedding_model
+    assert reloaded is not first
+    assert (
+        fake_pylate.loads[-1]["model_name_or_path" if field == "name" else field]
+        == value
+    )
+
+
+def test_pylate_execution_mutation_keeps_cached_model(fake_pylate):
+    func = PylateEmbeddings.create()
+    first = func.embedding_model
+    func.batch_size = 8
+    func.show_progress_bar = True
+    assert func.embedding_model is first
+    assert func.model_copy(update={"show_progress_bar": False}).embedding_model is first
+    assert len(fake_pylate.loads) == 1
+
+
+def test_pylate_mutation_persists_encoder_settings_in_metadata(
+    fake_pylate, monkeypatch
+):
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry, "_variables", {**registry._variables, "pylate_rev": "v3"}
+    )
+
+    func = PylateEmbeddings.create(revision="v1")
+    func.ndims()
+    func.revision = "v2"
+    func.query_length = 48
+    func.compute_source_embeddings(["alpha"])
+    encoder = fake_pylate.loads[-1]
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: MultiVector(func.ndims()) = func.VectorField()
+
+    metadata = Document.to_arrow_schema().metadata
+    restored = registry.parse_functions(metadata)["vector"].function
+    assert restored.revision == encoder["revision"] == "v2"
+    assert restored.query_length == encoder["query_length"] == 48
+
+    # Variable references assigned in place resolve at runtime while keeping
+    # $var: in metadata.
+    func.revision = "$var:pylate_rev"
+    assert func.revision == "v3"
+    assert func.safe_model_dump()["revision"] == "$var:pylate_rev"
+    func.compute_query_embeddings("alpha")
+    assert fake_pylate.loads[-1]["revision"] == "v3"
+
+
+def test_pylate_mutation_after_lock_release_is_not_overwritten(fake_pylate):
+    import sys
+
+    func = PylateEmbeddings.create(name="old")
+    getter = PylateEmbeddings.embedding_model.fget
+
+    def on_return(frame, event, arg):
+        if event == "return" and frame.f_code is getter.__code__:
+            assert not func._model_lock.locked()
+            func.name = "new"
+            assert "_embedding_model" not in func.__dict__
+        return on_return
+
+    sys.settrace(on_return)
+    try:
+        _ = func.embedding_model
+    finally:
+        sys.settrace(None)
+
+    assert func.safe_model_dump()["name"] == "new"
+    _ = func.embedding_model
+    assert len(fake_pylate.loads) == 2
+    assert fake_pylate.loads[-1]["model_name_or_path"] == "new"
+
+
+def test_pylate_var_false_assignment_validates_bool_without_recording_trust(
+    fake_pylate, monkeypatch
+):
+    from pydantic import ValidationError
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {
+            **registry._variables,
+            "pylate_false": "false",
+            "pylate_bad_bool": "not-a-bool",
+        },
+    )
+    monkeypatch.setattr(
+        registry, "_allowed_remote_code", set(registry._allowed_remote_code)
+    )
+
+    func = PylateEmbeddings.create(name="org/untrusted-colbert", revision="rev-1")
+    model_key = func.remote_code_model()
+    assert model_key is not None
+    assert model_key not in registry._allowed_remote_code
+
+    func.trust_remote_code = "$var:pylate_false"
+    assert func.trust_remote_code is False
+    assert func.safe_model_dump()["trust_remote_code"] == "$var:pylate_false"
+    assert model_key not in registry._allowed_remote_code
+
+    _ = func.embedding_model
+    assert fake_pylate.loads[-1]["trust_remote_code"] is False
+
+    # Invalid resolved values raise before mutating metadata or cache.
+    loaded = func.embedding_model
+    with pytest.raises(ValidationError):
+        func.trust_remote_code = "$var:pylate_bad_bool"
+    assert func.trust_remote_code is False
+    assert func.safe_model_dump()["trust_remote_code"] == "$var:pylate_false"
+    assert func.embedding_model is loaded
+    assert model_key not in registry._allowed_remote_code

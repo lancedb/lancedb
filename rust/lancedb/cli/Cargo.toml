@@ -35,6 +35,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_ignored = "0.1.14"
 serde_json.workspace = true
 sha2.workspace = true
+shlex = "1.3"
 sqlparser = { version = "0.62", default-features = false, features = ["std"] }
 termsize = "0.1"
 tokio = { workspace = true, features = ["full"] }

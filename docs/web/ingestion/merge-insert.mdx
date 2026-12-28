@@ -216,6 +216,16 @@ Expected table contents:
 
 Note that in the example above, when `merge_insert` creates a new row, any missing columns are written as `null`. If a missing column is non-nullable in your schema, the insert will fail.
 
+Partial updates also work inside a struct column: struct fields you leave out keep their stored values. They do not work inside a list of structs, because a merge replaces the whole list. Supply every field of each list item. In Python, pass `None` to clear a nullable field, such as a map:
+
+```python Python icon="python"
+table.merge_insert("id").when_matched_update_all().execute(
+    [{"id": 1, "items": [{"x": 5, "tags": None}]}]
+)
+```
+
+If every item leaves out a field, the merge fails with `partially supplies list field` and the table does not change.
+
 ## How merge insert executes {#how-merge-insert-executes}
 
 `merge_insert` first joins the incoming rows to the target table on the columns passed to

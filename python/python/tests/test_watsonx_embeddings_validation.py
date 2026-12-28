@@ -341,3 +341,225 @@ def test_watsonx_model_copy_preserves_var_reference_and_execution_cache(monkeypa
         cached = provider._watsonx_client
         tuned = provider.model_copy(update={"batch_size": 16, "max_retries": 2})
         assert tuned._watsonx_client is cached
+
+
+def test_watsonx_in_place_config_mutation_rebuilds_client():
+    import copy
+    import pickle
+    import threading
+
+    ibm, foundation, _, fake_import = _mock_watsonx_sdk()
+    created_clients = []
+
+    def make_client(**kwargs):
+        client = MagicMock(name=f"client-{len(created_clients)}")
+        client.init_kwargs = kwargs
+        created_clients.append(client)
+        return client
+
+    foundation.Embeddings.side_effect = make_client
+
+    provider = WatsonxEmbeddings(
+        name="ibm/slate-30m-english-rtrvr-v2",
+        api_key="old-key",
+        url="https://us-south.ml.cloud.ibm.com",
+        project_id="old-project",
+        params={"truncate_input_tokens": 128},
+    )
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        c0 = provider._watsonx_client
+        assert provider._watsonx_client is c0
+
+        # Mutate model name (switches 384-dim -> 1024-dim).
+        provider.name = "intfloat/multilingual-e5-large"
+        c1 = provider._watsonx_client
+        assert c1 is not c0
+        assert c1.init_kwargs["model_id"] == "intfloat/multilingual-e5-large"
+
+        # Mutate api_key and url.
+        provider.api_key = "new-key"
+        c2 = provider._watsonx_client
+        assert c2 is not c1
+        assert ibm.Credentials.call_args_list[-1].kwargs["api_key"] == "new-key"
+
+        provider.url = "https://eu-de.ml.cloud.ibm.com"
+        c3 = provider._watsonx_client
+        assert c3 is not c2
+        assert (
+            ibm.Credentials.call_args_list[-1].kwargs["url"]
+            == "https://eu-de.ml.cloud.ibm.com"
+        )
+
+        # Switch from project_id to space_id.
+        provider.project_id = None
+        provider.space_id = "new-space"
+        c4 = provider._watsonx_client
+        assert c4 is not c3
+        assert c4.init_kwargs["space_id"] == "new-space"
+        assert "project_id" not in c4.init_kwargs
+
+        # Mutate params dict in place.
+        provider.params["truncate_input_tokens"] = 512
+        c5 = provider._watsonx_client
+        assert c5 is not c4
+        assert c5.init_kwargs["params"] == {"truncate_input_tokens": 512}
+        assert c4.init_kwargs["params"] == {"truncate_input_tokens": 128}
+
+        # Execution-only mutation keeps cached client.
+        provider.batch_size = 32
+        assert provider._watsonx_client is c5
+
+        # deepcopy / pickle / deep model_copy skip the cached client (even with a lock).
+        c5._lock = threading.Lock()
+        deep_copied = copy.deepcopy(provider)
+        assert "_watsonx_client" not in deep_copied.__dict__
+        assert deep_copied._watsonx_client is not c5
+
+        model_deep = provider.model_copy(deep=True)
+        assert "_watsonx_client" not in model_deep.__dict__
+
+        unpickled = pickle.loads(pickle.dumps(provider))
+        assert "_watsonx_client" not in unpickled.__dict__
+        assert unpickled._watsonx_client is not c5
+
+
+def test_watsonx_mutation_roundtrips_metadata_and_in_place_params(monkeypatch):
+    from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {
+            **registry._variables,
+            "wx_model": "intfloat/multilingual-e5-large",
+            "wx_trunc": 256,
+        },
+    )
+
+    provider = WatsonxEmbeddings.create(
+        name="ibm/slate-125m-english-rtrvr-v2",
+        params={"truncate_input_tokens": "$var:wx_trunc", "return_options": {"a": 1}},
+    )
+    with patch.object(
+        WatsonxEmbeddings,
+        "_build_watsonx_client",
+        side_effect=lambda: {
+            "model_id": provider.name,
+            "params": provider.params,
+        },
+    ):
+        _ = provider._watsonx_client
+        provider.name = "ibm/granite-embedding-278m-multilingual"
+        live_model = provider._watsonx_client["model_id"]
+
+    metadata = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=provider
+            )
+        ]
+    )
+    restored = registry.parse_functions(metadata)["vector"].function
+    assert restored.name == live_model == "ibm/granite-embedding-278m-multilingual"
+
+    # In-place params edits sync to metadata while preserving untouched $var:
+    # references and stripping hardcoded credentials.
+    provider.params["return_options"] = {"a": 2}
+    provider.params["api_key"] = "hardcoded-secret"
+    dumped = provider.safe_model_dump()
+    assert dumped["params"] == {
+        "truncate_input_tokens": "$var:wx_trunc",
+        "return_options": {"a": 2},
+    }
+    metadata_after_params = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=provider
+            )
+        ]
+    )
+    restored_params = registry.parse_functions(metadata_after_params)["vector"].function
+    assert restored_params.params == {
+        "truncate_input_tokens": 256,
+        "return_options": {"a": 2},
+    }
+
+    # Variable reference assigned in place resolves at runtime while keeping
+    # $var: in metadata.
+    provider.name = "$var:wx_model"
+    assert provider.name == "intfloat/multilingual-e5-large"
+    assert provider.safe_model_dump()["name"] == "$var:wx_model"
+
+    # Changing the registry variable later must not overwrite an untouched
+    # $var: reference in params with the previously resolved literal.
+    registry._variables["wx_trunc"] = 512
+    assert provider.safe_model_dump()["params"] == {
+        "truncate_input_tokens": "$var:wx_trunc",
+        "return_options": {"a": 2},
+    }
+    # Even when a sibling key is mutated in place after the variable changed,
+    # the untouched $var: reference stays intact and reopens with the new value.
+    provider.params["return_options"] = {"a": 3}
+    assert provider.safe_model_dump()["params"] == {
+        "truncate_input_tokens": "$var:wx_trunc",
+        "return_options": {"a": 3},
+    }
+    metadata_after_var_change = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=provider
+            )
+        ]
+    )
+    restored_after_var_change = registry.parse_functions(metadata_after_var_change)[
+        "vector"
+    ].function
+    assert restored_after_var_change.params == {
+        "truncate_input_tokens": 512,
+        "return_options": {"a": 3},
+    }
+
+
+def test_watsonx_pending_params_survive_model_copy(monkeypatch):
+    from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {**registry._variables, "wx_copy_trunc": 256},
+    )
+
+    for copy_kwargs in (
+        {},
+        {"update": {"batch_size": 2}},
+        {"deep": True},
+        {"update": {"name": "ibm/granite-embedding-278m-multilingual"}, "deep": True},
+    ):
+        provider = WatsonxEmbeddings.create(params={"truncate_input_tokens": 128})
+        provider.params["truncate_input_tokens"] = 512
+        copied = provider.model_copy(**copy_kwargs)
+        metadata = registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text", vector_column="vector", function=copied
+                )
+            ]
+        )
+        restored = registry.parse_functions(metadata)["vector"].function
+        assert restored.params == copied.params == {"truncate_input_tokens": 512}
+
+    # Explicit params update via model_copy refreshes the snapshot so later
+    # registry variable changes preserve the untouched $var: reference.
+    base = WatsonxEmbeddings.create(params={"truncate_input_tokens": 128})
+    updated = base.model_copy(
+        update={"params": {"truncate_input_tokens": "$var:wx_copy_trunc"}}
+    )
+    assert updated.params == {"truncate_input_tokens": 256}
+    registry._variables["wx_copy_trunc"] = 512
+    assert updated.safe_model_dump()["params"] == {
+        "truncate_input_tokens": "$var:wx_copy_trunc"
+    }

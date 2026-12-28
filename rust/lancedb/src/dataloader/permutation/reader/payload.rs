@@ -14,6 +14,7 @@ use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::io::RecordBatchStream;
 use lance_arrow::RecordBatchExt;
+use lance_core::error::LanceOptionExt;
 use std::collections::{HashMap, HashSet};
 
 impl PermutationReader {
@@ -239,6 +240,7 @@ impl PermutationReader {
         selection: Select,
         base_only: bool,
     ) -> Result<RecordBatch> {
+        Self::validate_row_ids(row_ids.column(0).as_ref())?;
         if row_ids.num_rows() == 0 || !Self::can_gather_payloads(base_table, base_only) {
             return Self::load_batch(base_table, row_ids, selection, base_only).await;
         }

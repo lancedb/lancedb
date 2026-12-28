@@ -128,15 +128,42 @@ impl Table {
         before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
         delete_unverified: Option<bool>,
     ) -> Result<OptimizeStats> {
-        if self.as_native().is_some() {
-            return self
-                .optimize_full(
-                    options.into_options(),
-                    older_than,
-                    before_timestamp,
-                    delete_unverified,
-                )
-                .await;
+        self.optimize_with_options(
+            options,
+            older_than,
+            before_timestamp,
+            delete_unverified,
+            None,
+        )
+        .await
+    }
+
+    /// Run the binding maintenance cycle with optional settings for the index step.
+    /// Reject explicit index settings on Enterprise before submitting compaction.
+    #[doc(hidden)]
+    pub async fn optimize_with_options(
+        &self,
+        options: optimize::CompactionOverrides,
+        older_than: Option<chrono::Duration>,
+        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        delete_unverified: Option<bool>,
+        index_options: Option<OptimizeOptions>,
+    ) -> Result<OptimizeStats> {
+        if let Some(native) = self.as_native() {
+            return optimize::execute_optimize_full(
+                native,
+                options.into_options(),
+                older_than,
+                before_timestamp,
+                delete_unverified,
+                index_options.unwrap_or_default(),
+            )
+            .await;
+        }
+        if index_options.is_some() {
+            return Err(Error::NotSupported {
+                message: "Index optimization options are only supported on LanceDB Embedded".into(),
+            });
         }
         if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
             return Err(Error::NotSupported { message: "pruning is not supported in LanceDB Enterprise; omit pruning options to run compaction only".into() });
@@ -201,12 +228,18 @@ impl Table {
         before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
         delete_unverified: Option<bool>,
     ) -> Result<OptimizeStats> {
-        let is_remote = self.as_native().is_none();
-        if is_remote
-            && (older_than.is_some()
-                || before_timestamp.is_some()
-                || delete_unverified == Some(true))
-        {
+        if let Some(native) = self.as_native() {
+            return optimize::execute_optimize_full(
+                native,
+                compaction_options,
+                older_than,
+                before_timestamp,
+                delete_unverified,
+                OptimizeOptions::default(),
+            )
+            .await;
+        }
+        if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
             return Err(Error::NotSupported {
                 message: "pruning (older_than, before_timestamp, or \
                           delete_unverified) is not supported in LanceDB \
@@ -222,27 +255,9 @@ impl Table {
             })
             .await?
             .compaction;
-        if is_remote {
-            return Ok(OptimizeStats {
-                compaction,
-                prune: Some(RemovalStats::default()),
-            });
-        }
-        let prune = if let Some(before_timestamp) = before_timestamp {
-            self.optimize_prune_before(before_timestamp, delete_unverified, None)
-                .await?
-                .prune
-        } else {
-            self.optimize(OptimizeAction::Prune {
-                older_than,
-                delete_unverified,
-                error_if_tagged_old_versions: None,
-            })
-            .await?
-            .prune
-        };
-        self.optimize(OptimizeAction::Index(OptimizeOptions::default()))
-            .await?;
-        Ok(OptimizeStats { compaction, prune })
+        Ok(OptimizeStats {
+            compaction,
+            prune: Some(RemovalStats::default()),
+        })
     }
 }

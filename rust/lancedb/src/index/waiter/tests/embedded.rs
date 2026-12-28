@@ -7,9 +7,9 @@ use std::time::Duration;
 use arrow_array::{ArrayRef, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use lance::dataset::ReadParams;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
-use object_store::ObjectStore;
-use object_store::throttle::{ThrottleConfig, ThrottledStore};
+use lance::io::{BackendWrapper, StorageParams};
+use lance_io::storage::StorageBackend;
+use lance_io::utils::testing::{DelayConfig, DelayedBackend};
 use tokio::time::Instant;
 
 use crate::connect;
@@ -18,11 +18,9 @@ use crate::index::{Index, scalar::BTreeIndexBuilder};
 const COLUMN_COUNT: usize = 8;
 const STORE_DELAY: Duration = Duration::from_millis(25);
 
-type DelayedStore = ThrottledStore<Arc<dyn ObjectStore>>;
-
 #[derive(Debug, Default)]
 struct ThrottlingWrapper {
-    stores: Mutex<Vec<Arc<DelayedStore>>>,
+    stores: Mutex<Vec<Arc<DelayedBackend>>>,
 }
 
 impl ThrottlingWrapper {
@@ -31,7 +29,6 @@ impl ThrottlingWrapper {
         for store in stores.iter() {
             store.config_mut(|cfg| {
                 cfg.wait_list_per_call = delay;
-                cfg.wait_list_with_delimiter_per_call = delay;
                 cfg.wait_get_per_call = delay;
             });
         }
@@ -42,19 +39,11 @@ impl ThrottlingWrapper {
     }
 }
 
-impl WrappingObjectStore for ThrottlingWrapper {
-    fn wrap(&self, _store_prefix: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-        let throttled = Arc::new(ThrottledStore::new(inner, ThrottleConfig::default()));
+impl BackendWrapper for ThrottlingWrapper {
+    fn wrap(&self, _store_prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        let throttled = Arc::new(DelayedBackend::new(inner, DelayConfig::default()));
         self.stores.lock().unwrap().push(Arc::clone(&throttled));
         throttled
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -109,8 +98,8 @@ async fn embedded_wait_for_index_overlaps_strong_consistency_stats_reads() {
 
     let wrapper = Arc::new(ThrottlingWrapper::default());
     let read_params = ReadParams {
-        store_options: Some(ObjectStoreParams {
-            object_store_wrapper: Some(wrapper.clone()),
+        store_params: Some(StorageParams {
+            backend_wrappers: vec![wrapper.clone()],
             ..Default::default()
         }),
         ..Default::default()

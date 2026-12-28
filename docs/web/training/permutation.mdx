@@ -29,6 +29,283 @@ In specific use cases, you may need the flexibility to shuffle, split, and selec
 functionality `StreamingDataset` is built on. A `Permutation` defines a customizable row ordering, and supports
 map-style access through `__getitem__()` and batched access through `__getitems__()`.
 
+To choose your own windows or batches at read time, see [Use a custom sampler](/training/custom-samplers).
+
+## Reading a contiguous range {#take-range}
+
+Use `take_range(start, length)` on a Python identity permutation when each
+training sample is a span of consecutive rows. Offsets count live rows in the
+current permutation, including any `with_skip` and `with_take` bounds. The read
+uses the selected columns and applies the configured format and transforms.
+For tables with real-time writes enabled, use
+`table.take_offsets(..., preserve_order=True).use_rte(False)` to read base-table
+rows in order until `take_range` supports these tables.
+
+```python
+frames = db.open_table("frames")
+permutation = (
+    Permutation.identity(frames)
+    .select_columns(["state", "action"])
+    .with_format("arrow")
+)
+batch = permutation.take_range(start=8192, length=4096)
+```
+
+The identity permutation pins the table version when it is created and keeps
+that version across reads and worker restarts. Use `checkout(version)` before
+construction to select a specific retained version. Use `take_offsets` for
+individual positions and for any permutation backed by a plan.
+
+## Training on windows of rows {#windows}
+
+In some workloads one training sample is a stretch of consecutive rows, not a single row: the last 512 readings of a
+sensor, or 16 frames of a robot episode. Call `windows` on the builder to make each entry of the permutation such a
+window. Splits, shuffles, `with_skip`, and `with_take` then work on whole windows. Each item is one window: a row whose
+columns are lists of the window's values.
+
+<Note>Windows are experimental, and the API may change.</Note>
+
+<CodeGroup>
+```py Python icon=Python
+import torch
+from lancedb.permutation import Permutation, permutation_builder
+
+# One row per camera frame, stored in order within each episode
+frames = db.open_table("frames")
+plan = (
+    permutation_builder(frames)
+    .windows(16, stride=4, key="episode_id")
+    .split_hash(["episode_id"], [9, 1], split_names=["train", "validation"])
+    .shuffle(seed=42)
+    .execute()
+)
+
+train = (
+    Permutation.from_tables(frames, plan, "train")
+    .select_columns(["state", "action"])
+    .with_format("torch")
+)
+for batch in torch.utils.data.DataLoader(train, batch_size=32, shuffle=True):
+    print(batch["state"].shape)  # (32, 16, state_dim)
+```
+</CodeGroup>
+
+- **Order**: windows follow the order in which the table is stored, so write the rows of each run together and in
+  time order. With `key`, no window crosses from one run into the next, and the build fails if a run's rows are not
+  stored together.
+- **Time**: pass `time_column`, such as a timestamp, to check the order. The build fails if a row is earlier than the
+  row before it in the same run.
+- **Length**: every window has exactly `length` rows. Rows left at the end of a run are not used.
+- **Overlap**: windows overlap when `stride` is less than `length`. Overlapping windows share rows, so split by the
+  key with `split_hash`, as above, to keep a run out of both the training and validation splits.
+- **Version**: the plan records the version of the table it was built on. Windows are always read from that version, and
+  reading fails if it no longer exists.
+
+Transforms and formats work as they do for a table of list columns: a batch of 32 windows is a `RecordBatch` with 32
+rows. Every column with a window is a fixed-size list whose items have the type of the table's column, except that text
+and binary values use 64-bit offsets (`large_string` and `large_binary`). Lists, maps and extension types such as JSON
+keep 32-bit offsets, so one batch of windows can hold at most 2 GiB of nested text or binary, or 2,147,483,647 list
+items, per column. Reading more raises an error that names the column; use a smaller batch size.
+
+### Decode shared rows once {#shared-rows}
+
+Overlapping windows share rows. With `stride=1`, a frame can be in 16 windows of the same batch, and by default a
+transform that decodes images decodes it 16 times. Call `with_shared_rows` to read and transform every distinct row of a
+batch once:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+
+import numpy as np
+import torch
+from PIL import Image
+from lancedb.permutation import Permutation, WindowBatch
+
+
+def decode_frames(rows):
+    # An ordinary batch of rows: each frame of the batch, once
+    images = [Image.open(io.BytesIO(image)) for image in rows["image"].to_pylist()]
+    return {"pixels": torch.from_numpy(np.stack([np.array(image) for image in images]))}
+
+
+windows = (
+    Permutation.from_tables(frames, plan, "train")
+    .select_columns(["image"])
+    .with_transform(decode_frames)
+    .with_shared_rows()
+)
+loader = torch.utils.data.DataLoader(
+    windows, batch_size=32, collate_fn=WindowBatch.assemble
+)
+for batch in loader:
+    print(batch["pixels"].shape)  # (32, 16, height, width, 3)
+```
+</CodeGroup>
+
+Each batch is a `WindowBatch`. `rows` is what the format or transform returned for the distinct rows, and `indices` maps
+each column of `rows` to the positions of every window's rows, an array of shape `(windows, length)`. `assemble()`
+builds the batch you get without shared rows. To assemble on the GPU instead, and copy each frame there once, return the
+`WindowBatch` from the data loader and index the tensor yourself: `pixels[batch.indices["pixels"]]`, where `pixels` is
+`batch.rows["pixels"]`.
+
+Rows are shared within a batch only. If windows are fully shuffled, few windows of a batch overlap. To shuffle and still
+keep neighboring windows together, pass `clump_size` to `shuffle`, and to `split_random` if you use it. Training batches
+are then less random, since they hold runs of neighboring windows.
+
+`StreamingDataset` has the same option, `shared_rows=True`. Its transform must return one dict per row, and it yields
+whole windows as before. Build its plan with `split_random(fixed=..., clump_size=...)` to keep neighbors together.
+
+To read one long window at a position you choose, use [`take_range`](#take-range) on an identity permutation.
+
+To stream windows with resumable, distributed training, split the plan with `split_random(fixed=...)` and pass it to
+[`StreamingDataset`](/training/data-loading) as `permutation_table`. Each sample is then one window.
+
+### Give each column its own window {#window-offsets}
+
+A robot policy may look at the last two states and predict the next 16 actions. Pass `offsets` instead of a length to
+choose the rows of each column relative to an *anchor* row. `0` is the anchor row, and `-1` is the row before it.
+
+<CodeGroup>
+```py Python icon=Python
+plan = (
+    permutation_builder(frames)
+    .windows(
+        offsets={"state": [-1, 0], "action": range(16)},
+        at_ends="pad",
+        key="episode_id",
+        time_column="timestamp",
+    )
+    .execute()
+)
+
+windows = (
+    Permutation.from_tables(frames, plan)
+    .select_columns(["state", "action", "pad.time.action"])
+    .with_format("torch")
+)
+for batch in torch.utils.data.DataLoader(windows, batch_size=32, shuffle=True):
+    print(batch["state"].shape)            # (32, 2, state_dim)
+    print(batch["action"].shape)           # (32, 16, action_dim)
+    print(batch["pad.time.action"].shape)  # (32, 16)
+    error = (policy(batch["state"]) - batch["action"]) ** 2
+    loss = error[~batch["pad.time.action"]].mean()
+```
+</CodeGroup>
+
+- **Anchors**: every row is an anchor by default. Set `stride` to use every `stride`-th row of a run.
+- **Other columns**: a column without offsets has the anchor row's value, not a list.
+- **Ends of a run**: with `at_ends="pad"`, the default, the first or last row of the run stands in for each missing row.
+  The mask `pad.time.<column>` is `True` in those places, so the loss can leave them out. These are the values and masks
+  that LeRobot's `delta_timestamps` give. With `at_ends="drop"`, windows that reach past an end are left out, and there
+  are no masks.
+- **Masks are columns**: select `pad.time.<column>` along with the column to keep its mask.
+- **Offsets count rows, not time**: after a dropped frame, the row before the anchor is further back in time than usual.
+- **Filters**: a run ends where the matching rows end, so rows next to a gap are padded. To keep episodes whole, filter
+  by the key.
+
+A batch takes one read for each distinct list of offsets, plus one if it has columns without offsets. Each read fetches
+only the columns that use it, and rows that several windows share are read once. `StreamingDataset` with
+[`blob_columns`](/training/data-loading#fetching-blobs) instead reads the other columns in one read, for every row that
+any window needs.
+
+These windows also work with [shared rows](#shared-rows), for `Permutation` and `StreamingDataset`:
+
+- `WindowBatch.masks` has the selected masks, and `assemble()` adds them to the batch. The transform does not get them,
+  because one row can be padding in one window and not in another.
+- Each column has its own `indices`. A column without offsets has one position per window.
+- The transform must keep the name of the column each output comes from, so that the output gets that column's window.
+  In the example above, `decode_frames` would return `image` instead of `pixels`.
+- All the selected columns are read, in one read, for every row that any of them needs. If images have shorter windows
+  than actions, shared rows can decode more images than the default. Compare the two on your data.
+
+## Reading several tables {#multi-source}
+
+To train on a mix of datasets that live in separate tables, give a `Permutation` of each table to `MultiSource`. The
+tables can have different columns, and each permutation keeps its own filter, split, windows, and format.
+
+<Note>`MultiSource` is experimental, and the API may change.</Note>
+
+<CodeGroup>
+```py Python icon=Python
+import random
+
+import torch
+from lancedb.permutation import MultiSource, Permutation
+
+reader = MultiSource(
+    {
+        "kitchen": Permutation.identity(db.open_table("kitchen")).with_format("torch"),
+        "garage": Permutation.identity(db.open_table("garage")).with_format("torch"),
+    }
+)
+
+# Any sampler that yields (source, index) pairs. This one draws 70% from the kitchen.
+names = random.choices(["kitchen", "garage"], weights=[0.7, 0.3], k=10_000)
+sampler = [(name, random.randrange(reader.lengths[name])) for name in names]
+
+loader = torch.utils.data.DataLoader(
+    reader, sampler=sampler, batch_size=32, collate_fn=list
+)
+for batch in loader:
+    for source, index, sample in batch:
+        ...
+```
+</CodeGroup>
+
+- **Order**: samples come back in the order requested, with repeats. `MultiSource` never shuffles, weighs sources, or
+  divides samples between ranks. Your sampler or training framework does.
+- **Identity**: every sample is a `(source, index, data)` tuple, so you can apply the right normalization to each source.
+- **Reads**: each source is asked once per batch; a source with per-field offsets reads its table once per distinct
+  offset list, plus once if it has columns without offsets. The sources are read at the same time.
+- **Missing rows**: an unknown source, an index outside its source, or a row that no longer exists raises an error. A
+  batch is never shorter than the request.
+- **Collation**: PyTorch's default collation works if all sources return the same keys and shapes. Use `map` or
+  `with_transform` on each permutation to bring them to a common form, or pass a `collate_fn` as above. Each
+  permutation must return a list with one item per row.
+
+## Weighted sampling {#weighted-sampling}
+
+Call `weighted_sample` on the builder to show the model some rows more often than others, for example to balance
+classes or to favor high-quality samples. Each row is drawn in proportion to its weight: a row with weight 2 is twice
+as likely to be drawn as a row with weight 1, and a row with weight 0 is never drawn. Weights do not need to sum to 1.
+
+<CodeGroup>
+```py Python icon=Python
+import lancedb
+import pyarrow as pa
+from lancedb.permutation import Permutation, permutation_builder
+
+db = lancedb.connect("memory://")
+images = db.create_table(
+    "images",
+    pa.table({"label": ["cat", "dog", "blurry"], "sample_weight": [1.0, 3.0, 0.0]}),
+)
+
+plan = (
+    permutation_builder(images)
+    .weighted_sample(1000, "sample_weight", fixed=1, seed=42)
+    .execute()
+)
+samples = Permutation.from_tables(images, plan).select_columns(["label"])
+print(len(samples))  # 1000: about 250 cats, 750 dogs and no blurry images
+```
+</CodeGroup>
+
+- **Weight**: a numeric column or a SQL expression, such as `"CASE WHEN label = 'cat' THEN 3 ELSE 1 END"`. A null,
+  negative, NaN or infinite weight is an error. Use `coalesce(sample_weight, 0)` to leave out rows without a weight.
+- **Replacement**: by default a row can be drawn many times, and you can draw more samples than the table has rows. Pass
+  `replacement=False` to draw each row at most once across all splits.
+- **Splits**: pass one of `ratios`, `counts` or `fixed` to divide the samples into splits.
+- **Seed**: the same table version, builder settings and seed always produce the same rows in the same order.
+
+A plan can contain a row many times. Every occurrence is returned at its own position, and each fetch reads a repeated
+row from storage only once.
+
+To stream the samples with resumable, distributed training, draw them inside
+[`StreamingDataset`](/training/data-loading):
+`StreamingDataset(images, num_splits=4, split_strategy=lambda b: b.weighted_sample(1000, "sample_weight", fixed=4, seed=42))`.
+
 ## Persisting a permutation {#persisting}
 
 By default a permutation table is stored in memory. Call `persist` before `execute` to write it to an embedded
@@ -68,7 +345,7 @@ The plan records the base table version and branch in its schema metadata. `Perm
 `Permutation.base_branch` read those values without querying the base table; both are `None` for older plans that did
 not record them.
 
-In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by window offset with `takeOffsets`. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
+In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by offset with `takeOffsets`. Plans made of [windows of rows](#windows) can only be read from Python and Rust; opening one in Node.js raises an error. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
 
 ## Version Pinning {#version-pinning}
 
@@ -86,7 +363,8 @@ read as they did before.
 
 The permutation sort runs on the SDK client for both Embedded and Enterprise tables. Its memory pool defaults to
 100 MiB. If a permutation sort runs out of memory, set `LANCEDB_PERM_BUILDER_MEMORY_LIMIT` to a byte count in the
-client environment. Shuffle buffers and the materialized permutation can use additional client memory.
+client environment. Shuffle buffers, the row weights of a [weighted sample](#weighted-sampling), and the materialized
+permutation can use additional client memory.
 
 ## Output formats {#output-formats}
 

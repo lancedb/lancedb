@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 import gc
+import pickle
 import sys
+import threading
 import types
 import weakref
 from typing import Any, cast
@@ -88,6 +91,53 @@ def test_table_embeds_rows_and_queries_with_the_model_prompts(monkeypatch, tmp_p
 
     assert DOCUMENT_PROMPT + "Protein needs depend on body weight." in model.encoded
     assert model.encoded[-1] == QUERY_PROMPT + "how much protein should a female eat"
+
+
+@pytest.mark.parametrize("method", ["generate_embeddings", "compute_source_embeddings"])
+def test_table_runs_source_overrides_for_rows_and_queries(
+    monkeypatch, tmp_path, method
+):
+    model = FakeSentenceTransformer()
+    # Prompts of one length, so that equal texts get equal vectors.
+    monkeypatch.setattr(model, "prompts", {"query": "Q:", "document": "D:"})
+    use_model(monkeypatch, model)
+
+    def reversed_order(self, texts, *args, **kwargs):
+        rows = getattr(SentenceTransformerEmbeddings, method)(self, texts)
+        return [[20 - row[0], row[1]] for row in rows]
+
+    cls = type("Reversed", (SentenceTransformerEmbeddings,), {method: reversed_order})
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", dict(registry._functions))
+    # The table restores a registered class. It would restore others as the parent.
+    func = registry.register("reversed-sentence-transformers")(cls).create()
+
+    class Passage(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(2) = func.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("passages", schema=Passage)
+    table.add([{"text": "a" * 5}, {"text": "b" * 11}])
+    hit = table.search("c" * 5).limit(1).to_list()[0]
+
+    assert hit["text"] == "a" * 5
+    assert hit["vector"] == [13, 1]
+    assert hit["_distance"] == 0
+    assert model.encoded == ["D:" + "a" * 5, "D:" + "b" * 11, "Q:" + "c" * 5]
+
+
+def test_failed_query_does_not_leave_the_query_prompt_on(monkeypatch):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings.create(name="org/model")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "encode_query", lambda *_, **__: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            func.compute_query_embeddings("a question")
+    func.compute_source_embeddings(["a passage"])
+
+    assert model.encoded == [DOCUMENT_PROMPT + "a passage"]
 
 
 def test_older_sentence_transformers_encode_as_before(monkeypatch):
@@ -198,6 +248,7 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     [
         np.zeros((1, 3)),
         np.zeros(2),
+        np.array([[1.0], [1e100]]),
         np.zeros((2, 0)),
         np.array([[1.0], [np.nan]]),
         np.array([["a"], ["b"]]),
@@ -672,3 +723,175 @@ def test_gte_mutable_model_settings(monkeypatch):
     changed.device = "mps"
     assert changed.embedding_model.device == "mps"
     assert original.embedding_model.device == "cpu"
+
+
+@pytest.mark.parametrize("provider", ["sentence-transformers", "gte-text"])
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_concurrent_model_loading(monkeypatch, provider, retry_after_failure):
+    loads = []
+    failed_attempts = 0
+    load_lock = threading.Lock()
+    duplicate = threading.Event()
+    encode_barrier = threading.Barrier(4, timeout=5)
+    fail_loads = retry_after_failure
+
+    class CountingModel:
+        def __init__(self, name, **kwargs):
+            nonlocal failed_attempts
+            if fail_loads:
+                with load_lock:
+                    failed_attempts += 1
+                raise OSError("offline")
+            with load_lock:
+                loads.append(name)
+                count = len(loads)
+            if count == 1:
+                duplicate.wait(timeout=0.2)
+            else:
+                duplicate.set()
+
+        def encode(self, texts, **kwargs):
+            encode_barrier.wait()
+            return np.array([[float(len(text)), 1.0] for text in texts])
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingModel
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    func = (
+        get_registry()
+        .get(provider)
+        .create(
+            name=f"org/{provider}-concurrent-{retry_after_failure}",
+            batch_size=1,
+            max_concurrency=4,
+            max_retries=0,
+        )
+    )
+    texts = ["a", "bb", "ccc", "dddd"]
+    expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]]
+
+    if retry_after_failure:
+        with pytest.raises(OSError, match="offline"):
+            func.compute_source_embeddings_with_retry(texts)
+        assert failed_attempts >= 1
+        assert loads == []
+        fail_loads = False
+
+    first = func.compute_source_embeddings_with_retry(texts)
+    second = func.compute_source_embeddings_with_retry(texts)
+
+    assert len(loads) == 1
+    assert not duplicate.is_set()
+    assert first == expected
+    assert second == expected
+
+    for clone in (
+        pickle.loads(pickle.dumps(func)),
+        copy.deepcopy(func),
+        func.model_copy(deep=True),
+    ):
+        assert clone.compute_source_embeddings_with_retry(texts) == expected
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_gte_mlx_concurrent_model_loading(monkeypatch, retry_after_failure):
+    loads = []
+    failed_attempts = 0
+    load_lock = threading.Lock()
+    duplicate = threading.Event()
+    run_barrier = threading.Barrier(4, timeout=5)
+    fail_loads = retry_after_failure
+
+    class FakeMlxModel:
+        dims = 2
+
+        def __init__(self):
+            nonlocal failed_attempts
+            if fail_loads:
+                with load_lock:
+                    failed_attempts += 1
+                raise OSError("offline")
+            with load_lock:
+                loads.append("gte-mlx")
+                count = len(loads)
+            if count == 1:
+                duplicate.wait(timeout=0.2)
+            else:
+                duplicate.set()
+
+        def run(self, texts, *, normalize=True):
+            run_barrier.wait()
+            return np.array([[float(len(text)), 1.0] for text in texts])
+
+    fake_mlx_module = types.ModuleType("lancedb.embeddings.gte_mlx_model")
+    fake_mlx_module.Model = FakeMlxModel
+    monkeypatch.setitem(
+        sys.modules, "lancedb.embeddings.gte_mlx_model", fake_mlx_module
+    )
+    monkeypatch.setattr(
+        lancedb.embeddings, "gte_mlx_model", fake_mlx_module, raising=False
+    )
+
+    func = (
+        get_registry()
+        .get("gte-text")
+        .create(
+            mlx=True,
+            device="mps" if retry_after_failure else "cpu",
+            batch_size=1,
+            max_concurrency=4,
+            max_retries=0,
+        )
+    )
+    texts = ["a", "bb", "ccc", "dddd"]
+    expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]]
+
+    if retry_after_failure:
+        with pytest.raises(OSError, match="offline"):
+            func.compute_source_embeddings_with_retry(texts)
+        assert failed_attempts >= 1
+        assert loads == []
+        fail_loads = False
+
+    first = func.compute_source_embeddings_with_retry(texts)
+    second = func.compute_source_embeddings_with_retry(texts)
+
+    assert len(loads) == 1
+    assert not duplicate.is_set()
+    assert first == expected
+    assert second == expected
+
+    for clone in (
+        pickle.loads(pickle.dumps(func)),
+        copy.deepcopy(func),
+        func.model_copy(deep=True),
+    ):
+        assert clone.compute_source_embeddings_with_retry(texts) == expected
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize("value", [1e100, -1e100])
+def test_sentence_encoder_range(monkeypatch, value):
+    model = FakeSentenceTransformer()
+    result = np.array([[value, 0.0]])
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings()
+    with pytest.raises(ValueError, match="float32"):
+        func.generate_embeddings(["hello"])
+    result[0, 0] = np.finfo(np.float32).max
+    assert func.generate_embeddings(["hello"]) == result.tolist()
+
+
+def test_sentence_float16_range(monkeypatch):
+    model = FakeSentenceTransformer()
+    result = np.array([[0.5, -0.25]], dtype=np.float16)
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    with np.errstate(over="raise"):
+        assert (
+            SentenceTransformerEmbeddings().generate_embeddings(["hello"])
+            == result.tolist()
+        )

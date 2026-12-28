@@ -1,6 +1,7 @@
 ---
 title: "Pandas and PyArrow"
 sidebarTitle: "Pandas & PyArrow"
+description: "Create a LanceDB table from a pandas DataFrame, run vector searches with the synchronous or asynchronous API, and return results as a DataFrame."
 availability:
   embedded: available
   enterprise: available
@@ -11,6 +12,7 @@ import {
   PyPlatformsPandasCreateTable,
   PyPlatformsPandasImports,
   PyPlatformsPandasVectorSearch,
+  PyPlatformsPyarrowExport,
 } from '/snippets/integrations.mdx';
 
 Because Lance is built on top of [Apache Arrow](https://arrow.apache.org/),
@@ -38,6 +40,21 @@ Queries can return Pandas frames as well, so you can immediately inspect the res
 <CodeBlock filename="Python" language="Python" icon="python">
   {PyPlatformsPandasVectorSearch}
 </CodeBlock>
+
+## Export to Parquet {#export-to-parquet}
+
+Wrap a table in a `PyarrowDatasetAdapter` to export it with
+[`pyarrow.dataset.write_dataset`](https://arrow.apache.org/docs/python/generated/pyarrow.dataset.write_dataset.html).
+The rows are written in batches, so the table doesn't have to fit in memory.
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyPlatformsPyarrowExport}
+</CodeBlock>
+
+<Note>
+This needs PyArrow 19 or later. With an older version, pass `dataset.scanner().to_reader()`
+to `write_dataset` instead.
+</Note>
 
 ## Async API {#async-api}
 

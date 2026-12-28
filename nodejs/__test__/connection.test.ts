@@ -6,6 +6,7 @@ import { join } from "path";
 import { Field, Float64, Int32, Schema, Struct, Utf8 } from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Table, connect, connectNamespace } from "../lancedb";
+import { LocalConnection } from "../lancedb/connection";
 import { LocalTable } from "../lancedb/table";
 
 async function collectNames(items: AsyncIterable<string>): Promise<string[]> {
@@ -160,6 +161,31 @@ describe("given a connection", () => {
     await expect(db.renameTable("a", "b")).rejects.toThrow(
       "Connection is closed",
     );
+  });
+
+  it("should let running calls finish when it is closed", async () => {
+    await db.createTable("a", [{ id: 1 }]);
+    const handle = (db as LocalConnection).inner;
+    const listing = Array.from({ length: 20 }, () => db.tableNames());
+    const missing = expect(db.openTable("missing")).rejects.toThrow("missing");
+    const creating = db.createTable("b", [{ id: 1 }, { id: 2 }]);
+    const creatingEmpty = db.createEmptyTable(
+      "c",
+      new Schema([new Field("id", new Int32())]),
+    );
+
+    db.close();
+    expect(db.isOpen()).toBe(false);
+    expect(() => db.close()).not.toThrow();
+    await expect(db.tableNames()).rejects.toThrow("Connection is closed");
+
+    for (const names of await Promise.all(listing)) {
+      expect(names).toContain("a");
+    }
+    await missing;
+    await expect((await creating).countRows()).resolves.toBe(2);
+    await expect((await creatingEmpty).countRows()).resolves.toBe(0);
+    expect(handle.isOpen()).toBe(false);
   });
 
   it("should report renameTable as unsupported on an OSS connection", async () => {

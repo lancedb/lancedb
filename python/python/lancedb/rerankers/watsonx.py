@@ -128,6 +128,11 @@ class WatsonxReranker(Reranker):
     def __str__(self) -> str:
         return f"WatsonxReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"model_name", "api_key", "project_id", "space_id", "url"}:
+            vars(self).pop("_client", None)
+
     @cached_property
     def _client(self):
         ibm_watsonx_ai = attempt_import_or_raise("ibm_watsonx_ai")
@@ -272,7 +277,7 @@ class WatsonxReranker(Reranker):
         return self._keep_relevance_score(combined_results)
 
     def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
-        return self._keep_relevance_score(self._rerank(vector_results, query))
+        return self._drop_search_score(self._rerank(vector_results, query), "_distance")
 
     def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
-        return self._keep_relevance_score(self._rerank(fts_results, query))
+        return self._drop_search_score(self._rerank(fts_results, query), "_score")

@@ -296,7 +296,7 @@ impl Recorder for LanceRecorder {
 /// subsystem. New subsystems add their `histogram_bounds()` here.
 fn register_bounds() {
     let mut bounds = HISTOGRAM_BOUNDS.write().unwrap();
-    for (name, values) in lance_io::object_store::metrics::histogram_bounds() {
+    for (name, values) in lance_io::storage::metrics::histogram_bounds() {
         bounds.insert((*name).to_string(), Arc::from(*values));
     }
 }
@@ -305,7 +305,7 @@ fn register_bounds() {
 /// run after the recorder is installed. New subsystems add their
 /// `describe_metrics()` here.
 fn describe_all() {
-    lance_io::object_store::metrics::describe_metrics();
+    lance_io::storage::metrics::describe_metrics();
 }
 
 fn labels(key: &Key) -> HashMap<String, String> {

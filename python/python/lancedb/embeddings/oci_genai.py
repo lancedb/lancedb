@@ -213,7 +213,8 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
     ) -> int:
         if isinstance(embedding, np.ndarray):
             if (
-                embedding.ndim != 1
+                np.ma.is_masked(embedding)
+                or embedding.ndim != 1
                 or embedding.dtype.kind not in ("i", "u", "f")
                 or not np.isfinite(embedding).all()
                 or np.any(embedding > _FLOAT32_MAX)

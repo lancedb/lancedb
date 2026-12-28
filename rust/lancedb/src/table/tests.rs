@@ -11,9 +11,10 @@ use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
+use lance::io::{BackendWrapper, StorageParams};
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
-use lance_io::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+use lance_io::storage;
+use lance_io::storage::{StorageOptionsAccessor, StorageOptionsProvider};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     DescribeTableRequest, DescribeTableResponse, ListTableVersionsRequest,
@@ -221,25 +222,17 @@ async fn native_table_open_with_base_store_params_authorizes_external_base() {
         wrapped_prefixes: Arc<Mutex<Vec<String>>>,
     }
 
-    impl WrappingObjectStore for RecordingStoreWrapper {
+    impl BackendWrapper for RecordingStoreWrapper {
         fn wrap(
             &self,
             store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn storage::StorageBackend>,
+        ) -> Arc<dyn storage::StorageBackend> {
             self.wrapped_prefixes
                 .lock()
                 .unwrap()
                 .push(store_prefix.to_string());
             original
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(original)
         }
     }
 
@@ -300,10 +293,10 @@ async fn native_table_open_with_base_store_params_authorizes_external_base() {
     );
 
     let wrapped_prefixes = Arc::new(Mutex::new(Vec::new()));
-    let wrapper: Arc<dyn WrappingObjectStore> = Arc::new(RecordingStoreWrapper {
+    let wrapper: Arc<dyn BackendWrapper> = Arc::new(RecordingStoreWrapper {
         wrapped_prefixes: wrapped_prefixes.clone(),
     });
-    let grants = HashMap::from([(source_uri.clone(), ObjectStoreParams::default())]);
+    let grants = HashMap::from([(source_uri.clone(), StorageParams::default())]);
     let table = NativeTable::open_with_base_store_params(
         &target_uri,
         "cloned",
@@ -518,7 +511,7 @@ async fn opens_a_retained_native_version_with_an_unreadable_latest_manifest() {
     assert!(NativeTable::open(uri).await.is_err());
 
     let params = ReadParams {
-        store_options: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
                 Arc::new(ExplicitStorageOptionsProvider),
             ))),
@@ -643,8 +636,8 @@ async fn test_table_names_may_include_uncommitted_storage() {
 
 #[derive(Debug)]
 struct ParentListGuardStore {
-    inner: Arc<dyn object_store::ObjectStore>,
-    parent: object_store::path::Path,
+    inner: Arc<dyn storage::StorageBackend>,
+    parent: storage::Path,
     parent_list_calls: Arc<AtomicUsize>,
 }
 
@@ -656,54 +649,51 @@ impl std::fmt::Display for ParentListGuardStore {
 
 #[async_trait::async_trait]
 #[deny(clippy::missing_trait_methods)]
-impl object_store::ObjectStore for ParentListGuardStore {
+impl storage::StorageBackend for ParentListGuardStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &storage::Path,
+        payload: storage::PutPayload,
+        opts: storage::PutOptions,
+    ) -> storage::Result<storage::PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &storage::Path,
+        opts: storage::PutMultipartOptions,
+    ) -> storage::Result<Box<dyn storage::MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &storage::Path,
+        options: storage::GetOptions,
+    ) -> storage::Result<storage::GetResult> {
         self.inner.get_opts(location, options).await
     }
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &storage::Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> storage::Result<Vec<bytes::Bytes>> {
         self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: futures::stream::BoxStream<
-            'static,
-            object_store::Result<object_store::path::Path>,
-        >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        locations: futures::stream::BoxStream<'static, storage::Result<storage::Path>>,
+    ) -> futures::stream::BoxStream<'static, storage::Result<storage::Path>> {
         self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&storage::Path>,
+    ) -> futures::stream::BoxStream<'static, storage::Result<storage::ObjectMeta>> {
         if prefix == Some(&self.parent) {
             self.parent_list_calls.fetch_add(1, Ordering::Relaxed);
         }
@@ -712,19 +702,29 @@ impl object_store::ObjectStore for ParentListGuardStore {
 
     fn list_with_offset(
         &self,
-        prefix: Option<&object_store::path::Path>,
-        offset: &object_store::path::Path,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&storage::Path>,
+        offset: &storage::Path,
+    ) -> futures::stream::BoxStream<'static, storage::Result<storage::ObjectMeta>> {
         if prefix == Some(&self.parent) {
             self.parent_list_calls.fetch_add(1, Ordering::Relaxed);
         }
         self.inner.list_with_offset(prefix, offset)
     }
 
+    async fn list_paginated(
+        &self,
+        _prefix: Option<&str>,
+        _options: storage::PaginatedListOptions,
+    ) -> storage::Result<storage::PaginatedListResult> {
+        Err(storage::Error::NotSupported {
+            source: "parent listing is observed through the listing stream".into(),
+        })
+    }
+
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&storage::Path>,
+    ) -> storage::Result<storage::ListResult> {
         if prefix == Some(&self.parent) {
             self.parent_list_calls.fetch_add(1, Ordering::Relaxed);
         }
@@ -733,19 +733,19 @@ impl object_store::ObjectStore for ParentListGuardStore {
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &storage::Path,
+        to: &storage::Path,
+        options: storage::CopyOptions,
+    ) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
 
     async fn rename_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
+        from: &storage::Path,
+        to: &storage::Path,
+        options: storage::RenameOptions,
+    ) -> storage::Result<()> {
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -755,25 +755,17 @@ struct ParentListGuardWrapper {
     parent_list_calls: Arc<AtomicUsize>,
 }
 
-impl WrappingObjectStore for ParentListGuardWrapper {
+impl BackendWrapper for ParentListGuardWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        inner: Arc<dyn storage::StorageBackend>,
+    ) -> Arc<dyn storage::StorageBackend> {
         Arc::new(ParentListGuardStore {
             inner,
-            parent: object_store::path::Path::from("database"),
+            parent: storage::Path::from("database"),
             parent_list_calls: self.parent_list_calls.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -781,10 +773,10 @@ impl WrappingObjectStore for ParentListGuardWrapper {
 async fn test_open_missing_never_lists_database_parent() {
     let parent_list_calls = Arc::new(AtomicUsize::new(0));
     let params = ReadParams {
-        store_options: Some(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(ParentListGuardWrapper {
+        store_params: Some(StorageParams {
+            backend_wrappers: vec![Arc::new(ParentListGuardWrapper {
                 parent_list_calls: parent_list_calls.clone(),
-            })),
+            })],
             ..Default::default()
         }),
         ..Default::default()
@@ -869,22 +861,14 @@ impl NoOpCacheWrapper {
     }
 }
 
-impl WrappingObjectStore for NoOpCacheWrapper {
+impl BackendWrapper for NoOpCacheWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn storage::StorageBackend>,
+    ) -> Arc<dyn storage::StorageBackend> {
         self.called.store(true, Ordering::Relaxed);
         original
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -904,12 +888,12 @@ async fn test_open_table_options() {
 
     let wrapper = Arc::new(NoOpCacheWrapper::default());
 
-    let object_store_params = ObjectStoreParams {
-        object_store_wrapper: Some(wrapper.clone()),
+    let object_store_params = StorageParams {
+        backend_wrappers: vec![wrapper.clone()],
         ..Default::default()
     };
     let param = ReadParams {
-        store_options: Some(object_store_params),
+        store_params: Some(object_store_params),
         ..Default::default()
     };
     assert!(!wrapper.called());

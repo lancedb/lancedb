@@ -70,6 +70,16 @@ Number of recent segments to merge, from 0 to 4294967295. Zero requests a new de
 
 ***
 
+### numThreads?
+
+```ts
+optional numThreads: number;
+```
+
+Positive safe integer limiting parallel workers for index builds. This is not a process-wide thread limit.
+
+***
+
 ### retrain?
 
 ```ts

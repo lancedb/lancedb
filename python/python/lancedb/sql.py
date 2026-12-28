@@ -12,7 +12,8 @@ import pyarrow as pa
 from lancedb.background_loop import LOOP
 
 from . import _lancedb
-from .arrow import AsyncRecordBatchReader
+from ._struct_offsets import remove_struct_offsets
+from .arrow import AsyncRecordBatchReader, _value_without_unit_multiplier
 
 QueryDescription = _lancedb.QueryDescription
 
@@ -49,8 +50,11 @@ def _validate_scalar_parameter_type(data_type: pa.DataType) -> None:
         )
 
 
-def _parameter_array(value: Any) -> pa.Array:
+def _parameter_array(value: Any, name: str) -> pa.Array:
     """One parameter as a one-element array of its own type."""
+    # Arrow has no unit such as datetime64[3ms] and would read each count of
+    # three milliseconds as one millisecond, so convert to the plain unit.
+    value = _value_without_unit_multiplier(value, name)
     if isinstance(value, pa.Scalar):
         _validate_scalar_parameter_type(value.type)
         # Both repeat calls need the generic Scalar overload missing from the stubs.
@@ -115,14 +119,17 @@ def to_parameter_batch(
         )
     elif isinstance(parameters, Mapping):
         batch = pa.RecordBatch.from_arrays(
-            [_parameter_array(value) for value in parameters.values()],
+            [_parameter_array(value, str(name)) for name, value in parameters.items()],
             names=[str(name) for name in parameters.keys()],
         )
     elif isinstance(parameters, Sequence) and not isinstance(
         parameters, (str, bytes, bytearray, memoryview)
     ):
         batch = pa.RecordBatch.from_arrays(
-            [_parameter_array(value) for value in parameters],
+            [
+                _parameter_array(value, str(position + 1))
+                for position, value in enumerate(parameters)
+            ],
             names=[str(position + 1) for position in range(len(parameters))],
         )
     else:
@@ -134,7 +141,7 @@ def to_parameter_batch(
         raise ValueError(
             f"query parameters must be exactly one row, got {batch.num_rows}"
         )
-    return batch
+    return remove_struct_offsets(batch)
 
 
 class AsyncQuery:

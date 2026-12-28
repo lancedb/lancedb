@@ -53,24 +53,17 @@ where
         .buffered(limit)
 }
 
-async fn log_timeout_diagnostics(
-    table: &dyn BaseTable,
-    index_names: &[&str],
-    timeout: Duration,
-    concurrency: usize,
-) -> Result<()> {
-    let reads = ordered_stats(table, index_names.iter().copied(), concurrency);
-    pin_mut!(reads);
-    while let Some((name, stats)) = reads.try_next().await? {
-        match stats {
-            Some(s) => debug!(
-                "index '{}' not fully indexed after {:?}. stats: {:?}",
-                name, timeout, s
-            ),
-            None => debug!("index '{}' not found after {:?}", name, timeout),
-        }
+/// Whether an index is complete at the timeout. Logs the statistics if it is not.
+fn is_complete_at_timeout(name: &str, stats: Option<IndexStatistics>, timeout: Duration) -> bool {
+    match stats {
+        Some(s) if s.num_unindexed_rows == 0 => return true,
+        Some(s) => debug!(
+            "index '{}' not fully indexed after {:?}. stats: {:?}",
+            name, timeout, s
+        ),
+        None => debug!("index '{}' not found after {:?}", name, timeout),
     }
-    Ok(())
+    false
 }
 
 /// Poll the table using list_indices() and index_stats() until all of the indices have 0 un-indexed rows.
@@ -135,12 +128,25 @@ pub async fn wait_for_index(
         }
     }
 
-    log_timeout_diagnostics(table, &remaining, timeout, INDEX_STATS_CONCURRENCY).await?;
+    // Check one last time, since indices may have completed after the previous poll.
+    let mut incomplete = vec![];
+    {
+        let reads = ordered_stats(table, remaining.iter().copied(), INDEX_STATS_CONCURRENCY);
+        pin_mut!(reads);
+        while let Some((idx, stats)) = reads.try_next().await? {
+            if !is_complete_at_timeout(idx, stats, timeout) {
+                incomplete.push(idx);
+            }
+        }
+    }
+    if incomplete.is_empty() {
+        return Ok(());
+    }
 
     Err(Error::Timeout {
         message: format!(
             "timed out waiting for indices: {:?} after {:?}",
-            remaining, timeout
+            incomplete, timeout
         ),
     })
 }
@@ -198,8 +204,12 @@ pub(crate) async fn wait_for_any_index(
         }
     }
 
-    // Keep any-name timeout diagnostics serial to match candidate-order short-circuiting.
-    log_timeout_diagnostics(table, candidate_names, timeout, 1).await?;
+    // Check one last time, in candidate order and only up to the first complete index.
+    for &idx in candidate_names {
+        if is_complete_at_timeout(idx, table.index_stats(idx).await?, timeout) {
+            return Ok(());
+        }
+    }
 
     Err(Error::Timeout {
         message: format!(
@@ -611,6 +621,45 @@ mod tests {
             .unwrap();
         assert_eq!(started.elapsed(), Duration::from_millis(DEFAULT_SLEEP_MS));
         assert_eq!(ready_table.list_call_count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_index_checks_again_at_the_timeout() {
+        // Already complete, with no time to wait.
+        let ready_table = MockWaiterTable::with_unindexed_counts(vec![Some(0)]);
+        wait_for_index(&ready_table, &["idx"], Duration::ZERO)
+            .await
+            .unwrap();
+
+        // Completes while sleeping until the timeout.
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(5), Some(0)]);
+        let started = Instant::now();
+        wait_for_index(&table, &["idx"], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert_eq!(table.stats_call_count(), 2);
+
+        // Only the indices that are still incomplete are reported.
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(0), Some(5)]);
+        let err = wait_for_index(&table, &["done", "pending"], Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Timeout error: timed out waiting for indices: [\"pending\"] after 0ns"
+        );
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_any_index_checks_again_at_the_timeout() {
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(5), None, Some(0)]);
+        let started = Instant::now();
+        wait_for_any_index(&table, &["other", "idx"], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
     }
 
     #[cfg(feature = "remote")]

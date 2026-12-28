@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from lancedb.embeddings.jinaai import API_URL, JinaEmbeddings
+from lancedb.embeddings.jinaai import API_URL, REQUEST_TIMEOUT, JinaEmbeddings
 
 
 @pytest.mark.parametrize("texts", [[], np.array([], dtype=str)])
@@ -33,5 +33,7 @@ def test_jina_nonempty_text_batch_still_sends_request(mocker):
     func.__dict__["_session"] = session
     assert func.generate_text_embeddings(["document"]) == [[0.2, 0.1]]
     session.post.assert_called_once_with(
-        API_URL, json={"input": ["document"], "model": func.name}
+        API_URL,
+        json={"input": ["document"], "model": func.name},
+        timeout=REQUEST_TIMEOUT,
     )

@@ -106,7 +106,7 @@ pub(crate) async fn stats(table: &NativeTable) -> Result<TableStatistics> {
     let mut sorted_sizes = if frags.is_empty() {
         Vec::new()
     } else {
-        let io_parallelism = ds.object_store(None).await?.io_parallelism().max(1);
+        let io_parallelism = ds.storage(None).await?.io_parallelism().max(1);
         futures::stream::iter(frags)
             .map(|frag| async move { frag.physical_rows().await.unwrap_or(0) })
             .buffer_unordered(io_parallelism)
@@ -359,7 +359,7 @@ mod tests {
         let file_version = stable_file_version();
 
         let filename = "overlay.lance".to_string();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let path = dataset.data_dir().child(filename.clone());
         let obj_writer = store.create(&path).await.unwrap();
         let mut writer = lance_file::versions::create_writer(
@@ -450,12 +450,7 @@ mod tests {
         let table = conn.open_table("test_stats_io").execute().await.unwrap();
         let io_tracker = {
             let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
-            dataset
-                .object_store(None)
-                .await
-                .unwrap()
-                .io_tracker()
-                .clone()
+            dataset.storage(None).await.unwrap().io_tracker().clone()
         };
         io_tracker.incremental_stats();
 

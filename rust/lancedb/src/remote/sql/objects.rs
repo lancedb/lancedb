@@ -9,7 +9,11 @@ use crate::{
     listing::{ListingOptions, ListingPage},
     utils::validate_namespace,
 };
-use arrow_array::{Array, LargeStringArray, ListArray, RecordBatch, StringArray, StringViewArray};
+use arrow_array::{
+    Array, GenericListArray, LargeListArray, LargeStringArray, ListArray, OffsetSizeTrait,
+    RecordBatch, StringArray, StringViewArray,
+};
+use arrow_schema::DataType;
 use futures::TryStreamExt;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
@@ -90,65 +94,98 @@ impl SqlClient {
 pub(super) fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
+fn is_string_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn extend_string_array(
+    column: &dyn Array,
+    result: &mut Vec<String>,
+    non_string_message: impl FnOnce() -> String,
+    null_message: impl FnOnce() -> String,
+) -> Result<()> {
+    if column.null_count() != 0 {
+        return Err(Error::Runtime {
+            message: null_message(),
+        });
+    }
+    if let Some(values) = column.as_any().downcast_ref::<StringArray>() {
+        result.extend(values.iter().map(|value| value.unwrap().to_owned()));
+    } else if let Some(values) = column.as_any().downcast_ref::<LargeStringArray>() {
+        result.extend(values.iter().map(|value| value.unwrap().to_owned()));
+    } else if let Some(values) = column.as_any().downcast_ref::<StringViewArray>() {
+        result.extend(values.iter().map(|value| value.unwrap().to_owned()));
+    } else {
+        return Err(Error::Runtime {
+            message: non_string_message(),
+        });
+    }
+    Ok(())
+}
+
+fn extend_string_list_column<O: OffsetSizeTrait>(
+    lists: &GenericListArray<O>,
+    name: &str,
+    values: &mut Vec<String>,
+) -> Result<()> {
+    if !is_string_type(&lists.value_type()) {
+        return Err(Error::Runtime {
+            message: format!("SQL result column '{name}' contains a non-string value"),
+        });
+    }
+    for index in 0..lists.len() {
+        if lists.is_null(index) {
+            return Err(Error::Runtime {
+                message: format!("SQL result contains null '{name}'"),
+            });
+        }
+        let list = lists.value(index);
+        extend_string_array(
+            list.as_ref(),
+            values,
+            || format!("SQL result column '{name}' contains a non-string value"),
+            || format!("SQL result column '{name}' contains null values"),
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn strings(batches: &[RecordBatch], name: &str) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for batch in batches {
         let column = batch.column_by_name(name).ok_or_else(|| Error::Runtime {
             message: format!("SQL result is missing string column '{name}'"),
         })?;
-        if column.null_count() != 0 {
-            return Err(Error::Runtime {
-                message: format!("SQL result contains null '{name}'"),
-            });
-        }
-        if let Some(values) = column.as_any().downcast_ref::<StringArray>() {
-            result.extend(values.iter().map(|value| value.unwrap().to_owned()));
-        } else if let Some(values) = column.as_any().downcast_ref::<LargeStringArray>() {
-            result.extend(values.iter().map(|value| value.unwrap().to_owned()));
-        } else if let Some(values) = column.as_any().downcast_ref::<StringViewArray>() {
-            result.extend(values.iter().map(|value| value.unwrap().to_owned()));
-        } else {
-            return Err(Error::Runtime {
-                message: format!("SQL result column '{name}' is not a string"),
-            });
-        }
+        extend_string_array(
+            column.as_ref(),
+            &mut result,
+            || format!("SQL result column '{name}' is not a string"),
+            || format!("SQL result contains null '{name}'"),
+        )?;
     }
     Ok(result)
 }
 
-/// Read an optional `List<Utf8>` column. Older servers do not return the
-/// column, so a missing column means no warnings rather than a bad result.
+/// Read an optional string-list column (`List<Utf8|LargeUtf8|Utf8View>` or
+/// `LargeList<...>`). Older servers do not return the column, so a missing
+/// column means no warnings rather than a bad result.
 pub(super) fn string_lists(batches: &[RecordBatch], name: &str) -> Result<Vec<String>> {
     let mut values = Vec::new();
     for batch in batches {
         let Some(column) = batch.column_by_name(name) else {
             continue;
         };
-        let lists = column
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .ok_or_else(|| Error::Runtime {
+        if let Some(lists) = column.as_any().downcast_ref::<ListArray>() {
+            extend_string_list_column(lists, name, &mut values)?;
+        } else if let Some(lists) = column.as_any().downcast_ref::<LargeListArray>() {
+            extend_string_list_column(lists, name, &mut values)?;
+        } else {
+            return Err(Error::Runtime {
                 message: format!("SQL result column '{name}' is not a string list"),
-            })?;
-        for index in 0..lists.len() {
-            if lists.is_null(index) {
-                return Err(Error::Runtime {
-                    message: format!("SQL result contains null '{name}'"),
-                });
-            }
-            let list = lists.value(index);
-            let strings =
-                list.as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| Error::Runtime {
-                        message: format!("SQL result column '{name}' contains a non-string value"),
-                    })?;
-            if strings.null_count() != 0 {
-                return Err(Error::Runtime {
-                    message: format!("SQL result column '{name}' contains null values"),
-                });
-            }
-            values.extend(strings.iter().map(|value| value.unwrap().to_owned()));
+            });
         }
     }
     Ok(values)
@@ -168,10 +205,9 @@ pub(in crate::remote) fn description<T: DeserializeOwned>(batches: Vec<RecordBat
                 .get("lancedb.describe.format")
                 .map(String::as_str)
                 != Some("json")
-            || batch
+            || !batch
                 .column_by_name("description")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
-                .is_none()
+                .is_some_and(|column| is_string_type(column.data_type()))
         {
             return Err(Error::Runtime { message: "DESCRIBE FORMAT JSON requires one UTF8 description column with JSON format metadata".into() });
         }
@@ -322,6 +358,47 @@ mod tests {
         let non_list = RecordBatch::new_empty(non_list_schema);
         assert!(string_lists(&[non_list], "warnings").is_err());
     }
+
+    #[test]
+    fn string_lists_accept_large_lists_and_all_arrow_string_representations() {
+        use arrow_array::{LargeListArray, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        for (element_type, values) in [
+            (
+                DataType::Utf8,
+                Arc::new(StringArray::from(vec!["w1", "w2"])) as ArrayRef,
+            ),
+            (
+                DataType::LargeUtf8,
+                Arc::new(LargeStringArray::from(vec!["w1", "w2"])) as ArrayRef,
+            ),
+            (
+                DataType::Utf8View,
+                Arc::new(StringViewArray::from(vec!["w1", "w2"])) as ArrayRef,
+            ),
+        ] {
+            let item_field = Arc::new(Field::new("item", element_type, true));
+            let offsets = OffsetBuffer::from_lengths([2]);
+            let list_array = Arc::new(ListArray::new(
+                item_field.clone(),
+                offsets.clone(),
+                values.clone(),
+                None,
+            )) as ArrayRef;
+            let large_list_array = Arc::new(LargeListArray::new(
+                item_field,
+                OffsetBuffer::from_lengths([2]),
+                values,
+                None,
+            )) as ArrayRef;
+
+            for array in [list_array, large_list_array] {
+                let batch = RecordBatch::try_from_iter(vec![("warnings", array)]).unwrap();
+                assert_eq!(string_lists(&[batch], "warnings").unwrap(), ["w1", "w2"]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,5 +467,42 @@ mod description_tests {
         )
         .unwrap();
         assert!(description::<serde_json::Value>(vec![null]).is_err());
+    }
+
+    #[test]
+    fn descriptions_accept_large_and_view_string_columns() {
+        use arrow_array::ArrayRef;
+        let document = serde_json::json!({"name":"saved", "schema":{"fields":[]}, "nullable":null});
+        let doc_str = document.to_string();
+        for (data_type, values) in [
+            (
+                arrow_schema::DataType::LargeUtf8,
+                Arc::new(LargeStringArray::from(vec![doc_str.as_str()])) as ArrayRef,
+            ),
+            (
+                arrow_schema::DataType::Utf8View,
+                Arc::new(StringViewArray::from(vec![doc_str.as_str()])) as ArrayRef,
+            ),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::new(
+                    arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        "description",
+                        data_type,
+                        false,
+                    )])
+                    .with_metadata(std::collections::HashMap::from([(
+                        "lancedb.describe.format".into(),
+                        "json".into(),
+                    )])),
+                ),
+                vec![values],
+            )
+            .unwrap();
+            assert_eq!(
+                description::<serde_json::Value>(vec![batch]).unwrap(),
+                document
+            );
+        }
     }
 }

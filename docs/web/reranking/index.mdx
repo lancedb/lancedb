@@ -85,7 +85,7 @@ Draft for the Rust and TypeScript MRR reranker release. Update the `MRRReranker`
 */}
 
 Local model rerankers need their model runtime packages. Hosted rerankers need
-provider credentials and make API calls. See [reranking integrations](/integrations/reranking)
+provider credentials and make API calls. See [reranking integrations](/integrations/reranking/answerdotai)
 for provider setup and model selection; specify a model supported by your provider.
 
 For NVIDIA, use Python's `NvidiaReranker`. It supports the hosted NVIDIA API and
@@ -104,6 +104,10 @@ accept a `return_score` option; use `"all"` where supported to keep the
 original vector distance or FTS score columns for debugging. Model-based rerankers read from
 `column="text"` by default, so either return that column in the search results or pass a different
 column.
+
+With the default `return_score="relevance"`, reranking a vector-only search removes only
+`_distance`, and reranking a text-only search removes only `_score`. If your table has its own
+column with the other name, the results keep it.
 
 `refine_factor` expands the vector index's internal candidate pool and rescores
 those candidates using full vectors before keeping the requested limit. It
@@ -529,7 +533,9 @@ TypeScript, single-mode callbacks receive Arrow record batches and return a
 batch in relevance order. By default the output schema keeps the
 input fields and adds a non-nullable Float32 `_relevance_score`. If your callback
 changes the output fields, declare its schema with `output_schema()` in Rust or
-`outputSchema()` in TypeScript.
+`outputSchema()` in TypeScript. If the vector and full-text callbacks return
+different fields in Rust, override `vector_output_schema()` or
+`fts_output_schema()` instead.
 */}
 
 ### Interface {#custom-interface}
@@ -644,6 +650,21 @@ When every score in a result list is equal, such as for a single full-text
 match, normalization assigns every full-text `_score` 1.0 (the best full-text
 score) and every vector `_distance` 0.0 (the closest distance). This rule
 applies to the inputs custom rerankers receive in both normalization modes.
+
+In Rust and TypeScript, score normalization treats scores that differ by less
+than 0.0001 as nearly equal. The best `_score` is 1.0, and the differences are
+divided by the largest absolute score or the spread, whichever is greater, so
+typical scores all stay close to 1.0. Distances follow the same rule, with the
+best one at 0.0. Python stretches any unequal scores over the whole range from
+0 to 1. In every SDK, a low `_score` marks the worst text match in the list,
+not a missing one, so avoid fixed cutoffs in a custom reranker.
+
+Distances between vectors with very large values can overflow to infinity. In
+every SDK, score normalization keeps the order of such scores. In a list that
+also has finite scores, positive infinity becomes 1.0, negative infinity becomes
+0.0, and the finite scores stay in order within that range. A `NaN` score stays
+`NaN`. A custom hybrid reranker never receives infinite normalized scores, but it
+must handle `NaN` if your scores can contain it.
 
 Normalization matters for algorithms that use raw scores, such as linear
 combination. RRF uses rank positions instead. Compare normalization settings

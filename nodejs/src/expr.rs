@@ -6,7 +6,7 @@
 use std::ops::{Add, Div, Mul, Not, Sub};
 
 use lancedb::expr::{
-    DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -71,7 +71,7 @@ impl Expr {
     #[allow(clippy::use_self)] // NAPI doesn't allow Self here but clippy reports it
     pub fn and(&self, other: &Expr) -> Self {
         Self {
-            inner: self.inner.clone().and(other.inner.clone()),
+            inner: and(self.inner.clone(), other.inner.clone()),
         }
     }
 
@@ -79,7 +79,7 @@ impl Expr {
     #[allow(clippy::use_self)] // NAPI doesn't allow Self here but clippy reports it
     pub fn or(&self, other: &Expr) -> Self {
         Self {
-            inner: self.inner.clone().or(other.inner.clone()),
+            inner: or(self.inner.clone(), other.inner.clone()),
         }
     }
 
@@ -150,6 +150,22 @@ impl Expr {
         let items: Vec<DfExpr> = list.into_iter().map(|e| e.inner.clone()).collect();
         Self {
             inner: is_in(self.inner.clone(), items),
+        }
+    }
+
+    /// Return true where the value is NULL (SQL ``IS NULL``).
+    #[napi]
+    pub fn is_null(&self) -> Self {
+        Self {
+            inner: self.inner.clone().is_null(),
+        }
+    }
+
+    /// Return true where the value is not NULL (SQL ``IS NOT NULL``).
+    #[napi]
+    pub fn is_not_null(&self) -> Self {
+        Self {
+            inner: self.inner.clone().is_not_null(),
         }
     }
 

@@ -20,8 +20,10 @@
  * custom metadata, or any other header-based requirements. The provider is called
  * before each request to ensure fresh header values are always used.
  * Return a UUID as `x-request-id` to choose the request ID shown in errors and logs;
- * LanceDB Enterprise replaces values that are not UUIDs. Retried reads keep the first
- * ID, each write attempt asks the provider again, and SQL queries generate their own ID.
+ * LanceDB Enterprise replaces values that are not UUIDs. Retried reads and
+ * single-request adds keep the first request ID. On each add retry, the SDK
+ * calls the provider again to refresh other headers, including authorization.
+ * SQL queries generate their own request IDs.
  *
  * @example
  * Simple JWT token provider:
@@ -138,9 +140,9 @@ export interface TokenResponse {
  *   };
  * }
  *
+ * // The token is fetched before the first request and again before it expires.
  * const provider = new OAuthHeaderProvider(fetchToken);
- * const headers = provider.getHeaders();
- * // Returns: {"authorization": "Bearer <your-token>"}
+ * const db = await connect("db://my-database", options, provider);
  * ```
  */
 export class OAuthHeaderProvider extends HeaderProvider {
@@ -180,6 +182,17 @@ export class OAuthHeaderProvider extends HeaderProvider {
     // Refresh if we're within the buffer time of expiration
     const now = Date.now() / 1000;
     return now >= this._tokenExpiresAt - this._refreshBufferSeconds;
+  }
+
+  /**
+   * Check if there is no token or its lifetime has ended.
+   */
+  private _isExpired(): boolean {
+    return (
+      this._currentToken === null ||
+      (this._tokenExpiresAt !== null &&
+        Date.now() / 1000 >= this._tokenExpiresAt)
+    );
   }
 
   /**
@@ -237,15 +250,29 @@ export class OAuthHeaderProvider extends HeaderProvider {
   }
 
   /**
-   * Get OAuth headers, refreshing token if needed.
-   * Note: This is synchronous for now as the Rust implementation expects sync.
-   * In a real implementation, this would need to handle async properly.
+   * Refresh the token before a request. If that fails while the current token
+   * is still valid, keep using the current token.
+   */
+  private async _ensureFreshToken(): Promise<void> {
+    try {
+      await this._refreshTokenIfNeeded();
+    } catch (error) {
+      if (this._isExpired()) {
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * Get OAuth headers for the current token.
+   *
+   * This method is synchronous, so it does not fetch or refresh the token.
+   * Connections refresh the token when needed before they call it. Call
+   * {@link refreshToken} first when you call this method yourself.
    * @returns Headers with Bearer token authorization.
-   * @throws If unable to fetch or refresh token.
+   * @throws If no token has been fetched yet.
    */
   getHeaders(): Record<string, string> {
-    // For simplicity in this example, we assume the token is already fetched
-    // In a real implementation, this would need to handle the async nature properly
     if (!this._currentToken && !this._refreshPromise) {
       // Synchronously trigger refresh - this is a limitation of the current implementation
       throw new Error(
@@ -257,14 +284,29 @@ export class OAuthHeaderProvider extends HeaderProvider {
       throw new Error("Failed to obtain OAuth token");
     }
 
-    return { authorization: `Bearer ${this._currentToken}` };
+    return {
+      authorization: `Bearer ${this._currentToken}`,
+      "x-lancedb-credential-type": "oidc",
+    };
   }
 
   /**
-   * Manually refresh the token.
-   * Call this before using getHeaders() to ensure token is available.
+   * Manually refresh the token, even if it has not expired.
+   * Connections do this when needed. Call it before you call getHeaders() yourself.
    */
   async refreshToken(): Promise<void> {
     await this._refreshTokenIfNeeded(true);
   }
+}
+
+/**
+ * Get the headers for one request, refreshing an OAuth token first if needed.
+ */
+export async function resolveHeaders(
+  provider: HeaderProvider,
+): Promise<Record<string, string>> {
+  if (provider instanceof OAuthHeaderProvider) {
+    await provider["_ensureFreshToken"]();
+  }
+  return provider.getHeaders();
 }

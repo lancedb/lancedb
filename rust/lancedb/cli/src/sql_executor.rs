@@ -38,9 +38,15 @@ pub enum SqlResult {
 
 impl From<Vec<RecordBatch>> for SqlResult {
     fn from(batches: Vec<RecordBatch>) -> Self {
-        match batches.first().and_then(DmlResult::try_from_batch) {
-            Some(dml) => Self::Dml(dml),
-            None => Self::Query(batches),
+        let mut non_empty = batches.iter().filter(|b| b.num_rows() > 0);
+        match (non_empty.next(), non_empty.next()) {
+            (Some(batch), None) if batches.iter().all(|b| b.schema() == batch.schema()) => {
+                match DmlResult::try_from_batch(batch) {
+                    Some(dml) => Self::Dml(dml),
+                    None => Self::Query(batches),
+                }
+            }
+            _ => Self::Query(batches),
         }
     }
 }
@@ -170,5 +176,62 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             self.connection = None;
         }
         self.database = database;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dml_result::DmlOperation;
+
+    #[test]
+    fn test_sql_result_from_single_dml_batch() {
+        let dml = DmlResult::new("users", DmlOperation::Insert, 5, 2);
+        match SqlResult::from(vec![dml.to_record_batch()]) {
+            SqlResult::Dml(actual) => assert_eq!(actual, dml),
+            other => panic!("expected SqlResult::Dml, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_sql_result_from_leading_and_trailing_empty_dml_batches() {
+        let dml = DmlResult::new("users", DmlOperation::Update, 3, 4);
+        let dml_batch = dml.to_record_batch();
+        let empty = RecordBatch::new_empty(dml_batch.schema());
+
+        match SqlResult::from(vec![empty.clone(), dml_batch.clone()]) {
+            SqlResult::Dml(actual) => assert_eq!(actual, dml),
+            other => panic!("expected SqlResult::Dml with leading empty batch, got {other:?}"),
+        }
+
+        match SqlResult::from(vec![dml_batch, empty]) {
+            SqlResult::Dml(actual) => assert_eq!(actual, dml),
+            other => panic!("expected SqlResult::Dml with trailing empty batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_sql_result_from_multi_batch_query_with_dml_like_first_batch_stays_query() {
+        let batch1 = DmlResult::new("users", DmlOperation::Insert, 1, 1).to_record_batch();
+        let batch2 = DmlResult::new("users", DmlOperation::Delete, 2, 2).to_record_batch();
+
+        match SqlResult::from(vec![batch1, batch2]) {
+            SqlResult::Query(batches) => {
+                assert_eq!(batches.len(), 2);
+                assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            }
+            other => panic!("expected multi-batch result to stay SqlResult::Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_sql_result_from_empty_batches_stays_query() {
+        let empty = RecordBatch::new_empty(
+            DmlResult::new("users", DmlOperation::Insert, 1, 1)
+                .to_record_batch()
+                .schema(),
+        );
+        assert!(matches!(SqlResult::from(vec![]), SqlResult::Query(b) if b.is_empty()));
+        assert!(matches!(SqlResult::from(vec![empty]), SqlResult::Query(b) if b.len() == 1));
     }
 }

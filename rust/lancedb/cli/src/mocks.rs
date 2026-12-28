@@ -15,6 +15,9 @@ pub mod test_mocks {
     /// Mock SQL executor for testing
     pub struct MockSqlExecutor {
         pub is_connected: bool,
+        pub database: Option<String>,
+        pub databases: Arc<Mutex<Vec<String>>>,
+        pub fail_database: Option<String>,
         pub queries: Arc<Mutex<Vec<String>>>,
         pub query_results: HashMap<String, Vec<RecordBatch>>,
         /// URLs passed to `connect`, in call order.
@@ -31,6 +34,9 @@ pub mod test_mocks {
         pub fn new() -> Self {
             Self {
                 is_connected: false,
+                database: None,
+                databases: Arc::new(Mutex::new(Vec::new())),
+                fail_database: None,
                 queries: Arc::new(Mutex::new(Vec::new())),
                 query_results: HashMap::new(),
                 connected_urls: Arc::new(Mutex::new(Vec::new())),
@@ -80,12 +86,20 @@ pub mod test_mocks {
                 .lock()
                 .unwrap()
                 .push(server_url.to_string());
+            if self.fail_database.as_ref() == self.database.as_ref() && self.database.is_some() {
+                self.is_connected = false;
+                anyhow::bail!("mock SQL connect error");
+            }
             self.is_connected = true;
             Ok(())
         }
 
-        fn set_database(&mut self, _database: String) {
-            // Mock implementation - no-op
+        fn set_database(&mut self, database: String) {
+            if self.database.as_deref() != Some(database.as_str()) {
+                self.is_connected = false;
+            }
+            self.databases.lock().unwrap().push(database.clone());
+            self.database = Some(database);
         }
     }
 

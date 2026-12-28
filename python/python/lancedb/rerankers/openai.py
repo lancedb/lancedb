@@ -148,12 +148,21 @@ class OpenaiReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._keep_relevance_score(self._rerank(vector_results, query))
+        vector_results = self._drop_search_score(
+            self._rerank(vector_results, query), "_distance"
+        )
         return self._sort_by_relevance_score(vector_results)
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._keep_relevance_score(self._rerank(fts_results, query))
+        fts_results = self._drop_search_score(
+            self._rerank(fts_results, query), "_score"
+        )
         return self._sort_by_relevance_score(fts_results)
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
 
     @cached_property
     def _client(self):

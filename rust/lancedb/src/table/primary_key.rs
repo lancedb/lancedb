@@ -94,19 +94,21 @@ pub(super) async fn set_unenforced_primary_key(
     table: &NativeTable,
     columns: &[&str],
 ) -> Result<()> {
-    table.dataset.ensure_mutable()?;
-
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
     let field_id = validate(dataset.schema(), columns)?.id;
 
     // Validate and commit against the same snapshot. Record only the key's
     // metadata edits so they cannot replace unrelated field metadata.
-    dataset
-        .update_field_metadata()
-        .update(field_id, install_edit())?
-        .await?;
-    table.dataset.update(dataset);
-    Ok(())
+    table
+        .dataset
+        .commit_and_update(async move {
+            dataset
+                .update_field_metadata()
+                .update(field_id, install_edit())?
+                .await?;
+            Ok::<_, Error>((dataset, ()))
+        })
+        .await
 }
 
 fn is_supported_pk_dtype(dtype: &DataType) -> bool {

@@ -63,6 +63,8 @@ def _response_embeddings(response, count: int, noun: str = "inputs") -> Sequence
 def _validate_finite_numeric_vector(
     values: object, *, expected_dim: int, index: int, cast_float32: bool
 ) -> np.ndarray:
+    if np.ma.is_masked(values):
+        raise ValueError(f"Gemini returned masked embedding values at index {index}")
     raw = np.asarray(values)
     if raw.shape != (expected_dim,):
         raise ValueError(

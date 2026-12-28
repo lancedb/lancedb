@@ -40,7 +40,13 @@ pub struct SqlArgs {
     /// Execute one SQL statement and exit
     ///
     /// The text is sent as a single statement. To run several, use -f.
-    #[arg(short = 'c', long = "command", conflicts_with = "file")]
+    // SQL can start with a `--` comment, which is not another option.
+    #[arg(
+        short = 'c',
+        long = "command",
+        conflicts_with = "file",
+        allow_hyphen_values = true
+    )]
     pub command_string: Option<String>,
     /// Execute SQL commands from a file and exit; `-` reads standard input
     ///

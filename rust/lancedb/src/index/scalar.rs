@@ -352,6 +352,26 @@ pub fn apply_fts_query_columns(query: FtsQuery, columns: &[String]) -> crate::Re
     })
 }
 
+/// Return `true` only if `text` is wrapped in a single outer pair of unescaped double quotes.
+pub fn is_single_quoted_phrase(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return false;
+        }
+    }
+    !escaped
+}
+
 fn validate_fts_query_columns(
     query: &FtsQuery,
     columns: &[String],
@@ -643,5 +663,16 @@ mod tests {
             panic!("malformed JSON must be rejected");
         };
         assert!(message.contains("not valid JSON"), "{message}");
+    }
+
+    #[test]
+    fn test_is_single_quoted_phrase() {
+        assert!(is_single_quoted_phrase("\"hello world\""));
+        assert!(is_single_quoted_phrase("\"say \\\"hi\\\"\""));
+        assert!(is_single_quoted_phrase("\"\""));
+        assert!(!is_single_quoted_phrase("hello world"));
+        assert!(!is_single_quoted_phrase("\"hello\" \"world\""));
+        assert!(!is_single_quoted_phrase("\"hello\" OR \"world\""));
+        assert!(!is_single_quoted_phrase("\"unclosed\\\""));
     }
 }

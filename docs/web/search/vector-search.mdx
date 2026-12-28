@@ -178,7 +178,7 @@ If your table has exactly one vector column, you can omit the column name and La
 
 When LanceDB can't infer a single column, it raises a `ValueError` (Python) or rejects the query (Node/Rust). Two cases trigger this:
 
-- No vector column: the schema has no `fixed_size_list` or `list` of floats.
+- No vector column: the schema has no `fixed_size_list` or `list` of floats, and no `fixed_size_list` of `uint8` or `int8`.
 - Multiple candidates: more than one column matches the query's dimension. The error lists every candidate path so you can pick one explicitly.
 
 To disambiguate, pass the field path with dot notation. Wrap any segment that contains characters outside `[A-Za-z0-9_]` in backticks (for example, `` `image-meta`.`embedding.v1` ``).
@@ -206,6 +206,14 @@ The same field-path syntax works when creating an index on a nested vector colum
 </CodeGroup>
 
 When several columns share a name across structs (for example, `image.embedding` and `text.embedding`), LanceDB still picks the one whose dimension matches your query vector. If two candidates have the same dimension, you must pass the column name explicitly.
+
+### int8 vector columns
+
+LanceDB Embedded can search a `fixed_size_list` of `int8` with the `l2`, `cosine`, and `dot` metrics:
+
+- Every query value must be a whole number from -128 to 127. LanceDB rejects other values instead of rounding them, so quantize a float embedding the same way as the stored vectors before you search.
+- If an `int8` column and a float or `uint8` vector column both match the query's dimension, LanceDB searches the float or `uint8` column. Pass the column name to search the `int8` column.
+- You can't create a vector index on an `int8` column, so every search compares the query with all the rows that pass your filter.
 
 ## Search with a vector index {#vector-search-with-ann-index}
 

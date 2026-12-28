@@ -755,7 +755,7 @@ mod tests {
     async fn strip_latest_transaction(uri: &str) {
         let dataset = Dataset::open(uri).await.unwrap();
         let manifest_path = dataset.manifest_location().path.clone();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let mut writer = ObjectWriter::new(store.as_ref(), &manifest_path)
             .await
             .unwrap();

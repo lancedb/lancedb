@@ -30,6 +30,22 @@ test.each([
   [new Uint8Array([0, 128, 255]), "X'0080ff'"],
   [new Uint8Array(), "X''"],
   [[new Uint8Array([1])], "[X'01']"],
+  [[Buffer.from("a"), Buffer.from("b")], "[X'61', X'62']"],
+  [[null], "[NULL]"],
+  [["X'61'", null], "['X''61''', NULL]"],
+  [[Buffer.from("a"), null], "make_array(X'61', arrow_cast(NULL, 'Binary'))"],
+  [
+    [null, new Uint8Array([1])],
+    "make_array(arrow_cast(NULL, 'Binary'), X'01')",
+  ],
+  [
+    [new ArrayBuffer(2), null],
+    "make_array(X'0000', arrow_cast(NULL, 'Binary'))",
+  ],
+  [
+    [[Buffer.from("a"), null]],
+    "make_array(make_array(X'61', arrow_cast(NULL, 'Binary')))",
+  ],
   ["Hello 'world'", "'Hello ''world'''"],
   [NaN, "CAST('NaN' AS DOUBLE)"],
   [Infinity, "CAST('Infinity' AS DOUBLE)"],
@@ -121,6 +137,28 @@ describe.each(arrowVersions as any[])("toSQL with an Arrow vector", (arrow) => {
     expect(toSQL(vector([[1], []], list(new arrow.Int32())))).toBe(
       "make_array([1], [])",
     );
+    expect(
+      toSQL(vector([Uint8Array.of(1), Uint8Array.of(2)], new arrow.Binary())),
+    ).toBe("[X'01', X'02']");
+    expect(toSQL(vector([null, null], new arrow.Binary()))).toBe(
+      "[NULL, NULL]",
+    );
+    expect(
+      toSQL(vector([[Uint8Array.of(0x61), null]], list(new arrow.Binary()))),
+    ).toBe("make_array(make_array(X'61', arrow_cast(NULL, 'Binary')))");
+    expect(
+      toSQL(
+        vector([[null, Uint8Array.of(0x62)]], list(new arrow.LargeBinary())),
+      ),
+    ).toBe("make_array(make_array(arrow_cast(NULL, 'Binary'), X'62'))");
+    expect(
+      toSQL(
+        vector(
+          [[Uint8Array.of(1, 2, 3, 4), null]],
+          list(new arrow.FixedSizeBinary(4)),
+        ),
+      ),
+    ).toBe("make_array(make_array(X'01020304', arrow_cast(NULL, 'Binary')))");
   });
 
   test("rejects elements whose unit or type the literal would lose", () => {

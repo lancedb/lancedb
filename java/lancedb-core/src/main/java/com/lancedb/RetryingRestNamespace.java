@@ -25,6 +25,10 @@ import org.lance.namespace.model.AlterTableDropColumnsResponse;
 import org.lance.namespace.model.AlterTransactionRequest;
 import org.lance.namespace.model.AlterTransactionResponse;
 import org.lance.namespace.model.AnalyzeTableQueryPlanRequest;
+import org.lance.namespace.model.BatchCommitTablesRequest;
+import org.lance.namespace.model.BatchCommitTablesResponse;
+import org.lance.namespace.model.BatchCreateTableVersionsRequest;
+import org.lance.namespace.model.BatchCreateTableVersionsResponse;
 import org.lance.namespace.model.BatchDeleteTableVersionsRequest;
 import org.lance.namespace.model.BatchDeleteTableVersionsResponse;
 import org.lance.namespace.model.CountTableRowsRequest;
@@ -33,6 +37,8 @@ import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateMaterializedViewResponse;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.CreateTableBranchRequest;
+import org.lance.namespace.model.CreateTableBranchResponse;
 import org.lance.namespace.model.CreateTableIndexRequest;
 import org.lance.namespace.model.CreateTableIndexResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -46,6 +52,8 @@ import org.lance.namespace.model.DeclareTableRequest;
 import org.lance.namespace.model.DeclareTableResponse;
 import org.lance.namespace.model.DeleteFromTableRequest;
 import org.lance.namespace.model.DeleteFromTableResponse;
+import org.lance.namespace.model.DeleteTableBranchRequest;
+import org.lance.namespace.model.DeleteTableBranchResponse;
 import org.lance.namespace.model.DeleteTableTagRequest;
 import org.lance.namespace.model.DeleteTableTagResponse;
 import org.lance.namespace.model.DeregisterTableRequest;
@@ -75,6 +83,8 @@ import org.lance.namespace.model.InsertIntoTableRequest;
 import org.lance.namespace.model.InsertIntoTableResponse;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableBranchesRequest;
+import org.lance.namespace.model.ListTableBranchesResponse;
 import org.lance.namespace.model.ListTableIndicesRequest;
 import org.lance.namespace.model.ListTableIndicesResponse;
 import org.lance.namespace.model.ListTableTagsRequest;
@@ -309,6 +319,17 @@ final class RetryingRestNamespace extends RestNamespace {
   }
 
   @Override
+  public BatchCreateTableVersionsResponse batchCreateTableVersions(
+      BatchCreateTableVersionsRequest request) {
+    return write(() -> super.batchCreateTableVersions(request));
+  }
+
+  @Override
+  public BatchCommitTablesResponse batchCommitTables(BatchCommitTablesRequest request) {
+    return write(() -> super.batchCommitTables(request));
+  }
+
+  @Override
   public BatchDeleteTableVersionsResponse batchDeleteTableVersions(
       BatchDeleteTableVersionsRequest request) {
     return write(() -> super.batchDeleteTableVersions(request));
@@ -394,6 +415,21 @@ final class RetryingRestNamespace extends RestNamespace {
   @Override
   public UpdateTableTagResponse updateTableTag(UpdateTableTagRequest request) {
     return write(() -> super.updateTableTag(request));
+  }
+
+  @Override
+  public CreateTableBranchResponse createTableBranch(CreateTableBranchRequest request) {
+    return write(() -> super.createTableBranch(request));
+  }
+
+  @Override
+  public ListTableBranchesResponse listTableBranches(ListTableBranchesRequest request) {
+    return read(() -> super.listTableBranches(request));
+  }
+
+  @Override
+  public DeleteTableBranchResponse deleteTableBranch(DeleteTableBranchRequest request) {
+    return write(() -> super.deleteTableBranch(request));
   }
 
   @Override

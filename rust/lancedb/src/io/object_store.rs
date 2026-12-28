@@ -3,22 +3,26 @@
 
 //! A mirroring object store that mirror writes to a secondary object store
 
-use std::{fmt::Formatter, io::ErrorKind, sync::Arc};
+use std::{fmt::Formatter, io::ErrorKind, ops::Range, sync::Arc};
 
-use futures::{StreamExt, TryFutureExt, stream::BoxStream};
-use lance::io::WrappingObjectStore;
-use object_store::{
-    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart, list::PaginatedListStore, local::LocalFileSystem, path::Path,
+use bytes::Bytes;
+
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream::BoxStream};
+use lance_io::storage::{
+    BackendWrapper, CopyMode, CopyOptions, Error, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RenameTargetMode,
+    Result, StorageBackend, UploadPart,
+    backend::object_store::{from_error, from_object_store},
 };
+use object_store::local::LocalFileSystem;
 
 use async_trait::async_trait;
 
 #[derive(Debug)]
 struct MirroringObjectStore {
-    primary: Arc<dyn ObjectStore>,
-    secondary: Arc<dyn ObjectStore>,
+    primary: Arc<dyn StorageBackend>,
+    secondary: Arc<dyn StorageBackend>,
     secondary_directories: Option<Arc<LocalFileSystem>>,
 }
 
@@ -64,7 +68,7 @@ impl PrimaryOnly for Path {
 ///
 /// Note: this object store does not mirror writes to *.manifest files
 #[async_trait]
-impl ObjectStore for MirroringObjectStore {
+impl StorageBackend for MirroringObjectStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -90,11 +94,17 @@ impl ObjectStore for MirroringObjectStore {
             return self.primary.put_multipart_opts(location, opts).await;
         }
 
-        let secondary = self
+        let mut secondary = self
             .secondary
             .put_multipart_opts(location, opts.clone())
             .await?;
-        let primary = self.primary.put_multipart_opts(location, opts).await?;
+        let primary = match self.primary.put_multipart_opts(location, opts).await {
+            Ok(primary) => primary,
+            Err(err) => {
+                let _ = secondary.abort().await;
+                return Err(err);
+            }
+        };
 
         Ok(Box::new(MirroringUpload { primary, secondary }))
     }
@@ -104,8 +114,28 @@ impl ObjectStore for MirroringObjectStore {
         self.primary.get_opts(location, options).await
     }
 
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        self.primary.get_ranges(location, ranges).await
+    }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.primary.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.primary.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> Result<PaginatedListResult> {
+        self.primary.list_paginated(prefix, options).await
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -157,12 +187,33 @@ impl ObjectStore for MirroringObjectStore {
             self.primary.copy_opts(from, to, options).await
         }
     }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        // Preserve mirrored copy and delete for both destination conditions.
+        self.copy_opts(
+            from,
+            to,
+            CopyOptions {
+                mode: match options.target_mode {
+                    RenameTargetMode::Overwrite => CopyMode::Overwrite,
+                    RenameTargetMode::Create => CopyMode::Create,
+                },
+                extensions: options.extensions,
+            },
+        )
+        .await?;
+        self.delete_stream(futures::stream::iter([Ok(from.clone())]).boxed())
+            .try_for_each(|_| async { Ok(()) })
+            .await
+    }
 }
 
 async fn remove_local_directory(store: &LocalFileSystem, location: &Path) -> Result<()> {
     // Use a valid file name to map directory paths that may end in #<digits>.
-    let mut directory =
-        store.path_to_filesystem(&location.clone().join("__lancedb_directory__"))?;
+    let path = location.clone().join("__lancedb_directory__");
+    let path = object_store::path::Path::parse(path.as_ref())
+        .map_err(|source| from_error(object_store::Error::InvalidPath { source }))?;
+    let mut directory = store.path_to_filesystem(&path).map_err(from_error)?;
     directory.pop();
     let Err(source) = tokio::fs::remove_dir(&directory).await else {
         return Ok(());
@@ -198,20 +249,26 @@ impl MultipartUpload for MirroringUpload {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        self.secondary.abort().await?;
-        self.primary.abort().await
+        let secondary = self.secondary.abort().await;
+        let primary = self.primary.abort().await;
+        primary?;
+        secondary
     }
 }
 
 #[derive(Debug)]
 pub struct MirroringObjectStoreWrapper {
-    secondary: Arc<dyn ObjectStore>,
+    secondary: Arc<dyn StorageBackend>,
     local_secondary: Option<Arc<LocalFileSystem>>,
 }
 
 impl MirroringObjectStoreWrapper {
     /// Mirror object writes and file deletes. Directory marker deletes go to the primary.
-    pub fn new(secondary: Arc<dyn ObjectStore>) -> Self {
+    pub fn new(secondary: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self::from_backend(from_object_store(secondary))
+    }
+
+    fn from_backend(secondary: Arc<dyn StorageBackend>) -> Self {
         Self {
             secondary,
             local_secondary: None,
@@ -221,14 +278,18 @@ impl MirroringObjectStoreWrapper {
     pub(crate) fn new_local(secondary: LocalFileSystem) -> Self {
         let secondary = Arc::new(secondary);
         Self {
-            secondary: secondary.clone(),
+            secondary: from_object_store(secondary.clone()),
             local_secondary: Some(secondary),
         }
     }
 }
 
-impl WrappingObjectStore for MirroringObjectStoreWrapper {
-    fn wrap(&self, _store_prefix: &str, primary: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for MirroringObjectStoreWrapper {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        primary: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(MirroringObjectStore {
             primary,
             secondary: self.secondary.clone(),
@@ -239,8 +300,8 @@ impl WrappingObjectStore for MirroringObjectStoreWrapper {
     fn wrap_directory_removal(
         &self,
         _store_prefix: &str,
-        directory_store: Arc<dyn ObjectStore>,
-    ) -> Arc<dyn ObjectStore> {
+        directory_store: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         let Some(local_secondary) = &self.local_secondary else {
             // An opaque secondary only exposes file deletes.
             return directory_store;
@@ -251,14 +312,6 @@ impl WrappingObjectStore for MirroringObjectStoreWrapper {
             secondary_directories: Some(local_secondary.clone()),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 // windows pathing can't be simply concatenated
@@ -266,8 +319,7 @@ impl WrappingObjectStore for MirroringObjectStoreWrapper {
 mod test {
     use super::*;
 
-    use futures::TryStreamExt;
-    use lance::{dataset::WriteParams, io::ObjectStoreParams};
+    use lance::{dataset::WriteParams, io::StorageParams};
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
     use object_store::memory::InMemory;
     use std::time::Duration;
@@ -281,7 +333,7 @@ mod test {
 
     #[derive(Debug)]
     struct EvictBeforeCopyStore {
-        inner: Arc<dyn ObjectStore>,
+        inner: Arc<dyn StorageBackend>,
     }
 
     impl std::fmt::Display for EvictBeforeCopyStore {
@@ -291,7 +343,7 @@ mod test {
     }
 
     #[async_trait]
-    impl ObjectStore for EvictBeforeCopyStore {
+    impl StorageBackend for EvictBeforeCopyStore {
         async fn put_opts(
             &self,
             location: &Path,
@@ -313,6 +365,10 @@ mod test {
             self.inner.get_opts(location, options).await
         }
 
+        async fn get_ranges(&self, path: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+            self.inner.get_ranges(path, ranges).await
+        }
+
         fn delete_stream(
             &self,
             locations: BoxStream<'static, Result<Path>>,
@@ -328,9 +384,29 @@ mod test {
             self.inner.list_with_delimiter(prefix).await
         }
 
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> Result<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
         async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
             self.inner.delete(from).await?;
             self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
@@ -338,12 +414,14 @@ mod test {
     async fn test_copy_when_source_is_missing_from_secondary() {
         let primary_dir = tempfile::tempdir().unwrap();
         let secondary_dir = tempfile::tempdir().unwrap();
-        let primary: Arc<dyn ObjectStore> =
-            Arc::new(LocalFileSystem::new_with_prefix(primary_dir.path()).unwrap());
-        let secondary: Arc<dyn ObjectStore> =
-            Arc::new(LocalFileSystem::new_with_prefix(secondary_dir.path()).unwrap());
-        let store =
-            MirroringObjectStoreWrapper::new(secondary.clone()).wrap("test", primary.clone());
+        let primary: Arc<dyn StorageBackend> = from_object_store(Arc::new(
+            LocalFileSystem::new_with_prefix(primary_dir.path()).unwrap(),
+        ));
+        let secondary: Arc<dyn StorageBackend> = from_object_store(Arc::new(
+            LocalFileSystem::new_with_prefix(secondary_dir.path()).unwrap(),
+        ));
+        let store = MirroringObjectStoreWrapper::from_backend(secondary.clone())
+            .wrap("test", primary.clone());
         let staging = Path::from("_versions/1.manifest-staging");
         let finalized = Path::from("_versions/1.manifest");
 
@@ -373,12 +451,13 @@ mod test {
 
     #[tokio::test]
     async fn test_copy_when_secondary_source_disappears_after_head() {
-        let primary: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let secondary_inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let secondary: Arc<dyn ObjectStore> = Arc::new(EvictBeforeCopyStore {
+        let primary: Arc<dyn StorageBackend> = from_object_store(Arc::new(InMemory::new()));
+        let secondary_inner: Arc<dyn StorageBackend> = from_object_store(Arc::new(InMemory::new()));
+        let secondary: Arc<dyn StorageBackend> = Arc::new(EvictBeforeCopyStore {
             inner: secondary_inner.clone(),
         });
-        let store = MirroringObjectStoreWrapper::new(secondary).wrap("test", primary.clone());
+        let store =
+            MirroringObjectStoreWrapper::from_backend(secondary).wrap("test", primary.clone());
         let staging = Path::from("_versions/1.manifest-staging");
         let finalized = Path::from("_versions/1.manifest");
 
@@ -412,7 +491,7 @@ mod test {
         let secondary_root = tempfile::tempdir().unwrap();
         let secondary = LocalFileSystem::new_with_prefix(secondary_root.path()).unwrap();
         let wrapper = MirroringObjectStoreWrapper::new_local(secondary);
-        let primary = Arc::new(InMemory::new());
+        let primary = from_object_store(Arc::new(InMemory::new()));
         let files = wrapper.wrap("test", primary.clone());
         let same_stem = Path::from("table.lance/same-stem");
         files.put(&same_stem, "contents".into()).await.unwrap();
@@ -423,7 +502,7 @@ mod test {
         let missing = Path::from("table.lance/missing");
 
         // The primary directory view stores markers independently of file keys.
-        let primary_markers = Arc::new(InMemory::new());
+        let primary_markers = from_object_store(Arc::new(InMemory::new()));
         let directories = wrapper.wrap_directory_removal("test", primary_markers.clone());
         for directory in [&same_stem, &empty, &missing] {
             primary_markers.put(directory, "".into()).await.unwrap();
@@ -459,7 +538,7 @@ mod test {
         let secondary_root = tempfile::tempdir().unwrap();
         let secondary = LocalFileSystem::new_with_prefix(secondary_root.path()).unwrap();
         let wrapper = MirroringObjectStoreWrapper::new_local(secondary);
-        let primary_markers = Arc::new(InMemory::new());
+        let primary_markers = from_object_store(Arc::new(InMemory::new()));
         let directories = wrapper.wrap_directory_removal("test", primary_markers.clone());
         let marker = Path::from("loop/child");
         primary_markers.put(&marker, "".into()).await.unwrap();
@@ -478,9 +557,10 @@ mod test {
 
     #[tokio::test]
     async fn test_mirror_directory_removal_with_opaque_secondary() {
-        let secondary = Arc::new(InMemory::new());
-        let wrapper = MirroringObjectStoreWrapper::new(secondary.clone());
-        let primary_markers = Arc::new(InMemory::new());
+        let native_secondary = Arc::new(InMemory::new());
+        let wrapper = MirroringObjectStoreWrapper::new(native_secondary.clone());
+        let secondary = from_object_store(native_secondary);
+        let primary_markers = from_object_store(Arc::new(InMemory::new()));
         let directories = wrapper.wrap_directory_removal("test", primary_markers.clone());
         let marker = Path::from("table.lance/same-stem");
         primary_markers.put(&marker, "".into()).await.unwrap();
@@ -510,8 +590,8 @@ mod test {
             .unwrap();
 
         let mut param = WriteParams::default();
-        let store_params = ObjectStoreParams {
-            object_store_wrapper: Some(object_store_wrapper),
+        let store_params = StorageParams {
+            backend_wrappers: vec![object_store_wrapper],
             ..Default::default()
         };
         param.store_params = Some(store_params);
@@ -587,5 +667,216 @@ mod test {
         secondary_files.sort();
 
         assert_eq!(primary_files, secondary_files, "File lists should match");
+    }
+
+    #[derive(Debug)]
+    struct TrackingUpload {
+        label: &'static str,
+        fail_abort: bool,
+        abort_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MultipartUpload for TrackingUpload {
+        fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+            Box::pin(async { Ok(()) })
+        }
+
+        async fn complete(&mut self) -> Result<PutResult> {
+            unimplemented!()
+        }
+
+        async fn abort(&mut self) -> Result<()> {
+            self.abort_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_abort {
+                Err(Error::Generic {
+                    store: self.label,
+                    source: format!("{} abort failed", self.label).into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct TrackingMultipartStore {
+        label: &'static str,
+        fail_init: bool,
+        fail_abort: bool,
+        abort_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::fmt::Display for TrackingMultipartStore {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "TrackingMultipartStore({})", self.label)
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for TrackingMultipartStore {
+        async fn put_opts(
+            &self,
+            _location: &Path,
+            _payload: PutPayload,
+            _options: PutOptions,
+        ) -> Result<PutResult> {
+            unimplemented!()
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &Path,
+            _options: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            if self.fail_init {
+                return Err(Error::Generic {
+                    store: self.label,
+                    source: format!("{} init failed", self.label).into(),
+                });
+            }
+            Ok(Box::new(TrackingUpload {
+                label: self.label,
+                fail_abort: self.fail_abort,
+                abort_calls: self.abort_calls.clone(),
+            }))
+        }
+
+        async fn get_opts(&self, _location: &Path, _options: GetOptions) -> Result<GetResult> {
+            unimplemented!()
+        }
+
+        async fn get_ranges(&self, _path: &Path, _ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+            unimplemented!()
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            unimplemented!()
+        }
+
+        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            unimplemented!()
+        }
+
+        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> Result<ListResult> {
+            unimplemented!()
+        }
+
+        fn list_with_offset(
+            &self,
+            _prefix: Option<&Path>,
+            _offset: &Path,
+        ) -> BoxStream<'static, Result<ObjectMeta>> {
+            unimplemented!()
+        }
+
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _options: PaginatedListOptions,
+        ) -> Result<PaginatedListResult> {
+            unimplemented!()
+        }
+
+        async fn copy_opts(&self, _from: &Path, _to: &Path, _options: CopyOptions) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn rename_opts(
+            &self,
+            _from: &Path,
+            _to: &Path,
+            _options: RenameOptions,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mirror_multipart_abort_always_aborts_primary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Secondary abort fails, primary abort succeeds: primary must still be aborted and the
+        // secondary error must still be surfaced.
+        let primary_aborts = Arc::new(AtomicUsize::new(0));
+        let secondary_aborts = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(TrackingMultipartStore {
+            label: "primary",
+            fail_init: false,
+            fail_abort: false,
+            abort_calls: primary_aborts.clone(),
+        });
+        let secondary = Arc::new(TrackingMultipartStore {
+            label: "secondary",
+            fail_init: false,
+            fail_abort: true,
+            abort_calls: secondary_aborts.clone(),
+        });
+        let mirror = MirroringObjectStoreWrapper::from_backend(secondary).wrap("test", primary);
+        let mut upload = mirror
+            .put_multipart(&Path::from("data/part.lance"))
+            .await
+            .unwrap();
+        let err = upload.abort().await.unwrap_err();
+        assert!(err.to_string().contains("secondary abort failed"), "{err}");
+        assert_eq!(secondary_aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_aborts.load(Ordering::SeqCst), 1);
+
+        // Both aborts fail: both must be attempted and primary's error takes precedence.
+        let primary_aborts = Arc::new(AtomicUsize::new(0));
+        let secondary_aborts = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(TrackingMultipartStore {
+            label: "primary",
+            fail_init: false,
+            fail_abort: true,
+            abort_calls: primary_aborts.clone(),
+        });
+        let secondary = Arc::new(TrackingMultipartStore {
+            label: "secondary",
+            fail_init: false,
+            fail_abort: true,
+            abort_calls: secondary_aborts.clone(),
+        });
+        let mirror = MirroringObjectStoreWrapper::from_backend(secondary).wrap("test", primary);
+        let mut upload = mirror
+            .put_multipart(&Path::from("data/part.lance"))
+            .await
+            .unwrap();
+        let err = upload.abort().await.unwrap_err();
+        assert!(err.to_string().contains("primary abort failed"), "{err}");
+        assert_eq!(secondary_aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_aborts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_mirror_put_multipart_aborts_secondary_when_primary_init_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let primary_aborts = Arc::new(AtomicUsize::new(0));
+        let secondary_aborts = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(TrackingMultipartStore {
+            label: "primary",
+            fail_init: true,
+            fail_abort: false,
+            abort_calls: primary_aborts.clone(),
+        });
+        let secondary = Arc::new(TrackingMultipartStore {
+            label: "secondary",
+            fail_init: false,
+            fail_abort: false,
+            abort_calls: secondary_aborts.clone(),
+        });
+        let mirror = MirroringObjectStoreWrapper::from_backend(secondary).wrap("test", primary);
+        let err = mirror
+            .put_multipart(&Path::from("data/part.lance"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("primary init failed"), "{err}");
+        assert_eq!(secondary_aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_aborts.load(Ordering::SeqCst), 0);
     }
 }

@@ -1009,6 +1009,83 @@ def _numpy_values_to_array(values, field, path, *, owned=False):
     return None
 
 
+@functools.lru_cache(maxsize=128)
+def _contains_time_unit(data_type):
+    if pa.types.is_timestamp(data_type) or pa.types.is_duration(data_type):
+        return True
+    if pa.types.is_struct(data_type):
+        return any(_contains_time_unit(child.type) for child in data_type)
+    if pa.types.is_map(data_type):
+        return _contains_time_unit(data_type.key_type) or _contains_time_unit(
+            data_type.item_type
+        )
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ) and _contains_time_unit(data_type.value_type)
+
+
+def _with_declared_time_unit(value, data_type):
+    """Convert NumPy datetimes and timedeltas to the unit of the declared type.
+
+    PyArrow rejects a NumPy scalar in another unit. For an array inside a list, it
+    copies the integers without looking at their unit."""
+    np = sys.modules.get("numpy")
+    if np is None or value is None or not _contains_time_unit(data_type):
+        return value
+    is_numpy = isinstance(value, (np.ndarray, np.generic))
+    if is_numpy and value.dtype.kind in "mM":
+        while hasattr(data_type, "value_type"):
+            data_type = data_type.value_type
+        if pa.types.is_timestamp(data_type) and value.dtype.kind == "M":
+            target = np.dtype(f"datetime64[{data_type.unit}]")
+        elif pa.types.is_duration(data_type) and value.dtype.kind == "m":
+            target = np.dtype(f"timedelta64[{data_type.unit}]")
+        else:
+            return value
+        if value.dtype == target:
+            return value
+        try:
+            converted = value.astype(target, casting="same_kind")
+            exact = np.array_equal(converted.astype(value.dtype), value, equal_nan=True)
+        except (TypeError, OverflowError):
+            exact = False
+        if not exact:
+            raise _invalid_row_output(
+                f"cannot convert {value.dtype} values to {data_type} without losing "
+                "data"
+            )
+        return converted
+    if pa.types.is_struct(data_type):
+        if not isinstance(value, dict):
+            return value
+        types = {child.name: child.type for child in data_type}
+        return {
+            name: _with_declared_time_unit(item, types[name]) if name in types else item
+            for name, item in value.items()
+        }
+    if pa.types.is_map(data_type):
+        entries = value.items() if isinstance(value, dict) else value
+        if not isinstance(value, (dict, list, tuple)) or not all(
+            isinstance(entry, (list, tuple)) and len(entry) == _KEY_VALUE_PAIR_SIZE
+            for entry in entries
+        ):
+            return value
+        return [
+            (
+                _with_declared_time_unit(key, data_type.key_type),
+                _with_declared_time_unit(item, data_type.item_type),
+            )
+            for key, item in entries
+        ]
+    if hasattr(data_type, "value_type") and (
+        isinstance(value, (list, tuple)) or (is_numpy and value.dtype.kind == "O")
+    ):
+        return [_with_declared_time_unit(item, data_type.value_type) for item in value]
+    return value
+
+
 def _python_values_to_array(values, field, path):
     """Convert returned Python values with one Arrow conversion and validate
     the array, not each element: `pa.array` enforces type and list length,
@@ -1016,6 +1093,7 @@ def _python_values_to_array(values, field, path):
     Offset sizes must be checked before conversion, since Arrow can repeatedly
     grow its buffers trying to fit an unrepresentable row."""
     owned_ndarray = False
+    values = _with_declared_time_unit(values, pa.list_(field))
     if _is_torch_tensor(values):
         values, owned_ndarray = _torch_tensor_to_numpy(values, field.type)
     if _is_numpy_ndarray(values):
@@ -1051,6 +1129,7 @@ def _python_value_to_array(value, field, path):
     if _contains_struct(field.type):
         _check_struct_output(value, field.type, path)
     _check_python_offset_capacity(value, field, path)
+    value = _with_declared_time_unit(value, field.type)
     try:
         array = pa.array([value], type=field.type)
     except Exception as exc:
@@ -2672,7 +2751,9 @@ class Udf:
         kept = [row for row in range(expected_rows) if row not in skipped]
         try:
             _python_values_to_array([values[row] for row in kept], field, field.name)
-            array = pa.array(values, type=field.type)
+            array = pa.array(
+                _with_declared_time_unit(values, pa.list_(field)), type=field.type
+            )
         except InvalidOutputError:
             raise
         except BaseException as exc:

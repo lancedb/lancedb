@@ -698,7 +698,7 @@ export interface FtsOptions {
 
   /**
    * Whether to build the index with positions.
-   * True by default.
+   * False by default.
    * If set to false, the index will not store the positions of the tokens in the text,
    * which will make the index smaller and faster to build, but will not support phrase queries.
    */
@@ -762,7 +762,9 @@ export interface FtsOptions {
   customStopWords?: string[];
 
   /**
-   * whether to remove punctuation
+   * Whether to convert accented characters to their ASCII equivalent,
+   * such as "café" to "cafe".
+   * True by default.
    */
   asciiFolding?: boolean;
 

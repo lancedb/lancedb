@@ -351,7 +351,7 @@ async fn staged_abort_deletes_data_and_can_recover_from_a_storage_error(#[case] 
         matches!(
             err,
             lancedb::Error::ObjectStore {
-                source: object_store::Error::NotFound { .. }
+                source: lance_io::storage::Error::NotFound { .. }
             }
         ),
         "{err}"

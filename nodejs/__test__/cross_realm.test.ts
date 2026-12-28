@@ -17,7 +17,7 @@ import {
   TimestampMillisecond,
   Utf8,
 } from "apache-arrow";
-import { connect, makeArrowTable } from "../lancedb";
+import { blob, connect, makeArrowTable } from "../lancedb";
 
 describe("cross-realm Date and Map support", () => {
   let tmpDir: string;
@@ -299,5 +299,30 @@ describe("cross-realm Date and Map support", () => {
         schema: numericFieldNameSchema,
       }),
     ).toThrow("Found field not in schema: item.1");
+  });
+
+  it("fills missing struct fields and converts blobs in a cross-realm Map", async () => {
+    const meta = vm.runInNewContext(
+      "new Map([['img', Uint8Array.from([72, 73])], ['tag', undefined]])",
+    ) as Map<string, unknown>;
+    const type = new Struct([
+      blob("img"),
+      new Field("tag", new Utf8(), true),
+      new Field("size", new Int32(), true),
+    ]);
+    const db = await connect(tmpDir);
+    const table = await db.createTable("blob_map", [{ meta }], {
+      schema: new Schema([new Field("meta", type, true)]),
+    });
+
+    expect([...meta.keys()]).toEqual(["img", "tag"]);
+    await table.add([{ meta }]);
+    const rows = await table.query().toArray({ blobMode: "bytes" });
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(Buffer.from(row.meta.img).toString()).toBe("HI");
+      expect(row.meta.tag).toBeNull();
+      expect(row.meta.size).toBeNull();
+    }
   });
 });

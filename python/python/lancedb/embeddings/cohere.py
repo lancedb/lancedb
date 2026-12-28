@@ -162,6 +162,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     source_input_type: str = "search_document"
     query_input_type: str = "search_query"
     client: ClassVar = None
+    _skip_empty_texts: ClassVar[bool] = True
     base_url: Optional[str] = None
     output_dimension: Optional[int] = Field(default=None, gt=0)
     api_key: Optional[str] = Field(default=None, repr=False)
@@ -433,6 +434,11 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         return super(CohereEmbeddingFunction, source).model_copy(
             update=update, deep=deep
         )
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"base_url", "api_key"}:
+            self.__dict__.pop("_v2_client", None)
 
     def __deepcopy__(self, memo=None):
         # Deep-copy the configuration without copying the live HTTP pool.

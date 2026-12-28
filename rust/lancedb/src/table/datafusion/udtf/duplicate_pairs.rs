@@ -104,17 +104,20 @@ impl DuplicatePairsTableFunction {
     }
 }
 
-impl TableFunctionImpl for DuplicatePairsTableFunction {
-    fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+impl DuplicatePairsTableFunction {
+    fn resolve_args(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         if args.len() != 4 {
             return plan_err!(
                 "duplicate_pairs requires (table, dataset_version, column, distance_threshold)"
             );
         }
         let string = |expr: &Expr| match expr {
-            Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => {
-                Ok(s.clone())
-            }
+            Expr::Literal(
+                ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s)),
+                _,
+            ) => Ok(s.clone()),
             _ => plan_err!("table and column must be string literals"),
         };
         let dataset_version = match &args[1] {
@@ -143,6 +146,12 @@ impl TableFunctionImpl for DuplicatePairsTableFunction {
             },
             self.tasks_only,
         )
+    }
+}
+
+impl TableFunctionImpl for DuplicatePairsTableFunction {
+    fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        self.resolve_args(args)
     }
 }
 
@@ -705,4 +714,79 @@ pub fn duplicate_pair_task_batch(
             Arc::new(UInt32Array::from(vec![DUPLICATE_PAIRS_OPERATOR_VERSION; n])),
         ],
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::datasource::MemTable;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct RecordingResolver {
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl DuplicatePairsResolver for RecordingResolver {
+        fn resolve(
+            &self,
+            table: &str,
+            config: DuplicatePairsConfig,
+            _tasks_only: bool,
+        ) -> Result<Arc<dyn TableProvider>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((table.to_string(), config.column));
+            Ok(Arc::new(MemTable::try_new(
+                duplicate_pair_schema(),
+                vec![vec![]],
+            )?))
+        }
+    }
+
+    #[test]
+    fn duplicate_pairs_udtf_accepts_utf8_large_and_view_string_literals() {
+        let resolver = Arc::new(RecordingResolver::default());
+        let func = DuplicatePairsTableFunction::new(resolver.clone());
+        let version = Expr::Literal(ScalarValue::UInt64(Some(1)), None);
+        let threshold = Expr::Literal(ScalarValue::Float32(Some(0.5)), None);
+
+        for (table_lit, col_lit, expected) in [
+            (
+                ScalarValue::Utf8(Some("tbl_utf8".into())),
+                ScalarValue::Utf8(Some("vec_utf8".into())),
+                ("tbl_utf8".to_string(), "vec_utf8".to_string()),
+            ),
+            (
+                ScalarValue::LargeUtf8(Some("tbl_large".into())),
+                ScalarValue::LargeUtf8(Some("vec_large".into())),
+                ("tbl_large".to_string(), "vec_large".to_string()),
+            ),
+            (
+                ScalarValue::Utf8View(Some("tbl_view".into())),
+                ScalarValue::Utf8View(Some("vec_view".into())),
+                ("tbl_view".to_string(), "vec_view".to_string()),
+            ),
+        ] {
+            func.resolve_args(&[
+                Expr::Literal(table_lit, None),
+                version.clone(),
+                Expr::Literal(col_lit, None),
+                threshold.clone(),
+            ])
+            .unwrap();
+            assert_eq!(resolver.seen.lock().unwrap().last().unwrap(), &expected);
+        }
+
+        assert!(
+            func.resolve_args(&[
+                Expr::Literal(ScalarValue::Utf8View(None), None),
+                version,
+                Expr::Literal(ScalarValue::Utf8View(Some("vec".into())), None),
+                threshold,
+            ])
+            .is_err()
+        );
+    }
 }

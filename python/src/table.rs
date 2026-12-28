@@ -15,11 +15,13 @@ use crate::runtime::{
     spawn_background,
 };
 use crate::{
+    arrow::RecordBatchStream,
     connection::Connection,
-    error::PythonErrorExt,
+    error::{PythonErrorExt, blob_read_error, blob_source_not_found},
     expr::PyExpr,
     index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
+    permutation::{PyPermutationReader, parse_ranges},
     query::{Query, TakeQuery},
     table::scannable::PyScannable,
 };
@@ -32,12 +34,13 @@ use arrow::{
 use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
+use lancedb::query::Select;
 use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
     Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
-    Transaction as LanceDbTransaction,
+    TakeRangesRequest, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -1312,6 +1315,7 @@ fn blob_file_error(operation: &str, error: lance_core::Error) -> pyo3::PyErr {
     let message = format!("blob {operation} failed: {error}");
     match error {
         lance_core::Error::InvalidInput { .. } => PyValueError::new_err(message),
+        error if error.is_not_found() => blob_source_not_found(message),
         _ => PyRuntimeError::new_err(message),
     }
 }
@@ -1619,6 +1623,26 @@ impl Table {
                     return Ok(false);
                 };
                 native.has_rte_spec(version).await.infer_error()
+            })
+        })
+    }
+
+    /// Whether `version` is a compaction that kept every row at the same scan
+    /// position. Always false for a table without a local dataset.
+    pub fn _compaction_keeps_row_order_sync(
+        self_: PyRef<'_, Self>,
+        version: u64,
+    ) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native
+                    .compaction_keeps_row_order(version)
+                    .await
+                    .infer_error()
             })
         })
     }
@@ -2228,6 +2252,25 @@ impl Table {
         })
     }
 
+    /// Synchronous counterpart of `_query_snapshot`.
+    pub fn _query_snapshot_sync(self_: PyRef<'_, Self>) -> PyResult<Self> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+            })
+        })
+    }
+
+    /// Whether every read of this table checks storage for a new version.
+    /// False once the table is closed, so a query built earlier still runs.
+    pub fn _checks_version_on_read(&self) -> bool {
+        self.inner
+            .as_ref()
+            .and_then(|table| table.dataset())
+            .is_some_and(|dataset| dataset.checks_version_on_read())
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
@@ -2578,6 +2621,34 @@ impl Table {
         ))
     }
 
+    /// Read `(start, length)` ranges of row offsets, in order. Internal: a
+    /// missing row is an error.
+    fn _take_ranges<'py>(
+        self_: PyRef<'py, Self>,
+        ranges: Vec<(u64, u64)>,
+        columns: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let select = if columns.is_instance_of::<PyDict>() {
+            PyPermutationReader::parse_selection(Some(columns))?
+        } else {
+            Select::Columns(columns.extract()?)
+        };
+        let request = TakeRangesRequest {
+            ranges: parse_ranges(ranges)?,
+            select,
+            use_rte: None,
+        };
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let stream = inner
+                .base_table()
+                .take_ranges(request)
+                .await
+                .infer_error()?;
+            Ok(RecordBatchStream::new(stream))
+        })
+    }
+
     #[pyo3(signature = (row_ids))]
     pub fn take_row_ids(self_: PyRef<'_, Self>, row_ids: Vec<u64>) -> PyResult<TakeQuery> {
         Ok(TakeQuery::new(
@@ -2641,7 +2712,7 @@ impl Table {
             let blobs: LargeBinaryArray = inner
                 .fetch_blobs(column.as_str(), &row_ids)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             Python::attach(|py| blobs.to_data().to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -2678,7 +2749,7 @@ impl Table {
             let blobs: LargeBinaryArray = inner
                 .fetch_blob_ranges(column, requests)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             Python::attach(|py| blobs.to_data().to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -2710,7 +2781,7 @@ impl Table {
             let handles = inner
                 .fetch_blob_files(column.as_str(), &row_ids)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
@@ -2738,7 +2809,7 @@ impl Table {
             let handles = inner
                 .take_blob_files(column, &offsets)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
@@ -2753,7 +2824,10 @@ impl Table {
             .map_err(|error| PyValueError::new_err(format!("invalid blob descriptor: {error}")))?;
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
-            let file = inner.open_blob_file(&descriptor).await.infer_error()?;
+            let file = inner
+                .open_blob_file(&descriptor)
+                .await
+                .map_err(blob_read_error)?;
             if let Some(size) = buffer_size {
                 file.set_buffer_size(size)
                     .await
@@ -3755,12 +3829,20 @@ impl Table {
         let updates = updates
             .iter()
             .map(|update| {
+                for key in update.keys().iter() {
+                    let key = key.extract::<String>()?;
+                    if !matches!(key.as_str(), "path" | "metadata" | "replace") {
+                        return Err(PyValueError::new_err(format!(
+                            "Unknown field metadata update key '{key}'"
+                        )));
+                    }
+                }
                 let path: String = update
                     .get_item("path")?
                     .ok_or_else(|| PyValueError::new_err("Missing path"))?
                     .extract()?;
                 let mut field_update = FieldMetadataUpdate::new(path);
-                if let Some(metadata) = update.get_item("metadata")? {
+                if let Some(metadata) = update.get_item("metadata")?.filter(|val| !val.is_none()) {
                     let metadata_dict = metadata.cast::<PyDict>()?;
                     for (key, value) in metadata_dict.iter() {
                         let key: String = key.extract()?;
@@ -3771,7 +3853,7 @@ impl Table {
                         }
                     }
                 }
-                if let Some(replace) = update.get_item("replace")?
+                if let Some(replace) = update.get_item("replace")?.filter(|val| !val.is_none())
                     && replace.extract::<bool>()?
                 {
                     field_update = field_update.replace();

@@ -422,3 +422,17 @@ def test_gemini_final_range(fake_genai, monkeypatch, value):
     )
     with pytest.raises(ValueError, match="float32.*index 1"):
         func.compute_source_embeddings([None, "a"])
+
+
+def test_gemini_masked_sdk_vector(fake_genai, monkeypatch):
+    func = GeminiText(dim=2, normalize=False, max_retries=0)
+    vector = np.ma.array([1.0, 2.0], mask=[False, True])
+    monkeypatch.setattr(
+        func.client.models,
+        "embed_content",
+        lambda **kwargs: SimpleNamespace(embeddings=[SimpleNamespace(values=vector)]),
+    )
+    with pytest.raises(ValueError, match="masked.*index 1"):
+        func.compute_source_embeddings([None, "hello"])
+    vector.mask = False
+    np.testing.assert_array_equal(func.compute_query_embeddings("hello")[0], [1, 2])

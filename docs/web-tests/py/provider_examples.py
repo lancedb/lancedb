@@ -92,7 +92,7 @@ def embedding_jina_multimodal():
     os.environ["JINA_API_KEY"] = "your-api-key"
 
     db = lancedb.connect(str(Path(tempfile.mkdtemp()) / "jina-images"))
-    func = get_registry().get("jina").create()
+    func = get_registry().get("jina").create(treat_urls_as_images=True)
 
     class Images(LanceModel):
         label: str
