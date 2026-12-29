@@ -710,16 +710,16 @@ impl ShardWriterEntry {
     }
 
     /// Whether a failed WAL write stopped the writer. It refuses reads and writes
-    /// from then on, and has to be reopened to replay the WAL.
+    /// from then on, and has to be reopened to replay the WAL. False if another
+    /// writer has claimed the shard: reopening would fence that one off.
     async fn is_poisoned(&self) -> bool {
         let guard = self.inner.read().await;
         let Some(writer) = guard.as_ref() else {
             return false;
         };
-        writer
-            .active_memtable_ref()
-            .await
-            .is_err_and(|e| e.fence_reason() == Some(FenceReason::PersistenceFailure))
+        let error = writer.active_memtable_ref().await.err();
+        error.is_some_and(|e| e.fence_reason() == Some(FenceReason::PersistenceFailure))
+            && writer.check_fenced().await.is_ok()
     }
 
     async fn is_usable(&self, dataset: &Dataset) -> bool {

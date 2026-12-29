@@ -1723,9 +1723,10 @@ async fn cached_writer_persistence_failure_not_masked_by_peer_takeover() {
         wal_put_pause.release_with_error();
 
         // Wait deterministically until the background WAL flusher latches PersistenceFailure.
+        // Poll with a read: a write would replace the stopped writer.
         let mut latched = false;
         for _ in 0..100 {
-            if let Err(e) = upsert_id_value(&first, schema.clone(), vec![3], vec![31]).await
+            if let Err(e) = query_id_values(&first).await
                 && e.to_string().contains("WAL persistence failed")
             {
                 latched = true;
