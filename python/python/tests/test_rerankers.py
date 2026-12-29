@@ -1199,6 +1199,37 @@ def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     ]
 
 
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_rank_fusion_hybrid_keeps_first_duplicate_vector_row(
+    reranker_cls, return_score
+):
+    # A repeated _rowid in the vector results keeps its first (best-ranked)
+    # row in both return_score modes.
+    vector = pa.table(
+        {
+            "_rowid": [10, 10, 20],
+            "text": ["first", "second", "other"],
+            "_distance": pa.array([0.1, 0.9, 0.5], pa.float32()),
+        }
+    )
+    fts = pa.table(
+        {
+            "_rowid": [10, 20],
+            "text": ["first", "other"],
+            "_score": pa.array([5.0, 1.0], pa.float32()),
+        }
+    )
+
+    result = reranker_cls(return_score=return_score).rerank_hybrid("q", vector, fts)
+
+    assert result["_rowid"].to_pylist() == [10, 20]
+    assert result["text"].to_pylist() == ["first", "other"]
+    if return_score == "all":
+        assert result["_distance"].to_pylist() == pytest.approx([0.1, 0.5])
+        assert result["_score"].to_pylist() == pytest.approx([5.0, 1.0])
+
+
 @pytest.mark.parametrize(
     "reranker_cls", [RRFReranker, MRRReranker, LinearCombinationReranker]
 )

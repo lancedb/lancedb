@@ -535,9 +535,11 @@ class Reranker(ABC):
         if combined["_rowid"].null_count:
             raise ValueError("'_rowid' must not contain nulls for deduplication")
         row_ids = combined["_rowid"].to_pylist()
-        vector_indices = {
-            row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
-        }
+        # A repeated row ID keeps its first (best-ranked) vector row, matching
+        # the relevance-only path and the FTS handling below.
+        vector_indices = {}
+        for i, row_id in enumerate(row_ids[: len(vector_results)]):
+            vector_indices.setdefault(row_id, i)
         # Keep the first-seen ID order. A row with several matching list elements
         # occurs more than once in the FTS results: keep the best, which is first.
         # For shared IDs the payload comes from vector search and the score from FTS.
