@@ -1197,7 +1197,7 @@ impl ShardWriterCache {
 }
 
 #[cfg(test)]
-pub(crate) struct EvictedShardWriter(Arc<ShardWriterEntry>);
+pub struct EvictedShardWriter(Arc<ShardWriterEntry>);
 
 #[cfg(test)]
 impl EvictedShardWriter {
@@ -1783,7 +1783,7 @@ fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
 }
 
 /// Deterministic shard id for a bucket index.
-pub(crate) fn bucket_shard_id(bucket: u32) -> Uuid {
+pub fn bucket_shard_id(bucket: u32) -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, format!("bucket-{}", bucket).as_bytes())
 }
 
@@ -1811,9 +1811,7 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
 /// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
-pub(crate) fn shard_writer_config_from_defaults(
-    defaults: &HashMap<String, String>,
-) -> ShardWriterConfig {
+pub fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
     let usize_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<usize>().ok());
