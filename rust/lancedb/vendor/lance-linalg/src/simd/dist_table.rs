@@ -123,7 +123,11 @@ fn assert_row_major_bounds(
 // | bits 4..7| 16 | 24 | 17 | 25 | 18 | 26 | 19 | 27 | 20 | 28 | 21 | 29 | 22 | 30 | 23 | 31 |
 // +----------+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+
 // so that we can use SIMD instruction (especially _mm256_shuffle_epi8) to do the summation.
-// The accumulator is `u16`: see [`SAFE_U16_CODE_LEN`] for what that costs the caller.
+/// Sum a quantized 4-bit distance table over row-major codes into `u16`s.
+///
+/// Sums use wrapping `u16` arithmetic across all scalar and SIMD kernels.
+/// Callers that cannot cap their table so every row sum fits in `u16::MAX`
+/// (see [`SAFE_U16_CODE_LEN`]) must use [`sum_4bit_dist_table_u32`].
 #[inline]
 pub fn sum_4bit_dist_table(
     n: usize,
@@ -143,6 +147,9 @@ pub fn sum_4bit_dist_table(
 /// Sum a 4-bit distance table into potentially uninitialized output storage.
 ///
 /// Every element in `dists[..n]` is initialized before this function returns.
+/// Sums use wrapping `u16` arithmetic across all scalar and SIMD kernels;
+/// callers with uncapped tables past [`SAFE_U16_CODE_LEN`] must use
+/// [`sum_4bit_dist_table_u32_uninit`].
 ///
 /// # Panics
 ///
@@ -291,6 +298,9 @@ lance_core::target_kernel! {
     }
 }
 
+/// Scalar fallback for [`sum_4bit_dist_table`].
+///
+/// Uses wrapping `u16` arithmetic to match the AVX2, AVX-512, and NEON kernels.
 #[inline]
 #[allow(unused)]
 pub fn sum_4bit_dist_table_scalar(
@@ -322,11 +332,11 @@ pub fn sum_4bit_dist_table_scalar(
                 let lower_id = vec_block_idx * BATCH_SIZE + PERM0[j];
                 let higher_id = vec_block_idx * BATCH_SIZE + PERM0[j] + 16;
                 dists[lower_id] = dists[lower_id]
-                    .saturating_add(current_dist_table[low_current_code] as u16)
-                    .saturating_add(next_dist_table[low_next_code] as u16);
+                    .wrapping_add(current_dist_table[low_current_code] as u16)
+                    .wrapping_add(next_dist_table[low_next_code] as u16);
                 dists[higher_id] = dists[higher_id]
-                    .saturating_add(current_dist_table[high_current_code] as u16)
-                    .saturating_add(next_dist_table[high_next_code] as u16);
+                    .wrapping_add(current_dist_table[high_current_code] as u16)
+                    .wrapping_add(next_dist_table[high_next_code] as u16);
             }
         }
     }
@@ -904,10 +914,12 @@ pub fn sum_4bit_dist_table_u16_scalar(
 
                 let lower_id = vec_block_idx * BATCH_SIZE + PERM0[j];
                 let higher_id = lower_id + 16;
-                dists[lower_id] += current_dist_table[low_current_code] as u32
-                    + next_dist_table[low_next_code] as u32;
-                dists[higher_id] += current_dist_table[high_current_code] as u32
-                    + next_dist_table[high_next_code] as u32;
+                dists[lower_id] = dists[lower_id]
+                    .wrapping_add(current_dist_table[low_current_code] as u32)
+                    .wrapping_add(next_dist_table[low_next_code] as u32);
+                dists[higher_id] = dists[higher_id]
+                    .wrapping_add(current_dist_table[high_current_code] as u32)
+                    .wrapping_add(next_dist_table[high_next_code] as u32);
             }
         }
     }
@@ -1098,7 +1110,7 @@ lance_core::target_kernel! {
                     batch_dists
                         .iter_mut()
                         .zip(chunk_dists.iter())
-                        .for_each(|(dist, chunk_dist)| *dist += *chunk_dist);
+                        .for_each(|(dist, chunk_dist)| *dist = dist.wrapping_add(*chunk_dist));
                 }
             }
         }
@@ -3942,7 +3954,7 @@ mod tests {
     /// preserves trailing canary slots.
     #[rstest::rstest]
     fn test_sum_4bit_dist_table_u32_candidates_match_reference(
-        #[values(0, 1, 2, 3, 16, 127, 128, 129, 191, 192, 300, 512, 1024)] code_len: usize,
+        #[values(0, 1, 2, 3, 16, 127, 128, 129, 191, 192, 300, 384, 512, 1024)] code_len: usize,
         #[values(0, 1, 2, 3, 5)] num_batches: usize,
     ) {
         use rand::{Rng, SeedableRng};
@@ -4002,7 +4014,7 @@ mod tests {
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(7157);
 
-        for code_len in [1, 3, 16, 128, 129, 191, 192, 300, 512, 1024] {
+        for code_len in [1, 3, 16, 128, 129, 191, 192, 300, 384, 512, 1024] {
             let n = BATCH_SIZE * 4;
             let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
             let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
@@ -4397,12 +4409,286 @@ mod tests {
     }
 
     #[test]
+    fn test_sum_4bit_dist_table_candidates_wrap_u16_consistently() {
+        use rand::{Rng, SeedableRng};
+
+        // 1. Exact boundary counterexample: code_len = SAFE_U16_CODE_LEN + 1 (129)
+        // with all-255 table sums to 2 * 129 * 255 = 65_790, which wraps mod 65536
+        // to 254 across all SUM_U16 kernels (previously scalar saturated to 65_535)
+        // while SUM_U32 returns the exact 65_790.
+        {
+            let code_len = SAFE_U16_CODE_LEN + 1;
+            let n = BATCH_SIZE;
+            let codes = vec![0u8; n * code_len];
+            let dist_table = vec![u8::MAX; BATCH_SIZE * code_len];
+            let expected_u32 = vec![65_790u32; n];
+            let expected_u16 = vec![65_790u32 as u16; n];
+            assert_eq!(expected_u16[0], 254);
+
+            let mut scalar_u16 = vec![u16::MAX; n];
+            sum_4bit_dist_table_scalar(code_len, &codes, &dist_table, &mut scalar_u16);
+            assert_eq!(scalar_u16, expected_u16, "scalar boundary wrap");
+
+            for candidate in SUM_U16.candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let mut buf = vec![MaybeUninit::<u16>::uninit(); n];
+                kernel.call(&codes, &dist_table, code_len, &mut buf);
+                let actual: Vec<u16> = buf
+                    .iter()
+                    .map(|slot| {
+                        // SAFETY: kernel initializes every output slot in `buf`.
+                        unsafe { slot.assume_init() }
+                    })
+                    .collect();
+                assert_eq!(actual, expected_u16, "{} boundary wrap", candidate.name());
+            }
+
+            let mut dispatched_u16 = vec![u16::MAX; n];
+            sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut dispatched_u16);
+            assert_eq!(dispatched_u16, expected_u16, "dispatched u16 boundary wrap");
+
+            for candidate in SUM_U32.candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let mut buf = vec![MaybeUninit::<u32>::uninit(); n];
+                kernel.call(&codes, &dist_table, code_len, &mut buf);
+                let actual: Vec<u32> = buf
+                    .iter()
+                    .map(|slot| {
+                        // SAFETY: kernel initializes every output slot in `buf`.
+                        unsafe { slot.assume_init() }
+                    })
+                    .collect();
+                assert_eq!(actual, expected_u32, "{} boundary exact", candidate.name());
+            }
+        }
+
+        // 2. Distinct rows straddling u16::MAX at code_len = 192 (dim = 1536):
+        // rows 0..16 sum to 61_440 (<= 65_535), rows 16..32 sum to 69_120 (> 65_535,
+        // wrapping to 3_584 in u16). Every SUM_U16 candidate must agree on wrapped u16,
+        // while every SUM_U32 candidate preserves the monotone exact ordering.
+        {
+            let code_len = 192;
+            let n = BATCH_SIZE;
+            // Low nibble 0 -> rows 0..16, high nibble 1 -> rows 16..32.
+            let codes = vec![0x10u8; n * code_len];
+            let mut dist_table = vec![0u8; BATCH_SIZE * code_len];
+            for table in dist_table.as_chunks_mut::<16>().0 {
+                table[0] = 160;
+                table[1] = 180;
+            }
+            let expected_u32: Vec<u32> = (0..n)
+                .map(|id| if id < 16 { 61_440 } else { 69_120 })
+                .collect();
+            let expected_u16: Vec<u16> = expected_u32.iter().map(|&v| v as u16).collect();
+            assert!(expected_u16[16] < expected_u16[0]);
+            assert!(expected_u32[16] > expected_u32[0]);
+
+            for candidate in SUM_U16.candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let mut buf = vec![MaybeUninit::<u16>::uninit(); n];
+                kernel.call(&codes, &dist_table, code_len, &mut buf);
+                let actual: Vec<u16> = buf
+                    .iter()
+                    .map(|slot| {
+                        // SAFETY: kernel initializes every output slot in `buf`.
+                        unsafe { slot.assume_init() }
+                    })
+                    .collect();
+                assert_eq!(actual, expected_u16, "{} straddling wrap", candidate.name());
+            }
+
+            for candidate in SUM_U32.candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let mut buf = vec![MaybeUninit::<u32>::uninit(); n];
+                kernel.call(&codes, &dist_table, code_len, &mut buf);
+                let actual: Vec<u32> = buf
+                    .iter()
+                    .map(|slot| {
+                        // SAFETY: kernel initializes every output slot in `buf`.
+                        unsafe { slot.assume_init() }
+                    })
+                    .collect();
+                assert_eq!(
+                    actual,
+                    expected_u32,
+                    "{} straddling exact",
+                    candidate.name()
+                );
+            }
+        }
+
+        // 3. Random overflowing tables across wide code_len and odd/even batch counts.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(8908);
+        for code_len in [129, 192, 384, 512] {
+            let min_entry = match code_len {
+                129 => 254u8,
+                192 => 160u8,
+                _ => 0u8,
+            };
+            for num_batches in [1, 2, 3] {
+                let n = BATCH_SIZE * num_batches;
+                let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
+                let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
+                    .map(|_| rng.random_range(min_entry..=u8::MAX))
+                    .collect();
+                let expected_u32 = reference_u32_sums(n, code_len, &codes, &dist_table);
+                assert!(
+                    expected_u32.iter().any(|&v| v > u16::MAX as u32),
+                    "code_len={code_len} num_batches={num_batches} must exercise u16 overflow"
+                );
+                let expected_u16: Vec<u16> = expected_u32.iter().map(|&v| v as u16).collect();
+
+                let mut scalar_u16 = vec![u16::MAX; n];
+                sum_4bit_dist_table_scalar(code_len, &codes, &dist_table, &mut scalar_u16);
+                assert_eq!(
+                    scalar_u16, expected_u16,
+                    "scalar mismatch at code_len={code_len}, num_batches={num_batches}"
+                );
+
+                for candidate in SUM_U16.candidates() {
+                    let Some(kernel) = candidate.kernel() else {
+                        continue;
+                    };
+                    let mut buf = vec![MaybeUninit::<u16>::uninit(); n];
+                    kernel.call(&codes, &dist_table, code_len, &mut buf);
+                    let actual: Vec<u16> = buf
+                        .iter()
+                        .map(|slot| {
+                            // SAFETY: kernel initializes every output slot in `buf`.
+                            unsafe { slot.assume_init() }
+                        })
+                        .collect();
+                    assert_eq!(
+                        actual,
+                        expected_u16,
+                        "{} mismatch at code_len={code_len}, num_batches={num_batches}",
+                        candidate.name()
+                    );
+                }
+
+                let mut dispatched_u16 = vec![u16::MAX; n];
+                sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut dispatched_u16);
+                assert_eq!(
+                    dispatched_u16, expected_u16,
+                    "entry point mismatch at code_len={code_len}, num_batches={num_batches}"
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_sum_4bit_dist_table_transposed_wraps_u16_consistently(
+        #[values(17, 65, 128)] n: usize,
+        #[values(129, 192)] code_len: usize,
+    ) {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(8908 + (n * 1000 + code_len) as u64);
+        let min_entry = if code_len == 129 { 254u8 } else { 160u8 };
+        let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
+        let table: Vec<u8> = (0..code_len * 32)
+            .map(|_| rng.random_range(min_entry..=u8::MAX))
+            .collect();
+
+        let exact_u32: Vec<u32> = (0..n)
+            .map(|row| {
+                (0..code_len)
+                    .map(|column| {
+                        let code = codes[column * n + row];
+                        table[column * 32 + (code & 0x0f) as usize] as u32
+                            + table[column * 32 + 16 + (code >> 4) as usize] as u32
+                    })
+                    .sum::<u32>()
+            })
+            .collect();
+        assert!(
+            exact_u32.iter().any(|&v| v > u16::MAX as u32),
+            "transposed test must exercise u16 overflow at n={n}, code_len={code_len}"
+        );
+        let expected: Vec<u16> = exact_u32.iter().map(|&v| v as u16).collect();
+
+        for candidate in SUM_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut actual = vec![u16::MAX; n];
+            kernel.call(&codes, &table, n, &mut actual);
+            assert_eq!(actual, expected, "{}", candidate.name());
+        }
+        let mut actual = vec![u16::MAX; n];
+        sum_4bit_dist_table_transposed(n, code_len, &codes, &table, &mut actual);
+        assert_eq!(actual, expected, "transposed entry point");
+
+        let mut sorted = expected.clone();
+        sorted.sort_unstable();
+        let threshold = sorted[n / 2];
+        let wanted: Vec<(usize, u16)> = expected
+            .iter()
+            .enumerate()
+            .filter(|(_, sum)| **sum <= threshold)
+            .map(|(row, sum)| (row, *sum))
+            .collect();
+        for candidate in FILTER_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut found = Vec::new();
+            let mut on_batch = |start, mut mask: u64, sums: &[u16; TRANSPOSED_BATCH_SIZE]| {
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    found.push((start + i, sums[i]));
+                    mask &= mask - 1;
+                }
+                threshold
+            };
+            // SAFETY: `kernel` exists only because the host supports it, and
+            // the candidate checks its own bounds.
+            unsafe { kernel.as_fn()(&codes, &table, n, threshold, &mut on_batch) };
+            assert_eq!(found, wanted, "{}", candidate.name());
+        }
+    }
+
+    #[test]
     fn test_sum_hacc_scalar_wraps_u32_like_simd() {
         let code_len = 32_769;
         let codes = vec![0u8; BATCH_SIZE * code_len];
         let table = vec![0xffu8; 64 * code_len];
+        let u16_table = vec![u16::MAX; BATCH_SIZE * code_len];
+        let expected = vec![65_534u32; BATCH_SIZE];
+
         let mut dists = vec![0u32; BATCH_SIZE];
         sum_4bit_hacc_dist_table_scalar(code_len, &codes, &table, &mut dists);
-        assert_eq!(dists, vec![65_534u32; BATCH_SIZE]);
+        assert_eq!(dists, expected, "hacc scalar");
+
+        let mut u16_scalar_dists = vec![0u32; BATCH_SIZE];
+        sum_4bit_dist_table_u16_scalar(code_len, &codes, &u16_table, &mut u16_scalar_dists);
+        assert_eq!(u16_scalar_dists, expected, "u16 scalar");
+
+        for candidate in SUM_HACC.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = vec![MaybeUninit::<u32>::uninit(); BATCH_SIZE];
+            kernel.call(&codes, &table, code_len, &mut buf);
+            let actual: Vec<u32> = buf
+                .iter()
+                .map(|slot| {
+                    // SAFETY: kernel initializes every output slot in `buf`.
+                    unsafe { slot.assume_init() }
+                })
+                .collect();
+            assert_eq!(actual, expected, "{}", candidate.name());
+        }
+
+        let mut dispatched = vec![0u32; BATCH_SIZE];
+        sum_4bit_hacc_dist_table(BATCH_SIZE, code_len, &codes, &table, &mut dispatched);
+        assert_eq!(dispatched, expected, "hacc dispatched");
     }
 }
