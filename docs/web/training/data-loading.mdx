@@ -38,6 +38,8 @@ The `StreamingDataset` wraps a LanceDB `Table` and yields plain Python dictionar
 `StreamingDataset` is built on the [`Permutation`](/training/permutation) API and works with both LanceDB Embedded and LanceDB Enterprise. The underlying table data can live on local disk or object storage.
 </Note>
 
+If your training loop needs to choose which rows make up each batch, see [Use a custom sampler](/training/custom-samplers).
+
 ## Filtering {#filtering}
 
 The `StreamingDataset` object allows you to train models on only the subset of rows that satisfy a user-defined filter, specified using the `filter` parameter. This can be useful for removing large rows, badly-sourced data, and a wide range of other applications.
@@ -161,6 +163,8 @@ The `block_size` and `window_blocks` options are available in the Python SDK sta
 
 Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded reads each block with a range scan. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
 
+`window_blocks` controls how far rows can move. Actual memory use also depends on the rows per block, the number of splits, and the extra blocks fetched ahead for each split. `io_queue_depth` controls how many of those extra blocks each split can prefetch.
+
 The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`, unless you [assign splits to ranks yourself](/training/distributed-training#split-ranks).
 
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
@@ -261,6 +265,8 @@ against a fixed table version.
 
 A [Blob column](/management/table#managed-blobs) normally reaches your transform as small descriptors. Name it in `blob_columns` to get its bytes instead. Each read batch fetches the column with one call, in the background along with the rest of the batch, so the transform doesn't have to fetch blobs one row at a time.
 
+Use backticks to quote individual field names in a nested path, as in `` `photo data`.image ``. The output keeps the spelling given in `blob_columns`. Use the same spelling in `columns` to replace that projection with bytes.
+
 Pass a list to fetch whole blobs. Pass a dictionary to read a byte range of each blob, giving the names of the integer columns that hold each row's offset and length:
 
 <CodeGroup>
@@ -295,7 +301,7 @@ With a [window plan](/training/permutation#windows), each blob column follows it
 
 The bytes come from the same table version as the rows. If you pass a `permutation_table`, it must record that version, as plans built with `permutation_builder` do. Rebuild an older or hand-made plan that doesn't.
 
-For large blobs, lower `io_queue_depth` and `read_batch_size`, which limit only the batches waiting for the transform. Also set `transform_queue_depth`, which has no limit by default, to limit the transformed rows, since those hold the bytes if the transform returns them. Alternatively, open file handles in the transform to read only parts of each file, as in the video example below.
+For large blobs, lower `read_batch_size` to fetch fewer values at a time. Lower `io_queue_depth` to keep fewer read batches ahead of the transform and `transform_queue_depth` to keep fewer results ahead of training. You can also open file handles in the transform to read only parts of each file, as in the video example below.
 
 For windows, `read_batch_size` counts windows. A batch fetches at most `read_batch_size * span_length` values per blob column, with no fixed byte cap. With `shared_rows=True`, the transform receives the distinct rows before window assembly, so it can decode the fetched bytes before they are repeated across windows. If columns have different windows, a row that only other columns use has a null blob there.
 
@@ -306,6 +312,12 @@ To compute columns while reading, pass a dictionary of output names and SQL expr
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 
 A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. With a plan made of [windows of rows](/training/permutation#windows), each row of the batch is one window, and the columns that have a window are lists. If those windows overlap, pass `shared_rows=True` to transform each distinct row of a fetch once instead (see [Decode shared rows once](/training/permutation#shared-rows)). If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
+
+By default, `StreamingDataset` limits how many transform batches it buffers per split, including batches still being transformed. Each DataLoader worker (or the main process without workers) uses a limit of `max(4, ceil(transform_parallelism / owned_splits) + 1)`, where `owned_splits` is the number of splits it reads. This lets every transform thread stay busy, but buffers more on hosts with many cores. With 32 transform threads, one split, and the default `read_batch_size` of 64, that is up to 33 batches, or 2,112 rows or windows.
+
+A small explicit `transform_queue_depth` also limits how many transforms run at once. Use a smaller `transform_queue_depth` when each sample is large. If training often waits for data and memory allows, try a larger value. Pass `transform_queue_depth=None` explicitly to let the transform run as far ahead as it can.
+
+Account for each split your loader reads. The I/O queue, the block shuffle window, and PyTorch worker prefetch use separate buffers. A window counts as one sample even if it contains several large blobs, so reduce `read_batch_size` as well if one read batch uses too much memory.
 
 <CodeGroup>
 ```py Python icon=Python
@@ -585,10 +597,11 @@ reopen state, including its connection, table identity, open options and
 explicit storage overrides. A standard-mode handle reopens at the latest
 version; `checkout(version)` and branch-scoped handles keep their pinned
 version and branch. For `memory://` tables, workers receive an Arrow snapshot
-instead of reopening the table. When a `Permutation` or `StreamingDataset`
-plan pins a base snapshot, workers receive that snapshot even if the source
-table changes before pickling. An in-memory connection by itself is not
-picklable.
+instead of reopening the table. When a `Permutation` (including an identity
+permutation) or a `StreamingDataset` plan [pins a base
+snapshot](/training/permutation#version-pinning), workers receive that snapshot
+even if the source table changes before pickling. An in-memory connection by
+itself is not picklable.
 
 Connections opened with a `Session` cannot be pickled. For a Session-backed
 table, pass a picklable `connection_factory` to

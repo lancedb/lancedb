@@ -312,7 +312,7 @@ async fn metadata(dir: &tempfile::TempDir, id: &str) -> Vec<String> {
     let journal = open_journal(&dataset, &parsed).await.unwrap();
     let mut paths: Vec<_> = journal
         .store
-        .list_objects(Some(&journal.prefix))
+        .list(Some(&journal.prefix))
         .map_ok(|meta| {
             meta.location
                 .as_ref()

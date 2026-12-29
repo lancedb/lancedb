@@ -7,7 +7,8 @@ import hashlib
 import json
 import logging
 import pickle
-from contextlib import contextmanager
+from concurrent.futures import Future
+from contextlib import closing, contextmanager
 
 import lancedb
 import pyarrow as pa
@@ -123,11 +124,15 @@ def test_whole_blobs_match_their_rows(tmp_path, storage, filter, block_size):
 
 
 @pytest.mark.parametrize("block_size", [None, 4])
-def test_byte_ranges_match_their_rows(table, block_size):
+@pytest.mark.parametrize("column", ["video", "`video`"])
+def test_byte_ranges_match_their_rows(table, block_size, column):
     ds = StreamingDataset(
-        table, block_size=block_size, read_batch_size=5, blob_columns=RANGE
+        table,
+        block_size=block_size,
+        read_batch_size=5,
+        blob_columns={column: ("start", "size")},
     )
-    got = {row["id"]: row["video"] for row in ds}
+    got = {row["id"]: row[column] for row in ds}
     assert got == {i: clip(i) for i in range(NUM_ROWS)}
 
 
@@ -220,6 +225,54 @@ def test_nested_blob(tmp_path, windowed, struct):
         }
     else:
         assert got == {i: b"%d" % i for i in range(4)}
+
+
+@pytest.mark.parametrize("block_size", [None, 2])
+@pytest.mark.parametrize(
+    "struct, field, quoted_path",
+    [
+        ("photo data", "image", "`photo data`.image"),
+        ("camera-front", "raw", "`camera-front`.raw"),
+        ("photo", "image.data", "photo.`image.data`"),
+        ("photo", "image`data", "photo.`image``data`"),
+    ],
+)
+def test_quoted_nested_blob(tmp_path, block_size, struct, field, quoted_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "photos",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field(struct, pa.struct([lancedb.blob(field)])),
+            ]
+        ),
+    )
+    table.add([{"id": i, struct: {field: bytes([i])}} for i in range(4)])
+    ds = StreamingDataset(
+        table, block_size=block_size, columns=["id"], blob_columns=[quoted_path]
+    )
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        {"id": i, quoted_path: bytes([i])} for i in range(4)
+    ]
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+@pytest.mark.parametrize("names", [["`image`", "image"], ["image", "`image`"]])
+def test_each_blob_column_spelling_gets_bytes(table, block_size, names):
+    ds = StreamingDataset(
+        table, block_size=block_size, columns=["id", "image"], blob_columns=names
+    )
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        {"id": i, "image": image(i), "`image`": image(i)} for i in range(NUM_ROWS)
+    ]
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_unknown_quoted_blob_column_lists_available_paths(table, block_size):
+    with pytest.raises(
+        ValueError, match=r"'`missing`'.*table has \['image', 'video'\]"
+    ):
+        StreamingDataset(table, block_size=block_size, blob_columns=["`missing`"])
 
 
 def test_bytes_loaded_counts_blob_bytes(table):
@@ -1179,6 +1232,59 @@ def test_overlapping_windows_fetch_each_row_once_per_batch(table, fetches, share
 
 
 @pytest.mark.parametrize("shared_rows", [False, True])
+def test_window_blob_default_read_ahead_and_resume(tmp_path, monkeypatch, shared_rows):
+    def submit_immediately(executor, fn, *args, **kwargs):
+        future = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+    monkeypatch.setattr(streaming.ThreadPoolExecutor, "submit", submit_immediately)
+    payloads = [bytes([i]) * (64 * 1024) for i in range(48)]
+    schema = pa.schema([lancedb.blob("image")])
+    table = lancedb.connect(tmp_path).create_table(
+        "frames", [{"image": payload} for payload in payloads], schema=schema
+    )
+    plan = (
+        permutation_builder(table)
+        .windows(4, stride=1)
+        .split_sequential(fixed=1)
+        .execute()
+    )
+    read_batch_size = 2
+    io_queue_depth = 2
+    options = dict(
+        permutation_table=plan,
+        blob_columns=["image"],
+        shared_rows=shared_rows,
+        read_batch_size=read_batch_size,
+        io_queue_depth=io_queue_depth,
+        transform_parallelism=1,
+    )
+    expected = [payloads[i : i + 4] for i in range(len(payloads) - 3)]
+    checkpoint_after = 17
+    max_ahead = (io_queue_depth + 4) * read_batch_size
+
+    unlimited = StreamingDataset(table, transform_queue_depth=None, **options)
+    with closing(iter(unlimited)) as windows:
+        prefix = [next(windows)["image"] for _ in range(checkpoint_after)]
+        assert len(expected) - unlimited.unscanned_rows - checkpoint_after > max_ahead
+        checkpoint = json.loads(json.dumps(unlimited.state_dict()))
+
+    bounded = StreamingDataset(table, **options)
+    consumed = 0
+    for consumed, window in enumerate(bounded, start=1):
+        assert window["image"] == expected[consumed - 1]
+        assert len(expected) - bounded.unscanned_rows - consumed <= max_ahead
+        if consumed == checkpoint_after:
+            assert json.loads(json.dumps(bounded.state_dict())) == checkpoint
+    assert consumed == len(expected)
+
+    resumed = StreamingDataset(table, **options)
+    resumed.load_state_dict(checkpoint)
+    assert prefix + [window["image"] for window in resumed] == expected
+
+
+@pytest.mark.parametrize("shared_rows", [False, True])
 @pytest.mark.parametrize(
     "columns",
     [
@@ -1394,8 +1500,9 @@ def test_window_blob_checkpoint_with_persistent_workers(table):
 class BlobServer(TableServer):
     """Serves the table's rows and blobs, and records the blob requests."""
 
-    def __init__(self, table):
+    def __init__(self, table, structs=()):
         super().__init__(table)
+        self.structs = structs
         self.blob_requests = []
 
     def _describe(self, request):
@@ -1417,14 +1524,18 @@ class BlobServer(TableServer):
                 "ARROW:extension:metadata": "",
             },
         }
-        fields = [
-            {
-                "name": field.name,
-                "nullable": True,
-                **({"type": {"type": "int64"}} if field.type == pa.int64() else blob),
-            }
-            for field in table.schema
-        ]
+
+        def describe(field):
+            if field.type == pa.int64():
+                kind = {"type": {"type": "int64"}}
+            elif field.name in self.structs:
+                children = [describe(child) for child in field.type]
+                kind = {"type": {"type": "struct", "fields": children}}
+            else:
+                kind = blob
+            return {"name": field.name, "nullable": True, **kind}
+
+        fields = [describe(field) for field in table.schema]
         body = json.dumps({"version": table.version, "schema": {"fields": fields}})
         request.send_response(200)
         request.send_header("Content-Type", "application/json")
@@ -1467,8 +1578,8 @@ class BlobServer(TableServer):
 
 
 @contextmanager
-def remote(table):
-    server = BlobServer(table)
+def remote(table, structs=()):
+    server = BlobServer(table, structs)
     with mock_remote_table(server) as remote_table:
         yield server, remote_table
 
@@ -1494,6 +1605,38 @@ def test_remote_table_fetches_each_batch_from_the_pinned_version(table, block_si
     # Neither descriptors nor whole tables are read on the way.
     for body in server.query_bodies:
         assert not {"image", "video"} & set(body.get("columns") or [])
+
+
+@pytest.mark.parametrize("block_size", [None, 2])
+@pytest.mark.parametrize("byte_range", [None, ("start", "size")])
+@pytest.mark.parametrize("path", ["camera-front.raw", "`camera-front`.raw"])
+def test_remote_table_nested_blob(tmp_path, block_size, byte_range, path):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("start", pa.int64()),
+            pa.field("size", pa.int64()),
+            pa.field("camera-front", pa.struct([lancedb.blob("raw")])),
+        ]
+    )
+    table = lancedb.connect(tmp_path).create_table("nested", schema=schema)
+    table.add(
+        [
+            {"id": i, "start": 1, "size": 2, "camera-front": {"raw": b"abc%d" % i}}
+            for i in range(4)
+        ]
+    )
+    with remote(table, structs=["camera-front"]) as (server, remote_table):
+        ds = StreamingDataset(
+            remote_table,
+            block_size=block_size,
+            columns=["id", "start", "size"],
+            blob_columns={path: byte_range},
+        )
+        got = {row["id"]: row[path] for row in ds}
+    assert got == {i: b"bc" if byte_range else b"abc%d" % i for i in range(4)}
+    route = "fetch_blob_ranges" if byte_range else "fetch_blobs"
+    assert {(r, body["column"]) for r, body in server.blob_requests} == {(route, path)}
 
 
 @pytest.mark.parametrize("mode", ["raise", "skip"])

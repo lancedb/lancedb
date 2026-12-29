@@ -294,6 +294,20 @@ table.add_columns({"embedding": version(text=col("caption"))})
 ```
 </CodeGroup>
 
+{/*
+Draft until both the Python SDK and LanceDB Enterprise support this option
+in published releases. Add the following line after row_timeout_seconds
+in the GPU example above when publishing this guidance.
+
+    inline_init_timeout_seconds=180,
+
+For inline Python calls, `inline_init_timeout_seconds` limits cold
+initialization, including loading the model in `__init__`. The example allows
+180 seconds. Set an integer from 1 to 1200 seconds. If omitted, Enterprise
+allows 1200 seconds. This setting leaves queue time and the refresh
+`init_timeout_seconds` budget unchanged.
+*/}
+
 `row_timeout_seconds` sets the per-call deadline, not the `__init__` budget.
 Current Enterprise builds default to 300 seconds for both CPU and GPU
 Functions. Enterprise 1.13.0 through 1.14.1, and 1.15.0 builds before the
@@ -332,51 +346,6 @@ must be at least the Function's per-worker count. Set it through
 The model loads once per worker instance, in `__init__`; `__call__` only
 encodes the batch it was handed. Registering the same logic as a plain
 function instead would reload the model on every single row.
-
-## Return a table: many rows per call {#table}
-
-A generator Function returns a table: each `yield` is one output row, zero or
-more per input row. Annotate its return as `Table`, with the row's columns in
-`output_schema`, or as `Table[<struct type>]`:
-
-<CodeGroup>
-```python Python icon="python"
-import pyarrow as pa
-from lancedb.functions import Table, function
-
-@function(
-    output_schema=pa.schema([
-        pa.field("chunk_index", pa.int64(), nullable=False),
-        pa.field("chunk_text", pa.utf8(), nullable=False),
-    ]),
-)
-def split_into_passages(text: str) -> Table:
-    size = 200
-    for index, start in enumerate(range(0, len(text), size)):
-        yield {"chunk_index": index, "chunk_text": text[start : start + size]}
-```
-
-```sql SQL icon="database"
-SELECT d.doc_id, p.chunk_index, p.chunk_text
-FROM documents AS d, split_into_passages(d.text) AS p
-```
-</CodeGroup>
-
-Rows are streamed as they are yielded, so one input row's output is never
-held in memory whole, unlike a Function that returns a `list`. A
-table-returning Function is called in `FROM`; it cannot be bound as a
-computed column. It runs once per row, is not retried after a failure, and
-does not support async generators or `BlobWriter` rows.
-
-A table-returning Function takes Blob v2 inputs the way a row Function does.
-Annotate the parameter `bytes` to receive the whole payload, or `BlobReader`
-to read it incrementally while the generator runs; see
-[Read and produce blobs](#blobs).
-
-Table-returning Functions need a LanceDB Enterprise server and Function
-worker images that support them; an SDK upgrade alone does not enable them.
-On other deployments, return a `list` and expand it with
-[`UNNEST`](/curation/chunking#explode).
 
 ## Calling a remote service {#remote}
 

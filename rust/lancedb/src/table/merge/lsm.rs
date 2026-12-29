@@ -17,8 +17,9 @@
 //! dataset, and [`close_rte_writers`] closes it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -30,6 +31,7 @@ use datafusion_physical_plan::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::scanner::InMemoryMemTables;
+use lance::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, ShardManifestStore, ShardWriter, ShardWriterConfig, WalTailer,
     evaluate_sharding_spec, validate_maintained_indexes_with,
@@ -40,6 +42,7 @@ use lance_core::FenceReason;
 use lance_core::datatypes::{Schema as LanceSchema, SchemaCompareOptions};
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
+use lance_io::storage::{Path as ObjectPath, Storage};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -456,6 +459,69 @@ impl std::fmt::Debug for ShardWriterCache {
     }
 }
 
+/// How long a single-`HEAD` freshness probe on `manifest(v + 1)` may be trusted
+/// without falling back to a full `writer.check_fenced()` scan. Matches Lance's
+/// `ShardManifestStore` `MAX_POSITION_AGE` (1h), leaving a 23h safety margin
+/// before `MIN_PRUNE_AGE` (24h).
+const MAX_FRESHNESS_PROBE_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Outcome of sampling a cached [`ShardWriterEntry`] for an RTE read.
+enum EntrySnapshot {
+    Live(InMemoryMemTables, Option<Box<ShardManifest>>),
+    PeerFenced,
+    Closed,
+}
+
+/// RAII guard tracking in-flight non-durable memtable writes for Dekker
+/// coordination against `peer_fenced` read fallback validation.
+struct InFlightWriteGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightWriteGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Observe any terminal poison latched on `writer` in O(1) without iterating
+/// frozen memtables or scanning pending WAL batches.
+///
+/// Call 1 acquires and releases `state.read()`, serializing after any active
+/// SSTable flush failure publishing under `state.write()`. Call 2's
+/// `wal_flusher.check_poisoned()?` is the poison-observation boundary
+/// `t_poison_obs`.
+async fn observe_terminal_poison(writer: &ShardWriter) -> lance::Result<()> {
+    if !writer.config().enable_memtable {
+        return Ok(());
+    }
+    writer.active_memtable_ref().await?;
+    writer.active_memtable_ref().await?;
+    Ok(())
+}
+
+/// Verify that `writer` has no disallowed terminal poison at `t_poison_obs`.
+async fn check_terminal_poison(
+    writer: &ShardWriter,
+    context: &str,
+    allow_peer_fenced: bool,
+) -> Result<()> {
+    match observe_terminal_poison(writer).await {
+        Ok(()) => Ok(()),
+        Err(e) if allow_peer_fenced && e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+            Ok(())
+        }
+        Err(e) => Err(Error::Runtime {
+            message: format!("{context}: {e}"),
+        }),
+    }
+}
+
 struct ShardWriterEntry {
     /// The `dir_id` of the MemWAL the writer was opened for. Another process
     /// can drop and re-initialize the MemWAL under this one, leaving the cached
@@ -465,6 +531,22 @@ struct ShardWriterEntry {
     /// writer was opened. A writer keeps writing these columns for its lifetime.
     schema: LanceSchema,
     version: u64,
+    /// Object store backing this shard's MemWAL manifest directory (matches
+    /// `ShardWriter::open_with_dataset`).
+    storage: Arc<Storage>,
+    /// Shard manifest directory path (`_mem_wal/{dir_id}/{shard_id}/manifest`).
+    manifest_dir: ObjectPath,
+    /// Latched to `true` (`SeqCst`) as soon as a peer epoch takeover is
+    /// observed. Blocks further write admission; recovery eligibility is
+    /// validated separately via [`Self::validate_peer_fallback`].
+    peer_fenced: AtomicBool,
+    /// Number of admitted non-durable memtable writes currently in flight.
+    in_flight_non_durable_writes: AtomicUsize,
+    /// Monotonic timestamp at which the writer's manifest version was last
+    /// confirmed to be the shard tip (conservative lower bound).
+    confirmed_at: StdMutex<Instant>,
+    #[cfg(test)]
+    force_probe_expired: AtomicBool,
     inner: RwLock<Option<ShardWriter>>,
     /// Coordinates RTE writes against deletes on this shard writer:
     /// - `put` (`merge_insert`) takes a shared read guard so concurrent upserts
@@ -476,14 +558,55 @@ struct ShardWriterEntry {
 }
 
 impl ShardWriterEntry {
-    fn new(writer: ShardWriter, dataset: &Dataset) -> Self {
+    fn new(
+        writer: ShardWriter,
+        dataset: &Dataset,
+        storage: Arc<Storage>,
+        manifest_dir: ObjectPath,
+        opened_at: Instant,
+    ) -> Self {
         Self {
             dir_id: writer.config().dir_id.clone(),
             schema: dataset.schema().clone(),
             version: dataset.version().version,
+            storage,
+            manifest_dir,
+            peer_fenced: AtomicBool::new(false),
+            in_flight_non_durable_writes: AtomicUsize::new(0),
+            confirmed_at: StdMutex::new(opened_at),
+            #[cfg(test)]
+            force_probe_expired: AtomicBool::new(false),
             inner: RwLock::new(Some(writer)),
             write_lock: RwLock::new(()),
         }
+    }
+
+    fn is_peer_fenced(&self) -> bool {
+        self.peer_fenced.load(Ordering::SeqCst)
+    }
+
+    fn is_position_fresh(&self, probe_started: Instant) -> bool {
+        #[cfg(test)]
+        if self.force_probe_expired.load(Ordering::Acquire) {
+            return false;
+        }
+        let confirmed = *self
+            .confirmed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        probe_started.saturating_duration_since(confirmed) <= MAX_FRESHNESS_PROBE_AGE
+    }
+
+    fn renew_confirmed_at(&self, probe_started: Instant) {
+        let mut confirmed = self
+            .confirmed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if probe_started > *confirmed {
+            *confirmed = probe_started;
+        }
+        #[cfg(test)]
+        self.force_probe_expired.store(false, Ordering::Release);
     }
 
     /// Whether the table's columns changed after this writer was opened.
@@ -501,12 +624,51 @@ impl ShardWriterEntry {
             && !columns(&self.schema).eq(columns(dataset.schema()))
     }
 
+    async fn reject_fenced_write(&self, writer: &ShardWriter, prefix: &str) -> Error {
+        if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+            return err;
+        }
+        match writer.check_fenced().await {
+            Err(fence_err) => {
+                if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+                    return err;
+                }
+                Error::Runtime {
+                    message: format!("{prefix}: {fence_err}"),
+                }
+            }
+            Ok(()) => {
+                if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+                    return err;
+                }
+                Error::Runtime {
+                    message: format!(
+                        "{prefix}: shard {} writer was already fenced by a peer",
+                        writer.shard_id()
+                    ),
+                }
+            }
+        }
+    }
+
     async fn put(&self, batches: Vec<RecordBatch>) -> Result<()> {
         let _write_guard = self.write_lock.read().await;
         let guard = self.inner.read().await;
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "merge_insert: shard writer was closed before this write".to_string(),
         })?;
+        let in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
+            .then(|| InFlightWriteGuard::enter(&self.in_flight_non_durable_writes));
+        if self.is_peer_fenced() {
+            // Preserve the SeqCst increment-then-check Dekker ordering, then release the
+            // guard immediately before awaiting storage diagnostics so rejected writes
+            // never block concurrent storage-recovery reads.
+            drop(in_flight);
+            return Err(self
+                .reject_fenced_write(writer, "merge_insert: shard writer put failed")
+                .await);
+        }
+        let _in_flight = in_flight;
         writer.put(batches).await.map_err(|e| Error::Runtime {
             message: format!("merge_insert: shard writer put failed: {}", e),
         })?;
@@ -518,6 +680,15 @@ impl ShardWriterEntry {
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "delete: shard writer was closed before this write".to_string(),
         })?;
+        let in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
+            .then(|| InFlightWriteGuard::enter(&self.in_flight_non_durable_writes));
+        if self.is_peer_fenced() {
+            drop(in_flight);
+            return Err(self
+                .reject_fenced_write(writer, "delete: shard writer delete failed")
+                .await);
+        }
+        let _in_flight = in_flight;
         writer.delete(keys).await.map_err(|e| Error::Runtime {
             message: format!("delete: shard writer delete failed: {}", e),
         })?;
@@ -555,27 +726,179 @@ impl ShardWriterEntry {
         !self.is_outdated(dataset) && !self.is_closed().await && !self.is_poisoned().await
     }
 
+    /// Validate that falling back to read-only storage recovery is safe for an
+    /// already-`peer_fenced` writer:
+    /// 1. Any non-`PeerClaimedEpoch` terminal failure (notably
+    ///    `PersistenceFailure`) takes precedence over peer recovery and
+    ///    non-durable write errors.
+    /// 2. Under `durable_write = false`, no non-durable write may be in flight
+    ///    and every locally buffered batch (across frozen and active memtables,
+    ///    both inserts and tombstones) must already be WAL-durable.
+    async fn validate_peer_fallback(&self, writer: &ShardWriter) -> Result<()> {
+        const CONTEXT: &str = "read: shard writer memtable capture failed";
+        check_terminal_poison(writer, CONTEXT, true).await?;
+        if writer.config().enable_memtable && !writer.config().durable_write {
+            let in_flight = self.in_flight_non_durable_writes.load(Ordering::SeqCst);
+            let stats = writer.memtable_stats().await.map_err(|e| Error::Runtime {
+                message: format!("read: shard writer stats read failed: {}", e),
+            })?;
+            // Re-check terminal poison before returning any durability error so
+            // a PersistenceFailure published concurrently takes precedence.
+            check_terminal_poison(writer, CONTEXT, true).await?;
+            if in_flight > 0 {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "read: cached RTE shard writer for shard {} was fenced by a peer \
+                         while {} non-durable local write(s) were in flight; retry after \
+                         in-flight writes complete or call close_rte_writers",
+                        writer.shard_id(),
+                        in_flight,
+                    ),
+                });
+            }
+            let buffered = stats.global_offset.saturating_add(stats.batch_count);
+            if stats.durable_batch_count < buffered {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "read: cached RTE shard writer for shard {} was fenced by a peer \
+                         while {} non-durable local batch(es) were not yet WAL-persisted \
+                         (durable={}, buffered={}); call close_rte_writers to discard \
+                         unpersisted local writes and read from storage",
+                        writer.shard_id(),
+                        buffered - stats.durable_batch_count,
+                        stats.durable_batch_count,
+                        buffered,
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that no peer writer has claimed a newer epoch for this shard.
+    ///
+    /// Fast path (1 `HEAD`, 0 manifest `GET`/`LIST`, 0 `wal/` reads): probes
+    /// `manifest(v + 1)` via `Storage::stat` while `confirmed_at` is within
+    /// `MAX_FRESHNESS_PROBE_AGE` (1h << 24h `MIN_PRUNE_AGE`).
+    ///
+    /// Slow path (`writer.check_fenced()`): disambiguates `v + 1` existence
+    /// (peer takeover vs concurrent own-writer flush), missing manifest, or an
+    /// aged `confirmed_at`.
+    async fn verify_not_peer_fenced(
+        &self,
+        writer: &ShardWriter,
+        manifest: Option<&ShardManifest>,
+    ) -> Result<bool> {
+        if let Some(m) = manifest
+            && m.writer_epoch > writer.epoch()
+        {
+            self.peer_fenced.store(true, Ordering::SeqCst);
+            self.validate_peer_fallback(writer).await?;
+            return Ok(false);
+        }
+
+        let probe_started = Instant::now();
+        if let Some(m) = manifest
+            && let Some(next_version) = m.version.checked_add(1)
+            && self.is_position_fresh(probe_started)
+        {
+            let next_path = self
+                .manifest_dir
+                .clone()
+                .join(manifest_filename(next_version).as_str());
+            match self.storage.stat(&next_path).await {
+                Err(lance_io::storage::Error::NotFound { .. }) => {
+                    self.renew_confirmed_at(probe_started);
+                    return Ok(true);
+                }
+                Ok(_) => {
+                    // Version `v + 1` exists: either a peer claimed a newer
+                    // epoch or our own writer flushed. Disambiguate below.
+                }
+                Err(e) => {
+                    return Err(Error::Runtime {
+                        message: format!(
+                            "read: failed to verify RTE shard {} freshness: {}",
+                            writer.shard_id(),
+                            e
+                        ),
+                    });
+                }
+            }
+        }
+
+        match writer.check_fenced().await {
+            Ok(()) => {
+                self.renew_confirmed_at(probe_started);
+                Ok(true)
+            }
+            Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+                self.peer_fenced.store(true, Ordering::SeqCst);
+                self.validate_peer_fallback(writer).await?;
+                Ok(false)
+            }
+            Err(e) => Err(Error::Runtime {
+                message: format!(
+                    "read: failed to verify RTE shard {} epoch: {}",
+                    writer.shard_id(),
+                    e
+                ),
+            }),
+        }
+    }
+
     /// The writer's memtables (active and frozen but not flushed) and its latest
-    /// manifest. `Ok(None)` if the writer was already closed.
-    async fn snapshot(&self) -> Result<Option<(InMemoryMemTables, Option<ShardManifest>)>> {
+    /// manifest, verified against peer epoch takeover and terminal poison.
+    async fn snapshot(&self) -> Result<EntrySnapshot> {
         let guard = self.inner.read().await;
         let Some(writer) = guard.as_ref() else {
-            return Ok(None);
+            return Ok(EntrySnapshot::Closed);
         };
+        if self.is_peer_fenced() {
+            self.validate_peer_fallback(writer).await?;
+            return Ok(EntrySnapshot::PeerFenced);
+        }
         // Capture memtables before the manifest. If a flush interleaves, dedup
         // tolerates the same rows appearing in both a memtable and a freshly
         // flushed generation, but would drop rows present in neither. Manifest
         // last guarantees any generation flushed mid-capture is still covered.
-        let memtables = writer
-            .in_memory_memtable_refs()
-            .await
-            .map_err(|e| Error::Runtime {
-                message: format!("read: shard writer memtable capture failed: {}", e),
-            })?;
+        let memtables = match writer.in_memory_memtable_refs().await {
+            Ok(memtables) => memtables,
+            Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+                self.peer_fenced.store(true, Ordering::SeqCst);
+                self.validate_peer_fallback(writer).await?;
+                return Ok(EntrySnapshot::PeerFenced);
+            }
+            Err(e) => {
+                return Err(Error::Runtime {
+                    message: format!("read: shard writer memtable capture failed: {}", e),
+                });
+            }
+        };
         let manifest = writer.manifest().await.map_err(|e| Error::Runtime {
             message: format!("read: shard writer manifest read failed: {}", e),
         })?;
-        Ok(Some((memtables, manifest)))
+
+        if !self
+            .verify_not_peer_fenced(writer, manifest.as_ref())
+            .await?
+        {
+            return Ok(EntrySnapshot::PeerFenced);
+        }
+
+        // Final poison observation on both successful probe paths (`HEAD -> NotFound`
+        // and slow-path `check_fenced() -> Ok(())`) before returning `Live`.
+        match observe_terminal_poison(writer).await {
+            Ok(()) => Ok(EntrySnapshot::Live(memtables, manifest.map(Box::new))),
+            Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+                self.peer_fenced.store(true, Ordering::SeqCst);
+                self.validate_peer_fallback(writer).await?;
+                Ok(EntrySnapshot::PeerFenced)
+            }
+            Err(e) => Err(Error::Runtime {
+                message: format!("read: shard writer memtable capture failed: {}", e),
+            }),
+        }
     }
 }
 
@@ -725,12 +1048,131 @@ impl ShardWriterCache {
         }
     }
 
+    /// Return the shard id of the currently cached open, un-fenced writer for
+    /// `dir_id`, or `None` if no writer is cached, the cached writer belongs to
+    /// another `dir_id`, the cached entry is already closed, or peer fencing
+    /// was already observed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn cached_shard_id(&self, dir_id: &str) -> Option<Uuid> {
+        let (shard_id, entry) = {
+            let guard = self.slot.read().await;
+            let (shard_id, entry) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id)?;
+            (*shard_id, entry.clone())
+        };
+        if entry.is_closed().await || entry.is_peer_fenced() {
+            return None;
+        }
+        Some(shard_id)
+    }
+
+    /// Unified multi-shard selection and pre-recovery validation on a single
+    /// cached entry observation:
+    /// - Returns `Ok(Some(shard_id))` when the open entry has not observed peer
+    ///   fencing yet (the caller skips `shard_id` from initial storage recovery
+    ///   and relies on [`Self::read_snapshot`] to either serve it live or
+    ///   validate fallback eligibility before recovering it).
+    /// - When peer fencing was already observed on the entry, validates fallback
+    ///   eligibility (poison precedence and non-durable write durability)
+    ///   strictly **before** returning `Ok(None)` so the caller may safely
+    ///   include `shard_id` in initial storage recovery.
+    /// - Returns `Ok(None)` when no open entry is cached for `dir_id` (any
+    ///   `check_replaced` error is still surfaced by [`Self::read_snapshot`]).
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn select_live_shard_for_read(&self, dir_id: &str) -> Result<Option<Uuid>> {
+        let (shard_id, entry) = {
+            let guard = self.slot.read().await;
+            let Some((shard_id, entry)) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id) else {
+                return Ok(None);
+            };
+            (*shard_id, entry.clone())
+        };
+        let guard = entry.inner.read().await;
+        let Some(writer) = guard.as_ref() else {
+            return Ok(None);
+        };
+        if entry.is_peer_fenced() {
+            entry.validate_peer_fallback(writer).await?;
+            return Ok(None);
+        }
+        Ok(Some(shard_id))
+    }
+
+    /// Post-recovery final poison observation for a peer-fenced cached entry
+    /// (zero storage I/O). Ensures any `PersistenceFailure` published during
+    /// fallback storage recovery is surfaced before returning recovered rows.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn check_post_recovery_poison(&self, dir_id: &str) -> Result<()> {
+        let entry = {
+            let guard = self.slot.read().await;
+            let Some((_, entry)) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id) else {
+                return Ok(());
+            };
+            check_replaced(entry, "read").await?;
+            entry.clone()
+        };
+        let guard = entry.inner.read().await;
+        let Some(writer) = guard.as_ref() else {
+            return Ok(());
+        };
+        if entry.is_peer_fenced() {
+            check_terminal_poison(writer, "read: shard writer memtable capture failed", true)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn expire_freshness_probe_for_test(&self) {
+        let entry = {
+            let guard = self.slot.read().await;
+            guard.as_ref().map(|(_, entry)| entry.clone())
+        };
+        if let Some(entry) = entry {
+            entry.force_probe_expired.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn force_freeze_active_for_test(&self) {
+        let entry = {
+            let guard = self.slot.read().await;
+            guard.as_ref().map(|(_, entry)| entry.clone())
+        };
+        if let Some(entry) = entry {
+            let guard = entry.inner.read().await;
+            if let Some(writer) = guard.as_ref() {
+                writer
+                    .force_freeze_active()
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn evict_slot_without_closing(&self) -> Option<(Uuid, EvictedShardWriter)> {
+        let mut guard = self.slot.write().await;
+        guard
+            .take()
+            .map(|(shard_id, entry)| (shard_id, EvictedShardWriter(entry)))
+    }
+
     /// Snapshot the cached writer's shard for the RTE read path: its shard id,
     /// authoritative in-memory manifest, and active + frozen memtable refs.
     /// Returns `None` when no writer is currently cached (e.g. nothing has been
-    /// written this session, or the writer was closed), or when the cached
-    /// writer belongs to a MemWAL other than `dir_id`. Errors if replacing an
-    /// outdated writer failed, because rows may then be only in the WAL.
+    /// written this session, or the writer was closed), when the cached writer
+    /// belongs to a MemWAL other than `dir_id`, or when a peer has fenced the
+    /// cached writer and fallback to read-only storage recovery is validated.
+    /// Errors if replacing an outdated writer failed, if a non-peer terminal
+    /// poison (`PersistenceFailure`) was latched, or if non-durable local writes
+    /// are not yet WAL-persisted.
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) async fn read_snapshot(
         &self,
@@ -747,11 +1189,16 @@ impl ShardWriterCache {
                 check_replaced(entry, "read").await?;
                 (*shard_id, entry.clone())
             };
-            if let Some((memtables, manifest)) = entry.snapshot().await? {
-                return Ok(Some((shard_id, manifest, Some(memtables))));
+            match entry.snapshot().await? {
+                EntrySnapshot::Live(memtables, manifest) => {
+                    return Ok(Some((shard_id, manifest.map(|m| *m), Some(memtables))));
+                }
+                EntrySnapshot::PeerFenced => return Ok(None),
+                EntrySnapshot::Closed => {
+                    // It was closed in the meantime. If it is being replaced, the slot is
+                    // locked until that is done, so look again.
+                }
             }
-            // It was closed in the meantime. If it is being replaced, the slot is
-            // locked until that is done, so look again.
         }
     }
 
@@ -769,6 +1216,16 @@ impl ShardWriterCache {
             entry.close().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub struct EvictedShardWriter(Arc<ShardWriterEntry>);
+
+#[cfg(test)]
+impl EvictedShardWriter {
+    pub(crate) async fn close(self) -> Result<()> {
+        self.0.close().await
     }
 }
 
@@ -813,6 +1270,8 @@ async fn open_shard_writer(
     config: ShardWriterConfig,
     op: &str,
 ) -> Result<Arc<ShardWriterEntry>> {
+    let opened_at = Instant::now();
+    let storage = dataset.storage(None).await?;
     let writer = dataset
         .mem_wal_writer_builder(shard_id)
         .with_shard_spec_id(config.shard_spec_id)
@@ -823,7 +1282,18 @@ async fn open_shard_writer(
         .map_err(|e| Error::Runtime {
             message: format!("{op}: failed to open RTE shard writer for shard {shard_id}: {e}"),
         })?;
-    Ok(Arc::new(ShardWriterEntry::new(writer, dataset)))
+    let manifest_dir = shard_manifest_path(
+        &dataset.branch_location().path,
+        &writer.config().dir_id,
+        &writer.shard_id(),
+    );
+    Ok(Arc::new(ShardWriterEntry::new(
+        writer,
+        dataset,
+        storage,
+        manifest_dir,
+        opened_at,
+    )))
 }
 
 /// Error if a cached writer is closed.
@@ -1336,7 +1806,7 @@ fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
 }
 
 /// Deterministic shard id for a bucket index.
-fn bucket_shard_id(bucket: u32) -> Uuid {
+pub fn bucket_shard_id(bucket: u32) -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, format!("bucket-{}", bucket).as_bytes())
 }
 
@@ -1364,7 +1834,7 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
 /// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
-fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
+pub fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
     let usize_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<usize>().ok());

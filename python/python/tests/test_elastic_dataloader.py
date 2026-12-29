@@ -1153,13 +1153,18 @@ def test_streaming_dataloader_default_context_runs_real_worker(lance_table):
 # ── Resumability with num_workers ─────────────────────────────────────────────
 
 
-def test_streaming_dataloader_commits_only_consumed_worker_batches(tmp_path):
+@pytest.mark.parametrize("block_size", [None, 2, 3])
+def test_streaming_dataloader_commits_only_consumed_worker_batches(
+    tmp_path, block_size
+):
     """Prefetched worker state is committed only as the trainer receives it."""
     db = lancedb.connect(tmp_path)
     table = db.create_table(
-        "worker_commit", pa.table({"id": [1, 2, 3, 4, 10, 20, 30, 40]})
+        "worker_commit", pa.table({"id": [1, 2, 3, 4, 10, 20, 30, 40, 50]})
     )
-    dataset = StreamingDataset(table, num_splits=2, shuffle=False)
+    dataset = StreamingDataset(
+        table, num_splits=2, shuffle=False, block_size=block_size
+    )
     loader = StreamingDataLoader(
         dataset,
         batch_size=2,
@@ -1184,7 +1189,9 @@ def test_streaming_dataloader_commits_only_consumed_worker_batches(tmp_path):
     finally:
         iterator._shutdown_workers()
 
-    resumed = StreamingDataset(table, num_splits=2, shuffle=False)
+    resumed = StreamingDataset(
+        table, num_splits=2, shuffle=False, block_size=block_size
+    )
     resumed.load_state_dict(checkpoint)
     resumed_loader = StreamingDataLoader(
         resumed,
@@ -2366,7 +2373,10 @@ def test_transform_queue_depth_correctness(lance_table, transform_queue_depth):
 def test_transform_queue_depth_matches_no_backpressure(lance_table):
     """With backpressure enabled the same samples are produced as without it."""
     ds_unlimited = StreamingDataset(
-        lance_table, num_splits=NUM_SPLITS, shuffle_seed=SHUFFLE_SEED
+        lance_table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        transform_queue_depth=None,
     )
     ds_limited = StreamingDataset(
         lance_table,
@@ -2377,6 +2387,132 @@ def test_transform_queue_depth_matches_no_backpressure(lance_table):
     assert [item["id"] for item in ds_unlimited] == [
         item["id"] for item in ds_limited
     ], "transform_queue_depth must not affect the sample ordering or set"
+
+
+def _pickle_round_trip(dataset):
+    # The shared-memory counters only pickle while spawning a child process.
+    state = dataset.__getstate__()
+    shared = {
+        key: state.pop(key)
+        for key in ("_worker_stats", "_untracked_worker_iteration", "_filled_count")
+    }
+    restored = StreamingDataset.__new__(StreamingDataset)
+    restored.__setstate__({**pickle.loads(pickle.dumps(state)), **shared})
+    return restored
+
+
+def _peak_read_ahead(dataset):
+    peak = 0
+    for consumed, _ in enumerate(dataset, start=1):
+        peak = max(peak, NUM_ROWS - dataset.unscanned_rows - consumed)
+    return peak
+
+
+@pytest.mark.parametrize("pickled", [False, True])
+@pytest.mark.parametrize(
+    ("num_splits", "transform_parallelism", "depth"),
+    [(1, 1, 4), (1, 16, 17), (4, 16, 5), (4, 18, 6)],
+)
+def test_default_transform_queue_depth_bounds_read_ahead(
+    lance_table, monkeypatch, num_splits, transform_parallelism, depth, pickled
+):
+    from concurrent.futures import Future
+
+    def submit_immediately(executor, fn, *args, **kwargs):
+        # Simulate I/O and transforms that always finish between training steps.
+        future = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+    monkeypatch.setattr(streaming.ThreadPoolExecutor, "submit", submit_immediately)
+    read_batch_size = 2
+    io_queue_depth = 2
+
+    def make(**kwargs):
+        dataset = StreamingDataset(
+            lance_table,
+            num_splits=num_splits,
+            shuffle_seed=SHUFFLE_SEED,
+            read_batch_size=read_batch_size,
+            io_queue_depth=io_queue_depth,
+            transform_parallelism=transform_parallelism,
+            **kwargs,
+        )
+        return _pickle_round_trip(dataset) if pickled else dataset
+
+    limit = num_splits * (io_queue_depth + depth) * read_batch_size
+    assert _peak_read_ahead(make()) <= limit
+    assert _peak_read_ahead(make(transform_queue_depth=None)) > limit
+
+
+@pytest.mark.parametrize(
+    ("num_splits", "worker_info", "options", "expected"),
+    [
+        (1, None, {}, 32),
+        (4, None, {}, 32),
+        (4, FakeWorkerInfo(id=1, num_workers=4), {}, 32),
+        (1, None, {"transform_queue_depth": None}, 32),
+        # One of the two batches is finished and partly consumed.
+        (1, None, {"transform_queue_depth": 2}, 1),
+    ],
+)
+def test_transform_queue_depth_and_concurrent_transforms(
+    tmp_path, monkeypatch, num_splits, worker_info, options, expected
+):
+    transform_parallelism = 32
+    read_batch_size = 2
+    table = lancedb.connect(tmp_path).create_table(
+        "data", pa.table({"id": list(range(400))})
+    )
+
+    class ImmediateIOExecutor(streaming.ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            super().__init__(max_workers=max_workers)
+            self.immediate = max_workers != transform_parallelism
+
+        def submit(self, fn, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            if self.immediate:
+                future.exception()
+            return future
+
+    monkeypatch.setattr(streaming, "ThreadPoolExecutor", ImmediateIOExecutor)
+    lock = threading.Lock()
+    reached, release = threading.Event(), threading.Event()
+    running = 0
+
+    def transform(batch, samples):
+        nonlocal running
+        # Each split's first batch finishes, so the consumer can start.
+        if samples.positions[0] >= num_splits:
+            with lock:
+                running += 1
+                if running == expected:
+                    reached.set()
+            release.wait(30)
+        return batch.to_pylist()
+
+    dataset = StreamingDataset(
+        table,
+        num_splits=num_splits,
+        shuffle_seed=SHUFFLE_SEED,
+        read_batch_size=read_batch_size,
+        io_queue_depth=40,
+        transform=transform,
+        pass_sample_info=True,
+        transform_parallelism=transform_parallelism,
+        worker_info_override=worker_info,
+        **options,
+    )
+    with contextlib.closing(iter(dataset)) as samples:
+        try:
+            next(samples)
+            assert reached.wait(10), f"Only {running} transforms ran at once"
+            if options.get("transform_queue_depth") is not None:
+                assert not release.wait(0.2)
+                assert running == expected
+        finally:
+            release.set()
 
 
 def test_transform_queue_depth_bounds_cooked_rows(lance_table):
@@ -2653,6 +2789,38 @@ def test_columns_limits_output_columns(tmp_path):
         "Expected only 'id' column in each row"
     )
     assert sorted(item["id"] for item in items) == list(range(NUM_ROWS))
+
+
+@pytest.mark.parametrize("block_size", [None, 3])
+def test_projected_schema_reads_are_independent_of_width(
+    tmp_path, monkeypatch, block_size
+):
+    columns = [f"f{i}" for i in range(64)]
+    table = lancedb.connect(tmp_path).create_table(
+        "data", pa.table({name: np.arange(12) for name in columns})
+    )
+    schema = type(table).schema
+    reads = 0
+
+    def count_schema(table):
+        nonlocal reads
+        reads += 1
+        return schema.fget(table)
+
+    monkeypatch.setattr(type(table), "schema", property(count_schema))
+    counts = []
+    for projection in (columns[:4], columns):
+        reads = 0
+        dataset = StreamingDataset(
+            table,
+            num_splits=1,
+            shuffle=False,
+            block_size=block_size,
+            columns=projection,
+        )
+        assert list(dataset) == [dict.fromkeys(projection, i) for i in range(12)]
+        counts.append(reads)
+    assert counts[0] == counts[1], counts
 
 
 @pytest.mark.parametrize("filter", [None, "id >= 0"])
@@ -4968,6 +5136,66 @@ def test_two_phase_no_shuffle_preserves_order(lance_table):
     assert ids == list(range(NUM_ROWS)), (
         "shuffle=False must preserve original row order block-by-block"
     )
+
+
+def test_two_phase_unshuffled_allocates_only_requested_block_slices(
+    tmp_path, monkeypatch
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "data", pa.table({"id": np.arange(65_536)})
+    )
+    block_slice = streaming._BlockSlice
+    allocations = 0
+
+    def count_slice(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        return block_slice(*args, **kwargs)
+
+    monkeypatch.setattr(streaming, "_BlockSlice", count_slice)
+    dataset = StreamingDataset(
+        table,
+        num_splits=1,
+        block_size=2,
+        shuffle=False,
+        read_batch_size=4,
+        io_queue_depth=1,
+        transform_queue_depth=1,
+    )
+    with contextlib.closing(iter(dataset)) as rows:
+        assert next(rows) == {"id": 0}
+    assert allocations <= 12
+
+
+def test_two_phase_unshuffled_reads_out_of_order_batches_after_skip():
+    reads = []
+
+    def read_block(block):
+        reads.append(block.block_id)
+        start = block.block_id * 4
+        return pa.table({"id": range(start + block.start, start + block.stop)})
+
+    with contextlib.closing(
+        streaming._TwoPhaseSplitReader(
+            block_ids=streaming._UnshuffledBlockSlices(range(3, 14), 4),
+            block_live_counts=None,
+            shuffle=False,
+            max_shuffle_distance=1,
+            seed=SHUFFLE_SEED,
+            read_block_fn=read_block,
+            columns=None,
+            skip=2,
+        )
+    ) as reader:
+        assert reader.__getitems__([2, 3, 4]).column("id").to_pylist() == [7, 8, 9]
+        assert reader.__getitems__([0, 1]).column("id").to_pylist() == [5, 6]
+        assert reader.__getitems__([5, 6, 7, 8]).column("id").to_pylist() == [
+            10,
+            11,
+            12,
+            13,
+        ]
+    assert sorted(reads) == [1, 2, 3]
 
 
 def test_two_phase_respects_max_shuffle_distance(lance_table):
