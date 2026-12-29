@@ -770,28 +770,6 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.BlobReader
 
-Annotate a Function input with `lancedb.Video` to declare the server's `video`
-parameter type for a whole stored `VIDEO` column. The worker passes a
-reference with `size`, `open()`, and `as_local_file()`, valid only during the
-call. The SDK does not open videos on the client.
-
-::: lancedb.Video
-
-`lancedb.MCAP` declares the server's `mcap` parameter type for a stored
-`MCAP` column holding a whole recording, with the same worker reference.
-
-::: lancedb.MCAP
-
-`lancedb.VideoClip` and `lancedb.MCAPClip` declare the server's `video_clip`
-and `mcap_clip` parameter types, which accept a whole value or a clip. The
-worker passes one object: `file`, the whole stored file with the same
-reference interface, and the clip's `start` and `end` in nanoseconds, with
-`None` for an open side.
-
-::: lancedb.VideoClip
-
-::: lancedb.MCAPClip
-
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact
@@ -874,10 +852,9 @@ on the same version. Omitting the ID clears it. An unknown commit reads as
 Use `@lancedb.function(source="module")` to declare a Function in the Python
 module the worker imports. To register a plain callable from a module that
 uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
-Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
-Blob v2 outputs during computed-column refresh, and `Table` to annotate a
-generator that yields rows for a SQL table-returning Function. All three are
-available from `lancedb.worker`.
+Import `BlobReader` for streaming Blob v2 inputs and `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh. Both are available from
+`lancedb.worker`.
 
 This mode requires an Enterprise deployment with module Function support.
 The worker provides these imports when its environment has no LanceDB SDK.
@@ -953,8 +930,6 @@ initialization after the Function version has been published.
 ::: lancedb.functions.FunctionBinding
 
 ::: lancedb.functions.RefreshColumnResult
-
-::: lancedb.functions.Table
 
 ::: lancedb.functions.FunctionErrorGroup
 
@@ -1571,6 +1546,10 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.remote.errors.ResponseInterruptedError
 
+::: lancedb.exceptions.BlobSourceChangedError
+
+::: lancedb.exceptions.BlobSourceNotFoundError
+
 ::: lancedb.exceptions.MissingValueError
 
 ::: lancedb.exceptions.MissingColumnError
@@ -1646,6 +1625,10 @@ and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
 
+::: lancedb.streaming.SampleInfo
+
+::: lancedb.streaming.sample_seed
+
 ::: lancedb.streaming.BatchLatencyObservation
 
 ::: lancedb.streaming.LatencyDistribution
@@ -1663,6 +1646,14 @@ and sample positions.
 ::: lancedb.permutation.Permutation
     options:
       filters: ["!^_", "^__getitem__$", "^__getitems__$"]
+
+::: lancedb.permutation.MultiSource
+    options:
+      filters: ["!^_", "^__getitem__$", "^__getitems__$"]
+
+::: lancedb.permutation.SourceSample
+
+::: lancedb.permutation.WindowBatch
 
 ::: lancedb.permutation.Transforms
 
