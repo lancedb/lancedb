@@ -68,7 +68,9 @@ Rust's `column` argument is an expression, so the string value includes SQL quot
 </CodeGroup>
 
 In this separate example, Bob keeps his name and his login count becomes **21**.
-Python's `values_sql` and TypeScript's `valuesSql` accept expressions.
+Python's `values_sql` and TypeScript's `valuesSql` accept expressions. In
+Python, `values` also accepts an expression built with `col` from `lancedb.expr`,
+such as `values={"login_count": col("login_count") + 1}`.
 These SDK expressions work with LanceDB Embedded tables; they do not require an
 Enterprise SQL endpoint. Enterprise also offers [`UPDATE`](/sql/dml/update).
 
