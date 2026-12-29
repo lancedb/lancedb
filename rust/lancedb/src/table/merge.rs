@@ -20,7 +20,7 @@ use lance::dataset::{
     MergeInsertWriteMode as LanceMergeInsertWriteMode, WhenMatched, WhenNotMatchedBySource,
     WriteParams,
 };
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{NullabilityComparison, Schema as LanceSchema, SchemaCompareOptions};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
 use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::StreamingWriteSource;
@@ -434,6 +434,7 @@ impl MergeInsertBuilder {
     /// Explicit row and column rewrites require a server that supports write modes
     /// in LanceDB Enterprise and are unavailable through RTE or Lance Namespace
     /// merge pushdown.
+    /// With `RewriteRows`, supplied struct columns must use their complete type.
     ///
     /// ```no_run
     /// use arrow_array::RecordBatch;
@@ -713,6 +714,38 @@ fn validate_merge_source_type(
     }
 }
 
+fn validate_row_rewrite_structs(source: &arrow_schema::Schema, target: &LanceSchema) -> Result<()> {
+    let source = LanceSchema::try_from(source)?;
+    let full_schema_options = SchemaCompareOptions {
+        compare_metadata: false,
+        compare_nullability: NullabilityComparison::Ignore,
+        ignore_field_order: true,
+        ..Default::default()
+    };
+    if source.compare_with_options(target, &full_schema_options) {
+        return Ok(());
+    }
+    // Lance can route a source with a partial struct to its column patch writer.
+    for field in &source.fields {
+        if let Some(target_field) = target
+            .fields
+            .iter()
+            .find(|target| target.name == field.name)
+            && !target_field.is_blob()
+            && matches!(target_field.data_type(), DataType::Struct(_))
+            && field.data_type() != target_field.data_type()
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "rewrite_rows requires the complete type of struct column '{}'",
+                    field.name
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolve and optimize a delete condition, as `WhenNotMatchedBySource::delete_if`
 /// does for SQL. Merge insert itself only runs DataFusion's simplifier, which
 /// cuts a timestamp literal to the column's unit.
@@ -796,6 +829,11 @@ pub(crate) async fn execute_merge_insert(
     }
 
     let source_schema = new_data.schema();
+    if params.write_mode == Some(MergeInsertWriteMode::RewriteRows)
+        && (params.when_matched_update_all || params.when_not_matched_insert_all)
+    {
+        validate_row_rewrite_structs(&source_schema, dataset.schema())?;
+    }
     let needs_cast = crate::blob::has_blob_columns(&schema)
         || schema
             .fields()

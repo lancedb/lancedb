@@ -8981,6 +8981,18 @@ def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
     table = mem_db.create_table("struct_subschema", data=initial)
     updates = pa.table({"id": [1], "info": [source]})
 
+    if source == {"nested": {"a": 2}}:
+        version = table.version
+        with pytest.raises(ValueError, match="rewrite_rows requires the complete type"):
+            (
+                table.merge_insert("id")
+                .when_matched_update_all()
+                .write_mode("rewrite_rows")
+                .execute(updates)
+            )
+        assert table.version == version
+        assert table.to_arrow().equals(initial)
+
     result = table.merge_insert("id").when_matched_update_all().execute(updates)
 
     assert result.num_updated_rows == 1
