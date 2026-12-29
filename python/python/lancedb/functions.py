@@ -98,6 +98,7 @@ _UInt32 = conint(strict=True, ge=0, le=2**32 - 1)
 _PositiveUInt32 = conint(strict=True, ge=1, le=2**32 - 1)
 _UInt64 = conint(strict=True, ge=0, le=2**64 - 1)
 _PositiveUInt64 = conint(strict=True, ge=1, le=2**64 - 1)
+_InlineInitTimeoutSeconds = conint(strict=True, ge=1, le=1200)
 _FunctionResultStability = Literal["per_call", "input_and_context"]
 _UNSET_RESULT_STABILITY = object()
 _WORKER_MODULE_SOURCE = False
@@ -901,10 +902,9 @@ class FunctionVersion(_RemoteValue):
     Column/MV creation and refresh can override it independently of the
     per-worker ``gpu_count`` in the requested runtime.
 
-    ``batch_size``, ``max_concurrency``, ``row_timeout_seconds``, and
-    ``result_stability`` retain the execution controls reported by the
-    catalog. They are ``None`` for versions registered before the
-    corresponding declaration.
+    ``batch_size``, ``max_concurrency``, ``row_timeout_seconds``,
+    ``inline_init_timeout_seconds``, and ``result_stability`` retain the
+    execution controls reported by the catalog. Missing settings are ``None``.
 
     ``runtime`` contains the requested runtime fields exposed by the SDK.
     The canonical runtime identity comes from ``runtime_digest``.
@@ -940,6 +940,7 @@ class FunctionVersion(_RemoteValue):
     total_memory_bytes: Optional[_PositiveUInt64] = None
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
+    inline_init_timeout_seconds: Optional[_InlineInitTimeoutSeconds] = None
     result_stability: Optional[str] = None
     runtime: Optional[RequestedPythonRuntime] = None
     resolved_environment: Optional[ResolvedEnvironment] = None
@@ -1136,6 +1137,7 @@ class FunctionRegistrationRequest(_RemoteValue):
     total_memory_bytes: Optional[_PositiveUInt64] = None
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
+    inline_init_timeout_seconds: Optional[_InlineInitTimeoutSeconds] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
     error_classification: Optional[FunctionErrorClassification] = None
     result_stability: Optional[_FunctionResultStability] = None
@@ -4872,6 +4874,7 @@ class _FunctionOptions(TypedDict, total=False):
     batch_size: Optional[int]
     max_concurrency: Optional[int]
     row_timeout_seconds: Optional[float]
+    inline_init_timeout_seconds: Optional[int]
     retry_policy: Optional[FunctionRetryPolicy]
     error_classification: Optional[FunctionErrorClassification]
     result_stability: _FunctionResultStability
@@ -5063,6 +5066,7 @@ class FunctionDefinition:
         batch_size: Optional[int] = None,
         max_concurrency: Optional[int] = None,
         row_timeout_seconds: Optional[float] = None,
+        inline_init_timeout_seconds: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_classification: Optional[FunctionErrorClassification] = None,
         result_stability: Optional[_FunctionResultStability] = None,
@@ -5294,6 +5298,7 @@ class FunctionDefinition:
             total_memory_bytes=total_memory_bytes,
             total_gpu_count=total_gpu_count,
             row_timeout_seconds=row_timeout_seconds,
+            inline_init_timeout_seconds=inline_init_timeout_seconds,
             retry_policy=retry_policy,
             error_classification=error_classification,
             result_stability=result_stability,
@@ -5524,6 +5529,7 @@ def function(
     batch_size: Optional[int] = None,
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
+    inline_init_timeout_seconds: Optional[int] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
     error_classification: Optional[FunctionErrorClassification] = None,
     result_stability: _FunctionResultStability = cast(
@@ -5791,6 +5797,11 @@ def function(
         execution. Must be between 1 and 4294967295. A refresh can override
         this default for that execution only. Omitting it preserves the
         existing behavior. This is not an account-wide quota.
+    inline_init_timeout_seconds : int, optional
+        Deadline in seconds for cold initialization of an inline Python
+        Function, including class construction. Accepts integers from 1 to
+        1200. Enterprise defaults to 1200 seconds when omitted. Queue time,
+        per-call execution and refresh initialization have separate deadlines.
     row_timeout_seconds : float, optional
         Positive, finite deadline in seconds for each Python call: one row for
         scalar Functions and one batch for vectorized Functions. This does not
@@ -5985,6 +5996,7 @@ def function(
             batch_size=batch_size,
             max_concurrency=max_concurrency,
             row_timeout_seconds=row_timeout_seconds,
+            inline_init_timeout_seconds=inline_init_timeout_seconds,
             retry_policy=retry_policy,
             error_classification=error_classification,
             result_stability=declared_stability,

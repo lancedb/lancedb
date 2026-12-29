@@ -3521,6 +3521,11 @@ async fn function_creation_and_description_use_sql_query_handles() {
                 "packages": []
             }
         });
+        let inline_timeout = defer.then_some(90_u32);
+        if let Some(seconds) = inline_timeout {
+            request_json["inline_init_timeout_seconds"] = seconds.into();
+            version_json["inline_init_timeout_seconds"] = seconds.into();
+        }
         if with_models {
             let models = serde_json::json!([{
                 "repo": "sentence-transformers/all-MiniLM-L6-v2",
@@ -3594,7 +3599,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         let job = if let Some(checkout) = checkout {
             db.create_checkout_function_async(request, &["team".into()], options, checkout)
                 .await
-        } else if options.error_classification.is_some() {
+        } else if options != crate::function::FunctionRegistrationOptions::default() {
             db.create_function_async_with_options(request, &["team".into()], options)
                 .await
         } else {
@@ -3613,6 +3618,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(created.total_gpu_count(), Some(0));
         assert_eq!(created.max_concurrency(), Some(4));
         assert_eq!(created.row_timeout_seconds(), Some(8.0));
+        assert_eq!(created.inline_init_timeout_seconds(), inline_timeout);
         assert_eq!(created.result_stability(), Some("input_and_context"));
         assert_eq!(created.runtime().unwrap().kind(), "python");
         assert_eq!(
@@ -3647,6 +3653,10 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(created_json["batch_size"], 12);
         assert_eq!(created_json["max_concurrency"], 4);
         assert_eq!(created_json["row_timeout_seconds"], 8.0);
+        assert_eq!(
+            created_json.get("inline_init_timeout_seconds"),
+            version_json.get("inline_init_timeout_seconds")
+        );
         assert_eq!(created_json["result_stability"], "input_and_context");
         assert_eq!(
             created_json["resolved_environment"]["packages"][0]["version"],
@@ -3678,6 +3688,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(described.batch_size(), Some(12));
         assert_eq!(described.max_concurrency(), Some(4));
         assert_eq!(described.row_timeout_seconds(), Some(8.0));
+        assert_eq!(described.inline_init_timeout_seconds(), inline_timeout);
         assert_eq!(described.result_stability(), Some("input_and_context"));
         assert_eq!(described.runtime().unwrap().kind(), "python");
         assert_eq!(described.requested_index_url(), Some(requested_index_url));
@@ -3723,6 +3734,10 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(listed.items[0].batch_size(), Some(12));
         assert_eq!(listed.items[0].max_concurrency(), Some(4));
         assert_eq!(listed.items[0].row_timeout_seconds(), Some(8.0));
+        assert_eq!(
+            listed.items[0].inline_init_timeout_seconds(),
+            inline_timeout
+        );
         assert_eq!(
             listed.items[0].result_stability(),
             Some("input_and_context")
@@ -3818,6 +3833,21 @@ async fn function_creation_rejects_invalid_execution_controls_before_sql() {
         panic!("unexpected REST request: {}", request.url().path());
     })
     .with_sql_client(client.clone());
+
+    for timeout in [0, 1201] {
+        let request = crate::function::FunctionRegistrationRequest::from_json(REQUEST).unwrap();
+        let options = crate::function::FunctionRegistrationOptions {
+            inline_init_timeout_seconds: Some(timeout),
+            ..Default::default()
+        };
+        let error = db
+            .create_function_async_with_options(request, &[], options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { message } if message.contains("inline_init_timeout_seconds"))
+        );
+    }
 
     for timeout in [f64::NAN, f64::INFINITY, -1.0] {
         let mut request = crate::function::FunctionRegistrationRequest::from_json(REQUEST).unwrap();

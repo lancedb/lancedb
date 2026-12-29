@@ -25,7 +25,7 @@ Other concepts, such as read batch size and `num_workers`, are introduced in [Py
 
 ## Parallelism & Elasticity {#parallelism-and-elasticity}
 
-When loading data, `StreamingDataset` partitions the source dataset among disjoint parallel threads called **splits**. Each rank is allocated a contiguous group of splits, and each DataLoader worker associated to a rank gets a contiguous subgroup of its rank's splits.
+When loading data, `StreamingDataset` partitions the source dataset among disjoint parallel threads called **splits**. By default, each rank is allocated a contiguous group of splits, and each DataLoader worker associated to a rank gets a contiguous subgroup of its rank's splits.
 
 If using `shuffle=False`, data is allocated to splits naively in ordered contiguous blocks of equal size. With `shuffle=True`
 (the default), the rows of the source dataset are shuffled and distributed among splits such that each split receives the same
@@ -40,8 +40,9 @@ and `epoch`.
 
 The following constraints apply:
 
-- `num_splits` must be divisible by `world_size`.
-- With DataLoader worker processes, `num_splits` must be divisible by `world_size * num_workers`.
+- `num_splits` must be divisible by `world_size`, unless you [assign splits to ranks yourself](#split-ranks).
+- With DataLoader worker processes, `num_splits` must be divisible by `world_size * num_workers`. If you
+  assign splits to ranks yourself, `num_workers` must instead divide the number of splits of every rank.
 - For the same samples to form each global training step across topologies, `global_batch_size` must be a multiple of
   `num_splits`.
 - The filtered row count must be at least `num_splits`. If it is not evenly divisible by `num_splits`, up to
@@ -78,6 +79,49 @@ for sample in ds:
     train_step(sample)
 ```
 </CodeGroup>
+
+## Assigning splits to ranks {#split-ranks}
+
+If `num_splits` is not divisible by `world_size`, `StreamingDataset` raises an error that lists the world sizes that
+`num_splits` supports. To run on another size anyway, for example to resume a job with $8$ splits on the $6$ GPUs that are
+left, pass `split_ranks`. Entry `i` is the rank that reads split `i`, and every rank needs at least one split:
+
+<CodeGroup>
+```py Python icon=Python
+world_size = 6
+split_ranks = [0, 0, 1, 1, 2, 3, 4, 5]
+dataset = StreamingDataset(
+    table,
+    num_splits=8,
+    shuffle_seed=42,
+    epoch=current_epoch,
+    rank=rank,
+    world_size=world_size,
+    split_ranks=split_ranks,
+)
+
+# Ranks 0 and 1 read two splits, so they need twice the batch size.
+global_batch_size = 48
+batch_size = global_batch_size * split_ranks.count(rank) // len(split_ranks)
+loader = StreamingDataLoader(dataset, batch_size=batch_size)
+
+for batch in loader:
+    # DDP averages gradients over ranks, so weight the loss by the batch size.
+    loss = compute_loss(batch) * batch_size * world_size / global_batch_size
+    loss.backward()
+```
+</CodeGroup>
+
+Ranks with more splits read more rows. With batch sizes in proportion to the number of splits, every rank takes the same
+number of steps and each global step holds the same rows as before. With equal batch sizes, ranks finish at different
+steps, which can hang synchronous training. If every rank must have the same batch size, use a `num_splits` that is
+divisible by every world size you plan to use.
+
+With DataLoader workers, use the same `num_workers` on every rank, and make sure it divides the number of splits of every
+rank. In the example above, ranks 2 to 5 read one split, so `num_workers` can be at most 1. A different `num_workers` per
+rank can make ranks finish at different steps, even with proportional batch sizes.
+
+If you omit `rank` and `world_size`, initialize `torch.distributed` before you create a dataset with `split_ranks`.
 
 ## Choosing the rank {#choosing-the-rank}
 

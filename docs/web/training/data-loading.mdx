@@ -38,6 +38,8 @@ The `StreamingDataset` wraps a LanceDB `Table` and yields plain Python dictionar
 `StreamingDataset` is built on the [`Permutation`](/training/permutation) API and works with both LanceDB Embedded and LanceDB Enterprise. The underlying table data can live on local disk or object storage.
 </Note>
 
+If your training loop needs to choose which rows make up each batch, see [Use a custom sampler](/training/custom-samplers).
+
 ## Filtering {#filtering}
 
 The `StreamingDataset` object allows you to train models on only the subset of rows that satisfy a user-defined filter, specified using the `filter` parameter. This can be useful for removing large rows, badly-sourced data, and a wide range of other applications.
@@ -161,7 +163,9 @@ The `block_size` and `window_blocks` options are available in the Python SDK sta
 
 Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded reads each block with a range scan. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
 
-The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`.
+`window_blocks` controls how far rows can move. Actual memory use also depends on the rows per block, the number of splits, and the extra blocks fetched ahead for each split. `io_queue_depth` controls how many of those extra blocks each split can prefetch.
+
+The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`, unless you [assign splits to ranks yourself](/training/distributed-training#split-ranks).
 
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
@@ -255,13 +259,65 @@ If you already have a sampler that produces batches of offsets, you can
 [group several training batches into one take](/curation/selective-sampling#group-training-batches)
 against a fixed table version.
 
+### Fetching blob bytes {#fetching-blobs}
+
+<Note>`blob_columns` is experimental, and the API may change.</Note>
+
+A [Blob column](/management/table#managed-blobs) normally reaches your transform as small descriptors. Name it in `blob_columns` to get its bytes instead. Each read batch fetches the column with one call, in the background along with the rest of the batch, so the transform doesn't have to fetch blobs one row at a time.
+
+Use backticks to quote individual field names in a nested path, as in `` `photo data`.image ``. The output keeps the spelling given in `blob_columns`. Use the same spelling in `columns` to replace that projection with bytes.
+
+Pass a list to fetch whole blobs. Pass a dictionary to read a byte range of each blob, giving the names of the integer columns that hold each row's offset and length:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+import pyarrow as pa
+from PIL import Image
+
+def decode(batch: pa.RecordBatch) -> list[dict]:
+    return [
+        {"label": row["label"], "image": Image.open(io.BytesIO(row["image"]))}
+        for row in batch.to_pylist()
+    ]
+
+# Whole images
+ds = StreamingDataset(
+    images, columns=["label"], blob_columns=["image"], transform=decode
+)
+
+# One clip from each video, at the byte range stored in the row
+ds = StreamingDataset(
+    clips,
+    columns=["label", "clip_offset", "clip_length"],
+    blob_columns={"video": ("clip_offset", "clip_length")},
+)
+```
+</CodeGroup>
+
+A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them. To stop training when a file changed or was deleted, see [Stop when a source file changed](#changed-files).
+
+With a [window plan](/training/permutation#windows), each blob column follows its own span or uses the anchor row. Overlapping windows share the fetch for each distinct row within a read batch. At the ends of a run, the first or last row stands in for each missing row, as for other columns, and `pad.time.<column>` marks those places. If a blob fetch fails, the error policy applies to every window that needs those bytes.
+
+The bytes come from the same table version as the rows. If you pass a `permutation_table`, it must record that version, as plans built with `permutation_builder` do. Rebuild an older or hand-made plan that doesn't.
+
+For large blobs, lower `read_batch_size` to fetch fewer values at a time. Lower `io_queue_depth` to keep fewer read batches ahead of the transform and `transform_queue_depth` to keep fewer results ahead of training. You can also open file handles in the transform to read only parts of each file, as in the video example below.
+
+For windows, `read_batch_size` counts windows. A batch fetches at most `read_batch_size * span_length` values per blob column, with no fixed byte cap. With `shared_rows=True`, the transform receives the distinct rows before window assembly, so it can decode the fetched bytes before they are repeated across windows. If columns have different windows, a row that only other columns use has a null blob there.
+
 ## Transforming {#transforming}
 
 To compute columns while reading, pass a dictionary of output names and SQL expressions to `columns`. For a sales table with `price` and `quantity` columns, `StreamingDataset(sales, columns={"total": "price * quantity"})` yields rows with a single `total` field. If you also pass a Python `transform`, its input batch contains the projected columns.
 
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 
-A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. With a plan made of [windows of rows](/training/permutation#windows), each row of the batch is one window and its columns are lists. If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
+A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. With a plan made of [windows of rows](/training/permutation#windows), each row of the batch is one window, and the columns that have a window are lists. If those windows overlap, pass `shared_rows=True` to transform each distinct row of a fetch once instead (see [Decode shared rows once](/training/permutation#shared-rows)). If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
+
+By default, `StreamingDataset` limits how many transform batches it buffers per split, including batches still being transformed. Each DataLoader worker (or the main process without workers) uses a limit of `max(4, ceil(transform_parallelism / owned_splits) + 1)`, where `owned_splits` is the number of splits it reads. This lets every transform thread stay busy, but buffers more on hosts with many cores. With 32 transform threads, one split, and the default `read_batch_size` of 64, that is up to 33 batches, or 2,112 rows or windows.
+
+A small explicit `transform_queue_depth` also limits how many transforms run at once. Use a smaller `transform_queue_depth` when each sample is large. If training often waits for data and memory allows, try a larger value. Pass `transform_queue_depth=None` explicitly to let the transform run as far ahead as it can.
+
+Account for each split your loader reads. The I/O queue, the block shuffle window, and PyTorch worker prefetch use separate buffers. A window counts as one sample even if it contains several large blobs, so reduce `read_batch_size` as well if one read batch uses too much memory.
 
 <CodeGroup>
 ```py Python icon=Python
@@ -324,6 +380,165 @@ drops only the rows that raise, and counts them in `dataset.rows_skipped`.
 When the bad rows match a SQL predicate, prefer `filter=` instead: it runs
 before the splits are built, so every split keeps the same length.
 
+### Random augmentations {#random-augmentations}
+
+Random crops, flips and noise normally differ each time a sample is read, so a run resumed from a checkpoint
+would not see the same data as an uninterrupted one. Set `pass_sample_info=True` to make them repeatable.
+`StreamingDataset` then calls `transform(batch, samples)`, where `samples.seeds` has one random seed per row and
+`samples.positions` has each row's position in the epoch.
+
+Torchvision's random transforms draw from PyTorch's global random state, so seed that state before each sample:
+
+<CodeGroup>
+```py Python icon=Python
+import io
+
+import pyarrow as pa
+import torch
+from lancedb.streaming import SampleInfo, StreamingDataLoader, StreamingDataset
+from PIL import Image
+from torchvision.transforms import v2
+
+augment = v2.Compose(
+    [
+        v2.RandomResizedCrop(224),
+        v2.RandomHorizontalFlip(),
+        v2.ToImage(),
+        v2.ToDtype(torch.float32, scale=True),
+    ]
+)
+
+def augment_images(batch: pa.RecordBatch, samples: SampleInfo) -> list[torch.Tensor]:
+    images = []
+    for data, seed in zip(batch["image"].to_pylist(), samples.seeds):
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        torch.manual_seed(seed)
+        images.append(augment(image))
+    return images
+
+# `images` is a table with a binary column "image" of encoded images
+ds = StreamingDataset(
+    images,
+    columns=["image"],
+    num_splits=4,
+    shuffle_seed=42,
+    epoch=epoch,
+    transform=augment_images,
+    pass_sample_info=True,
+    transform_parallelism=1,  # threads would share the global random state
+)
+loader = StreamingDataLoader(ds, batch_size=32, num_workers=4)
+```
+</CodeGroup>
+
+Two settings keep other code from drawing on the same random state: `transform_parallelism=1` runs one transform at
+a time in each process, and `num_workers` of at least 1 keeps the transform out of the training process.
+
+To run transforms in several threads, or with `num_workers=0`, give each sample its own generator instead:
+
+<CodeGroup>
+```py Python icon=Python
+def random_flip(batch: pa.RecordBatch, samples: SampleInfo) -> list[torch.Tensor]:
+    images = []
+    for data, seed in zip(batch["image"].to_pylist(), samples.seeds):
+        image = v2.functional.pil_to_tensor(Image.open(io.BytesIO(data)).convert("RGB"))
+        rng = torch.Generator().manual_seed(seed)
+        if torch.rand(1, generator=rng) < 0.5:
+            image = v2.functional.horizontal_flip(image)
+        images.append(image)
+    return images
+```
+</CodeGroup>
+
+A seed depends only on `shuffle_seed`, `epoch` and the sample's position. It stays the same when you resume, and when
+you change the number of ranks or workers but keep `num_splits`. Pass a new `epoch` each epoch to get new
+augmentations. A dataset with a `permutation_table` accepts neither a seed nor an epoch, so every epoch that reuses the
+plan gets the same seeds. To vary them, call `lancedb.streaming.sample_seed(seed, epoch, position)` in the transform
+with each position in `samples.positions`.
+
+### Stop when a source file changed {#changed-files}
+
+A blob can point to a file outside the table, and someone can overwrite that
+file later. The table is then out of date for every row that uses the file, so
+dropping those rows would quietly change your training set.
+
+To catch this, store a digest of each clip when you build the table, compare it
+in the transform, and raise `BlobSourceChangedError` if it differs. That error
+stops training in every `on_transform_error` mode, even with a callable that
+returns `True`, and also from DataLoader workers.
+
+The digest check runs only on bytes that could be read. If a file was overwritten
+by a shorter one, a clip can end past the end of the file, and the read fails
+before the transform runs. So raise your own error for clips that don't decode,
+and skip only that error:
+
+<CodeGroup>
+```py Python icon=Python
+import hashlib
+from lancedb.exceptions import BlobSourceChangedError
+from torchcodec.decoders import VideoDecoder
+
+class ClipDecodeError(ValueError):
+    """The clip has the expected bytes, but they don't decode."""
+
+def skip_bad_clips(exc: Exception) -> bool:
+    return isinstance(exc, ClipDecodeError)
+
+def decode_checked(batch: pa.RecordBatch) -> list[dict]:
+    samples = []
+    for row in batch.to_pylist():
+        if hashlib.sha256(row["video"]).hexdigest() != row["clip_digest"]:
+            raise BlobSourceChangedError(
+                f"{row['video_uri']} changed after it was recorded in this table "
+                f'(column "video", row {row["clip_id"]})'
+            )
+        try:
+            frame = VideoDecoder(row["video"])[0]
+        except (RuntimeError, ValueError) as exc:  # what your decoder raises
+            raise ClipDecodeError(f"clip {row['clip_id']} doesn't decode") from exc
+        samples.append({"clip_id": row["clip_id"], "frame": frame})
+    return samples
+
+ds = StreamingDataset(
+    clips,
+    columns=["clip_id", "video_uri", "clip_offset", "clip_length", "clip_digest"],
+    blob_columns={"video": ("clip_offset", "clip_length")},
+    transform=decode_checked,
+    on_transform_error=skip_bad_clips,  # any other error stops training
+)
+```
+</CodeGroup>
+
+Clips that don't decode are skipped. Every other failure stops training: a changed
+digest, a clip past the end of a shortened file, a deleted file, or a server error.
+A failed read is retried once per row, and training stops if the retry fails too,
+even when the failure is temporary. This also works on `db://` tables.
+
+Define the callable, the error and the transform at the top level of a module, not
+as a lambda or a nested function. DataLoader workers that start with `spawn` or
+`forkserver` must be able to unpickle them.
+
+Name the file, column and row in the message, so you know what to rebuild.
+`StreamingDataset` doesn't compare files itself: without a check like this one, it
+reads the new bytes with no error.
+
+With `"skip"`, `"warn"`, `"fill"` or a callable that accepts every error, a failed
+read is an ordinary failure. The rows of a shortened or deleted file are then
+dropped or replaced, and training continues.
+
+If you keep one of those modes, pass `stop_on_missing_file=True` to still stop on a
+deleted file. It doesn't stop on a shortened one. It covers `blob_columns` and any
+transform that raises `BlobSourceNotFoundError` or `FileNotFoundError`. It can miss
+a deleted file that the transform reads through a handle from `fetch_blob_files`,
+so fetch the bytes with `blob_columns` instead. The store must report the file as
+missing, and S3 does so only if your credentials can list the bucket.
+
+On a `db://` table, the server doesn't report which reads failed because of a
+missing file, so `stop_on_missing_file=True` can't be combined with `blob_columns`.
+The fetch methods raise an HTTP error for a missing file there, not
+`BlobSourceNotFoundError`, so a transform must raise `BlobSourceNotFoundError` or
+`FileNotFoundError` itself.
+
 ### Share Arrow buffers with PyTorch {#zero-copy-tensors}
 
 If your model consumes one vector at a time, you can convert Arrow values to
@@ -362,7 +577,8 @@ and `StreamingDataset` uses `get_worker_info()` to give each worker a non-overla
 
 Multiprocessing adds pickling and transfer overhead and increases memory use. Start with `num_workers=0`, which keeps
 loading in the rank's main process, and add workers only after confirming an unavoidable GIL bottleneck. If you use
-workers, `num_splits` must be divisible by `world_size * num_workers`. Use the `forkserver` or `spawn` multiprocessing
+workers, `num_splits` must be divisible by `world_size * num_workers`, unless you
+[assign splits to ranks yourself](/training/distributed-training#split-ranks). Use the `forkserver` or `spawn` multiprocessing
 context because LanceDB uses internal threads.
 
 <CodeGroup>
@@ -372,7 +588,6 @@ dataloader = torch.utils.data.DataLoader(
     batch_size=batch_size,
     num_workers=2,
     multiprocessing_context="forkserver",
-    persistent_workers=True,
 )
 ```
 </CodeGroup>
@@ -382,10 +597,11 @@ reopen state, including its connection, table identity, open options and
 explicit storage overrides. A standard-mode handle reopens at the latest
 version; `checkout(version)` and branch-scoped handles keep their pinned
 version and branch. For `memory://` tables, workers receive an Arrow snapshot
-instead of reopening the table. When a `Permutation` or `StreamingDataset`
-plan pins a base snapshot, workers receive that snapshot even if the source
-table changes before pickling. An in-memory connection by itself is not
-picklable.
+instead of reopening the table. When a `Permutation` (including an identity
+permutation) or a `StreamingDataset` plan [pins a base
+snapshot](/training/permutation#version-pinning), workers receive that snapshot
+even if the source table changes before pickling. An in-memory connection by
+itself is not picklable.
 
 Connections opened with a `Session` cannot be pickled. For a Session-backed
 table, pass a picklable `connection_factory` to
@@ -467,6 +683,39 @@ dataloader = torch.utils.data.DataLoader(
 )
 ```
 </CodeGroup>
+
+#### Keep workers running between epochs {#persistent-workers}
+
+By default, PyTorch stops the workers at the end of each epoch and starts new ones for the next. Each new worker imports
+your modules, opens the table and fills its caches again, which can take longer than reading the data when epochs are
+short. To keep the workers, use `StreamingDataLoader` with `persistent_workers=True` and call `set_epoch()` before each
+epoch:
+
+<CodeGroup>
+```py Python icon=Python
+from lancedb.streaming import StreamingDataLoader, StreamingDataset
+
+dataset = StreamingDataset(table, num_splits=8, shuffle_seed=42)
+loader = StreamingDataLoader(
+    dataset,
+    batch_size=32,
+    num_workers=4,
+    persistent_workers=True,
+)
+
+for epoch in range(num_epochs):
+    loader.set_epoch(epoch)
+    for batch in loader:
+        train_step(batch)
+```
+</CodeGroup>
+
+Each epoch yields the same batches as a new `StreamingDataset` with that `epoch`, and
+[checkpoints](/training/checkpointing#checkpointing-with-multiple-dataloader-workers) work the same way. All epochs read
+the table version from when the dataset was created. To include rows added since then, create a new dataset and loader.
+
+If you don't call `set_epoch()`, a finished epoch yields no more rows. PyTorch's own `DataLoader` can't move persistent
+workers to the next epoch, so don't use `persistent_workers=True` with it for a `StreamingDataset`.
 
 ## Next steps {#next}
 
