@@ -3246,7 +3246,7 @@ mod tests {
             .try_collect()
             .await
             .unwrap();
-        let mut seen: Vec<(i32, Option<String>, Option<bool>, Option<i64>)> = Vec::new();
+        let mut seen = Vec::new();
         for b in batches {
             let ids = b["id"].as_primitive::<Int32Type>();
             let summaries = b["fn_summary"].as_string::<i32>();
@@ -3327,7 +3327,7 @@ mod tests {
             ],
             HashMap::from([(
                 FUNCTION_BINDINGS_META_KEY.to_string(),
-                function_bindings_metadata(&[score_binding.clone()]).unwrap(),
+                function_bindings_metadata(std::slice::from_ref(&score_binding)).unwrap(),
             )]),
         ));
         write_raw_table("t_non_null", non_null_schema).await;
@@ -3352,7 +3352,7 @@ mod tests {
             ],
             HashMap::from([(
                 FUNCTION_BINDINGS_META_KEY.to_string(),
-                function_bindings_metadata(&[score_binding.clone()]).unwrap(),
+                function_bindings_metadata(std::slice::from_ref(&score_binding)).unwrap(),
             )]),
         ));
         write_raw_table("t_pk", pk_schema).await;

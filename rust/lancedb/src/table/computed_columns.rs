@@ -7289,7 +7289,7 @@ mod tests {
             ],
             HashMap::from([(
                 FUNCTION_BINDINGS_META_KEY.to_string(),
-                function_bindings_metadata(&[ts_binding.clone()]).unwrap(),
+                function_bindings_metadata(std::slice::from_ref(&ts_binding)).unwrap(),
             )]),
         );
         ensure_rte_function_metadata(&ts_schema).unwrap();
