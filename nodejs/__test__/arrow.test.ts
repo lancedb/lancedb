@@ -2138,6 +2138,80 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("will infer lists of objects from the items of all records", function () {
+      const rows = (records: Record<string, unknown>[]) => {
+        const table = makeArrowTable(records);
+        return {
+          type: table.schema.fields[0].type.toString(),
+          values: JSON.parse(JSON.stringify(table.toArray())).map(
+            (row: { items: unknown }) => row.items,
+          ),
+        };
+      };
+
+      expect(
+        rows([
+          { items: [] },
+          { items: [null, {}] },
+          { items: [{ name: "a", tags: ["x"] }, null, { score: 1 }] },
+          { items: null },
+          { items: [{ name: "b", size: { width: 2 } }] },
+          { items: [{ name: undefined }] },
+        ]),
+      ).toEqual({
+        type: "List<Struct<{name:Utf8, tags:List<Utf8>, score:Float64, size:Struct<{width:Float64}>}>>",
+        values: [
+          [],
+          [null, { name: null, tags: null, score: null, size: null }],
+          [
+            { name: "a", tags: ["x"], score: null, size: null },
+            null,
+            { name: null, tags: null, score: 1, size: null },
+          ],
+          null,
+          [{ name: "b", tags: null, score: null, size: { width: 2 } }],
+          [{ name: null, tags: null, score: null, size: null }],
+        ],
+      });
+
+      expect(
+        rows([
+          { items: [[]] },
+          { items: [[{ a: [{ b: 1 }] }], null] },
+          { items: [[{ a: [{ c: true }] }]] },
+        ]),
+      ).toEqual({
+        type: "List<List<Struct<{a:List<Struct<{b:Float64, c:Bool}>>}>>>",
+        values: [
+          [[]],
+          [[{ a: [{ b: 1, c: null }] }], null],
+          [[{ a: [{ b: null, c: true }] }]],
+        ],
+      });
+    });
+
+    it("will reject lists of objects with conflicting types", function () {
+      const inferred = (previous: string, found: string, field = "items") =>
+        `Failed to infer schema for data. Previously inferred type ${previous} but found ${found} for field ${field} at row`;
+      const object = { a: 1 };
+      for (const [records, message] of [
+        [[[object, 1]], inferred("Struct", "Float64")],
+        [[[1, object]], inferred("Float64", "Struct")],
+        [[[object], [{ a: "x" }]], inferred("Float64", "Utf8", "items.a")],
+        [[[object], object], inferred("List<Struct>", "Struct")],
+        [[[object], {}], inferred("List<Struct>", "Struct")],
+        [[[object], 1], inferred("List<Struct>", "Float64")],
+        [[object, [object]], inferred("Struct", "List<Struct>")],
+        [[{}, [object]], inferred("Struct", "List<Struct>")],
+        [[["x"], [object]], inferred("List<Utf8>", "List<Struct>")],
+        [[[{ a: null }]], "Failed to infer data type for field items.a at row"],
+      ] as [unknown[], string][]) {
+        expect(() =>
+          makeArrowTable(records.map((items) => ({ items }))),
+        ).toThrow(message);
+      }
+    });
+
     it("will reject empty fixed-size lists", function () {
       expect(() =>
         makeArrowTable([{ vector: [1, 2, 3] }, { vector: [] }]),

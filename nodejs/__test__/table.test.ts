@@ -214,6 +214,29 @@ describe.each(arrowVersions)(
       expect(dedup.getChild("binary")?.data[0].dictionary?.length).toBe(2);
     });
 
+    it("creates a table from records with lists of objects", async () => {
+      const conn = await connect(tmpDir.name);
+      const table = await conn.createTable("object_lists", [
+        { id: 1, authors: [{ name: "Ada" }, { name: "Grace", age: 30 }] },
+        { id: 2, authors: [] },
+      ]);
+      await table.add([{ id: 3, authors: [{ age: 40 }] }]);
+
+      const rows = await table.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      expect(rows.map((row) => JSON.parse(JSON.stringify(row)))).toEqual([
+        {
+          id: 1,
+          authors: [
+            { name: "Ada", age: null },
+            { name: "Grace", age: 30 },
+          ],
+        },
+        { id: 2, authors: [] },
+        { id: 3, authors: [{ name: null, age: 40 }] },
+      ]);
+    });
+
     it("preserves distinct values in fixed-size binary Dictionary columns", () => {
       const type = new arrow.Dictionary(
         new arrow.FixedSizeBinary(2),
