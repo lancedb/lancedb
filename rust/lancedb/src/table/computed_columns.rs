@@ -834,13 +834,7 @@ pub(crate) fn ensure_rte_function_metadata(schema: &ArrowSchema) -> Result<()> {
             expected_output_fields.push(function_output_field(col, true, "bool")?);
         }
 
-        let expected_output_schema =
-            serde_json::to_value(JsonArrowSchema::new(expected_output_fields)).map_err(|e| {
-                Error::InvalidInput {
-                    message: format!("could not encode exact Function output schema: {e}"),
-                }
-            })?;
-        if binding.output_schema() != Some(&expected_output_schema) {
+        if !json_output_schema_matches(binding.output_schema(), &expected_output_fields)? {
             return Err(Error::InvalidInput {
                 message: format!(
                     "Function binding '{bid}' output schema does not match its physical outputs and assignment column"
@@ -1466,6 +1460,83 @@ fn canonical_input_arrow_type(field: &JsonArrowField) -> Result<String> {
     }
 }
 
+/// Whether `actual_json_field` / `actual_field` matches a binding's declared
+/// `input.arrow_type`.
+///
+/// Sophon persists exact temporal and parameterized scalar types such as
+/// `{"type":"timestamp:ns:UTC"}` or `{"type":"duration:s"}` as JSON-encoded
+/// `JsonArrowDataType` objects, whereas `canonical_input_arrow_type` emits
+/// bare `"timestamp:ns:UTC"` / `"duration:s"` when `fields` and `length` are
+/// absent. Accept equivalent exact Arrow type encodings while keeping Blob v2
+/// and precision/timezone distinctions strict.
+fn input_arrow_type_matches(
+    actual_json_field: &JsonArrowField,
+    actual_field: &ArrowField,
+    expected_raw: &str,
+) -> Result<bool> {
+    let actual_canonical = canonical_input_arrow_type(actual_json_field)?;
+    if actual_canonical == expected_raw {
+        return Ok(true);
+    }
+    if actual_canonical == FUNCTION_BLOB_V2_TYPE || expected_raw == FUNCTION_BLOB_V2_TYPE {
+        return Ok(false);
+    }
+    let Ok(expected_json) = parse_output_arrow_type(expected_raw) else {
+        return Ok(false);
+    };
+    let Ok(expected_dt) = lance_namespace::schema::convert_json_arrow_type(&expected_json) else {
+        return Ok(false);
+    };
+    Ok(function_output_type_matches(
+        &expected_dt,
+        actual_field.data_type(),
+    ))
+}
+
+/// Compare a persisted `output_schema` JSON value against the expected
+/// `JsonArrowField` list, accepting exact Arrow-type encoding equivalents
+/// (e.g. `timestamp` vs `timestamp:us` or `{"type":"timestamp:ns:UTC"}`)
+/// while preserving strict field count, order, names, nullability, metadata,
+/// and exact Arrow type precision.
+fn json_output_schema_matches(
+    actual: Option<&Value>,
+    expected_fields: &[JsonArrowField],
+) -> Result<bool> {
+    let Some(actual) = actual else {
+        return Ok(false);
+    };
+    let expected_value = serde_json::to_value(JsonArrowSchema::new(expected_fields.to_vec()))
+        .map_err(|e| {
+            invalid_function(format!(
+                "could not encode exact Function output schema: {e}"
+            ))
+        })?;
+    if actual == &expected_value {
+        return Ok(true);
+    }
+    let Ok(actual_schema) = serde_json::from_value::<JsonArrowSchema>(actual.clone()) else {
+        return Ok(false);
+    };
+    if actual_schema.fields.len() != expected_fields.len() {
+        return Ok(false);
+    }
+    for (expected_jf, actual_jf) in expected_fields.iter().zip(&actual_schema.fields) {
+        if expected_jf.metadata != actual_jf.metadata {
+            return Ok(false);
+        }
+        let Ok(expected_af) = lance_namespace::schema::convert_json_arrow_field(expected_jf) else {
+            return Ok(false);
+        };
+        let Ok(actual_af) = lance_namespace::schema::convert_json_arrow_field(actual_jf) else {
+            return Ok(false);
+        };
+        if !function_output_field_matches(&expected_af, &actual_af, true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn has_supported_blob_v2_layout(field: &ArrowField) -> bool {
     field.is_blob_v2()
         && matches!(
@@ -1718,7 +1789,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
         ]))
         .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
         let json_field = json.fields.into_iter().next().unwrap();
-        if canonical_input_arrow_type(&json_field)? != input.arrow_type {
+        if !input_arrow_type_matches(&json_field, field, &input.arrow_type)? {
             return Err(invalid_function(format!(
                 "Function input '{}' type no longer matches binding '{}'",
                 input.field_path,
@@ -1888,13 +1959,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
             });
         }
     }
-    let output_schema = JsonArrowSchema::new(output_fields);
-    let output_schema = serde_json::to_value(output_schema).map_err(|e| {
-        invalid_function(format!(
-            "could not encode exact Function output schema: {e}"
-        ))
-    })?;
-    if declared_output_schema.as_ref() != Some(&output_schema) {
+    if !json_output_schema_matches(declared_output_schema.as_ref(), &output_fields)? {
         return Err(invalid_function(format!(
             "Function binding '{}' output schema does not match physical siblings",
             binding.binding_id()
@@ -7138,5 +7203,174 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_ensure_rte_function_metadata_accepts_server_temporal_encodings() {
+        use arrow_schema::TimeUnit;
+
+        let ts_ns_utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let assign_col = "__function_assignment_fb_ts";
+
+        // Server-produced nullable timestamp binding: Sophon persists
+        // `{"type":"timestamp:ns:UTC"}` for both input and output arrow_type
+        // and uses `arrow_schema_to_json` for `input_schema`/`output_schema`.
+        let input_schema_json =
+            lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+                ArrowField::new("t", ts_ns_utc.clone(), true),
+                ArrowField::new("label", DataType::Utf8, true),
+            ]))
+            .unwrap();
+        let output_schema_json =
+            lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+                ArrowField::new("observed", ts_ns_utc.clone(), true),
+                ArrowField::new(assign_col, DataType::Boolean, true),
+            ]))
+            .unwrap();
+        let ts_binding: FunctionBinding = serde_json::from_value(serde_json::json!({
+            "binding_id": "fb_ts",
+            "function": {
+                "name": "nullable_timestamp_value",
+                "version": "1",
+                "object_id": "fixture",
+                "location": "memory:///fixture",
+                "manifest_digest": "sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"
+            },
+            "inputs": [
+                {
+                    "parameter": "t",
+                    "field_id": 1,
+                    "field_path": "t",
+                    "arrow_type": r#"{"type":"timestamp:ns:UTC"}"#,
+                    "nullable": true
+                },
+                {
+                    "parameter": "label",
+                    "field_id": 2,
+                    "field_path": "label",
+                    "arrow_type": "utf8",
+                    "nullable": true
+                }
+            ],
+            "outputs": [
+                {
+                    "result_field": "$value",
+                    "output_name": "observed",
+                    "output_field_id": 10,
+                    "output_ordinal": 0,
+                    "arrow_type": r#"{"type":"timestamp:ns:UTC"}"#,
+                    "nullable": true
+                }
+            ],
+            "assignment": {
+                "output_name": assign_col,
+                "output_field_id": -1
+            },
+            "input_schema": input_schema_json,
+            "output_schema": output_schema_json
+        }))
+        .unwrap();
+
+        let ts_schema = ArrowSchema::new_with_metadata(
+            vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("t", ts_ns_utc.clone(), true),
+                ArrowField::new("label", DataType::Utf8, true),
+                ArrowField::new("observed", ts_ns_utc.clone(), true).with_metadata(
+                    function_computed_column_metadata("fb_ts", 0, &["t".into(), "label".into()]),
+                ),
+                ArrowField::new(assign_col, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(
+                        "fb_ts",
+                        FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                        &["t".into(), "label".into()],
+                    ),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[ts_binding.clone()]).unwrap(),
+            )]),
+        );
+        ensure_rte_function_metadata(&ts_schema).unwrap();
+
+        // Bare `"timestamp"` (`timestamp:us` naive) and `"duration"` (`duration:us`)
+        // plus JSON `{"type":"duration:s"}` also match their exact Arrow types.
+        let dur_s = DataType::Duration(TimeUnit::Second);
+        let dur_in_json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+            ArrowField::new("d", dur_s.clone(), true),
+        ]))
+        .unwrap();
+        let dur_out_json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+            ArrowField::new("d_out", dur_s.clone(), true),
+        ]))
+        .unwrap();
+        let dur_binding: FunctionBinding = serde_json::from_value(serde_json::json!({
+            "binding_id": "fb_dur",
+            "function": {
+                "name": "duration_fn",
+                "version": "1",
+                "object_id": "fixture",
+                "location": "memory:///fixture",
+                "manifest_digest": "sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"
+            },
+            "inputs": [{
+                "parameter": "d",
+                "field_id": 1,
+                "field_path": "d",
+                "arrow_type": r#"{"type":"duration:s"}"#,
+                "nullable": true
+            }],
+            "outputs": [{
+                "result_field": "$value",
+                "output_name": "d_out",
+                "output_field_id": 10,
+                "output_ordinal": 0,
+                "arrow_type": r#"{"type":"duration:s"}"#,
+                "nullable": false
+            }],
+            "input_schema": dur_in_json,
+            "output_schema": dur_out_json
+        }))
+        .unwrap();
+        let dur_schema = ArrowSchema::new_with_metadata(
+            vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("d", dur_s.clone(), true),
+                ArrowField::new("d_out", dur_s, true).with_metadata(
+                    function_computed_column_metadata("fb_dur", 0, &["d".into()]),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[dur_binding]).unwrap(),
+            )]),
+        );
+        ensure_rte_function_metadata(&dur_schema).unwrap();
+
+        // Mismatched temporal unit/timezone MUST still be rejected.
+        let wrong_ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let mismatched_schema = ArrowSchema::new_with_metadata(
+            vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("t", wrong_ts, true),
+                ArrowField::new("label", DataType::Utf8, true),
+                ArrowField::new("observed", ts_ns_utc, true).with_metadata(
+                    function_computed_column_metadata("fb_ts", 0, &["t".into(), "label".into()]),
+                ),
+                ArrowField::new(assign_col, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(
+                        "fb_ts",
+                        FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                        &["t".into(), "label".into()],
+                    ),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[ts_binding]).unwrap(),
+            )]),
+        );
+        assert!(ensure_rte_function_metadata(&mismatched_schema).is_err());
     }
 }

@@ -2076,18 +2076,41 @@ pub fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> 
 /// Columns are matched by name; column order in the input is irrelevant.
 /// Unknown and duplicate source fields are rejected rather than silently
 /// dropped.
-/// Exact pre-allocation byte footprint of `arrow_array::new_null_array(dt, rows)`.
+/// Arrow buffers are 64-byte aligned; non-empty buffers reserve at least one
+/// 64-byte slab.
+const ARROW_BUFFER_ALIGNMENT: usize = 64;
+
+/// Conservative per-array overhead covering the `Array` wrapper, `ArrayData`,
+/// `Vec<Buffer>` / `Vec<ArrayData>` headers, and `NullBuffer` struct so small
+/// batches with many omitted Function outputs cannot undercount retained Arrow
+/// memory relative to `Array::get_array_memory_size()`.
+const ARROW_ARRAY_OVERHEAD_BYTES: usize = 320;
+
+fn aligned_arrow_buffer(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.next_multiple_of(ARROW_BUFFER_ALIGNMENT)
+    }
+}
+
+/// Conservative pre-allocation byte footprint of `arrow_array::new_null_array(dt, rows)`,
+/// including Arrow 64-byte buffer alignment and recursive per-array object overhead.
 fn estimate_null_array_bytes(dt: &DataType, rows: usize) -> usize {
     if rows == 0 {
         return 0;
     }
-    let bitmap = rows.div_ceil(8);
-    match dt {
+    estimate_null_array_bytes_recursive(dt, rows)
+}
+
+fn estimate_null_array_bytes_recursive(dt: &DataType, rows: usize) -> usize {
+    let bitmap = aligned_arrow_buffer(rows.div_ceil(8));
+    let buf_bytes = match dt {
         DataType::Null => 0,
         DataType::Boolean => bitmap.saturating_mul(2),
-        DataType::Int8 | DataType::UInt8 => rows.saturating_add(bitmap),
+        DataType::Int8 | DataType::UInt8 => aligned_arrow_buffer(rows).saturating_add(bitmap),
         DataType::Int16 | DataType::UInt16 | DataType::Float16 => {
-            rows.saturating_mul(2).saturating_add(bitmap)
+            aligned_arrow_buffer(rows.saturating_mul(2)).saturating_add(bitmap)
         }
         DataType::Int32
         | DataType::UInt32
@@ -2095,7 +2118,9 @@ fn estimate_null_array_bytes(dt: &DataType, rows: usize) -> usize {
         | DataType::Date32
         | DataType::Time32(_)
         | DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
-        | DataType::Decimal32(_, _) => rows.saturating_mul(4).saturating_add(bitmap),
+        | DataType::Decimal32(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(4)).saturating_add(bitmap)
+        }
         DataType::Int64
         | DataType::UInt64
         | DataType::Float64
@@ -2104,42 +2129,87 @@ fn estimate_null_array_bytes(dt: &DataType, rows: usize) -> usize {
         | DataType::Timestamp(_, _)
         | DataType::Duration(_)
         | DataType::Interval(arrow_schema::IntervalUnit::DayTime)
-        | DataType::Decimal64(_, _) => rows.saturating_mul(8).saturating_add(bitmap),
+        | DataType::Decimal64(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(8)).saturating_add(bitmap)
+        }
         DataType::Decimal128(_, _)
         | DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => {
-            rows.saturating_mul(16).saturating_add(bitmap)
+            aligned_arrow_buffer(rows.saturating_mul(16)).saturating_add(bitmap)
         }
-        DataType::Decimal256(_, _) => rows.saturating_mul(32).saturating_add(bitmap),
-        DataType::FixedSizeBinary(w) => rows
-            .saturating_mul((*w).max(0) as usize)
-            .saturating_add(bitmap),
-        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => rows
-            .saturating_add(1)
-            .saturating_mul(4)
-            .saturating_add(bitmap),
-        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => rows
-            .saturating_add(1)
-            .saturating_mul(8)
-            .saturating_add(bitmap),
-        DataType::Utf8View | DataType::BinaryView | DataType::LargeListView(_) => {
-            rows.saturating_mul(16).saturating_add(bitmap)
+        DataType::Decimal256(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(32)).saturating_add(bitmap)
         }
-        DataType::ListView(_) => rows.saturating_mul(8).saturating_add(bitmap),
+        DataType::FixedSizeBinary(w) => {
+            aligned_arrow_buffer(rows.saturating_mul((*w).max(0) as usize)).saturating_add(bitmap)
+        }
+        DataType::Utf8 | DataType::Binary => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(4)).saturating_add(bitmap)
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(8)).saturating_add(bitmap)
+        }
+        DataType::Utf8View | DataType::BinaryView => {
+            aligned_arrow_buffer(rows.saturating_mul(16)).saturating_add(bitmap)
+        }
+        DataType::List(child) | DataType::Map(child, _) => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(4))
+                .saturating_add(bitmap)
+                .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0))
+        }
+        DataType::LargeList(child) => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(8))
+                .saturating_add(bitmap)
+                .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0))
+        }
+        DataType::ListView(child) => aligned_arrow_buffer(rows.saturating_mul(4))
+            .saturating_mul(2)
+            .saturating_add(bitmap)
+            .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0)),
+        DataType::LargeListView(child) => aligned_arrow_buffer(rows.saturating_mul(8))
+            .saturating_mul(2)
+            .saturating_add(bitmap)
+            .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0)),
         DataType::FixedSizeList(child, len) => {
             let child_rows = rows.saturating_mul((*len).max(0) as usize);
-            bitmap.saturating_add(estimate_null_array_bytes(child.data_type(), child_rows))
+            bitmap.saturating_add(estimate_null_array_bytes_recursive(
+                child.data_type(),
+                child_rows,
+            ))
         }
         DataType::Struct(fields) => {
             let mut sum = bitmap;
             for f in fields {
-                sum = sum.saturating_add(estimate_null_array_bytes(f.data_type(), rows));
+                sum = sum.saturating_add(estimate_null_array_bytes_recursive(f.data_type(), rows));
             }
             sum
         }
-        DataType::Dictionary(k, _) => estimate_null_array_bytes(k, rows),
-        DataType::RunEndEncoded(r, _) => estimate_null_array_bytes(r.data_type(), rows),
-        DataType::Union(_, _) => rows.saturating_mul(5).saturating_add(bitmap),
-    }
+        DataType::Dictionary(k, v) => estimate_null_array_bytes_recursive(k, rows)
+            .saturating_add(estimate_null_array_bytes_recursive(v, 0)),
+        DataType::RunEndEncoded(r, v) => {
+            let ree_rows = usize::from(rows > 0);
+            estimate_null_array_bytes_recursive(r.data_type(), ree_rows)
+                .saturating_add(estimate_null_array_bytes_recursive(v.data_type(), ree_rows))
+        }
+        DataType::Union(fields, mode) => {
+            let offsets = match mode {
+                arrow_schema::UnionMode::Dense => aligned_arrow_buffer(rows.saturating_mul(4)),
+                arrow_schema::UnionMode::Sparse => 0,
+            };
+            let mut sum = aligned_arrow_buffer(rows).saturating_add(offsets);
+            let child_rows = match mode {
+                arrow_schema::UnionMode::Dense => usize::from(rows > 0),
+                arrow_schema::UnionMode::Sparse => rows,
+            };
+            for (_, f) in fields.iter() {
+                sum = sum.saturating_add(estimate_null_array_bytes_recursive(
+                    f.data_type(),
+                    child_rows,
+                ));
+            }
+            sum
+        }
+    };
+    ARROW_ARRAY_OVERHEAD_BYTES.saturating_add(buf_bytes)
 }
 
 /// Zero-copy validation of caller-supplied columns before pricing or allocating
@@ -3352,13 +3422,9 @@ mod tests {
 
     #[test]
     fn estimate_null_array_bytes_accounts_for_wide_and_nested_types() {
+        use arrow_schema::TimeUnit;
+
         assert_eq!(estimate_null_array_bytes(&DataType::Int64, 0), 0);
-        assert_eq!(
-            estimate_null_array_bytes(&DataType::Int64, 100),
-            100 * 8 + 13
-        );
-        assert_eq!(estimate_null_array_bytes(&DataType::Boolean, 16), 4);
-        assert_eq!(estimate_null_array_bytes(&DataType::Utf8, 10), 11 * 4 + 2);
 
         let fsl =
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
@@ -3375,10 +3441,63 @@ mod tests {
             ]
             .into(),
         );
-        assert!(estimate_null_array_bytes(&struct_dt, 64) >= 64 * 12);
-
         let list_dt = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
-        assert!(estimate_null_array_bytes(&list_dt, 64) >= 65 * 4);
+        let large_list_dt = DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let map_dt = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Int64, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+
+        // Verify estimator never undercounts Arrow's actual `get_array_memory_size()`
+        // across small and medium batches for scalar, binary, temporal, and nested types.
+        let types = [
+            DataType::Null,
+            DataType::Boolean,
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(38, 4),
+            DataType::FixedSizeBinary(32),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Second),
+            fsl,
+            struct_dt,
+            list_dt,
+            large_list_dt,
+            map_dt,
+            dict_dt,
+        ];
+        for dt in &types {
+            for rows in [1usize, 8, 1000] {
+                let actual = arrow_array::new_null_array(dt, rows).get_array_memory_size();
+                let est = estimate_null_array_bytes(dt, rows);
+                assert!(
+                    est >= actual,
+                    "estimator undercounted {dt:?} ({rows} rows): est={est} < actual={actual}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3519,6 +3638,77 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(live_row_count().await, 4);
+
+        // 4. Many tiny batches (128 x 1-row) with 16 omitted Int64 Function outputs:
+        //    per-array Arrow object + 64-byte buffer alignment overhead exceeds 64 KiB
+        //    and MUST reject cumulatively before `writer.put` leaves any rows.
+        let mut tiny_fields = vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, true),
+        ];
+        let mut tiny_bindings = Vec::with_capacity(16);
+        for i in 0..16 {
+            let bid = format!("fb_i64_{i}");
+            let col = format!("score_{i}");
+            tiny_bindings.push(test_function_binding(
+                &bid, "text", "utf8", &col, "int64", false, None,
+            ));
+            tiny_fields.push(
+                Field::new(&col, DataType::Int64, true)
+                    .with_metadata(function_computed_column_metadata(&bid, 0, &["text".into()])),
+            );
+        }
+        let tiny_schema = Arc::new(ArrowSchema::new_with_metadata(
+            tiny_fields,
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&tiny_bindings).unwrap(),
+            )]),
+        ));
+        let tiny_table = db
+            .create_empty_table("fn_tiny_budget", tiny_schema)
+            .execute()
+            .await
+            .unwrap();
+        tiny_table.set_unenforced_primary_key(["id"]).await.unwrap();
+        tiny_table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_writer_config_defaults([("max_memtable_size", "65536")]),
+            )
+            .await
+            .unwrap();
+        let tiny_batches: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> =
+            (0..128).map(|id| Ok(make_caller(vec![id]))).collect();
+        let caller_schema = make_caller(vec![0]).schema();
+        let mut merge = tiny_table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                tiny_batches,
+                caller_schema,
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        let tiny_rows: usize = tiny_table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(tiny_rows, 0);
     }
 
     #[tokio::test]
