@@ -8635,19 +8635,19 @@ mod tests {
                     let body: serde_json::Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(
                         body,
-                        json!({"edition": "15", "enable": ["stable_row_ids"], "disable": []})
+                        json!({"edition": "17", "enable": ["stable_row_ids"], "disable": []})
                     );
                     json!({
                         "version": 2,
-                        "features": "15 +stable_row_ids",
+                        "features": "17 +stable_row_ids",
                         "file_version": "2.2",
-                        "min_lance_version": "15.0",
+                        "min_lance_version": "17.0",
                     })
                 }
                 "/v1/table/my_table/describe/" => json!({
                     "version": 1,
                     "schema": {"fields": []},
-                    "features": "12",
+                    "features": "no edition",
                     "file_version": "2.1",
                     "min_lance_version": null,
                 }),
@@ -8661,13 +8661,16 @@ mod tests {
             min_lance_version: min.map(Into::into),
         };
 
-        assert_eq!(table.features().await.unwrap(), features("12", "2.1", None));
+        assert_eq!(
+            table.features().await.unwrap(),
+            features("no edition", "2.1", None)
+        );
         let update = FeatureUpdate::new()
-            .edition("15")
+            .edition("17")
             .enable(["stable_row_ids"]);
         assert_eq!(
             table.update_features(update).await.unwrap(),
-            features("15 +stable_row_ids", "2.2", Some("15.0"))
+            features("17 +stable_row_ids", "2.2", Some("17.0"))
         );
     }
 
@@ -8682,7 +8685,7 @@ mod tests {
         let errors = [
             table.features().await.unwrap_err(),
             table
-                .update_features(FeatureUpdate::new().edition("15"))
+                .update_features(FeatureUpdate::new().edition("17"))
                 .await
                 .unwrap_err(),
         ];

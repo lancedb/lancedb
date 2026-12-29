@@ -127,7 +127,7 @@ paths:
         - name: edition
           in: query
           description: |
-            The edition of the new table, such as `15`. If it is not set, the server
+            The edition of the new table, such as `17`. If it is not set, the server
             uses the edition that its operator configured.
           schema:
             type: string
@@ -413,8 +413,8 @@ paths:
                   features:
                     type: string
                     description: |
-                      The enabled features relative to the nearest edition, such as
-                      `15 +stable_row_ids`.
+                      The enabled features relative to the table's edition, such as
+                      `17 +stable_row_ids`.
                   file_version:
                     type: string
                     description: The data file version that writes use by default.
@@ -433,8 +433,8 @@ paths:
   /v1/table/{name}/features/:
     post:
       description: |
-        Move a table to another edition, or enable and disable single features.
-        Moving to another edition does not change the data file version of the table.
+        Move a table to an edition, or enable and disable single features.
+        Moving to an edition does not change the data file version of the table.
       tags:
         - Tables
       summary: Update the features of a table

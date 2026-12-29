@@ -997,24 +997,25 @@ impl Table {
         self.inner.features().await
     }
 
-    /// Move the table to another edition, or enable and disable single features.
+    /// Move the table to an edition, or enable and disable single features.
     /// Returns the features the table has afterwards.
     ///
     /// Enabling a feature can stop older versions of Lance from reading or writing
-    /// the table, so upgrade every client first. Enabling `stable_row_ids` or
-    /// `non_reusable_field_ids` is permanent and conflicts with every concurrent
-    /// write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+    /// the table, so upgrade every client first. Setting an edition is permanent.
+    /// Enabling `stable_row_ids` is permanent too, and it conflicts with every
+    /// concurrent write. LanceDB Embedded returns the conflict; LanceDB Enterprise
+    /// retries.
     ///
-    /// Moving to another edition never rewrites data files. New files get the edition's
+    /// Moving to an edition never rewrites data files. New files get the edition's
     /// data file version, unless the table already writes a newer one.
     ///
     /// ```
     /// use lancedb::table::FeatureUpdate;
     ///
     /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
-    /// let update = FeatureUpdate::new().edition("15").enable(["stable_row_ids"]);
+    /// let update = FeatureUpdate::new().edition("17").enable(["stable_row_ids"]);
     /// let features = table.update_features(update).await?;
-    /// assert_eq!(features.features, "15 +stable_row_ids");
+    /// assert_eq!(features.features, "17 +stable_row_ids");
     /// # Ok(())
     /// # }
     /// ```

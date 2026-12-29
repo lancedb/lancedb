@@ -57,11 +57,11 @@ Pass `new_table_data_storage_version` to storageOptions instead.
 optional edition: string;
 ```
 
-The edition of the new table, such as `"15"`.
+The edition of the new table, such as `"17"`.
 
 An edition is a named set of table features and a default data file version.
 Lance versions from that number on can read and write the table. By default,
-LanceDB Embedded uses the default of the Lance library, and LanceDB
+LanceDB Embedded creates the table without one, and LanceDB
 Enterprise uses the default that its operator configured. An explicit data
 storage version wins over the edition's.
 

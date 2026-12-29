@@ -3269,12 +3269,12 @@ impl From<lancedb::table::DropColumnsResult> for DropColumnsResult {
 /// The features that a table has enabled.
 #[napi(object)]
 pub struct TableFeatures {
-    /// The enabled features relative to the nearest edition, such as
-    /// `15 +stable_row_ids`.
+    /// The enabled features relative to the table's edition, such as
+    /// `17 +stable_row_ids`.
     pub features: String,
     /// The data file version that writes use by default, such as `2.2`.
     pub file_version: String,
-    /// The first Lance version that supports every enabled feature, such as `15.0`.
+    /// The first Lance version that supports every enabled feature, such as `17.0`.
     /// The data file version can require a newer one. Not set when a feature is
     /// unreleased, or unknown to the Lance version that read the table.
     pub min_lance_version: Option<String>,

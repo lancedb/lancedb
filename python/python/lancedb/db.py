@@ -622,10 +622,10 @@ class DBConnection(EnforceOverrides):
             Defaults to rejecting such URIs. The opt-in applies only to the
             initial data; a later `add()` must enable it again.
         edition: str, optional
-            The edition of the new table, such as `"15"`. An edition is a named set
+            The edition of the new table, such as `"17"`. An edition is a named set
             of table features and a default data file version. Lance versions from
             that number on can read and write the table. By default, LanceDB
-            Embedded uses the default of the Lance library, and LanceDB Enterprise
+            Embedded creates the table without one, and LanceDB Enterprise
             uses the default that its operator configured. An explicit data storage
             version wins over the edition's.
         features: list of str, optional
@@ -3731,10 +3731,10 @@ class AsyncConnection(object):
             a later `add()` must enable it again. Defaults to rejecting such
             URIs.
         edition: str, optional
-            The edition of the new table, such as `"15"`. An edition is a named set
+            The edition of the new table, such as `"17"`. An edition is a named set
             of table features and a default data file version. Lance versions from
             that number on can read and write the table. By default, LanceDB
-            Embedded uses the default of the Lance library, and LanceDB Enterprise
+            Embedded creates the table without one, and LanceDB Enterprise
             uses the default that its operator configured. An explicit data storage
             version wins over the edition's.
         features: list of str, optional
