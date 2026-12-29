@@ -6050,7 +6050,17 @@ async fn check_sql_connection_requires_a_reply_from_the_server() {
         "{:?}",
         started.elapsed()
     );
-    assert!(error.to_string().contains("sent no reply"), "{error}");
+    let error_message = error.to_string();
+    assert!(error_message.contains("sent no reply"), "{error_message}");
+    assert!(
+        error_message.contains(&format!("http://{silent}")),
+        "{error_message}"
+    );
+    assert!(error_message.contains("Flight SQL"), "{error_message}");
+    assert!(
+        error_message.contains("from sql_host_override"),
+        "{error_message}"
+    );
     accept.abort();
 
     // A live server passes even though it does not implement ListActions.
@@ -6195,25 +6205,33 @@ async fn execute_query_silent_listener_timeout_names_derived_endpoint() {
 
 #[tokio::test]
 async fn execute_query_non_grpc_listener_names_derived_endpoint_without_altering_server_status() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sql_port = listener.local_addr().unwrap().port();
     let rest_port = sql_port - 1;
     let expected_uri = format!("http://127.0.0.1:{sql_port}");
+    // Keep accepting connections until aborted so a reconnect after the initial
+    // HTTP/2 handshake failure still hits the non-gRPC listener rather than an
+    // unbound port (whose loopback SYN retry can outlast read_timeout on Windows).
     let server = tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut preface = [0u8; 64];
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), socket.read(&mut preface)).await;
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .await;
             let _ = socket.shutdown().await;
+            held.push(socket);
         }
     });
 
     let config = ClientConfig {
         timeout_config: crate::remote::client::TimeoutConfig {
             connect_timeout: Some(Duration::from_secs(2)),
-            read_timeout: Some(Duration::from_secs(2)),
+            read_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         ..Default::default()
@@ -6232,7 +6250,7 @@ async fn execute_query_non_grpc_listener_names_derived_endpoint_without_altering
         ))
         .await
         .unwrap_err();
-    server.await.unwrap();
+    server.abort();
 
     assert!(matches!(error, Error::Sql { .. }), "{error}");
     let message = error.to_string();
@@ -6242,12 +6260,31 @@ async fn execute_query_non_grpc_listener_names_derived_endpoint_without_altering
     assert!(!message.contains("Public SQL"), "{message}");
 
     // Negative control: server-sent gRPC status has no local error source and
-    // must not gain endpoint connection hints.
+    // must not gain endpoint connection hints, whereas a sourced client status does.
     let target = SqlTarget {
-        uri: expected_uri,
+        uri: expected_uri.clone(),
         tls: false,
         derived_from_host_override: true,
     };
+    let sourced_status = tonic::Status::from_error(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "invalid HTTP/2 frame",
+    )));
+    let enriched = sql_connection_status_error("req-0", &sourced_status, &target, "");
+    let enriched_message = enriched.to_string();
+    assert!(
+        enriched_message.contains(&expected_uri),
+        "{enriched_message}"
+    );
+    assert!(
+        enriched_message.contains("Flight SQL"),
+        "{enriched_message}"
+    );
+    assert!(
+        enriched_message.contains("sql_host_override"),
+        "{enriched_message}"
+    );
+
     let server_status = tonic::Status::unavailable("server overloaded");
     let preserved = sql_connection_status_error("req-1", &server_status, &target, "");
     let preserved_message = preserved.to_string();
