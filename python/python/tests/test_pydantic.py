@@ -1464,6 +1464,26 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
 
 
+def test_empty_validation_alias_reads_back_the_stored_value(mem_db):
+    class Item(LanceModel):
+        score: int = Field(default=-1, validation_alias="")
+        vector: Vector(2)
+
+    tbl = mem_db.create_table("empty_alias", schema=Item)
+    tbl.add([Item.model_validate({"": 67, "vector": [1.0, 2.0]})])
+    [item] = tbl.search().to_pydantic(Item)
+    assert item.score == 67
+
+    class StrictItem(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        score: int = Field(alias="_distance", validation_alias="")
+        vector: Vector(2)
+
+    # The validation alias overrides the alias, so _distance is an extra.
+    [match] = tbl.search([1.0, 2.0]).limit(1).to_pydantic(StrictItem)
+    assert match.score == 67
+
+
 def test_nested_aliased_model_reads_back_with_populate_by_name(mem_db):
     # Nested models are stored by field name. A nested model with aliases reads
     # them back when it opts in to validation by name.
