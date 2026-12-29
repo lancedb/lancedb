@@ -41,10 +41,9 @@ ignore = [
     # https://rustsec.org/advisories/RUSTSEC-2023-0071
     { id = "RUSTSEC-2023-0071", reason = "rsa crate via opendal/reqsign; no fixed upstream release" },
 
-    # instant: unmaintained. Pulled in via backoff → instant. Upstream
-    # recommends switching to `web-time`; fix has to come from backoff.
+    # instant: unmaintained. Only backoff depends on it.
     # https://rustsec.org/advisories/RUSTSEC-2024-0384
-    { id = "RUSTSEC-2024-0384", reason = "transitive via backoff; waiting on backoff replacement" },
+    { id = "RUSTSEC-2024-0384", reason = "transitive dependency of backoff for optional OpenAI embedding retries" },
 
     # paste: unmaintained (author archived the repo). Used transitively by
     # datafusion and the arrow ecosystem; widespread, no drop-in replacement.
@@ -58,10 +57,10 @@ ignore = [
     # https://rustsec.org/advisories/RUSTSEC-2025-0003
     { id = "RUSTSEC-2025-0003", reason = "tantivy via lance; inputs are internally produced, not user-supplied bytes" },
 
-    # backoff: unmaintained. Reached only via async-openai. Replacement
-    # requires async-openai to migrate (or us to drop async-openai).
+    # backoff: unmaintained. The openai feature depends on it directly
+    # to retry temporary rate limits while failing immediately on exhausted quotas.
     # https://rustsec.org/advisories/RUSTSEC-2025-0012
-    { id = "RUSTSEC-2025-0012", reason = "transitive via async-openai; waiting on upstream migration" },
+    { id = "RUSTSEC-2025-0012", reason = "optional dependency preserving exponential backoff for OpenAI embedding requests that return HTTP 429" },
 
     # number_prefix: unmaintained. Transitive via indicatif → hf-hub.
     # No security impact, just maintenance status.
