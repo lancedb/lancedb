@@ -432,7 +432,8 @@ impl MergeInsertBuilder {
     /// modified payload columns can lose coverage and require maintenance.
     ///
     /// Explicit row and column rewrites require a server that supports write modes
-    /// in LanceDB Enterprise and are unavailable through RTE.
+    /// in LanceDB Enterprise and are unavailable through RTE or Lance Namespace
+    /// merge pushdown.
     ///
     /// ```no_run
     /// use arrow_array::RecordBatch;
