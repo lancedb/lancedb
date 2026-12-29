@@ -426,8 +426,9 @@ impl MergeInsertBuilder {
     /// Choose how affected rows are written. Defaults to [`MergeInsertWriteMode::Auto`].
     ///
     /// [`MergeInsertWriteMode::RewriteColumns`] requires a matched partial update
-    /// with a source that omits at least one target column and supplies a non-key
-    /// column. It rejects insert and delete arms and sources containing blob columns.
+    /// with a source that supplies a non-key column and omits a target column
+    /// or, in LanceDB Embedded, fields within a struct. It rejects insert and
+    /// delete arms and sources containing blob columns.
     /// It preserves existing scalar-index coverage on the join keys. Indexes on
     /// modified payload columns can lose coverage and require maintenance.
     ///

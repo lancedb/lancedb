@@ -218,8 +218,9 @@ For partial updates, supplied columns must match the target types,
 including nested field nullability.
 `"rewrite_columns"` patches non-key columns for matched partial updates
 and preserves existing join-key scalar index coverage. It requires a
-source that omits a target column and supplies a non-key column. Insert
-and delete arms and sources containing blob columns are rejected.
+source that supplies a non-key column and omits a target column or, in
+LanceDB Embedded, fields within a struct. Insert and delete arms and
+sources containing blob columns are rejected.
 Explicit rewrites require a supporting Enterprise server and a base-table write.
 
 #### Parameters
