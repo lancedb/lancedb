@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::collections::HashSet;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,9 @@ use datafusion_expr::Expr;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
-    MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
+    MergeInsertBuilder as LanceMergeInsertBuilder,
+    MergeInsertWriteMode as LanceMergeInsertWriteMode, WhenMatched, WhenNotMatchedBySource,
+    WriteParams,
 };
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
@@ -227,6 +230,47 @@ pub enum MergeFilter {
     Expr(datafusion_expr::Expr),
 }
 
+/// Controls how a merge insert writes matched rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeInsertWriteMode {
+    /// Let the engine choose the write strategy.
+    #[default]
+    Auto,
+    /// Write complete rows into new fragments.
+    RewriteRows,
+    /// Patch columns in place for a supported matched partial update, preserving
+    /// existing scalar-index coverage on the join keys.
+    RewriteColumns,
+}
+
+impl FromStr for MergeInsertWriteMode {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "rewrite_rows" => Ok(Self::RewriteRows),
+            "rewrite_columns" => Ok(Self::RewriteColumns),
+            _ => Err(Error::InvalidInput {
+                message: format!(
+                    "Invalid merge write mode '{value}'. Expected auto, rewrite_rows, or rewrite_columns"
+                ),
+            }),
+        }
+    }
+}
+
+impl From<MergeInsertWriteMode> for LanceMergeInsertWriteMode {
+    fn from(mode: MergeInsertWriteMode) -> Self {
+        match mode {
+            MergeInsertWriteMode::Auto => Self::Auto,
+            MergeInsertWriteMode::RewriteRows => Self::RewriteRows,
+            MergeInsertWriteMode::RewriteColumns => Self::RewriteColumns,
+        }
+    }
+}
+
 /// A builder used to create and run a merge insert operation
 ///
 /// See [`super::Table::merge_insert`] for more context
@@ -242,6 +286,7 @@ pub struct MergeInsertBuilder {
     pub(crate) timeout: Option<Duration>,
     pub(crate) retries: Option<u8>,
     pub(crate) use_index: bool,
+    pub(crate) write_mode: Option<MergeInsertWriteMode>,
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
     pub(crate) source_collect_threshold_bytes: usize,
@@ -264,6 +309,7 @@ impl MergeInsertBuilder {
             timeout: None,
             retries: None,
             use_index: true,
+            write_mode: None,
             use_rte: None,
             validate_single_shard: true,
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -368,32 +414,41 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Controls the join and write strategy for the merge operation.
-    ///
-    /// When `true` (the default), the operation can use scalar indexes on the join
-    /// keys when the operation supports the indexed path and all join keys have
-    /// usable indexes. When a partial-column update actually takes this path, it
-    /// patches the supplied non-key columns, rewriting those columns for every row
-    /// in each fragment containing a match.
-    ///
-    /// An indexed partial update preserves index coverage on the join keys, but
-    /// indexes on the rewritten non-key columns, including vector indexes, lose
-    /// coverage in the patched fragments. Newly written rows, including inserted
-    /// rows and full-row replacements, are not covered by existing indexes until the
-    /// indexes are optimized.
-    ///
-    /// When `false`, the operation performs a full-scan join and rewrites matched rows
-    /// by deleting and appending them. This can also happen with `true`, for example
-    /// when a join key lacks a usable index or a partial-column update includes a
-    /// blob column. Any full-scan plan can materialize the entire target table on the
-    /// hash-join build side and exhaust the server on large tables. The default flag
-    /// alone is not a memory safeguard. Do not treat `false` as a general-purpose
-    /// row-rewrite switch.
-    ///
-    /// See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
-    /// for the tradeoffs between rewriting rows and rewriting columns.
+    /// Allow the join to use scalar indexes on its keys when the operation and
+    /// available indexes support it. Defaults to `true`. With `false`, the join
+    /// can require scanning the entire target. See [`Self::write_mode`] to
+    /// control how the affected rows are written.
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.use_index = use_index;
+        self
+    }
+
+    /// Choose how affected rows are written. Defaults to [`MergeInsertWriteMode::Auto`].
+    ///
+    /// [`MergeInsertWriteMode::RewriteColumns`] requires a matched partial update
+    /// with a source that omits at least one target column and supplies a non-key
+    /// column. It rejects insert and delete arms and sources containing blob columns.
+    /// It preserves existing scalar-index coverage on the join keys. Indexes on
+    /// modified payload columns can lose coverage and require maintenance.
+    ///
+    /// Explicit row and column rewrites require a server that supports write modes
+    /// in LanceDB Enterprise and are unavailable through RTE.
+    ///
+    /// ```no_run
+    /// use arrow_array::RecordBatch;
+    /// use lancedb::{Result, Table, table::merge::MergeInsertWriteMode};
+    ///
+    /// async fn patch(table: &Table, updates: RecordBatch) -> Result<()> {
+    ///     let mut merge = table.merge_insert(&["id"]);
+    ///     merge
+    ///         .when_matched_update_all(None)
+    ///         .write_mode(MergeInsertWriteMode::RewriteColumns);
+    ///     merge.execute(vec![updates]).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn write_mode(&mut self, mode: MergeInsertWriteMode) -> &mut Self {
+        self.write_mode = Some(mode);
         self
     }
 
@@ -695,6 +750,11 @@ pub(crate) async fn execute_merge_insert(
     )?;
     match lsm::lsm_dispatch_decision(&dataset, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
+            if params.write_mode.unwrap_or_default() != MergeInsertWriteMode::Auto {
+                return Err(Error::InvalidInput {
+                    message: "Explicit merge write modes require the base-table write path".into(),
+                });
+            }
             validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
             // Preserve the existing LSM source preprocessing and execution path.
             let source = if crate::blob::has_blob_columns(&schema)
@@ -797,6 +857,9 @@ pub(crate) async fn execute_merge_insert(
         builder.when_not_matched_by_source(WhenNotMatchedBySource::Keep);
     }
     builder.use_index(params.use_index);
+    if let Some(mode) = params.write_mode {
+        builder.write_mode(mode.into());
+    }
     builder.with_params(&WriteParams {
         allow_external_blob_outside_bases: params.allow_external_blob_outside_bases,
         ..Default::default()

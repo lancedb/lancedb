@@ -35,6 +35,7 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::query::Select;
+use lancedb::table::merge::MergeInsertWriteMode;
 use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
     Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
@@ -3029,6 +3030,9 @@ impl Table {
         if let Some(use_index) = parameters.use_index {
             builder.use_index(use_index);
         }
+        if let Some(mode) = parameters.write_mode {
+            builder.write_mode(mode.parse::<MergeInsertWriteMode>().infer_error()?);
+        }
         if let Some(use_rte) = parameters.use_rte {
             builder.use_rte(use_rte);
         }
@@ -4102,6 +4106,8 @@ pub struct MergeInsertParams {
     when_not_matched_by_source_condition_expr: Option<PyExpr>,
     timeout: Option<std::time::Duration>,
     use_index: Option<bool>,
+    #[pyo3(default)]
+    write_mode: Option<String>,
     use_rte: Option<bool>,
     validate_single_shard: Option<bool>,
     #[pyo3(default)]

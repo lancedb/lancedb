@@ -9024,7 +9024,10 @@ def test_merge_insert_partial_struct_with_map(
     assert table.to_arrow()["info"].to_pylist() == [expected, expected]
 
 
-def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
+@pytest.mark.parametrize("write_mode", [None, "rewrite_columns"])
+def test_repeated_partial_merge_insert_with_scalar_index(
+    mem_db: DBConnection, write_mode
+):
     def make_batch(start: int) -> pa.Table:
         return pa.table(
             {
@@ -9042,12 +9045,13 @@ def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
 
     ids = [f"id-{i:04}" for i in range(100, 200)]
     for value in (999.0, 888.0):
-        result = (
-            table.merge_insert("id")
-            .when_matched_update_all()
-            .execute(pa.table({"id": ids, "value_a": [value] * 100}))
-        )
+        merge = table.merge_insert("id").when_matched_update_all()
+        if write_mode is not None:
+            merge.write_mode(write_mode)
+        result = merge.execute(pa.table({"id": ids, "value_a": [value] * 100}))
         assert result.num_updated_rows == 100
+        if write_mode == "rewrite_columns":
+            assert table.index_stats("id_idx").num_unindexed_rows == 0
 
     actual = table.to_arrow().sort_by("id")
     assert actual.num_rows == 300
