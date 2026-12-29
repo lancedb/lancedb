@@ -420,14 +420,14 @@ async fn build_read_context(
         .with_writer_options(writer_config.into())
         .with_max_resident_bytes(table_budget);
 
-    // Peek which shard (if any) is currently owned by a live cached writer so
-    // we skip redundant storage WAL replay for it; verify after sampling the
-    // writer below that the live writer actually supplied that exact shard's
-    // manifest, falling back to storage recovery if the writer closed or
-    // switched to another shard while the other shards were being recovered.
+    // Unified live-shard selection and pre-recovery validation: if the cached
+    // writer has not observed peer fencing, skip redundant storage WAL replay
+    // for its shard (sampling and validating it in `read_snapshot` below); if
+    // peer fencing was already observed, validate fallback eligibility strictly
+    // before including the shard in storage recovery.
     let skipped_live_shard = writer
-        .cached_shard_id(&details.dir_id)
-        .await
+        .select_live_shard_for_read(&details.dir_id)
+        .await?
         .filter(|id| shard_ids.binary_search(id).is_ok());
 
     let shards_to_recover: Vec<Uuid> = shard_ids
@@ -479,24 +479,28 @@ async fn build_read_context(
     }
 
     // If we skipped a shard expecting the live writer to supply it, and that
-    // writer closed or switched to a different shard before `read_snapshot`,
-    // recover the skipped shard read-only under the remaining table budget.
+    // writer closed, was peer-fenced, or switched to a different shard before
+    // `read_snapshot`, recover the skipped shard read-only under the remaining
+    // table budget, then run a final post-recovery poison check before returning.
     if let Some(skipped_id) = skipped_live_shard
         && !live_supplied_skipped_manifest
-        && let Some(rec) = dataset
+    {
+        if let Some(rec) = dataset
             .recover_mem_wal_shard_read_only(
                 skipped_id,
                 recovery_options.with_max_resident_bytes(table_budget.saturating_sub(used_bytes)),
             )
             .await?
-    {
-        upsert_snapshot(
-            &mut snapshots,
-            snapshot_from_manifest(skipped_id, &rec.manifest, &exclude),
-        );
-        if let Some(mem) = rec.in_memory {
-            in_memory.entry(skipped_id).or_insert(mem);
+        {
+            upsert_snapshot(
+                &mut snapshots,
+                snapshot_from_manifest(skipped_id, &rec.manifest, &exclude),
+            );
+            if let Some(mem) = rec.in_memory {
+                in_memory.entry(skipped_id).or_insert(mem);
+            }
         }
+        writer.check_post_recovery_poison(&details.dir_id).await?;
     }
 
     Ok((snapshots, in_memory))

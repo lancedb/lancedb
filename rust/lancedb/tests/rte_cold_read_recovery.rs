@@ -744,3 +744,177 @@ async fn cold_read_legacy_unversioned_writer_config_defaults_recovers_cleanly() 
     );
     writer_handle.close_rte_writers().await.unwrap();
 }
+
+async fn upsert_id_text(table: &lancedb::Table, rows: &[(i32, &str)]) {
+    let mut merge = table.merge_insert(&[]);
+    merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+    merge
+        .execute(Box::new(RecordBatchIterator::new(
+            vec![Ok(id_text_batch(rows))],
+            id_text_schema(),
+        )))
+        .await
+        .unwrap();
+}
+
+/// Gatekeeper reproducer from lancedb#7691: on a multi-shard bucketed RTE table,
+/// after a peer handle takes over `first`'s cached shard and appends an unflushed
+/// row, queries on `first` must observe all acknowledged rows (4 == 4) while
+/// `first` remains write-fenced and `second` stays live.
+#[tokio::test]
+async fn cached_writer_multi_shard_after_peer_takeover() {
+    use lance::dataset::mem_wal::evaluate_sharding_spec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = connect(dir.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let first = db
+        .create_table("items", id_text_batch(&[(0, "base")]))
+        .execute()
+        .await
+        .unwrap();
+    first.set_unenforced_primary_key(["id"]).await.unwrap();
+    first
+        .enable_rte(RTEWriteSpec::bucket("id", 4))
+        .await
+        .unwrap();
+
+    let ds = lance::Dataset::open(&format!("{}/items.lance", dir.path().display()))
+        .await
+        .unwrap();
+    let details = ds.mem_wal_index_details().await.unwrap().unwrap();
+    let bucket = |id: i32| {
+        let routed = evaluate_sharding_spec(
+            &id_text_batch(&[(id, "probe")]),
+            &details.sharding_specs[0],
+            ds.schema(),
+        )
+        .unwrap();
+        routed
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0)
+    };
+    let other_key = (2..100).find(|id| bucket(*id) != bucket(1)).unwrap();
+    let successor_key = (2..100).find(|id| bucket(*id) == bucket(1)).unwrap();
+    let fenced_write_key = (successor_key + 1..200)
+        .find(|id| bucket(*id) == bucket(1))
+        .unwrap();
+
+    upsert_id_text(&first, &[(1, "first_row")]).await;
+
+    let other = db.open_table("items").execute().await.unwrap();
+    upsert_id_text(&other, &[(other_key, "other_shard")]).await;
+    other.close_rte_writers().await.unwrap();
+
+    let second = db.open_table("items").execute().await.unwrap();
+    upsert_id_text(&second, &[(successor_key, "successor_row")]).await;
+
+    assert_eq!(second.count_rows(None).await.unwrap(), 4);
+    let fresh = db.open_table("items").execute().await.unwrap();
+    assert_eq!(fresh.count_rows(None).await.unwrap(), 4);
+
+    // Original handle with a fenced cached ShardWriter must see all 4 rows
+    // on both its first and subsequent queries.
+    assert_eq!(first.count_rows(None).await.unwrap(), 4);
+    let batches: Vec<RecordBatch> = first
+        .query()
+        .execute()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_id_text(batches).await,
+        BTreeMap::from([
+            (0, "base".to_string()),
+            (1, "first_row".to_string()),
+            (other_key, "other_shard".to_string()),
+            (successor_key, "successor_row".to_string()),
+        ])
+    );
+
+    // `first` must remain write-fenced rather than silently stealing the epoch back.
+    let mut fenced_merge = first.merge_insert(&[]);
+    fenced_merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+    fenced_merge
+        .execute(Box::new(RecordBatchIterator::new(
+            vec![Ok(id_text_batch(&[(fenced_write_key, "must_fail")]))],
+            id_text_schema(),
+        )))
+        .await
+        .expect_err("fenced original handle must reject writes");
+
+    // `second` must still own the shard and accept another write cleanly.
+    upsert_id_text(&second, &[(fenced_write_key, "second_still_live")]).await;
+    assert_eq!(first.count_rows(None).await.unwrap(), 5);
+    second.close_rte_writers().await.unwrap();
+}
+
+/// Single-shard fast path analog of `cached_writer_multi_shard_after_peer_takeover`.
+#[tokio::test]
+async fn cached_writer_single_shard_after_peer_takeover() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = connect(dir.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let first = db
+        .create_table("items", id_text_batch(&[(1, "base"), (2, "base2")]))
+        .execute()
+        .await
+        .unwrap();
+    first.set_unenforced_primary_key(["id"]).await.unwrap();
+    first.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+    upsert_id_text(&first, &[(3, "from_first")]).await;
+
+    let second = db.open_table("items").execute().await.unwrap();
+    upsert_id_text(&second, &[(4, "from_second")]).await;
+
+    assert_eq!(second.count_rows(None).await.unwrap(), 4);
+    assert_eq!(first.count_rows(None).await.unwrap(), 4);
+    let batches: Vec<RecordBatch> = first
+        .query()
+        .execute()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_id_text(batches).await,
+        BTreeMap::from([
+            (1, "base".to_string()),
+            (2, "base2".to_string()),
+            (3, "from_first".to_string()),
+            (4, "from_second".to_string()),
+        ])
+    );
+
+    // `first` remains write-fenced and `second` remains live.
+    let mut fenced_merge = first.merge_insert(&[]);
+    fenced_merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+    fenced_merge
+        .execute(Box::new(RecordBatchIterator::new(
+            vec![Ok(id_text_batch(&[(5, "must_fail")]))],
+            id_text_schema(),
+        )))
+        .await
+        .expect_err("fenced original handle must reject writes");
+
+    upsert_id_text(&second, &[(5, "second_still_live")]).await;
+    assert_eq!(first.count_rows(None).await.unwrap(), 5);
+    second.close_rte_writers().await.unwrap();
+}
