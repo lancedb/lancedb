@@ -559,6 +559,52 @@ def test_standard_library_imports_use_public_modules(helper_package):
 
 
 @pytest.mark.parametrize("kind", ["function", "class"])
+def test_compiled_patterns_are_captured(helper_package, kind):
+    body = "    return [name for name, p in PATTERNS.items() if p.search(text)]\n"
+    definition = (
+        "class matching:\n    def __call__(self, text: str) -> list[str]:\n"
+        + textwrap.indent(body, "    ")
+        if kind == "class"
+        else "def matching(text: str) -> list[str]:\n" + body
+    )
+    module = helper_package(
+        "fx_pattern_global",
+        {
+            "__init__.py": textwrap.dedent(r"""
+                import re
+
+                PATTERNS = {
+                    "digits": re.compile(r"\d+"),
+                    "word": re.compile('^"it\'s"\n', re.IGNORECASE | re.MULTILINE),
+                    "inline": re.compile("(?i)straße"),
+                    "ascii": re.compile(r"^\w+$", re.ASCII),
+                }
+                RAW = (re.compile(rb"\x00[^\xff]"),)
+            """)
+            + definition
+            + "\n\ndef raw(data: bytes) -> bool:\n"
+            "    return RAW[0].search(data) is not None\n"
+        },
+    )
+    source = artifact(function(module.matching)).decode()
+    assert "import re as _lancedb_re" in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    # Patterns compare equal when their text and flags are the same.
+    assert namespace["PATTERNS"] == module.PATTERNS
+    call = namespace["matching"]() if kind == "class" else namespace["matching"]
+    for text in ('x\n"IT\'S"\n', "STRASSE", "Straße", "a1", "é"):
+        assert call(text) == [
+            name for name, p in module.PATTERNS.items() if p.search(text)
+        ]
+
+    namespace = {}
+    exec(compile(artifact(function(module.raw)), "raw.py", "exec"), namespace)
+    assert namespace["RAW"] == module.RAW
+    assert namespace["raw"](b"\x00a") is True
+
+
+@pytest.mark.parametrize("kind", ["function", "class"])
 def test_arrow_and_structured_globals_are_captured(helper_package, kind):
     body = (
         "    if x is None:\n"

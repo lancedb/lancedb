@@ -2656,9 +2656,9 @@ def _unsupported_capture(name: str, kind: str) -> TypeError:
         "Function source references an unsupported global value of type "
         f"{kind} in {name!r}. Captured globals can be None, bool, int, str, "
         "bytes, or finite float values; tuples, lists, dicts, sets, or frozensets "
-        "of supported values; PyArrow data types, fields, or schemas; or NumPy "
-        "arrays or scalars of bool, integer, float16, float32, or float64 dtypes. "
-        + _CAPTURE_REMEDY
+        "of supported values; compiled re patterns; PyArrow data types, fields, or "
+        "schemas; or NumPy arrays or scalars of bool, integer, float16, float32, or "
+        "float64 dtypes. " + _CAPTURE_REMEDY
     )
 
 
@@ -4390,8 +4390,9 @@ class _SourcePackager:
 
         Literals and containers are written as Python literals, with set
         elements sorted by their source so the artifact does not depend on hash
-        randomization. Arrow values are rebuilt from Arrow's IPC schema encoding
-        and NumPy values from their dtype and elements.
+        randomization. Regular expressions are compiled again from their pattern
+        and flags. Arrow values are rebuilt from Arrow's IPC schema encoding and
+        NumPy values from their dtype and elements.
         """
         builtin = builtin or self._builtin
         remaining = _MAX_CAPTURED_SOURCE
@@ -4417,6 +4418,10 @@ class _SourcePackager:
                 return charge(repr(value))
             if type(value) is float and math.isfinite(value):
                 return charge(repr(value))
+            if type(value) is re.Pattern:
+                pattern = emit(value.pattern)
+                alias = self._support_module("re")
+                return charge(f"{alias}.compile({pattern}, {value.flags})", (pattern,))
             if isinstance(value, (pa.DataType, pa.Field, pa.Schema)):
                 return charge(self._arrow_source(name, value))
             numpy = sys.modules.get("numpy")
