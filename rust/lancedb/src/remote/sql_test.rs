@@ -2640,6 +2640,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
+            derived_from_host_override: false,
         }
     );
     assert_eq!(
@@ -2647,6 +2648,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "https://example.com:10026".to_string(),
             tls: true,
+            derived_from_host_override: false,
         }
     );
     assert_eq!(
@@ -2654,6 +2656,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "http://[::1]:10025".to_string(),
             tls: false,
+            derived_from_host_override: false,
         }
     );
     assert_eq!(
@@ -2661,6 +2664,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "https://example.com:443".to_string(),
             tls: true,
+            derived_from_host_override: false,
         }
     );
 }
@@ -2672,6 +2676,7 @@ fn derives_plaintext_endpoint_from_host_override() {
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
+            derived_from_host_override: true,
         }
     );
     assert_eq!(
@@ -2679,6 +2684,7 @@ fn derives_plaintext_endpoint_from_host_override() {
         SqlTarget {
             uri: "http://localhost:81".to_string(),
             tls: false,
+            derived_from_host_override: true,
         }
     );
 }
@@ -2688,7 +2694,21 @@ fn rejects_unsafe_or_ambiguous_endpoints() {
     assert!(normalize_sql_host_override("ftp://localhost").is_err());
     assert!(normalize_sql_host_override("grpc://user@localhost").is_err());
     assert!(normalize_sql_host_override("grpc://localhost/path").is_err());
-    assert!(resolve_sql_host_override(Some("https://localhost"), None, "").is_err());
+    for host_override in [
+        None,
+        Some("https://localhost"),
+        Some("http://localhost:65535"),
+    ] {
+        let error = resolve_sql_host_override(host_override, None, "").unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("Flight SQL"), "{message}");
+        assert!(
+            message.contains("sql_host_override is required"),
+            "{message}"
+        );
+        assert!(!message.contains("Public SQL"), "{message}");
+    }
 }
 
 #[test]
@@ -6056,4 +6076,191 @@ async fn check_sql_connection_requires_a_reply_from_the_server() {
         .unwrap();
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sql_endpoint_connect_failure_names_attempted_uri_and_override() {
+    // Bind without listening so another process cannot claim the port while
+    // connecting fails immediately (refused) or times out on platforms that drop.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let sql_port = reserved.local_addr().unwrap().port();
+    let rest_port = sql_port - 1;
+    let expected_uri = format!("http://127.0.0.1:{sql_port}");
+
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let derived_client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        None,
+        config.clone(),
+    );
+    let error = derived_client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Runtime { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+
+    let explicit_client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        Some(format!("grpc://127.0.0.1:{sql_port}")),
+        config,
+    );
+    let error = explicit_client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Runtime { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("from sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+}
+
+#[tokio::test]
+async fn execute_query_silent_listener_timeout_names_derived_endpoint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sql_port = listener.local_addr().unwrap().port();
+    let rest_port = sql_port - 1;
+    let expected_uri = format!("http://127.0.0.1:{sql_port}");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_task = accepts.clone();
+    let accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            read_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        None,
+        config,
+    );
+    let error = client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    accept.abort();
+
+    assert!(matches!(error, Error::Runtime { .. }), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("SQL query submission timed out"),
+        "{message}"
+    );
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn execute_query_non_grpc_listener_names_derived_endpoint_without_altering_server_status() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sql_port = listener.local_addr().unwrap().port();
+    let rest_port = sql_port - 1;
+    let expected_uri = format!("http://127.0.0.1:{sql_port}");
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            read_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        None,
+        config,
+    );
+    let error = client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+
+    assert!(matches!(error, Error::Sql { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+
+    // Negative control: server-sent gRPC status has no local error source and
+    // must not gain endpoint connection hints.
+    let target = SqlTarget {
+        uri: expected_uri,
+        tls: false,
+        derived_from_host_override: true,
+    };
+    let server_status = tonic::Status::unavailable("server overloaded");
+    let preserved = sql_connection_status_error("req-1", &server_status, &target, "");
+    let preserved_message = preserved.to_string();
+    assert!(
+        preserved_message.contains("server overloaded"),
+        "{preserved_message}"
+    );
+    assert!(
+        !preserved_message.contains("Attempted Flight SQL endpoint"),
+        "{preserved_message}"
+    );
+    assert!(
+        !preserved_message.contains("sql_host_override"),
+        "{preserved_message}"
+    );
 }
