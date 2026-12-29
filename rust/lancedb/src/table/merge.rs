@@ -434,7 +434,8 @@ impl MergeInsertBuilder {
     /// Explicit row and column rewrites require a server that supports write modes
     /// in LanceDB Enterprise and are unavailable through RTE or Lance Namespace
     /// merge pushdown.
-    /// With `RewriteRows`, supplied struct columns must use their complete type.
+    /// For partial updates with `RewriteRows`, supplied columns must match
+    /// the target types, including nested field nullability.
     ///
     /// ```no_run
     /// use arrow_array::RecordBatch;
@@ -714,7 +715,7 @@ fn validate_merge_source_type(
     }
 }
 
-fn validate_row_rewrite_structs(source: &arrow_schema::Schema, target: &LanceSchema) -> Result<()> {
+fn validate_row_rewrite_source(source: &arrow_schema::Schema, target: &LanceSchema) -> Result<()> {
     let source = LanceSchema::try_from(source)?;
     let full_schema_options = SchemaCompareOptions {
         compare_metadata: false,
@@ -725,19 +726,17 @@ fn validate_row_rewrite_structs(source: &arrow_schema::Schema, target: &LanceSch
     if source.compare_with_options(target, &full_schema_options) {
         return Ok(());
     }
-    // Lance can route a source with a partial struct to its column patch writer.
+    // The row-rewrite planner requires exact data types for a subset of columns.
     for field in &source.fields {
-        if let Some(target_field) = target
+        if target
             .fields
             .iter()
             .find(|target| target.name == field.name)
-            && !target_field.is_blob()
-            && matches!(target_field.data_type(), DataType::Struct(_))
-            && field.data_type() != target_field.data_type()
+            .is_none_or(|target| field.data_type() != target.data_type())
         {
             return Err(Error::InvalidInput {
                 message: format!(
-                    "rewrite_rows requires the complete type of struct column '{}'",
+                    "rewrite_rows requires the target data type for column '{}' in a partial source",
                     field.name
                 ),
             });
@@ -832,7 +831,7 @@ pub(crate) async fn execute_merge_insert(
     if params.write_mode == Some(MergeInsertWriteMode::RewriteRows)
         && (params.when_matched_update_all || params.when_not_matched_insert_all)
     {
-        validate_row_rewrite_structs(&source_schema, dataset.schema())?;
+        validate_row_rewrite_source(&source_schema, dataset.schema())?;
     }
     let needs_cast = crate::blob::has_blob_columns(&schema)
         || schema
@@ -958,17 +957,78 @@ pub(crate) async fn execute_merge_insert(
 mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
-        FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, TimestampSecondArray, UInt32Array, UInt64Array,
-        record_batch,
+        Array, ArrayRef, FixedSizeListArray, Int32Array, Int64Array, ListArray, NullArray,
+        RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray, StructArray,
+        TimestampSecondArray, UInt32Array, UInt64Array, record_batch,
     };
+    use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::MemoryConsumer;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use lance::dataset::transaction::Operation;
     use std::sync::Arc;
 
     use crate::connect;
+    use crate::index::Index;
     use crate::query::ExecutableQuery;
+    use crate::table::merge::MergeInsertWriteMode;
+
+    #[tokio::test]
+    async fn rewrite_rows_rejects_partial_sources_with_different_nested_nullability() {
+        let row = |nullable, value| {
+            let values = StructArray::from(vec![(
+                Arc::new(Field::new("value", DataType::Int64, nullable)),
+                Arc::new(Int64Array::from(vec![value])) as ArrayRef,
+            )]);
+            let items = ListArray::new(
+                Arc::new(Field::new("item", values.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 1].into()),
+                Arc::new(values),
+                None,
+            );
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+                ("items", Arc::new(items)),
+                ("label", Arc::new(StringArray::from(vec!["keep"]))),
+            ])
+            .unwrap()
+        };
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("items", row(true, 1))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let version = table.version().await.unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .write_mode(MergeInsertWriteMode::RewriteRows);
+
+        let source = row(false, 2).project(&[0, 1]).unwrap();
+        let error = merge.clone().execute(vec![source]).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::InvalidInput { message } if message.contains("column 'items'")),
+            "{error}"
+        );
+        assert_eq!(table.version().await.unwrap(), version);
+
+        let source = row(true, 2).project(&[0, 1]).unwrap();
+        assert_eq!(
+            merge.execute(vec![source]).await.unwrap().num_updated_rows,
+            1
+        );
+        let dataset = table.dataset().unwrap().get().await.unwrap();
+        let transaction = dataset.read_transaction().await.unwrap().unwrap();
+        assert!(
+            matches!(transaction.operation, Operation::Update { fields_modified, .. } if fields_modified.is_empty())
+        );
+    }
 
     #[rstest::rstest]
     #[case(None)]

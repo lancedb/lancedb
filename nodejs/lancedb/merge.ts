@@ -133,7 +133,8 @@ export class MergeInsertBuilder {
    * Choose how matched rows are written. The default is `"auto"`.
    *
    * `"rewrite_rows"` writes complete rows into new fragments.
-   * A supplied struct column must use its complete type.
+   * For partial updates, supplied columns must match the target types,
+   * including nested field nullability.
    * `"rewrite_columns"` patches non-key columns for matched partial updates
    * and preserves existing join-key scalar index coverage. It requires a
    * source that omits a target column and supplies a non-key column. Insert

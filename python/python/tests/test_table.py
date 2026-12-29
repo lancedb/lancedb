@@ -8983,7 +8983,9 @@ def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
 
     if source == {"nested": {"a": 2}}:
         version = table.version
-        with pytest.raises(ValueError, match="rewrite_rows requires the complete type"):
+        with pytest.raises(
+            ValueError, match="rewrite_rows requires the target data type"
+        ):
             (
                 table.merge_insert("id")
                 .when_matched_update_all()

@@ -119,7 +119,8 @@ class LanceMergeInsertBuilder(object):
 
         ``"rewrite_rows"`` writes complete rows into new fragments and can
         leave the rewritten rows unindexed until index maintenance.
-        A supplied struct column must use its complete type.
+        For partial updates, supplied columns must match the target types,
+        including nested field nullability.
 
         ``"rewrite_columns"`` patches non-key columns for matched partial updates
         and preserves existing join-key scalar index coverage. It requires a
