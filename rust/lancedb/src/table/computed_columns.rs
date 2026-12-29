@@ -740,11 +740,7 @@ pub(crate) fn ensure_rte_function_metadata(schema: &ArrowSchema) -> Result<()> {
 
     for binding in &bindings {
         let bid = binding.binding_id();
-        let in_paths = binding
-            .inputs()
-            .iter()
-            .map(|input| input.field_path.as_str())
-            .collect::<Vec<_>>();
+        let in_paths = binding.input_columns();
         let out_names = binding
             .outputs()
             .iter()
@@ -814,11 +810,7 @@ pub(crate) fn ensure_rte_function_metadata(schema: &ArrowSchema) -> Result<()> {
                     "Function binding '{bid}' assignment column '{col}' has incomplete declaration metadata"
                 ),
             })?;
-            if !decl
-                .inputs
-                .iter()
-                .map(String::as_str)
-                .eq(in_paths.iter().copied())
+            if decl.inputs != in_paths
                 || decl.kind
                     != (ComputedColumnKind::Function {
                         binding_id: bid.to_string(),
@@ -7372,5 +7364,71 @@ mod tests {
             )]),
         );
         assert!(ensure_rte_function_metadata(&mismatched_schema).is_err());
+    }
+
+    #[test]
+    fn test_ensure_rte_function_metadata_accepts_v3_expression_inputs_with_assignment() {
+        let assignment_name = "__function_assignment_fb_01K3TEXT";
+        let mut raw = expression_input_binding("body");
+        raw["outputs"][0]["nullable"] = Value::Bool(true);
+        raw["outputs"][1]["nullable"] = Value::Bool(true);
+        raw["assignment"] = serde_json::json!({
+            "output_name": assignment_name,
+            "output_field_id": -1,
+        });
+        raw["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": assignment_name,
+                "nullable": true,
+                "type": {"type": "bool"},
+            }));
+        let binding: FunctionBinding = serde_json::from_value(raw).unwrap();
+        assert_eq!(binding.input_columns(), ["title", "body"]);
+
+        let valid_fields = valid_function_binding_schema(true, true, &binding)
+            .fields()
+            .to_vec();
+        let valid_schema = ArrowSchema::new_with_metadata(
+            valid_fields.clone(),
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&binding)).unwrap(),
+            )]),
+        );
+        ensure_rte_function_metadata(&valid_schema).unwrap();
+
+        // Assignment column omitting the expression-input column `body` must be rejected.
+        let truncated_fields = valid_fields
+            .into_iter()
+            .map(|f| {
+                if f.name() == assignment_name {
+                    Arc::new(
+                        ArrowField::new(assignment_name, DataType::Boolean, true).with_metadata(
+                            function_computed_column_metadata(
+                                binding.binding_id(),
+                                FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                                &["title".to_string()],
+                            ),
+                        ),
+                    )
+                } else {
+                    f
+                }
+            })
+            .collect::<Vec<_>>();
+        let truncated_schema = ArrowSchema::new_with_metadata(
+            truncated_fields,
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&binding)).unwrap(),
+            )]),
+        );
+        let err = ensure_rte_function_metadata(&truncated_schema).unwrap_err();
+        assert!(
+            err.to_string().contains("no longer matches binding"),
+            "{err:?}"
+        );
     }
 }
