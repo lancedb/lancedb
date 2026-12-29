@@ -962,6 +962,28 @@ def test_sync_plain_query_forwards_postfilter(tmp_path):
         table.search().where("id IN (SELECT id FROM acl)", prefilter=False).to_list()
 
 
+def test_sync_pagination_after_clearing_limit_or_offset(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", [{"id": 1}, {"id": 2}, {"id": 3}])
+
+    for query in (
+        table.search().limit(10).limit(None),
+        table.search().offset(2).offset(None),
+    ):
+        first = query.paginate(2).to_page()
+        assert first.to_list() == [{"id": 1}, {"id": 2}]
+        assert first.next_page_token is not None
+        last = query.page_token(first.next_page_token).to_page()
+        assert last.to_list() == [{"id": 3}]
+        assert last.next_page_token is None
+
+    # Clearing one setting must not hide an explicit zero on the other.
+    with pytest.raises(ValueError, match="limit"):
+        table.search().limit(0).offset(None).paginate(2).to_page()
+    with pytest.raises(ValueError, match="offset"):
+        table.search().offset(0).limit(None).paginate(2).to_page()
+
+
 def test_sync_negative_limit_rejected_with_pagination(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table(
