@@ -356,9 +356,11 @@ class Reranker(ABC):
             Whether to deduplicate the results based on the `_rowid` column,
             by default False. Requires `_rowid` to be present in the results.
             When True, deduplication runs before `rerank_vector` and keeps the
-            first occurrence of each `_rowid`, matching `rerank_hybrid`. Custom
-            subclasses that need un-deduplicated rows can pass
-            `deduplicate=False` or override `rerank_multivector`.
+            first occurrence of each `_rowid`, matching `rerank_hybrid`. Select
+            the reranker's configured text column in every input search so the
+            retained first copy includes it. Custom subclasses that need
+            un-deduplicated rows can pass `deduplicate=False` or override
+            `rerank_multivector`.
 
         Returns
         -------
