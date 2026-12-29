@@ -162,7 +162,7 @@ impl Journal {
 
     async fn active_tail(&self) -> Result<Tail> {
         let prefix = self.prefix.clone().join("journal");
-        let mut entries = self.store.list_objects(Some(&prefix));
+        let mut entries = self.store.list(Some(&prefix));
         let mut last = None;
         while let Some(meta) = entries.try_next().await? {
             let slot = meta
@@ -332,7 +332,7 @@ impl Journal {
             let prefix = self.prefix.clone().join(directory);
             let paths: Vec<_> = self
                 .store
-                .list_objects(Some(&prefix))
+                .list(Some(&prefix))
                 .map_ok(|meta| meta.location)
                 .try_collect()
                 .await?;
