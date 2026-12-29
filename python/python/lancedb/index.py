@@ -484,6 +484,17 @@ class FTS:
 
     Notes
     -----
+    **Upgrading from LanceDB Embedded 0.37.x or earlier:** rebuild existing
+    native FTS indexes that use stemming when opening them with 0.38.0 or
+    later. The Snowball stemmer changed in 0.38.0, so words such as
+    "university", "international", and "organic" can silently stop matching
+    old indexed terms. Index metadata does not record the stemmer version.
+    Recreate each affected index with ``table.create_index(column,
+    config=original_fts_config, name=original_index_name, replace=True)``,
+    preserving its original tokenizer, language, and other FTS options.
+    ``table.optimize()`` does not retokenize existing indexed text. Indexes
+    built with ``stem=False`` are unaffected by this stemmer change.
+
     LanceDB Embedded downloads the default dictionary for ``jieba/default``,
     ``lindera/ipadic``, ``lindera/ko-dic``, or ``lindera/unidic`` on first use
     and reuses it offline. Downloads are cached in the platform cache directory

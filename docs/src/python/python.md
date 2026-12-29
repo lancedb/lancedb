@@ -1192,6 +1192,48 @@ applies to each response rather than the decoded image or a batch of images.
 
 ## Full text search
 
+### Rebuilding indexes after the 0.38.0 stemmer change
+
+LanceDB Embedded 0.38.0 changed the Snowball stemmer used by native full-text
+indexes. If you open an index built with 0.37.x or earlier using 0.38.0 or later,
+and that index has stemming enabled (the default for the `simple` tokenizer),
+some words can silently stop matching. For example, `university`,
+`international`, and `organic` produce different stems. The source rows remain
+intact, but the saved terms no longer agree with the query's stems.
+
+Rebuild each affected index from the source text using its original FTS
+configuration and index name. For an index originally created with `FTS()`
+and the default name:
+
+```python
+from lancedb.index import FTS
+
+table.create_index("text", config=FTS(), replace=True)
+```
+
+If you customized the index, pass those same options again, including the
+language, tokenizer, stemming, stop words, and token positions. For example,
+an index originally created with `FTS(with_position=True,
+remove_stop_words=False)` and named `text_fts` must be rebuilt with:
+
+```python
+table.create_index(
+    "text",
+    config=FTS(with_position=True, remove_stop_words=False),
+    name="text_fts",
+    replace=True,
+)
+```
+
+`table.optimize()` does not retokenize already indexed text and does not repair
+this mismatch. The index metadata does not identify the stemmer version, so
+LanceDB cannot reliably detect affected indexes or warn automatically. Indexes
+built with `stem=False` are unaffected by this change. Rebuilding updates the
+index to the current stemmer; readers using 0.37.x or earlier can then miss
+terms, so use the upgraded version for all readers and writers of that index.
+
+### Custom stop words
+
 Pass `custom_stop_words` to [lancedb.index.FTS][]:
 
 ```python
