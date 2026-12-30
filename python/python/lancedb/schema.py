@@ -361,7 +361,8 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
 
     ``fetch_blobs`` and the descriptor row-id ride-along address one blob per
     row, so a blob inside a list or map container has no row-id slot and no
-    fetch path. Those columns still store and query as raw descriptors.
+    fetch path. List-nested columns still store and query as raw descriptors;
+    map-nested blobs are rejected by the pinned Lance release.
     """
     return [
         path
