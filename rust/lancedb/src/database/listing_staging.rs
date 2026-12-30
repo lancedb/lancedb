@@ -2136,244 +2136,6 @@ impl AtomicInitialVersionCommitHandler {
     }
 }
 
-#[async_trait]
-impl CommitHandler for AtomicInitialVersionCommitHandler {
-    fn is_version_not_found_definitive(&self) -> bool {
-        self.inner.is_version_not_found_definitive()
-    }
-
-    fn propagate_commit_error_after_success(&self) -> bool {
-        // Keep propagation policy immutable across concurrent commits sharing
-        // this handler (`Dataset::create_branch`): `local_fsync` failures
-        // always propagate, while per-manifest post-hard-link conflict-check
-        // and rollback-unlink failures are isolated via `unverified_v1_manifests`
-        // in `resolve_version_location`.
-        self.local_fsync || self.inner.propagate_commit_error_after_success()
-    }
-
-    async fn resolve_latest_location(
-        &self,
-        base_path: &ObjectPath,
-        object_store: &Storage,
-    ) -> lance_core::Result<ManifestLocation> {
-        self.inner
-            .resolve_latest_location(base_path, object_store)
-            .await
-    }
-
-    async fn resolve_version_location(
-        &self,
-        base_path: &ObjectPath,
-        version: u64,
-        object_store: &Storage,
-    ) -> lance_core::Result<ManifestLocation> {
-        #[cfg(test)]
-        if version == 1 {
-            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
-            test_hooks::pause_before_verify_v1_resolve(&target_dir).await;
-        }
-        resolve_version_location_checked(
-            &self.inner,
-            &self.unverified_v1_manifests,
-            base_path,
-            version,
-            object_store,
-        )
-        .await
-    }
-
-    async fn version_exists(
-        &self,
-        base_path: &ObjectPath,
-        version: u64,
-        object_store: &Storage,
-        naming_scheme: ManifestNamingScheme,
-    ) -> lance_core::Result<bool> {
-        self.inner
-            .version_exists(base_path, version, object_store, naming_scheme)
-            .await
-    }
-
-    async fn is_manifest_path_authoritative(
-        &self,
-        base_path: &ObjectPath,
-        version: u64,
-        path: &ObjectPath,
-        object_store: &Storage,
-    ) -> lance_core::Result<bool> {
-        self.inner
-            .is_manifest_path_authoritative(base_path, version, path, object_store)
-            .await
-    }
-
-    fn list_detached_manifest_locations<'a>(
-        &self,
-        base_path: &ObjectPath,
-        object_store: &'a Storage,
-    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
-        self.inner
-            .list_detached_manifest_locations(base_path, object_store)
-    }
-
-    fn list_manifest_locations<'a>(
-        &self,
-        base_path: &ObjectPath,
-        object_store: &'a Storage,
-        sorted_descending: bool,
-    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
-        self.inner
-            .list_manifest_locations(base_path, object_store, sorted_descending)
-    }
-
-    fn list_manifest_locations_since<'a>(
-        &self,
-        base_path: &ObjectPath,
-        object_store: &'a Storage,
-        since_version: u64,
-    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
-        self.inner
-            .list_manifest_locations_since(base_path, object_store, since_version)
-    }
-
-    async fn commit(
-        &self,
-        manifest: &mut Manifest,
-        indices: Option<Vec<IndexMetadata>>,
-        base_path: &ObjectPath,
-        object_store: &Storage,
-        manifest_writer: ManifestWriter,
-        naming_scheme: ManifestNamingScheme,
-        transaction: Option<Transaction>,
-    ) -> std::result::Result<ManifestLocation, CommitError> {
-        if manifest.version == 1 && object_store.native_initial_manifest_fsync().is_some() {
-            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
-            #[cfg(test)]
-            test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
-
-            self.check_no_existing_manifest(base_path, object_store)
-                .await?;
-            return commit_initial_version_atomic_versions(
-                &target_dir,
-                &[],
-                None,
-                self.strict_create_only,
-                self.local_fsync,
-                &self.unverified_v1_manifests,
-                manifest,
-                indices,
-                base_path,
-                object_store,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-            )
-            .await;
-        }
-        self.inner
-            .commit(
-                manifest,
-                indices,
-                base_path,
-                object_store,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-            )
-            .await
-    }
-
-    async fn commit_with_transaction_id(
-        &self,
-        manifest: &mut Manifest,
-        indices: Option<Vec<IndexMetadata>>,
-        base_path: &ObjectPath,
-        object_store: &Storage,
-        manifest_writer: ManifestWriter,
-        naming_scheme: ManifestNamingScheme,
-        transaction: Option<Transaction>,
-        transaction_uuid: &str,
-        read_version: u64,
-    ) -> std::result::Result<ManifestLocation, CommitError> {
-        if manifest.version == 1 && object_store.native_initial_manifest_fsync().is_some() {
-            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
-            #[cfg(test)]
-            test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
-
-            self.check_no_existing_manifest(base_path, object_store)
-                .await?;
-            return commit_initial_version_atomic_versions(
-                &target_dir,
-                &[],
-                None,
-                self.strict_create_only,
-                self.local_fsync,
-                &self.unverified_v1_manifests,
-                manifest,
-                indices,
-                base_path,
-                object_store,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-            )
-            .await;
-        }
-        self.inner
-            .commit_with_transaction_id(
-                manifest,
-                indices,
-                base_path,
-                object_store,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-                transaction_uuid,
-                read_version,
-            )
-            .await
-    }
-
-    fn supports_predecessor_condition(&self) -> bool {
-        self.inner.supports_predecessor_condition()
-    }
-
-    async fn resolve_latest_identity(
-        &self,
-        base_path: &ObjectPath,
-        object_store: &Storage,
-    ) -> lance_core::Result<Option<PredecessorIdentity>> {
-        self.inner
-            .resolve_latest_identity(base_path, object_store)
-            .await
-    }
-
-    async fn resolve_identity(
-        &self,
-        base_path: &ObjectPath,
-        object_store: &Storage,
-        version: u64,
-    ) -> lance_core::Result<Option<PredecessorIdentity>> {
-        self.inner
-            .resolve_identity(base_path, object_store, version)
-            .await
-    }
-
-    async fn forget_version(
-        &self,
-        base_path: &ObjectPath,
-        version: u64,
-        identity: &str,
-    ) -> lance_core::Result<()> {
-        self.inner
-            .forget_version(base_path, version, identity)
-            .await
-    }
-
-    async fn delete(&self, base_path: &ObjectPath) -> lance_core::Result<()> {
-        self.inner.delete(base_path).await
-    }
-}
-
 /// Attaches [`AtomicInitialVersionCommitHandler`] to `params` when `uri` is a
 /// plain local path with no custom commit handler, object store wrapper, or
 /// multi-base params (covering `Create`, `Overwrite`, and `Append` whenever a
@@ -2421,12 +2183,14 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
     let strict_create_only = matches!(params.mode, WriteMode::Create);
     let inner =
         commit_handler_from_url_and_store(uri, &params.store_params, &resolved_store).await?;
-    params.commit_handler = Some(Arc::new(AtomicInitialVersionCommitHandler {
-        inner,
-        strict_create_only,
-        local_fsync,
-        unverified_v1_manifests: Arc::new(UnverifiedV1Manifests::default()),
-    }));
+    params.commit_handler = Some(Arc::new(LocalCommitHandler::AtomicInitialVersion(
+        AtomicInitialVersionCommitHandler {
+            inner,
+            strict_create_only,
+            local_fsync,
+            unverified_v1_manifests: Arc::new(UnverifiedV1Manifests::default()),
+        },
+    )));
     Ok(())
 }
 
@@ -2546,17 +2310,150 @@ impl ReplayCommitHandler {
     }
 }
 
+/// Unified `CommitHandler` dispatcher for the two private local atomic-v1
+/// wrappers ([`AtomicInitialVersionCommitHandler`] and [`ReplayCommitHandler`]),
+/// consolidating all shared pass-through trait forwarding, error-propagation
+/// policy, version-1 readback verification, and transaction-aware fallback
+/// commit dispatch in one implementation.
+#[derive(Debug)]
+enum LocalCommitHandler {
+    AtomicInitialVersion(AtomicInitialVersionCommitHandler),
+    Replay(ReplayCommitHandler),
+}
+
+impl LocalCommitHandler {
+    fn inner(&self) -> &Arc<dyn CommitHandler> {
+        match self {
+            Self::AtomicInitialVersion(handler) => &handler.inner,
+            Self::Replay(handler) => &handler.inner,
+        }
+    }
+
+    fn local_fsync(&self) -> bool {
+        match self {
+            Self::AtomicInitialVersion(handler) => handler.local_fsync,
+            Self::Replay(handler) => handler.local_fsync,
+        }
+    }
+
+    fn unverified_v1_manifests(&self) -> &Arc<UnverifiedV1Manifests> {
+        match self {
+            Self::AtomicInitialVersion(handler) => &handler.unverified_v1_manifests,
+            Self::Replay(handler) => &handler.unverified_v1_manifests,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_inner(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &ObjectPath,
+        object_store: &Storage,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        tx_id: Option<(&str, u64)>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        match self {
+            Self::AtomicInitialVersion(handler) => {
+                if manifest.version == 1 && object_store.native_initial_manifest_fsync().is_some() {
+                    let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
+                    #[cfg(test)]
+                    test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
+
+                    handler
+                        .check_no_existing_manifest(base_path, object_store)
+                        .await?;
+                    return commit_initial_version_atomic_versions(
+                        &target_dir,
+                        &[],
+                        None,
+                        handler.strict_create_only,
+                        handler.local_fsync,
+                        &handler.unverified_v1_manifests,
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await;
+                }
+            }
+            Self::Replay(handler) => {
+                handler
+                    .pre_commit_check(manifest, base_path, object_store)
+                    .await?;
+                if handler.create_only || manifest.version == 1 {
+                    let res = handler
+                        .commit_initial_version(
+                            manifest,
+                            indices,
+                            base_path,
+                            object_store,
+                            manifest_writer,
+                            naming_scheme,
+                            transaction,
+                        )
+                        .await;
+                    return handler.handle_commit_result(res);
+                }
+            }
+        }
+
+        let res = match tx_id {
+            Some((transaction_uuid, read_version)) => {
+                self.inner()
+                    .commit_with_transaction_id(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                        transaction_uuid,
+                        read_version,
+                    )
+                    .await
+            }
+            None => {
+                self.inner()
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+        };
+        match self {
+            Self::AtomicInitialVersion(_) => res,
+            Self::Replay(handler) => handler.handle_commit_result(res),
+        }
+    }
+}
+
 #[async_trait]
-impl CommitHandler for ReplayCommitHandler {
+impl CommitHandler for LocalCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
-        self.inner.is_version_not_found_definitive()
+        self.inner().is_version_not_found_definitive()
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        // Keep propagation policy immutable; per-manifest post-hard-link
-        // conflict-check and rollback-unlink failures are isolated via
-        // `unverified_v1_manifests` in `resolve_version_location`.
-        self.local_fsync || self.inner.propagate_commit_error_after_success()
+        // Keep propagation policy immutable across concurrent commits sharing
+        // this handler (`Dataset::create_branch`): `local_fsync` failures
+        // always propagate, while per-manifest post-hard-link conflict-check
+        // and rollback-unlink failures are isolated via `unverified_v1_manifests`
+        // in `resolve_version_location`.
+        self.local_fsync() || self.inner().propagate_commit_error_after_success()
     }
 
     async fn resolve_latest_location(
@@ -2564,7 +2461,7 @@ impl CommitHandler for ReplayCommitHandler {
         base_path: &ObjectPath,
         object_store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
-        self.inner
+        self.inner()
             .resolve_latest_location(base_path, object_store)
             .await
     }
@@ -2575,9 +2472,14 @@ impl CommitHandler for ReplayCommitHandler {
         version: u64,
         object_store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
+        #[cfg(test)]
+        if version == 1 && matches!(self, Self::AtomicInitialVersion(_)) {
+            let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
+            test_hooks::pause_before_verify_v1_resolve(&target_dir).await;
+        }
         resolve_version_location_checked(
-            &self.inner,
-            &self.unverified_v1_manifests,
+            self.inner(),
+            self.unverified_v1_manifests(),
             base_path,
             version,
             object_store,
@@ -2592,7 +2494,7 @@ impl CommitHandler for ReplayCommitHandler {
         object_store: &Storage,
         naming_scheme: ManifestNamingScheme,
     ) -> lance_core::Result<bool> {
-        self.inner
+        self.inner()
             .version_exists(base_path, version, object_store, naming_scheme)
             .await
     }
@@ -2604,7 +2506,7 @@ impl CommitHandler for ReplayCommitHandler {
         path: &ObjectPath,
         object_store: &Storage,
     ) -> lance_core::Result<bool> {
-        self.inner
+        self.inner()
             .is_manifest_path_authoritative(base_path, version, path, object_store)
             .await
     }
@@ -2614,7 +2516,7 @@ impl CommitHandler for ReplayCommitHandler {
         base_path: &ObjectPath,
         object_store: &'a Storage,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
-        self.inner
+        self.inner()
             .list_detached_manifest_locations(base_path, object_store)
     }
 
@@ -2624,7 +2526,7 @@ impl CommitHandler for ReplayCommitHandler {
         object_store: &'a Storage,
         sorted_descending: bool,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
-        self.inner
+        self.inner()
             .list_manifest_locations(base_path, object_store, sorted_descending)
     }
 
@@ -2634,7 +2536,7 @@ impl CommitHandler for ReplayCommitHandler {
         object_store: &'a Storage,
         since_version: u64,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
-        self.inner
+        self.inner()
             .list_manifest_locations_since(base_path, object_store, since_version)
     }
 
@@ -2648,33 +2550,17 @@ impl CommitHandler for ReplayCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        self.pre_commit_check(manifest, base_path, object_store)
-            .await?;
-        let res = if self.create_only || manifest.version == 1 {
-            self.commit_initial_version(
-                manifest,
-                indices,
-                base_path,
-                object_store,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-            )
-            .await
-        } else {
-            self.inner
-                .commit(
-                    manifest,
-                    indices,
-                    base_path,
-                    object_store,
-                    manifest_writer,
-                    naming_scheme,
-                    transaction,
-                )
-                .await
-        };
-        self.handle_commit_result(res)
+        self.commit_inner(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            None,
+        )
+        .await
     }
 
     async fn commit_with_transaction_id(
@@ -2689,39 +2575,21 @@ impl CommitHandler for ReplayCommitHandler {
         transaction_uuid: &str,
         read_version: u64,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        self.pre_commit_check(manifest, base_path, object_store)
-            .await?;
-        let res = if self.create_only || manifest.version == 1 {
-            self.commit_initial_version(
-                manifest,
-                indices,
-                base_path,
-                object_store,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-            )
-            .await
-        } else {
-            self.inner
-                .commit_with_transaction_id(
-                    manifest,
-                    indices,
-                    base_path,
-                    object_store,
-                    manifest_writer,
-                    naming_scheme,
-                    transaction,
-                    transaction_uuid,
-                    read_version,
-                )
-                .await
-        };
-        self.handle_commit_result(res)
+        self.commit_inner(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            Some((transaction_uuid, read_version)),
+        )
+        .await
     }
 
     fn supports_predecessor_condition(&self) -> bool {
-        self.inner.supports_predecessor_condition()
+        self.inner().supports_predecessor_condition()
     }
 
     async fn resolve_latest_identity(
@@ -2729,7 +2597,7 @@ impl CommitHandler for ReplayCommitHandler {
         base_path: &ObjectPath,
         object_store: &Storage,
     ) -> lance_core::Result<Option<PredecessorIdentity>> {
-        self.inner
+        self.inner()
             .resolve_latest_identity(base_path, object_store)
             .await
     }
@@ -2740,7 +2608,7 @@ impl CommitHandler for ReplayCommitHandler {
         object_store: &Storage,
         version: u64,
     ) -> lance_core::Result<Option<PredecessorIdentity>> {
-        self.inner
+        self.inner()
             .resolve_identity(base_path, object_store, version)
             .await
     }
@@ -2751,13 +2619,13 @@ impl CommitHandler for ReplayCommitHandler {
         version: u64,
         identity: &str,
     ) -> lance_core::Result<()> {
-        self.inner
+        self.inner()
             .forget_version(base_path, version, identity)
             .await
     }
 
     async fn delete(&self, base_path: &ObjectPath) -> lance_core::Result<()> {
-        self.inner.delete(base_path).await
+        self.inner().delete(base_path).await
     }
 }
 
@@ -3699,18 +3567,19 @@ async fn run_staged_worker(
                 &target.resolved_store,
             )
             .await?;
-            let replay_handler: Arc<dyn CommitHandler> = Arc::new(ReplayCommitHandler {
-                inner: inner_handler,
-                create_only,
-                final_dir: target.final_dir.clone(),
-                created_parents: parent_chain.fsync_dirs.clone(),
-                first_existing_parent: parent_chain.first_existing.clone(),
-                local_fsync,
-                unverified_v1_manifests: Arc::new(UnverifiedV1Manifests::default()),
-                gate: gate.clone(),
-                #[cfg(test)]
-                table_name: table_name.clone(),
-            });
+            let replay_handler: Arc<dyn CommitHandler> =
+                Arc::new(LocalCommitHandler::Replay(ReplayCommitHandler {
+                    inner: inner_handler,
+                    create_only,
+                    final_dir: target.final_dir.clone(),
+                    created_parents: parent_chain.fsync_dirs.clone(),
+                    first_existing_parent: parent_chain.first_existing.clone(),
+                    local_fsync,
+                    unverified_v1_manifests: Arc::new(UnverifiedV1Manifests::default()),
+                    gate: gate.clone(),
+                    #[cfg(test)]
+                    table_name: table_name.clone(),
+                }));
 
             let mut replay_write_params = write_params;
             replay_write_params.commit_handler = Some(replay_handler);
