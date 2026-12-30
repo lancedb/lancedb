@@ -228,7 +228,7 @@ def _walk_blob_paths(schema: Iterable[pa.Field]) -> _SchemaBlobPaths:
     """Collect all three blob path lists in one pass over the schema.
 
     For each list, a matching field is recorded and not descended into, while
-    other struct and list fields are walked for nested matches.
+    other struct, list, and map fields are walked for nested matches.
     """
     blob_like: list[tuple[str, bool]] = []
     blob_v2: list[tuple[str, bool]] = []
@@ -278,6 +278,17 @@ def _walk_blob_paths(schema: Iterable[pa.Field]) -> _SchemaBlobPaths:
             ):
                 walk(
                     [field_type.value_field],
+                    path,
+                    True,
+                    child_like,
+                    child_v2,
+                    child_unrestored,
+                )
+            elif pa.types.is_map(field_type):
+                # Like list children, map entries have no single blob per
+                # row, so they are not row-addressable.
+                walk(
+                    [field_type.key_field, field_type.item_field],
                     path,
                     True,
                     child_like,
@@ -349,8 +360,8 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
     """Blob v2 paths with one blob addressable by table row id.
 
     ``fetch_blobs`` and the descriptor row-id ride-along address one blob per
-    row, so a blob inside a list container has no row-id slot and no fetch
-    path. Those columns still store and query as raw descriptors.
+    row, so a blob inside a list or map container has no row-id slot and no
+    fetch path. Those columns still store and query as raw descriptors.
     """
     return [
         path
