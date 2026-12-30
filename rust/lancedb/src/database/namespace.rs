@@ -331,8 +331,8 @@ impl LanceNamespaceDatabase {
             .map_err(|e| Error::Schema {
                 message: e.to_string(),
             })?;
-        let request_schema = super::inherit_managed_blob_policy(request_schema, &table_schema);
-        let request_lance_schema = lance_core::datatypes::Schema::try_from(request_schema.as_ref())
+        let request_schema = super::align_blobs_with_existing(request_schema, &table_schema)?;
+        let request_lance_schema = lance_core::datatypes::Schema::try_from(&request_schema)
             .map_err(|e| Error::Schema {
                 message: e.to_string(),
             })?;

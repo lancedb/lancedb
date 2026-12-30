@@ -991,7 +991,7 @@ impl ListingDatabase {
                 };
 
                 let table_schema = table.schema().await?;
-                let data_schema = super::inherit_managed_blob_policy(data_schema, &table_schema);
+                let data_schema = super::align_blobs_with_existing(data_schema, &table_schema)?;
                 if !super::matches_existing_schema(&data_schema, &table_schema) {
                     return Err(Error::Schema {
                         message: "Provided schema does not match existing table schema".to_string(),

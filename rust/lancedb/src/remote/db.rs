@@ -22,7 +22,7 @@ use crate::Error;
 use crate::database::{
     CloneTableRequest, CreateTableMode, CreateTableRequest, Database, DatabaseOptions,
     ExecuteQueryRequest, JobInfo, JobListFilter, OpenTableRequest, ReadConsistency,
-    TableNamesRequest, matches_existing_schema,
+    TableNamesRequest, align_blobs_with_existing, matches_existing_schema,
 };
 use crate::error::Result;
 use crate::function::{
@@ -1695,6 +1695,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                         let req = (callback)(req);
                         let table = self.open_table(req).await?;
                         let table_schema = table.schema().await?;
+                        let data_schema = align_blobs_with_existing(&data_schema, &table_schema)?;
 
                         if !matches_existing_schema(&data_schema, &table_schema) {
                             return Err(Error::Schema {
@@ -3601,6 +3602,43 @@ mod tests {
 
         assert!(matches!(open(true).await, Err(Error::Schema { message })
             if message == "Provided schema does not match existing table schema"));
+    }
+
+    #[tokio::test]
+    async fn test_create_table_exist_ok_with_legacy_blob_column() {
+        let image = Field::new("image", DataType::LargeBinary, true);
+        let legacy = image
+            .clone()
+            .with_metadata([("lance-encoding:blob".to_string(), "true".to_string())].into());
+        let mut stored = lance::datatypes::Field::try_from(&legacy).unwrap();
+        stored.promote_blob_v2().unwrap();
+        let description = serde_json::json!({
+            "version": 1,
+            "schema": lance::arrow::json::JsonSchema::try_from(&Schema::new(vec![
+                Field::from(&stored),
+            ])).unwrap(),
+        })
+        .to_string();
+        let db = super::RemoteDatabase::new_mock(move |request| {
+            let (status, body) = match request.url().path() {
+                "/v1/table/table1/create/" => (400, "Table table1 already exists".to_string()),
+                "/v1/table/table1/describe/" => (200, description.clone()),
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::builder().status(status).body(body).unwrap()
+        });
+        let conn = Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let open = |field| {
+            conn.create_empty_table("table1", Arc::new(Schema::new(vec![field])))
+                .mode(CreateTableMode::exist_ok(|b| b))
+                .execute()
+        };
+
+        open(legacy).await.unwrap();
+        assert!(matches!(open(image).await, Err(Error::Schema { .. })));
     }
 
     #[tokio::test]

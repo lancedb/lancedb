@@ -14,13 +14,12 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{Field, Schema};
 use lance::dataset::ReadParams;
 use lance_io::storage::StorageParams;
 use lance_namespace::LanceNamespace;
@@ -1109,20 +1108,32 @@ pub trait Database:
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
 }
 
-/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
-fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
-    if let (None, Some(policy)) = (
-        requested.metadata().get(MANAGED_BLOBS_META_KEY),
-        existing.metadata().get(MANAGED_BLOBS_META_KEY),
-    ) {
-        let mut schema = requested.clone();
+/// Describe the blob columns of an exist-ok request the way the existing table stores them.
+///
+/// Lance may store a legacy blob column as blob v2, so promote the requested columns that the
+/// table stores that way. An omitted Managed Blob policy is inherited from the table.
+pub(crate) fn align_blobs_with_existing(requested: &Schema, existing: &Schema) -> Result<Schema> {
+    let fields = requested
+        .fields()
+        .iter()
+        .map(|field| {
+            let stored = existing.field_with_name(field.name());
+            if !stored.is_ok_and(crate::blob::field_tree_has_blob_v2) {
+                return Ok(field.clone());
+            }
+            let mut promoted = lance::datatypes::Field::try_from(field.as_ref())?;
+            promoted.promote_blob_v2()?;
+            Ok(Arc::new(Field::from(&promoted)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut schema = Schema::new_with_metadata(fields, requested.metadata().clone());
+    if let Some(policy) = existing.metadata().get(MANAGED_BLOBS_META_KEY) {
         schema
             .metadata
-            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
-        Cow::Owned(schema)
-    } else {
-        Cow::Borrowed(requested)
+            .entry(MANAGED_BLOBS_META_KEY.to_owned())
+            .or_insert_with(|| policy.clone());
     }
+    Ok(schema)
 }
 
 /// Whether a table with the `existing` schema can be reopened by an exist-ok request.
