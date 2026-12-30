@@ -8,11 +8,13 @@ import ctypes
 import importlib
 import operator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple, Optional
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.ipc
+
+from .util import _format_field_path
 
 if TYPE_CHECKING:
     from lance.blob import BlobType as BlobType
@@ -224,7 +226,9 @@ _BLOB_PATHS_CACHE_SIZE = 32
 _BLOB_PATHS_EQUALITY_PROBES = 4
 
 
-def _walk_blob_paths(schema: Iterable[pa.Field]) -> _SchemaBlobPaths:
+def _walk_blob_paths(
+    schema: Iterable[pa.Field], *, quote_paths: bool = False
+) -> _SchemaBlobPaths:
     """Collect all three blob path lists in one pass over the schema.
 
     For each list, a matching field is recorded and not descended into, while
@@ -236,7 +240,8 @@ def _walk_blob_paths(schema: Iterable[pa.Field]) -> _SchemaBlobPaths:
 
     def walk(fields, prefix, has_list_ancestor, want_like, want_v2, want_unrestored):
         for field in fields:
-            path = f"{prefix}.{field.name}" if prefix else field.name
+            name = _format_field_path([field.name]) if quote_paths else field.name
+            path = f"{prefix}.{name}" if prefix else name
             field_type = field.type
             metadata = field.metadata
             is_extension = isinstance(field_type, pa.ExtensionType)
@@ -336,12 +341,21 @@ def blob_v2_column_paths(schema: pa.Schema) -> list[str]:
     return [path for path, _ in _schema_blob_paths(schema).blob_v2]
 
 
-def row_addressable_blob_paths(schema: pa.Schema) -> list[str]:
-    """Blob v1 and v2 paths with one blob addressable by table row id."""
+def row_addressable_blob_paths(
+    schema: pa.Schema, *, quote_paths: bool = False
+) -> list[str]:
+    """Blob v1 and v2 paths with one blob addressable by table row id.
+
+    Set ``quote_paths`` to quote field names that contain anything other than
+    letters, digits and underscores.
+    """
+    paths = (
+        _walk_blob_paths(schema, quote_paths=True)
+        if quote_paths
+        else _schema_blob_paths(schema)
+    )
     return [
-        path
-        for path, has_list_ancestor in _schema_blob_paths(schema).blob_like
-        if not has_list_ancestor
+        path for path, has_list_ancestor in paths.blob_like if not has_list_ancestor
     ]
 
 
@@ -362,6 +376,28 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
 def struct_field_names(struct_type: pa.StructType) -> list[str]:
     """The field names of a struct type. PyArrow 16 has no ``StructType.names``."""
     return [field.name for field in struct_type]
+
+
+def _type_contains_blob_v2(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` is a blob v2 extension type or contains one."""
+    if (
+        isinstance(arrow_type, pa.ExtensionType)
+        and arrow_type.extension_name == _BLOB_EXTENSION_NAME
+    ):
+        return True
+    if pa.types.is_struct(arrow_type):
+        return any(_type_contains_blob_v2(field.type) for field in arrow_type)
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        return _type_contains_blob_v2(arrow_type.value_type)
+    if pa.types.is_map(arrow_type):
+        return _type_contains_blob_v2(arrow_type.key_type) or _type_contains_blob_v2(
+            arrow_type.item_type
+        )
+    return False
 
 
 def type_contains_map(arrow_type: pa.DataType) -> bool:
@@ -580,14 +616,19 @@ def blob_array(payloads: Iterable[Optional[bytes]]) -> pa.ExtensionArray:
     return pa.ExtensionArray.from_storage(blob_type, storage)
 
 
-def _blob_uint64(value: object, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{what} must be an int, got {type(value).__name__}")
-    if value < 0:
+def _blob_uint64(value: Any, what: str) -> int:
+    type_error = f"{what} must be an int, got {type(value).__name__}"
+    if isinstance(value, (bool, np.bool_, np.timedelta64)):
+        raise TypeError(type_error)
+    try:
+        parsed = operator.index(value)
+    except TypeError:
+        raise TypeError(type_error) from None
+    if parsed < 0:
         raise ValueError(f"{what} must be non-negative")
-    if value > _UINT64_MAX:
+    if parsed > _UINT64_MAX:
         raise OverflowError(f"{what} must fit in a uint64")
-    return value
+    return parsed
 
 
 def blob_uri_array(

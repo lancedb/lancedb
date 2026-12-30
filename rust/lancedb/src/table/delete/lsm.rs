@@ -69,10 +69,11 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        Array, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
-        StringArray, StructArray,
+        Array, BinaryArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+        RecordBatchIterator, StringArray, StructArray,
     };
     use arrow_schema::{DataType, Field, Fields, Schema};
+    use datafusion_common::ScalarValue;
     use futures::TryStreamExt;
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
     use lance_index::scalar::FullTextSearchQuery;
@@ -412,6 +413,53 @@ mod tests {
             .unwrap();
         assert_eq!((res.num_deleted_rows, res.version), (3, 0));
         assert_eq!(rte_ids(&large).await, vec![5000]);
+    }
+
+    #[tokio::test]
+    async fn rte_delete_with_binary_primary_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let conn = connect(uri).execute().await.unwrap();
+        for dtype in [DataType::Binary, DataType::LargeBinary] {
+            let rows = |ids: &[i32]| {
+                let keys = BinaryArray::from_iter_values(ids.iter().map(|id| [0xff, *id as u8]));
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("k", dtype.clone(), false),
+                        Field::new("id", DataType::Int32, false),
+                    ])),
+                    vec![
+                        arrow_cast::cast(&keys, &dtype).unwrap(),
+                        Arc::new(Int32Array::from(ids.to_vec())),
+                    ],
+                )
+                .unwrap()
+            };
+            let name = format!("binary_{dtype}");
+            let table = open_rte_table(
+                &conn,
+                &name,
+                rows(&[1, 2, 3]),
+                Some("k"),
+                RTEWriteSpec::unsharded(),
+            )
+            .await;
+            // 3 updates a base row; 4..=6 live only in the active memtable.
+            upsert(&table, rows(&[3, 4, 5, 6])).await;
+
+            let deleted = table.delete("k IN (X'FF01', X'FF04', X'FF99')").await;
+            assert_eq!(deleted.unwrap().num_deleted_rows, 2);
+            assert_eq!(rte_ids(&table).await, vec![2, 3, 5, 6]);
+
+            let key = |id: u8| lit(ScalarValue::Binary(Some(vec![0xff, id])));
+            let deleted = table.delete(&is_in(col("k"), vec![key(3), key(5)])).await;
+            assert_eq!(deleted.unwrap().num_deleted_rows, 2);
+            assert_eq!(rte_ids(&table).await, vec![2, 6]);
+
+            table.close_rte_writers().await.unwrap();
+            let reopened = conn.open_table(&name).execute().await.unwrap();
+            assert_eq!(rte_ids(&reopened).await, vec![2, 6]);
+        }
     }
 
     #[tokio::test]

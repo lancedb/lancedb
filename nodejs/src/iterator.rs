@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use futures::StreamExt;
+use arrow_schema::SchemaRef;
+use futures::{StreamExt, lock::Mutex};
 use lancedb::arrow::SendableRecordBatchStream;
 use lancedb::ipc::batches_to_ipc_file;
 use napi::bindgen_prelude::*;
@@ -12,32 +13,48 @@ use crate::util::schema_to_buffer;
 /** Typescript-style Async Iterator over RecordBatches */
 #[napi]
 pub struct RecordBatchIterator {
-    inner: SendableRecordBatchStream,
+    schema: SchemaRef,
+    /// `None` once the stream has ended or was closed.
+    inner: Mutex<Option<SendableRecordBatchStream>>,
 }
 
 #[napi]
 impl RecordBatchIterator {
     pub(crate) fn new(inner: SendableRecordBatchStream) -> Self {
-        Self { inner }
+        Self {
+            schema: inner.schema(),
+            inner: Mutex::new(Some(inner)),
+        }
     }
 
     /// Return the executed stream's output schema as an Arrow IPC file.
     #[napi]
     pub fn schema(&self) -> napi::Result<Buffer> {
-        schema_to_buffer(&self.inner.schema())
+        schema_to_buffer(&self.schema)
     }
 
     #[napi(catch_unwind)]
-    pub async unsafe fn next(&mut self) -> napi::Result<Option<Buffer>> {
-        if let Some(rst) = self.inner.next().await {
-            let batch = rst.map_err(|e| crate::error::convert_error(&e))?;
-            batches_to_ipc_file(&[batch])
-                .map_err(|e| crate::error::convert_error(&e))
-                .map(|buf| Some(Buffer::from(buf)))
-        } else {
-            // We are done with the stream.
-            Ok(None)
-        }
+    pub async fn next(&self) -> napi::Result<Option<Buffer>> {
+        let mut inner = self.inner.lock().await;
+        // Put the stream back only after a good batch, so that the end, an error
+        // or a panic releases it.
+        let Some(mut stream) = inner.take() else {
+            return Ok(None);
+        };
+        let Some(batch) = stream.next().await else {
+            return Ok(None);
+        };
+        let batch = batch.map_err(|e| crate::error::convert_error(&e))?;
+        let buf = batches_to_ipc_file(&[batch]).map_err(|e| crate::error::convert_error(&e))?;
+        *inner = Some(stream);
+        Ok(Some(Buffer::from(buf)))
+    }
+
+    /// Release the stream and the files it holds open. Later reads return no more batches.
+    #[napi(catch_unwind)]
+    pub async fn close(&self) -> napi::Result<()> {
+        self.inner.lock().await.take();
+        Ok(())
     }
 }
 

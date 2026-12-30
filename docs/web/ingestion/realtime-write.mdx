@@ -247,8 +247,9 @@ immediately hidden on [RTE-enabled reads](/search/realtime-read), and return
 the count of live rows removed. On Embedded:
 
 - Supported primary-key types are signed and unsigned integers (`Int8`–`Int64`,
-  `UInt8`–`UInt64`), UTF-8 strings (`Utf8`, `LargeUtf8`, `Utf8View`), and
-  `Boolean`.
+  `UInt8`–`UInt64`), UTF-8 strings (`Utf8`, `LargeUtf8`, `Utf8View`), binary
+  (`Binary`, `LargeBinary`), and `Boolean`. Write a binary key as a hex literal,
+  such as `pk = X'0A1B'`.
 - Memtable mode (`enable_memtable = true`, the default) is required; WAL-only
   mode does not support deletes.
 - On a sharded table (`bucket` or `identity`), the sharding column must be part

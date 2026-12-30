@@ -132,7 +132,7 @@ export class MRRReranker {
    * `weightFts`) and sorted by descending `_relevance_score`, then ascending
    * `_rowid`. By default the first occurrence supplies each row's data. Pass
    * `{ deduplicate: false }` to keep every occurrence with its fused score.
-   * When `returnScore` is `"relevance"`, `_distance` and `_score` are dropped.
+   * When `returnScore` is `"relevance"`, `_distance` is dropped.
    *
    * @example
    * ```ts

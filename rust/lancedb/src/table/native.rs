@@ -1938,7 +1938,15 @@ impl BaseTable for NativeTable {
     async fn drop_index(&self, index_name: &str) -> Result<()> {
         let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         dataset.drop_index(index_name).await?;
-        self.dataset.update(dataset);
+        self.dataset.update(dataset.clone());
+        // A writer already open keeps building index files for the dropped index
+        // on every later flush unless its maintained index set is refreshed.
+        // Do not wait for the outgoing memtable flush: it still holds every
+        // surviving index, so dropping cannot make reads wait on flush retries.
+        self.dataset
+            .shard_writer()
+            .refresh_maintained_indexes_no_wait(&dataset)
+            .await;
         Ok(())
     }
 

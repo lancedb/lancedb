@@ -83,6 +83,10 @@ impl SqlClient {
         let fields = body.as_object_mut().unwrap();
         fields.remove("name");
         fields.remove("exist_ok");
+        if let Some(seconds) = options.inline_init_timeout_seconds {
+            crate::function::validate_inline_init_timeout(seconds)?;
+            fields.insert("inline_init_timeout_seconds".into(), seconds.into());
+        }
         if let Some(stability) = options.result_stability {
             fields.insert("result_stability".into(), serde_json::json!(stability));
         }

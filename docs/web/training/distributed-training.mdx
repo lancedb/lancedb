@@ -25,7 +25,7 @@ Other concepts, such as read batch size and `num_workers`, are introduced in [Py
 
 ## Parallelism & Elasticity {#parallelism-and-elasticity}
 
-When loading data, `StreamingDataset` partitions the source dataset among disjoint parallel threads called **splits**. Each rank is allocated a contiguous group of splits, and each DataLoader worker associated to a rank gets a contiguous subgroup of its rank's splits.
+When loading data, `StreamingDataset` partitions the source dataset among disjoint parallel threads called **splits**. By default, each rank is allocated a contiguous group of splits, and each DataLoader worker associated to a rank gets a contiguous subgroup of its rank's splits.
 
 If using `shuffle=False`, data is allocated to splits naively in ordered contiguous blocks of equal size. With `shuffle=True`
 (the default), the rows of the source dataset are shuffled and distributed among splits such that each split receives the same
@@ -40,8 +40,9 @@ and `epoch`.
 
 The following constraints apply:
 
-- `num_splits` must be divisible by `world_size`.
-- With DataLoader worker processes, `num_splits` must be divisible by `world_size * num_workers`.
+- `num_splits` must be divisible by `world_size`, unless you [assign splits to ranks yourself](#split-ranks).
+- With DataLoader worker processes, `num_splits` must be divisible by `world_size * num_workers`. If you
+  assign splits to ranks yourself, `num_workers` must instead divide the number of splits of every rank.
 - For the same samples to form each global training step across topologies, `global_batch_size` must be a multiple of
   `num_splits`.
 - The filtered row count must be at least `num_splits`. If it is not evenly divisible by `num_splits`, up to
@@ -76,6 +77,90 @@ ds = StreamingDataset(
 
 for sample in ds:
     train_step(sample)
+```
+</CodeGroup>
+
+## Assigning splits to ranks {#split-ranks}
+
+If `num_splits` is not divisible by `world_size`, `StreamingDataset` raises an error that lists the world sizes that
+`num_splits` supports. To run on another size anyway, for example to resume a job with $8$ splits on the $6$ GPUs that are
+left, pass `split_ranks`. Entry `i` is the rank that reads split `i`, and every rank needs at least one split:
+
+<CodeGroup>
+```py Python icon=Python
+world_size = 6
+split_ranks = [0, 0, 1, 1, 2, 3, 4, 5]
+dataset = StreamingDataset(
+    table,
+    num_splits=8,
+    shuffle_seed=42,
+    epoch=current_epoch,
+    rank=rank,
+    world_size=world_size,
+    split_ranks=split_ranks,
+)
+
+# Ranks 0 and 1 read two splits, so they need twice the batch size.
+global_batch_size = 48
+batch_size = global_batch_size * split_ranks.count(rank) // len(split_ranks)
+loader = StreamingDataLoader(dataset, batch_size=batch_size)
+
+for batch in loader:
+    # DDP averages gradients over ranks, so weight the loss by the batch size.
+    loss = compute_loss(batch) * batch_size * world_size / global_batch_size
+    loss.backward()
+```
+</CodeGroup>
+
+Ranks with more splits read more rows. With batch sizes in proportion to the number of splits, every rank takes the same
+number of steps and each global step holds the same rows as before. With equal batch sizes, ranks finish at different
+steps, which can hang synchronous training. If every rank must have the same batch size, use a `num_splits` that is
+divisible by every world size you plan to use.
+
+With DataLoader workers, use the same `num_workers` on every rank, and make sure it divides the number of splits of every
+rank. In the example above, ranks 2 to 5 read one split, so `num_workers` can be at most 1. A different `num_workers` per
+rank can make ranks finish at different steps, even with proportional batch sizes.
+
+If you omit `rank` and `world_size`, initialize `torch.distributed` before you create a dataset with `split_ranks`.
+
+## Choosing the rank {#choosing-the-rank}
+
+Pass `rank` and `world_size` together, or omit both. When both are omitted, `StreamingDataset` uses the default
+`torch.distributed` process group. If no group is initialized, it reads the whole table in one process. Passing only
+one of them in a job with more than one rank raises an error, at the latest when iteration starts.
+
+Pass the same integer `shuffle_seed` on every rank. With `shuffle_seed=None`, each rank draws its own random seed, so
+ranks can read the same rows and skip others. When shuffling on more than one rank, this raises an error if `rank` and
+`world_size` are omitted, and emits a warning if they are passed.
+
+If you pass `split_strategy` or `permutation_table`, every rank must use the same plan. Pass a fixed seed to each random
+step that builds it, such as `split_random(fixed=48, seed=42)`, or share one persisted plan. Differing plans are not
+detected, and ranks can then read the same rows and skip others.
+
+Pass `rank` and `world_size` explicitly in these cases:
+
+- **Tensor or pipeline parallelism.** The default group counts every GPU, but GPUs that work on the same batch must
+  read the same rows. Pass the rank and size of the data-parallel group, such as `rank=dist.get_rank(dp_group)` and
+  `world_size=dist.get_world_size(dp_group)`.
+- **A rank needs the whole table**, for example to evaluate on each GPU or only on rank 0. Pass `rank=0, world_size=1`.
+  Otherwise, evaluating only on rank 0 reads just that rank's share.
+- **Hugging Face Accelerate and `Trainer`.** `Accelerator.prepare()` splits the data among ranks itself, and
+  `Trainer` always calls it. Pass `rank=0, world_size=1` so that the data is split only once, and the same integer
+  `shuffle_seed` on every rank. Omitting both `rank` and `world_size` raises an error when an `Accelerator` is active on
+  more than one rank.
+
+`StreamingDataset` has no length, so set the number of training steps yourself. For `Trainer`, set `max_steps`:
+
+<CodeGroup>
+```py Python icon=Python
+from transformers import Trainer, TrainingArguments
+
+train_dataset = StreamingDataset(
+    table, num_splits=48, shuffle_seed=42, rank=0, world_size=1
+)
+args = TrainingArguments(output_dir="out", max_steps=10_000)
+trainer = Trainer(model=model, args=args, train_dataset=train_dataset)
+trainer.train()
 ```
 </CodeGroup>
 

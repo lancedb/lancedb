@@ -17,6 +17,7 @@ import base64
 import collections.abc
 import copy
 import dataclasses
+import dis
 import enum
 import functools
 import hashlib
@@ -67,6 +68,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     conint,
     field_validator,
     model_validator,
@@ -96,6 +98,7 @@ _UInt32 = conint(strict=True, ge=0, le=2**32 - 1)
 _PositiveUInt32 = conint(strict=True, ge=1, le=2**32 - 1)
 _UInt64 = conint(strict=True, ge=0, le=2**64 - 1)
 _PositiveUInt64 = conint(strict=True, ge=1, le=2**64 - 1)
+_InlineInitTimeoutSeconds = conint(strict=True, ge=1, le=1200)
 _FunctionResultStability = Literal["per_call", "input_and_context"]
 _UNSET_RESULT_STABILITY = object()
 _WORKER_MODULE_SOURCE = False
@@ -899,10 +902,9 @@ class FunctionVersion(_RemoteValue):
     Column/MV creation and refresh can override it independently of the
     per-worker ``gpu_count`` in the requested runtime.
 
-    ``batch_size``, ``max_concurrency``, ``row_timeout_seconds``, and
-    ``result_stability`` retain the execution controls reported by the
-    catalog. They are ``None`` for versions registered before the
-    corresponding declaration.
+    ``batch_size``, ``max_concurrency``, ``row_timeout_seconds``,
+    ``inline_init_timeout_seconds``, and ``result_stability`` retain the
+    execution controls reported by the catalog. Missing settings are ``None``.
 
     ``runtime`` contains the requested runtime fields exposed by the SDK.
     The canonical runtime identity comes from ``runtime_digest``.
@@ -938,6 +940,7 @@ class FunctionVersion(_RemoteValue):
     total_memory_bytes: Optional[_PositiveUInt64] = None
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
+    inline_init_timeout_seconds: Optional[_InlineInitTimeoutSeconds] = None
     result_stability: Optional[str] = None
     runtime: Optional[RequestedPythonRuntime] = None
     resolved_environment: Optional[ResolvedEnvironment] = None
@@ -1134,6 +1137,7 @@ class FunctionRegistrationRequest(_RemoteValue):
     total_memory_bytes: Optional[_PositiveUInt64] = None
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
+    inline_init_timeout_seconds: Optional[_InlineInitTimeoutSeconds] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
     error_classification: Optional[FunctionErrorClassification] = None
     result_stability: Optional[_FunctionResultStability] = None
@@ -2904,6 +2908,29 @@ def _loaded_submodules(
     return found
 
 
+def _read_before_assigned(module_source: str) -> set[str]:
+    """Names that a class body reads before it assigns them, as in
+    `limit: int = limit`. The first of these is the value in the module."""
+    found: set[str] = set()
+    pending = [compile(module_source, "<function>", "exec", dont_inherit=True)]
+    while pending:
+        code = pending.pop()
+        pending += [c for c in code.co_consts if isinstance(c, types.CodeType)]
+        if code.co_flags & inspect.CO_OPTIMIZED or code.co_name == "<module>":
+            continue  # not a class body
+        read: set[str] = set()
+        assigned: set[str] = set()
+        for instruction in dis.get_instructions(code):
+            if instruction.opname == "STORE_NAME":
+                assigned.add(instruction.argval)
+            elif instruction.opname == "LOAD_NAME" and (
+                instruction.argval not in assigned
+            ):
+                read.add(instruction.argval)
+        found |= read & assigned
+    return found
+
+
 def _module_references(module_source: str) -> set[str]:
     """Names `module_source` loads from module scope, by Python's own scope
     analysis on the exact text that ships: loads inside any definition, plus
@@ -2920,7 +2947,7 @@ def _module_references(module_source: str) -> set[str]:
         for child in table.get_children():
             visit(child, found)
 
-    found: set[str] = set()
+    found = _read_before_assigned(module_source)
     module = symtable.symtable(module_source, "<function>", "exec")
     for symbol in module.get_symbols():
         if (
@@ -2936,6 +2963,22 @@ def _module_references(module_source: str) -> set[str]:
 
 # A quoted type never names a global that holds one of these.
 _PLAIN_DATA = (str, bytes, int, float, tuple, list, dict, set, frozenset)
+
+
+def _uses_type_adapter(
+    definition: Union[ast.FunctionDef, ast.ClassDef], namespace: Mapping[str, Any]
+) -> bool:
+    """Whether the code names Pydantic's `TypeAdapter`, which reads the fields of
+    dataclasses and typed dicts, also those that are in no model."""
+    for node in ast.walk(definition):
+        if isinstance(node, ast.Name):
+            if namespace.get(node.id) is TypeAdapter:
+                return True
+        elif isinstance(node, (ast.Attribute, ast.alias)):
+            name = node.attr if isinstance(node, ast.Attribute) else node.name
+            if name == "TypeAdapter":
+                return True
+    return False
 
 
 def _strings_are_types(generic: Any) -> bool:
@@ -2976,6 +3019,8 @@ def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, An
 
 def _has_typed_fields(cls: Any) -> bool:
     """Whether Pydantic reads the annotations of `cls` in a field of a model."""
+    if inspect.isfunction(cls):
+        return True  # it may serialize the field, and then gives the type of that
     return inspect.isclass(cls) and (
         dataclasses.is_dataclass(cls)
         or hasattr(cls, "__total__")  # a typed dict
@@ -2983,9 +3028,34 @@ def _has_typed_fields(cls: Any) -> bool:
     )
 
 
+def _field_annotations(
+    cls: Any, definition: Union[ast.FunctionDef, ast.ClassDef]
+) -> list[ast.expr]:
+    """The annotations of fields, and of what computed fields and serializers return."""
+    if isinstance(definition, ast.FunctionDef):
+        return [definition.returns] if definition.returns else []
+    decorators = vars(cls).get("__pydantic_decorators__")
+    computed: set[str] = set()
+    if decorators is not None:
+        computed.update(decorators.computed_fields)
+        computed.update(decorators.field_serializers)
+        computed.update(decorators.model_serializers)
+    annotations = []
+    for statement in definition.body:
+        if isinstance(statement, ast.AnnAssign):
+            annotations.append(statement.annotation)
+        elif (
+            isinstance(statement, ast.FunctionDef)
+            and statement.returns
+            and _class_attribute(statement.name, definition) in computed
+        ):
+            annotations.append(statement.returns)
+    return annotations
+
+
 def _field_type_references(
-    cls: type,
-    definition: ast.ClassDef,
+    cls: Any,
+    definition: Union[ast.FunctionDef, ast.ClassDef],
     namespace: Mapping[str, Any],
     *,
     in_model: bool = False,
@@ -3054,9 +3124,8 @@ def _field_type_references(
         elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
             visit_value(node)
 
-    for statement in definition.body:
-        if isinstance(statement, ast.AnnAssign):
-            visit_type(statement.annotation)
+    for annotation in _field_annotations(cls, definition):
+        visit_type(annotation)
     found &= namespace.keys()
     if pydantic:
         return found
@@ -3072,11 +3141,10 @@ def _field_type_references(
     }
 
 
-def _class_attribute(target: ast.expr, definition: ast.ClassDef) -> str | None:
-    """The name that the class has for `target`. Python renames private ones."""
-    name = target.id if isinstance(target, ast.Name) else None
+def _class_attribute(name: str, definition: ast.ClassDef) -> str:
+    """The attribute that `name` is in the class. Python renames private ones."""
     owner = definition.name.lstrip("_")
-    if name and owner and name.startswith("__") and not name.endswith("__"):
+    if owner and name.startswith("__") and not name.endswith("__"):
         return f"_{owner}{name}"
     return name
 
@@ -3118,7 +3186,11 @@ def _restore_field_markers(
         else:
             continue
         # In a script that postpones annotations too, some of these are fields.
-        if _class_attribute(statement.target, definition) in fields:
+        target = statement.target
+        if (
+            isinstance(target, ast.Name)
+            and _class_attribute(target.id, definition) in fields
+        ):
             continue
         if owner is not None and owner is not module:
             while namespace.get(name, marker) is not marker:
@@ -3605,6 +3677,19 @@ def _public_module(module_name: str, qualname: str, value: Any) -> str:
     return module_name
 
 
+def _bound_method_import(value: Any) -> Optional[tuple[str, str]]:
+    """The module and name to import `value` from if it is a function such as
+    `random.randint`, a method that its module keeps under a name of its own."""
+    if isinstance(value, (types.MethodType, types.BuiltinMethodType)):
+        for module_name in (value.__module__, type(value.__self__).__module__):
+            module = sys.modules.get(module_name)
+            if module is not None and module_name != "__main__":
+                for name, member in vars(module).items():
+                    if member is value:
+                        return module_name, name
+    return None
+
+
 def _pydantic_type_name(value: Any) -> Optional[str]:
     """The name of a Pydantic type such as `PositiveInt`. These are `Annotated`
     types, which don't know their own name or module."""
@@ -3879,6 +3964,8 @@ class _SourcePackager:
             )
         # Code that uses a type alias as a value mostly gives it to Pydantic.
         nested = references & self._alias_names.keys()
+        if _uses_type_adapter(definition, namespace):
+            nested |= references
         if hasattr(target, "__pydantic_validator__"):
             nested |= field_types
         self._bind_nested_field_types(nested, definition, namespace)
@@ -4003,7 +4090,12 @@ class _SourcePackager:
             for submodule in sorted(_loaded_submodules(definition, name, value)):
                 self._support_module(submodule)
 
-    def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
+    def _bind_field_type(
+        self,
+        name: str,
+        value: Any,
+        definition: Union[ast.FunctionDef, ast.ClassDef],
+    ) -> None:
         """Bind a name from a field annotation, or leave it out if it cannot be
         packaged: the class may not need it."""
         state = {key: copy.copy(value) for key, value in vars(self).items()}
@@ -4275,6 +4367,11 @@ class _SourcePackager:
                 module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
+        method = _bound_method_import(value)
+        if method is not None:
+            module_name, method_name = method
+            self._require_importable(module_name)
+            return f"from {module_name} import {method_name} as {name}"
         pydantic_name = _pydantic_type_name(value)
         if pydantic_name is not None:
             self._require_importable("pydantic")
@@ -4777,6 +4874,7 @@ class _FunctionOptions(TypedDict, total=False):
     batch_size: Optional[int]
     max_concurrency: Optional[int]
     row_timeout_seconds: Optional[float]
+    inline_init_timeout_seconds: Optional[int]
     retry_policy: Optional[FunctionRetryPolicy]
     error_classification: Optional[FunctionErrorClassification]
     result_stability: _FunctionResultStability
@@ -4968,6 +5066,7 @@ class FunctionDefinition:
         batch_size: Optional[int] = None,
         max_concurrency: Optional[int] = None,
         row_timeout_seconds: Optional[float] = None,
+        inline_init_timeout_seconds: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_classification: Optional[FunctionErrorClassification] = None,
         result_stability: Optional[_FunctionResultStability] = None,
@@ -5199,6 +5298,7 @@ class FunctionDefinition:
             total_memory_bytes=total_memory_bytes,
             total_gpu_count=total_gpu_count,
             row_timeout_seconds=row_timeout_seconds,
+            inline_init_timeout_seconds=inline_init_timeout_seconds,
             retry_policy=retry_policy,
             error_classification=error_classification,
             result_stability=result_stability,
@@ -5429,6 +5529,7 @@ def function(
     batch_size: Optional[int] = None,
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
+    inline_init_timeout_seconds: Optional[int] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
     error_classification: Optional[FunctionErrorClassification] = None,
     result_stability: _FunctionResultStability = cast(
@@ -5696,6 +5797,11 @@ def function(
         execution. Must be between 1 and 4294967295. A refresh can override
         this default for that execution only. Omitting it preserves the
         existing behavior. This is not an account-wide quota.
+    inline_init_timeout_seconds : int, optional
+        Deadline in seconds for cold initialization of an inline Python
+        Function, including class construction. Accepts integers from 1 to
+        1200. Enterprise defaults to 1200 seconds when omitted. Queue time,
+        per-call execution and refresh initialization have separate deadlines.
     row_timeout_seconds : float, optional
         Positive, finite deadline in seconds for each Python call: one row for
         scalar Functions and one batch for vectorized Functions. This does not
@@ -5890,6 +5996,7 @@ def function(
             batch_size=batch_size,
             max_concurrency=max_concurrency,
             row_timeout_seconds=row_timeout_seconds,
+            inline_init_timeout_seconds=inline_init_timeout_seconds,
             retry_policy=retry_policy,
             error_classification=error_classification,
             result_stability=declared_stability,

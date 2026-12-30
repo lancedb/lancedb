@@ -517,15 +517,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-convert"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d416feee97712e43152cd42874de162b8f9b77295b1c85e5d92725cc8310bae"
-dependencies = [
- "async-trait",
-]
-
-[[package]]
 name = "async-ffi"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -540,31 +531,6 @@ dependencies = [
  "event-listener",
  "event-listener-strategy",
  "pin-project-lite",
-]
-
-[[package]]
-name = "async-openai"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11e97f9c5e0ee3260caee9700ba1bb61a6fdc34d2b6786a31e018c5de5198491"
-dependencies = [
- "async-convert",
- "backoff",
- "base64 0.22.1",
- "bytes",
- "derive_builder",
- "futures",
- "rand 0.8.6",
- "reqwest 0.12.28",
- "reqwest-eventsource",
- "secrecy",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -1293,12 +1259,9 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b62ddb9cb1ec0a098ad4bbf9344d0713fa193ae1a80af55febcff2627b6a00c1"
 dependencies = [
- "futures-core",
  "getrandom 0.2.17",
  "instant",
- "pin-project-lite",
  "rand 0.8.6",
- "tokio",
 ]
 
 [[package]]
@@ -3617,17 +3580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom 7.1.3",
- "pin-project-lite",
-]
-
-[[package]]
 name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3930,8 +3882,8 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -5441,8 +5393,8 @@ checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
 name = "lance"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5522,8 +5474,8 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5548,8 +5500,8 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -5558,8 +5510,8 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5599,9 +5551,10 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
+ "arc-swap",
  "arrow",
  "arrow-array",
  "arrow-buffer",
@@ -5632,8 +5585,8 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5662,8 +5615,8 @@ dependencies = [
 
 [[package]]
 name = "lance-datagen"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5680,8 +5633,8 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5690,8 +5643,8 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5720,13 +5673,13 @@ dependencies = [
  "tokio",
  "tracing",
  "xxhash-rust",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "lance-file"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5757,8 +5710,8 @@ dependencies = [
 
 [[package]]
 name = "lance-geo"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5790,8 +5743,8 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5799,6 +5752,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-ord",
+ "arrow-row",
  "arrow-schema",
  "arrow-select",
  "async-channel",
@@ -5864,8 +5818,8 @@ dependencies = [
 
 [[package]]
 name = "lance-index-core"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5890,8 +5844,8 @@ dependencies = [
 
 [[package]]
 name = "lance-index-utils"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "lance-index-core",
  "lance-select",
@@ -5899,8 +5853,8 @@ dependencies = [
 
 [[package]]
 name = "lance-io"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5939,9 +5893,11 @@ dependencies = [
  "reqsign-google",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
  "uuid",
@@ -5950,8 +5906,8 @@ dependencies = [
 
 [[package]]
 name = "lance-io-ffi"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5967,8 +5923,8 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -5985,8 +5941,8 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "argminmax 0.7.1",
  "arrow-array",
@@ -6002,8 +5958,8 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6018,8 +5974,8 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-impls"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -6073,8 +6029,8 @@ dependencies = [
 
 [[package]]
 name = "lance-select"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6088,8 +6044,8 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -6132,8 +6088,8 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6179,8 +6135,8 @@ dependencies = [
 
 [[package]]
 name = "lance-testing"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -6193,8 +6149,8 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "17.0.0-beta.5"
-source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.5#1aaaa4a1173883511d534d6d7d028d837b73074f"
+version = "17.0.0-beta.7"
+source = "git+https://github.com/lance-format/lance.git?tag=v17.0.0-beta.7#c42c7ce34da77fba6c601e5141944cca134bcf6e"
 dependencies = [
  "frostem",
  "icu_properties",
@@ -6208,7 +6164,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb"
-version = "0.43.0-beta.16"
+version = "0.43.0-beta.18"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6222,7 +6178,6 @@ dependencies = [
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
- "async-openai",
  "async-trait",
  "aws-config",
  "aws-sdk-bedrockruntime",
@@ -6231,6 +6186,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-runtime",
  "aws-smithy-types",
+ "backoff",
  "base64 0.22.1",
  "bytes",
  "candle-core",
@@ -6325,7 +6281,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb-cli"
-version = "0.43.0-beta.16"
+version = "0.43.0-beta.18"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -6370,7 +6326,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb-nodejs"
-version = "0.43.0-beta.16"
+version = "0.43.0-beta.18"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6402,7 +6358,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb-python"
-version = "0.43.0-beta.16"
+version = "0.43.0-beta.18"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -9988,22 +9944,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reqwest-eventsource"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "632c55746dbb44275691640e7b40c907c16a2dc1a5842aa98aaec90da6ec6bde"
-dependencies = [
- "eventsource-stream",
- "futures-core",
- "futures-timer",
- "mime",
- "nom 7.1.3",
- "pin-project-lite",
- "reqwest 0.12.28",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "reqwest-middleware"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10443,16 +10383,6 @@ dependencies = [
  "der 0.8.3",
  "hybrid-array",
  "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "secrecy"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd1c54ea06cfd2f6b63219704de0b9b4f72dcc2b8fdef820be6cd799780e91e"
-dependencies = [
- "serde",
  "zeroize",
 ]
 
@@ -13364,11 +13294,11 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.3"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
- "zstd-safe 8.2.0",
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -13382,9 +13312,9 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "8.2.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]

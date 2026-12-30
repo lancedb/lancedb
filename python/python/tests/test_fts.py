@@ -404,6 +404,24 @@ def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score)
     assert positions == {0: [0], 1: [1], 2: None, 3: [1]}
     assert result.schema.field("_doc_index").nullable
 
+    # The columns don't depend on whether both searches match a row.
+    def search(word):
+        return (
+            table.search(query_type="hybrid")
+            .vector([0.0, 0.0])
+            .text(MatchQuery(word, "docs", document_granularity=granularity))
+            .rerank(reranker(return_score=return_score))
+        )
+
+    no_text_match = search("missing").to_arrow()
+    no_vector_match = search("alpha").distance_range(lower_bound=100.0).to_arrow()
+    assert no_text_match["_doc_index"].to_pylist() == [None] * 4
+    assert no_vector_match["_doc_index"].null_count == 0
+    for one_sided in (no_text_match, no_vector_match):
+        assert len(one_sided) > 0
+        assert set(one_sided.schema.names) == set(result.schema.names)
+        assert one_sided.schema.field("_doc_index") == result.schema.field("_doc_index")
+
 
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):

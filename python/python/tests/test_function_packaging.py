@@ -2882,6 +2882,41 @@ def test_shared_helpers_construct_state_on_every_path(tmp_path, helper_package):
         assert result.stdout.strip() == "([[2.0], [3.0]], 1, 5)"
 
 
+def test_functions_import_the_methods_that_modules_expose(helper_package):
+    """`random.randint` is a method of an object inside its module."""
+    module = helper_package(
+        "fx_module_methods",
+        {
+            "__init__.py": """
+                import random
+                from calendar import month as show_month
+                from random import randint as pick
+                from random import random as fraction
+                from lancedb.functions import function
+
+                own_pick = random.Random(3).randint
+
+                @function
+                def roll(value: int) -> str:
+                    assert 0 <= fraction() < 1
+                    return f"{pick(value, value)} {show_month(2026, value).strip()}"
+
+                def roll_own(value: int) -> int:
+                    return own_pick(value, value)
+                """
+        },
+    )
+    source = artifact(module.roll).decode()
+    assert "from random import randint as pick" in source
+    assert "from calendar import month as show_month" in source
+    namespace = {}
+    exec(source, namespace)
+    assert namespace["roll"](7) == module.roll(7)
+
+    with pytest.raises(TypeError, match="of type method in 'own_pick'"):
+        function(module.roll_own)
+
+
 def test_main_functions_load_the_submodules_they_use(tmp_path):
     """`import shop.text.case` binds only `shop`, which doesn't load the rest."""
     package = tmp_path / "shop" / "text"
@@ -3745,6 +3780,88 @@ def test_main_class_fields_do_not_capture_strings(tmp_path):
         assert result.stdout.strip() == expected
 
 
+def test_main_models_keep_the_names_serializers_return(tmp_path):
+    """Pydantic also reads what computed fields and serializers return."""
+    script = tmp_path / "serializers.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from datetime import date
+            from decimal import Decimal
+            from fractions import Fraction
+            from typing import Annotated, Any, Optional
+            from uuid import UUID
+
+            from lancedb import function
+            from pydantic import BaseModel, PlainSerializer, computed_field
+            from pydantic import field_serializer, model_serializer
+
+            Secret = "not captured"
+
+
+            class Total(BaseModel):
+                value: int
+
+                @model_serializer
+                def dump(self) -> dict[str, Any]:
+                    return {"total": self.value}
+
+
+            def double(value: int) -> Optional[Decimal]:
+                return Decimal(value * 2)
+
+
+            class Item(BaseModel):
+                day: int
+                price: Annotated[int, PlainSerializer(double)]
+
+                @computed_field
+                @property
+                def total(self) -> "Total":
+                    return Total(value=self.price)
+
+                @field_serializer("day")
+                def __as_date(self, day) -> date | tuple[UUID, ...]:
+                    return date(2024, 1, day)
+
+                def plain(self) -> Fraction:
+                    return "Secret"
+
+
+            @function
+            def dumped(value: int) -> str:
+                return Item(day=value, price=value).model_dump_json()
+
+
+            print(dumped(7))
+            content = dumped.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert json.loads(expected) == {
+        "day": "2024-01-07",
+        "price": "14",
+        "total": {"total": 7},
+    }
+    assert "not captured" not in source
+    assert "import Fraction" not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(dumped(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
     """Pydantic also resolves the annotations of the dataclasses, typed dicts and named
     tuples in a model, and of the types in those."""
@@ -3831,6 +3948,70 @@ def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
 
     probe = tmp_path / "probe.py"
     probe.write_text(f"{ordered}\nprint(ordered(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(
+    ("statement", "adapter"),
+    [
+        ("from pydantic import TypeAdapter as Adapter", "Adapter"),
+        ("import pydantic", "pydantic.TypeAdapter"),
+    ],
+)
+def test_main_type_adapters_keep_the_names_field_types_need(
+    tmp_path, statement, adapter
+):
+    script = tmp_path / "adapters.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import base64
+            from dataclasses import dataclass
+            from decimal import Decimal
+            from typing import Optional
+            from uuid import UUID
+
+            from lancedb import function
+            {statement}
+
+
+            @dataclass
+            class Price:
+                amount: Decimal
+
+
+            @dataclass
+            class Item:
+                price: Price
+                id: Optional[UUID] = None
+
+
+            @function
+            def parsed(value: str) -> str:
+                items = {adapter}(list[Item]).validate_json(value)
+                return str(items)
+
+
+            print(parsed('[{{"price": {{"amount": "1.5"}}}}]'))
+            content = parsed.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "Decimal('1.5')" in expected
+
+    probe = tmp_path / "probe.py"
+    call = """print(parsed('[{"price": {"amount": "1.5"}}]'))"""
+    probe.write_text(f"{source}\n{call}\n")
     result = subprocess.run(
         [sys.executable, str(probe)], capture_output=True, text=True
     )
@@ -4360,6 +4541,61 @@ def test_udf_alias_warns_and_packages_like_function(helper_package):
         assert isinstance(module.double, FunctionDefinition)
         assert "udf" not in artifact(module.double).decode()
         assert module.double.registration_request.artifact.digest == expected
+
+
+def test_class_attribute_with_the_name_of_a_global(tmp_path):
+    """A class body reads the global until it assigns the name."""
+    script = tmp_path / "class_body.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import dataclass
+
+            from lancedb import function
+
+            limit = 5
+            factor = "client-only-secret"
+
+
+            @dataclass
+            class Config:
+                limit: int = limit
+
+
+            class Scale:
+                factor = 2
+                doubled = factor * 2
+
+
+            @function
+            def built(value: int) -> int:
+                class Local:
+                    limit = limit + 1
+
+                return value * Config().limit * Scale.doubled + Local.limit
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = json.loads(result.stdout)
+    assert expected == 146
+    assert "client-only-secret" not in source
+
+    (tmp_path / "user_function.py").write_text(source)
+    probe = "from user_function import built; print(built(7))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
 
 
 def test_udf_definition_alias_warns():

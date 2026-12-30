@@ -283,6 +283,10 @@ impl Table {
     /// This does not delete the index from disk, it just removes it from the table.
     /// To delete the index, run [`Self::optimize()`] after dropping the index.
     ///
+    /// On an Embedded table with RTE writes, dropping an index that an open
+    /// writer maintains starts a flush of the rows it holds in memory. This
+    /// method does not wait for that flush.
+    ///
     /// Use [`Self::list_indices()`] to find the names of the indices.
     pub async fn drop_index(&self, name: &str) -> Result<()> {
         self.inner.drop_index(name).await

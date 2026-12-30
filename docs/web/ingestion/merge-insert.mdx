@@ -228,41 +228,83 @@ If every item leaves out a field, the merge fails with `partially supplies list 
 
 ## How merge insert executes {#how-merge-insert-executes}
 
-`merge_insert` first joins the incoming rows to the target table on the columns passed to
-`merge_insert(...)`. Its physical write strategy depends on whether that join uses a scalar index:
+`merge_insert` joins incoming rows to the target table on the columns passed to
+`merge_insert(...)`. `use_index` controls whether the join can use scalar indexes
+on those keys. It defaults to `true`. A join can still scan the target when an
+index is unavailable, coverage is incomplete, or the plan cannot use the index.
 
-- With `use_index=True` (the default), LanceDB can use scalar indexes on the join keys when the
-  operation supports the indexed path and all join keys have usable indexes. When a partial-column
-  update actually takes this path, it patches the supplied non-key columns of the matched rows in
-  their existing fragments. Every updated column is read and rewritten for every row in each
-  fragment that contains a match, so a small but scattered update can still touch much of the table.
-- With `use_index=False`, LanceDB performs a full-scan join and rewrites matched rows by deleting
-  them and appending complete replacement rows. This can also happen with `use_index=True`, for
-  example when a join key lacks a usable index or a partial-column update includes a blob column.
+`write_mode` controls how LanceDB writes matched rows.
+
+| Mode | Behavior |
+| --- | --- |
+| `auto` (default) | Lets Lance choose a write strategy. |
+| `rewrite_rows` | Writes complete replacement rows into new fragments. A partial update can require a full scan even when the join key is indexed. The supplied columns must match the target types, including nested field nullability. |
+| `rewrite_columns` | Patches supplied non-key columns in existing fragments and preserves existing scalar index coverage on the join keys. It requires a matched partial update and rejects insert or delete arms and source blob columns. |
+
+For `rewrite_columns`, supply at least one non-key column and omit part of the
+target schema. In LanceDB Embedded you can omit a target column or fields within
+a struct. For compatibility across LanceDB Enterprise versions that support
+write modes, omit a top-level target column. Explicit rewrite modes require a
+base-table write.
+
+The examples update `login_count` while leaving other columns out of the source.
+The Rust example takes those updates as a `RecordBatch`.
+
+<CodeGroup>
+
+```python Python
+(
+    table.merge_insert("id")
+    .when_matched_update_all()
+    .use_index(True)
+    .write_mode("rewrite_columns")
+    .execute([{"id": 2, "login_count": 21}])
+)
+```
+
+```typescript TypeScript
+await table.mergeInsert("id")
+  .whenMatchedUpdateAll()
+  .useIndex(true)
+  .writeMode("rewrite_columns")
+  .execute([{ id: 2, login_count: 21 }]);
+```
+
+```rust Rust
+use lancedb::table::merge::MergeInsertWriteMode;
+
+let mut merge = table.merge_insert(&["id"]);
+merge
+    .when_matched_update_all(None)
+    .use_index(true)
+    .write_mode(MergeInsertWriteMode::RewriteColumns);
+merge.execute(vec![updates]).await?;
+```
+
+</CodeGroup>
 
 Within the fragments touched by a merge, column patching is generally favorable when the fraction
 of rows matched is greater than the fraction of each row represented by the updated columns. For
-sparse updates spread across many fragments, grouping work by destination fragment can reduce how
-much data is rewritten more than simply reducing the number of rows in each batch.
+sparse updates spread across many fragments, a small batch can still rewrite
+the supplied columns for every row in each fragment with a match. Grouping work
+by destination fragment can reduce how much data is rewritten.
 
 ### Index coverage after a merge {#index-coverage-after-a-merge}
 
 How a merge affects existing indexes depends on how each row is written:
 
-- **Matched rows patched by an indexed partial update.** The join keys are not rewritten, so their
-  existing index coverage on the patched fragments is preserved. The supplied non-key columns are
-  rewritten, so indexes on those columns, including vector indexes, lose coverage for the patched
-  fragments until the indexes are optimized.
+- **Matched rows patched in place.** The merge preserves join-key values and their existing
+  index coverage. Indexes on modified columns, including vector indexes, can lose coverage
+  for the patched fragments until the indexes are optimized.
 - **Newly written rows.** Inserted rows and matched rows that are replaced by deleting and appending
   them are written to new fragments, which existing indexes do not cover until the indexes are
   optimized. A full-row replacement can write new rows even when the lookup used an index.
 
 <Warning>
-Do not use `use_index=False` as a general-purpose row-rewrite switch for large tables. The full-scan
-plan can materialize the entire target table on the hash-join build side, so memory use grows with
-the target table rather than with the incoming batch and can exhaust the server. This warning also
-applies to full-scan fallbacks with `use_index=True`: the default flag alone is not a memory
-safeguard. Confirm that the merge can use the indexed path and profile representative data under
+Any full-scan merge plan can materialize the entire target table on the hash-join build side.
+Memory use can grow with target size and exhaust the server even when the incoming batch is small.
+Disabling `use_index`, an unsupported indexed join, or choosing a partial row rewrite can lead
+to a full scan. Check whether the merge can use the index and profile representative data under
 your memory limits.
 </Warning>
 

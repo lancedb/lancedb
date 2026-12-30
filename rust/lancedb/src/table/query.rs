@@ -7,6 +7,7 @@ pub(crate) mod direct_take;
 mod fast_search;
 pub(crate) mod lsm;
 pub(crate) mod subquery_filter;
+mod subquery_names;
 mod tokenizer_models;
 
 pub(crate) use subquery_filter::PreparedSubquery;
@@ -21,23 +22,24 @@ use crate::expr::{expr_to_sql_string, resolve_filter_expr};
 use crate::index::IndexType;
 use crate::index::scalar::{FtsQuery, MatchQuery};
 use crate::query::{
-    DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
-    QueryRequest, QueryResult, Select, TrackTotalHits, VectorQueryRequest,
+    ColumnOrdering, DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions,
+    QueryFilter, QueryRequest, QueryResult, Select, TrackTotalHits, VectorQueryRequest,
     validate_pagination_request,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
-use arrow::datatypes::{Float32Type, UInt8Type};
+use arrow::datatypes::{Float32Type, Float64Type};
 use arrow_array::Array;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SortOptions};
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Column, DataFusionError, SchemaError};
-use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::union::UnionExec;
 use futures::TryStreamExt;
 use lance::dataset::mem_wal::DatasetMemWalExt;
@@ -46,6 +48,7 @@ use lance::dataset::scanner::Scanner;
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
 use lance::io::exec::ANNIvfBatchExec;
+use lance_core::datatypes::{escape_field_path_for_project, format_field_path};
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
 use lance_datafusion::projection::ProjectionPlan;
@@ -931,12 +934,21 @@ async fn create_plan_canonical(
             // per query and binary query vectors retain their primitive shape.
             // All children must use the dataset already selected by this plan.
             let parent_dataset = &ds_ref;
+            // Each query only sorts its own rows, so select what the combined rows
+            // are sorted by as well.
+            let order_by = base.order_by.as_deref().unwrap_or_default();
+            let select = if order_by.is_empty() {
+                base.select.clone()
+            } else {
+                select_with_order_keys(&base.select, order_by, ds_ref.schema())?
+            };
             let plan_futures = vq
                 .query_vector
                 .iter()
                 .cloned()
                 .map(|query_vector| {
-                    let sub_query = vq.with_single_query_vector(query_vector);
+                    let mut sub_query = vq.with_single_query_vector(query_vector);
+                    sub_query.base.select = select.clone();
                     let options_ref = options.clone();
                     async move {
                         create_plan_canonical(
@@ -950,7 +962,7 @@ async fn create_plan_canonical(
                 })
                 .collect::<Vec<_>>();
             let plans = futures::future::try_join_all(plan_futures).await?;
-            return create_multi_vector_plan(plans);
+            return sort_by_order_keys(create_multi_vector_plan(plans)?, order_by);
         }
     }
 
@@ -1028,6 +1040,36 @@ async fn create_plan_canonical(
     Ok(plan)
 }
 
+/// Convert query values to the integer element type of `column`.
+///
+/// An int8 query must be exact: the cast alone would truncate a normalized float
+/// embedding to zeros, and turn values outside the int8 range into nulls.
+fn cast_query_values(
+    values: &arrow_array::ArrayRef,
+    column: &str,
+    element_type: &DataType,
+) -> Result<arrow_array::ArrayRef> {
+    if matches!(element_type, DataType::Int8) {
+        // A `VectorQueryRequest` can carry any numeric type, not only the Float32
+        // that `VectorQuery` produces. Float64 holds every candidate value closely
+        // enough to tell whether int8 can represent it.
+        let wide = arrow::compute::cast(values, &DataType::Float64)?;
+        if let Some(value) = wide
+            .as_primitive::<Float64Type>()
+            .values()
+            .iter()
+            .find(|value| value.fract() != 0.0 || !(-128.0..=127.0).contains(*value))
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "query vector for int8 column `{column}` must contain only whole numbers from -128 to 127, got {value}"
+                ),
+            });
+        }
+    }
+    Ok(arrow::compute::cast(values, element_type)?)
+}
+
 fn configure_vector_nearest(
     vq: &VectorQueryRequest,
     query_vector: &arrow_array::ArrayRef,
@@ -1036,15 +1078,18 @@ fn configure_vector_nearest(
     top_k: usize,
     scanner: &mut Scanner,
 ) -> Result<()> {
-    let is_binary = matches!(element_type, DataType::UInt8);
-    if is_binary {
+    // Lance converts queries between float types, but not to an integer element type.
+    if matches!(element_type, DataType::UInt8 | DataType::Int8) {
         if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
-            let values =
-                arrow::compute::cast(query_vector.as_fixed_size_list().values(), &DataType::UInt8)?;
+            let values = cast_query_values(
+                query_vector.as_fixed_size_list().values(),
+                column,
+                element_type,
+            )?;
             let query_vector = FixedSizeListArray::try_new(
                 Arc::new(Field::new(
                     field.name(),
-                    DataType::UInt8,
+                    element_type.clone(),
                     field.is_nullable(),
                 )),
                 *dim,
@@ -1053,9 +1098,8 @@ fn configure_vector_nearest(
             )?;
             scanner.nearest(column, &query_vector, top_k)?;
         } else {
-            let query_vector = arrow::compute::cast(query_vector, &DataType::UInt8)?;
-            let query_vector = query_vector.as_primitive::<UInt8Type>();
-            scanner.nearest(column, query_vector, top_k)?;
+            let query_vector = cast_query_values(query_vector, column, element_type)?;
+            scanner.nearest(column, query_vector.as_ref(), top_k)?;
         }
     } else {
         scanner.nearest(column, query_vector.as_ref(), top_k)?;
@@ -1929,6 +1973,87 @@ pub(crate) fn create_multi_vector_plan(
     Ok(Arc::new(repartitioned))
 }
 
+const ORDER_KEY_PREFIX: &str = "__lancedb_order_key_";
+
+/// Select the `order_by` columns too, under names that [`sort_by_order_keys`] knows.
+fn select_with_order_keys(
+    select: &Select,
+    order_by: &[ColumnOrdering],
+    schema: &lance_core::datatypes::Schema,
+) -> Result<Select> {
+    let mut columns = match select {
+        Select::All => schema
+            .fields
+            .iter()
+            .map(|field| {
+                let path = format_field_path(&[field.name.as_str()]);
+                (field.name.clone(), escape_field_path_for_project(&path))
+            })
+            .collect(),
+        Select::Columns(columns) => columns
+            .iter()
+            .map(|column| (column.clone(), escape_field_path_for_project(column)))
+            .collect(),
+        Select::Dynamic(columns) => columns.clone(),
+        Select::Expr(columns) => columns
+            .iter()
+            .map(|(name, expr)| Ok((name.clone(), expr_to_sql_string(expr)?)))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    for (index, key) in order_by.iter().enumerate() {
+        // Like the scanner, `order_by` ignores the case of column names.
+        let path = match schema.resolve_case_insensitive(&key.column_name) {
+            Some(fields) => {
+                format_field_path(&fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>())
+            }
+            None => key.column_name.clone(),
+        };
+        columns.push((
+            format!("{ORDER_KEY_PREFIX}{index}"),
+            escape_field_path_for_project(&path),
+        ));
+    }
+    Ok(Select::Dynamic(columns))
+}
+
+/// Sort by the columns that [`select_with_order_keys`] added, and drop those.
+fn sort_by_order_keys(
+    plan: Arc<dyn ExecutionPlan>,
+    order_by: &[ColumnOrdering],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = plan.schema();
+    let keys = order_by
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let expr = datafusion_physical_expr::expressions::col(
+                &format!("{ORDER_KEY_PREFIX}{index}"),
+                &schema,
+            )?;
+            let options = SortOptions {
+                descending: !key.ascending,
+                nulls_first: key.nulls_first,
+            };
+            Ok(PhysicalSortExpr::new(expr, options))
+        })
+        .collect::<datafusion_common::Result<Vec<_>>>()?;
+    let Some(ordering) = LexOrdering::new(keys) else {
+        return Ok(plan);
+    };
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !field.name().starts_with(ORDER_KEY_PREFIX))
+        .map(|(index, field)| {
+            let column = Arc::new(PhysicalColumn::new(field.name(), index));
+            (column as Arc<dyn PhysicalExpr>, field.name().clone())
+        })
+        .collect::<Vec<_>>();
+    let sorted = Arc::new(SortExec::new(ordering, plan));
+    Ok(Arc::new(ProjectionExec::try_new(columns, sorted)?))
+}
+
 /// Execute a query on the namespace server instead of locally.
 async fn execute_namespace_query(
     table: &NativeTable,
@@ -2662,6 +2787,7 @@ async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBa
 #[allow(deprecated)]
 mod tests {
     use crate::index::scalar::{MatchQuery, Operator as FullTextOperator};
+    use arrow::datatypes::UInt8Type;
     use arrow_array::{
         ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray,
         StructArray,

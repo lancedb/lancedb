@@ -415,6 +415,33 @@ def _query_to_namespace_request(
     return QueryTableRequest(**kwargs)
 
 
+def _restore_projection_order(
+    reader: pa.RecordBatchReader, columns: Any
+) -> pa.RecordBatchReader:
+    """Put renamed columns in the order the query has them.
+
+    The request holds them in a map, so the server may return any order. Columns that
+    the server adds, such as `_distance`, come last.
+    """
+    if isinstance(columns, list) and all(isinstance(c, tuple) for c in columns):
+        columns = dict(columns)
+    if not isinstance(columns, dict):
+        return reader
+    ranks = {name: rank for rank, name in enumerate(columns)}
+    names = reader.schema.names
+    order = sorted(range(len(names)), key=lambda i: ranks.get(names[i], len(ranks)))
+    if order == list(range(len(names))):
+        return reader
+    schema = pa.schema(
+        [reader.schema.field(i) for i in order], metadata=reader.schema.metadata
+    )
+    batches = (
+        pa.RecordBatch.from_arrays([batch.column(i) for i in order], schema=schema)
+        for batch in reader
+    )
+    return pa.RecordBatchReader.from_batches(schema, batches)
+
+
 def _execute_server_side_query(
     namespace_client: LanceNamespace,
     table_id: List[str],
@@ -455,7 +482,8 @@ def _execute_server_side_query(
     )
     response = namespace_client.query_table(request)
     # ``QueryTableResponse`` holds the bytes in its ``data`` field.
-    return _arrow_ipc_to_record_batch_reader(getattr(response, "data", response))
+    reader = _arrow_ipc_to_record_batch_reader(getattr(response, "data", response))
+    return _restore_projection_order(reader, query.columns)
 
 
 def _coerce_count_int(value: Any) -> int:
@@ -2479,6 +2507,13 @@ def connect_namespace(
         change the result. For example, ``when_not_matched_by_source_delete`` can
         delete a row whose match appears in another call.
 
+        A write can be committed even though it raises, for example when the
+        reply is lost. After such an error the table handle tries for up to 10
+        seconds to move to the latest version, so its version, schema, indexes
+        and reads can show the write. The refresh can fail too, and it does not
+        show whose write was committed. Call ``checkout_latest()`` and check
+        the affected rows or indexes before writing again.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -2625,6 +2660,14 @@ def connect_namespace_async(
         fails. Each merge treats its input as the entire source. Splitting it can
         change the result. For example, ``when_not_matched_by_source_delete`` can
         delete a row whose match appears in another call.
+
+        A write can be committed even though it raises, for example when the
+        reply is lost. After such an error the table handle tries for up to 10
+        seconds to move to the latest version, so its version, schema, indexes
+        and reads can show the write. The refresh can fail too, and it does not
+        show whose write was committed. Cancelling a write skips the refresh.
+        Call ``await table.checkout_latest()`` and check the affected rows or
+        indexes before writing again.
 
         Default is None (no pushdown, all operations run locally).
 
