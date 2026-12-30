@@ -1921,7 +1921,7 @@ requires-dist = [
     { name = "pyarrow-stubs", marker = "extra == 'tests'", specifier = ">=16.0" },
     { name = "pydantic", specifier = ">=2.7.4,<3" },
     { name = "pylance", marker = "extra == 'pylance'", specifier = ">=17.0.0b1", index = "https://pypi.fury.io/lance-format/" },
-    { name = "pylance", marker = "extra == 'tests'", specifier = "==17.0.0b7", index = "https://pypi.fury.io/lance-format/" },
+    { name = "pylance", marker = "extra == 'tests'", specifier = "==17.0.0b8", index = "https://pypi.fury.io/lance-format/" },
     { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.350" },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=7.0" },
     { name = "pytest-asyncio", marker = "extra == 'tests'", specifier = ">=0.21" },
@@ -3698,24 +3698,17 @@ crypto = [
 
 [[package]]
 name = "pylance"
-version = "17.0.0b7"
+version = "17.0.0b8"
 source = { registry = "https://pypi.fury.io/lance-format/" }
 dependencies = [
     { name = "lance-namespace" },
     { name = "pyarrow" },
 ]
 wheels = [
-    { url = "https://pypi.fury.io/lance-format/-/ver_1Xtpfw/pylance-17.0.0b7-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:d7d805cfc006f086bd2d482044b4fff48f8690653fb38007994e240b236706a4" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_2dQdBY/pylance-17.0.0b7-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:f504e3da1b0d9699d028071e52125fbf2cb360de39e2cc05655ce511537d6e91" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1OPeGt/pylance-17.0.0b7-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:518403ace78aabcbbd838a2165b2e0d58cb5bb7a66f80b17e1de18e85c07acf2" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1ssemu/pylance-17.0.0b7-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:338bff06ec29faf25b32e690053107862f1f5aa0f51dfe2524d2ca7a77c81b79" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1ZSydD/pylance-17.0.0b7-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:8c746e1d7d61bb67cb94295da3e2d73f30b9502ff6d39b37b4b40837f51d482e" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1YFNLk/pylance-17.0.0b7-cp311-abi3-win_amd64.whl", hash = "sha256:089b80c6db2acb81394cdf03446737be6d721847f4fa7bdc6b1008d6efa5ade0" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1BEHN/pylance-17.0.0b7-cp311-abi3-win_arm64.whl", hash = "sha256:c9c34be27a0dce55924db2ef80258ac61af243c4f81b59517d129ee41497dcae" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_9zomd/pylance-17.0.0b7-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:42b29fc8f399d9935bbe9e62945f1aefb0db1dc977d091bde206a1963ec9b49d" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_V4Cfy/pylance-17.0.0b7-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:d60931ccdd9f716a02161d9e4a7ebf94d698d85ac4479c96030881fc5864ea6f" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_2cDs5B/pylance-17.0.0b7-cp315-cp315t-manylinux_2_28_x86_64.whl", hash = "sha256:c9c34a2545500b3c96bd4b7e72698adfbcf08ee6416b8b8ca4a7d01d09a307bf" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1wpdYw/pylance-17.0.0b7-cp315-cp315t-win_amd64.whl", hash = "sha256:bf53623b58e66fefa14140342d464fb223e4ecafc47ec68f1b987e4bf4974d20" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_2c56f3/pylance-17.0.0b8-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:671def913e55627d1d948b0b20b0b81380582b54d1ff4fc002b94f0c39eba70b" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_QYD8i/pylance-17.0.0b8-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:7670ec5332867722aed32d26133087210af2d8100148a629e53743dc645e6937" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_WaAo3/pylance-17.0.0b8-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:010f2c39b7e6ca1b319f7e2c5527560bb91d8f885459b8e81ed9b56cb7ee83fa" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_1CmCmK/pylance-17.0.0b8-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:12ad23cacf7924ca754afdd0b9b038feb361f649298388fdb5fdd2c72def227e" },
 ]
 
 [[package]]
