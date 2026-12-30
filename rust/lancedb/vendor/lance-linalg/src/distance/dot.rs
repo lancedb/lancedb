@@ -7,14 +7,23 @@
 use std::iter::Sum;
 use std::ops::AddAssign;
 use std::sync::Arc;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::sync::LazyLock;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array};
 use half::{bf16, f16};
 use lance_core::deepsize::DeepSizeOf;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use lance_core::utils::cpu::Kernel;
 use num_traits::{AsPrimitive, Num, real::Real};
 
 use crate::Result;
 use crate::distance::{BatchKernel, PairKernel, assert_batch_output_layout, assert_equal_lengths};
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod f16_neon;
+
+const DOT_F16_LANES: usize = 32;
 
 /// Default implementation of dot product.
 ///
@@ -243,6 +252,13 @@ impl Dot for f16 {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
         #[cfg(target_arch = "x86_64")]
         DOT_F16_BATCH.get().call(x, batch, dimension, output);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if output.len() >= f16_neon::TILE_ROWS
+            && let Some(kernel) = *DOT_F16_RUST_BATCH
+        {
+            kernel.call(x, batch, dimension, output);
+            return;
+        }
         #[cfg(not(target_arch = "x86_64"))]
         {
             let kernel = DOT_F16.get();
@@ -252,6 +268,17 @@ impl Dot for f16 {
         }
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+static DOT_F16_RUST_BATCH: LazyLock<Option<Kernel<BatchKernel<f16>>>> = LazyLock::new(|| {
+    // The Rust batch fold matches the portable pair kernel. The FP16 C
+    // kernel can use a different reduction order and keeps its row-wise path.
+    if DOT_F16.selected().features().is_empty() {
+        f16_neon::DOT_F16_BATCH_NEON.kernel()
+    } else {
+        None
+    }
+});
 
 lance_core::dispatch! {
     pub(super) static DOT_F16: Dispatch<PairKernel<f16>> = &[
@@ -317,7 +344,7 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(DOT_F16_SCALAR: PairKernel<f16>)]
     fn dot_f16_scalar(x: &[f16], y: &[f16]) -> f32 {
-        dot_scalar::<f16, f32, 32>(x, y)
+        dot_scalar::<f16, f32, DOT_F16_LANES>(x, y)
     }
 }
 
@@ -1770,6 +1797,8 @@ mod tests {
         arbitrary_bf16, arbitrary_f16, arbitrary_f32, arbitrary_f64, arbitrary_vector_pair,
         dimension_shard, run_vector_pair_proptest,
     };
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    use lance_core::utils::cpu::CpuFeatures;
     use lance_core::utils::cpu::Dispatch;
     use num_traits::{Float, FromPrimitive};
     use proptest::prelude::*;
@@ -2281,6 +2310,61 @@ mod tests {
         check::<bf16>(dimension, true);
         check::<f32>(dimension, false);
         check::<f64>(dimension, true);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_f16_neon_batch_follows_pair_selection() {
+        let host = CpuFeatures::host();
+        let c_pair = cfg!(kernel_support = "half") && host.contains(CpuFeatures::FP16);
+        assert_eq!(
+            DOT_F16_RUST_BATCH.is_some(),
+            !c_pair && host.contains(CpuFeatures::NEON)
+        );
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[rstest::rstest]
+    fn test_f16_neon_batch_preserves_pair_fold(
+        #[values(3, 8, 16, 31, 32, 33, 128, 768, 769)] dim: usize,
+    ) {
+        let neon = f16_neon::DOT_F16_BATCH_NEON
+            .kernel()
+            .expect("baseline NEON");
+        let query: Vec<_> = (0..dim)
+            .map(|i| f16::from_f32([8192.0, 1.0, -8192.0, 1.0, -0.0, 0.125, -2.0, 0.5][i % 8]))
+            .collect();
+        for rows in [0, 1, 3, 4, 5, 9] {
+            let batch: Vec<_> = (0..rows * dim)
+                .map(|i| {
+                    let row = i / dim;
+                    let col = i % dim;
+                    match row % 5 {
+                        0 => f16::from_f32([4096.0, 1.0, 4096.0, 1.0, 0.0, 0.0, 0.0, 0.0][col % 8]),
+                        1 => f16::from_f32((i as f32 * 0.73).cos()),
+                        2 => f16::NEG_ZERO,
+                        3 => f16::from_bits([0x0001, 0x03ff, 0x8001][col % 3]),
+                        _ => f16::from_bits([0x7c00, 0xfc00, 0x7e17, 0x7c01][col % 4]),
+                    }
+                })
+                .collect();
+            let mut selected = vec![19.0; rows];
+            let mut rust_fold = vec![19.0; rows];
+            f16::dot_batch_into(&query, &batch, dim, &mut selected);
+            neon.call(&query, &batch, dim, &mut rust_fold);
+            for (i, row) in batch.chunks_exact(dim).enumerate() {
+                for (got, want) in [
+                    (selected[i], f16::dot(&query, row)),
+                    (rust_fold[i], dot_f16_scalar(&query, row)),
+                ] {
+                    if want.is_nan() {
+                        assert!(got.is_nan(), "dim {dim}, row {i}: {got}");
+                    } else {
+                        assert_eq!(got.to_bits(), want.to_bits(), "dim {dim}, row {i}");
+                    }
+                }
+            }
+        }
     }
 
     /// `dot_distance_batch_into` writes `1.0 - dot`.
