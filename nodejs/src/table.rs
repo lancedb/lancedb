@@ -429,6 +429,14 @@ impl Table {
         schema_to_buffer(&schema)
     }
 
+    /// Return the schema metadata. Unlike decoding the schema in TypeScript, this
+    /// also works for a column type that the installed apache-arrow doesn't know.
+    #[napi(catch_unwind)]
+    pub async fn schema_metadata(&self) -> napi::Result<HashMap<String, String>> {
+        let schema = self.inner_ref()?.schema().await.default_error()?;
+        Ok(schema.metadata().clone())
+    }
+
     /// Resolve and return the Arrow schema of the exact dataset snapshot pinned
     /// by `page_token` after verifying both `snapshot_version` and `snapshot_id`.
     ///

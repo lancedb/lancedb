@@ -52,6 +52,7 @@ import {
 import { TableEmbeddingFunctionCache } from "./embedding/cache";
 import {
   type EmbeddingMetadataEntry,
+  embeddingColumnPairs,
   parseEmbeddingMetadata,
 } from "./embedding/registry";
 import {
@@ -704,6 +705,11 @@ export abstract class Table {
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
    * maps is rejected.
    *
+   * This method does not compute embeddings. An update of an embedding source
+   * column must also set every vector column computed from it, or the call
+   * throws before it writes any rows. {@link Table#mergeInsert} computes the new
+   * embeddings if TypeScript can restore and run their embedding functions.
+   *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -722,6 +728,12 @@ export abstract class Table {
   ): Promise<UpdateResult>;
   /**
    * Update existing records in the Table
+   *
+   * This method does not compute embeddings. An update of an embedding source
+   * column must also set every vector column computed from it, or the call
+   * throws before it writes any rows. {@link Table#mergeInsert} computes the new
+   * embeddings if TypeScript can restore and run their embedding functions.
+   *
    * @param opts.valuesSql The values to update. The keys are the column names and the values
    * are the values to set. The values are SQL expressions.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -751,6 +763,12 @@ export abstract class Table {
    * you are updating many rows (with different ids) then you will get
    * better performance with a single [`merge_insert`] call instead of
    * repeatedly calling this method.
+   *
+   * This method does not compute embeddings. An update of an embedding source
+   * column must also set every vector column computed from it, or the call
+   * throws before it writes any rows. {@link Table#mergeInsert} computes the new
+   * embeddings if TypeScript can restore and run their embedding functions.
+   *
    * @param {Map<string, string> | Record<string, string>} updates - the
    * columns to update
    * @returns {Promise<UpdateResult>} A promise that resolves to an object
@@ -2401,6 +2419,10 @@ export class LocalTable extends Table {
         columns = Object.entries(optsOrUpdates as Record<string, string>);
         predicate = options?.where;
     }
+    checkEmbeddingUpdate(
+      await inner.schemaMetadata(),
+      columns.map(([name]) => name),
+    );
     return await inner.update(predicate, columns);
   }
 
@@ -3426,6 +3448,31 @@ function selectEmbeddingEntry(
     }
   }
   return entries[0];
+}
+
+/** The plain name of the column that holds the field at `path`. A segment of the
+ * path can be quoted with backticks, and a column name can't contain a dot. */
+function topLevelColumn(path: string): string {
+  const quoted = /^`((?:[^`]|``)*)`(?:\.|$)/.exec(path);
+  return quoted !== null
+    ? quoted[1].replaceAll("``", "`")
+    : path.split(".", 1)[0];
+}
+
+/** Reject an update that changes an embedding source column but keeps the
+ * vector computed from its old value. */
+function checkEmbeddingUpdate(
+  metadata: Record<string, string>,
+  updatedColumns: string[],
+): void {
+  const updated = new Set(updatedColumns.map(topLevelColumn));
+  for (const { sourceColumn, vectorColumn } of embeddingColumnPairs(metadata)) {
+    if (updated.has(sourceColumn) && !updated.has(vectorColumn)) {
+      throw new Error(
+        `Updating embedding source column "${sourceColumn}" requires updating vector column "${vectorColumn}" in the same call, because update does not compute embeddings`,
+      );
+    }
+  }
 }
 
 function retainEmbeddingColumns(
