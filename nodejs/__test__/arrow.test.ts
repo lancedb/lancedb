@@ -1683,6 +1683,80 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    // Arrow stores NaN for text that is not a number and 0 for blank text.
+    it("rejects text that is not a number for a float", async function () {
+      for (const float of [new Float16(), new Float32(), new Float64()]) {
+        const item = () => new Field("item", float, true);
+        const byKey = (key: unknown, value: unknown) =>
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", key, false),
+                new Field("value", value, true),
+              ]),
+              false,
+            ),
+            false,
+          );
+        // Every place a float can be in, and how to read it back.
+        const places: [
+          unknown,
+          (value: unknown) => unknown,
+          // biome-ignore lint/suspicious/noExplicitAny: skip
+          (stored: any) => unknown,
+        ][] = [
+          [float, (v) => v, (s) => s],
+          [new List(item()), (v) => [1, v], (s) => s.get(1)],
+          [new Struct([item()]), (v) => ({ item: v }), (s) => s.item],
+          [
+            new List(new Field("s", new Struct([item()]), true)),
+            (v) => [{ item: v }],
+            (s) => s.get(0).item,
+          ],
+          [
+            // The date makes the struct take another path.
+            new Struct([item(), new Field("at", new DateDay(), true)]),
+            (v) => ({ item: v, at: null }),
+            (s) => s.item,
+          ],
+          [
+            byKey(new Utf8(), float),
+            (v) => new Map([["a", v]]),
+            (s) => [...s][0][1],
+          ],
+          [
+            byKey(float, new Utf8()),
+            (v) => new Map([[v, "a"]]),
+            (s) => Number([...s][0][0]),
+          ],
+          [new Dictionary(float, new Int32()), (v) => v, (s) => s],
+        ];
+        for (const [type, wrap, unwrap] of places) {
+          const schema = new Schema([new Field("v", type, true)]);
+          const convert = (value: unknown) =>
+            makeArrowTable([{ v: wrap(value) }], { schema });
+
+          for (const [text, expected] of [
+            ["2.5", 2.5],
+            [" -1e3 ", -1000],
+            ["Infinity", Number.POSITIVE_INFINITY],
+            ["NaN", Number.NaN],
+            ["nan", Number.NaN],
+            ["-nan", Number.NaN],
+          ] as const) {
+            const stored = convert(text).getChild("v")?.get(0);
+            expect(unwrap(stored)).toEqual(expected);
+          }
+          for (const text of ["abc", "1,5", "12 кг", "", " \t"]) {
+            expect(() => convert(text)).toThrow(
+              `Cannot convert ${JSON.stringify(text)} to ${float}`,
+            );
+          }
+        }
+      }
+    });
+
     it("will infer FixedSizeList<Uint8> from Uint8Array values", async function () {
       const table = makeArrowTable([
         { id: "a", vector: new Uint8Array([1, 2, 3]) },
