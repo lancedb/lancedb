@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use super::datafusion::cast::cast_to_table_schema;
 use super::datafusion::scannable_exec::ScannableExec;
 use super::merge::{
-    DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES, MergeFilter, validate_merge_source_fields,
+    DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES, MergeFilter, MergeInsertWriteMode,
+    validate_merge_source_fields,
 };
 use super::{
     AddDataBuilder, AddDataMode, AddResult, DeleteResult, MergeInsertBuilder, MergeResult,
@@ -223,6 +224,9 @@ impl NativeTable {
         // Resolving the write target can send a version lookup to the namespace.
         if params.runtime_env.is_some() {
             return Err(unsupported_option("MergeInsertIntoTable", "runtime_env"));
+        }
+        if params.write_mode.unwrap_or_default() != MergeInsertWriteMode::Auto {
+            return Err(unsupported_option("MergeInsertIntoTable", "write_mode"));
         }
         let dataset = self.namespace_row_write_target("merge insert into").await?;
         for (supplied, option) in [

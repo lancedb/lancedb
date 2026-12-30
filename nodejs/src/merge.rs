@@ -5,7 +5,10 @@ use std::{sync::Arc, time::Duration};
 
 use lancedb::{
     ipc::ipc_file_to_batches,
-    table::{BaseTable, merge::MergeInsertBuilder},
+    table::{
+        BaseTable,
+        merge::{MergeInsertBuilder, MergeInsertWriteMode},
+    },
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -53,6 +56,16 @@ impl NativeMergeInsertBuilder {
         let mut this = self.clone();
         this.inner.use_index(use_index);
         this
+    }
+
+    #[napi]
+    pub fn write_mode(&self, mode: String) -> napi::Result<Self> {
+        let mut this = self.clone();
+        this.inner.write_mode(
+            mode.parse::<MergeInsertWriteMode>()
+                .map_err(|e| convert_error(&e))?,
+        );
+        Ok(this)
     }
 
     #[napi(js_name = "useRTE")]

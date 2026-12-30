@@ -35,7 +35,7 @@ use lance::index::DatasetIndexExt;
 use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
 use lance_io::storage::Path;
-use lance_io::storage::{Storage, uri_to_url};
+use lance_io::storage::{ListOptions, Storage, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
@@ -931,7 +931,10 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
     let unmodified_since = (!delete_unverified)
         .then(|| chrono::Utc::now() - chrono::Duration::days(SIDECAR_UNVERIFIED_THRESHOLD_DAYS));
     let present: Vec<String> = match store
-        .read_dir_all(&dir, unmodified_since)
+        .list_with_options(
+            Some(&dir),
+            ListOptions::default().with_unmodified_since(unmodified_since),
+        )
         .try_collect::<Vec<_>>()
         .await
     {
