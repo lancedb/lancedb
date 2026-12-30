@@ -557,6 +557,21 @@ mod tests {
     fn test_operand_parentheses() {
         use std::ops::Not;
 
+        let is_distinct_from = |left: Expr, right: Expr| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(left),
+                Operator::IsDistinctFrom,
+                Box::new(right),
+            ))
+        };
+        let is_not_distinct_from = |left: Expr, right: Expr| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(left),
+                Operator::IsNotDistinctFrom,
+                Box::new(right),
+            ))
+        };
+
         for (expr, expected) in [
             (
                 is_in(col("flag").not(), vec![lit(true), lit(false)]),
@@ -569,20 +584,85 @@ mod tests {
             (col("flag").not().lt_eq(lit(true)), "((NOT flag) <= true)"),
             (col("flag").not().is_null(), "(NOT flag) IS NULL"),
             (col("flag").not().is_not_null(), "(NOT flag) IS NOT NULL"),
+            (col("flag").not().is_true(), "(NOT flag) IS TRUE"),
+            (col("flag").not().is_not_true(), "(NOT flag) IS NOT TRUE"),
+            (col("flag").not().is_false(), "(NOT flag) IS FALSE"),
+            (col("flag").not().is_not_false(), "(NOT flag) IS NOT FALSE"),
+            (col("flag").not().is_unknown(), "(NOT flag) IS UNKNOWN"),
+            (
+                col("flag").not().is_not_unknown(),
+                "(NOT flag) IS NOT UNKNOWN",
+            ),
             (
                 col("a").is_null().eq(col("b").is_null()),
                 "((a IS NULL) = (b IS NULL))",
             ),
+            (col("flag").eq(col("b").is_true()), "(flag = (b IS TRUE))"),
+            (col("flag").eq(col("b").is_false()), "(flag = (b IS FALSE))"),
+            (
+                col("flag").eq(col("b").is_unknown()),
+                "(flag = (b IS UNKNOWN))",
+            ),
+            (
+                is_distinct_from(col("flag").not(), lit(true)),
+                "((NOT flag) IS DISTINCT FROM true)",
+            ),
+            (
+                is_distinct_from(col("flag"), col("b").not()),
+                "(flag IS DISTINCT FROM (NOT b))",
+            ),
+            (
+                is_not_distinct_from(col("flag").not(), lit(true)),
+                "((NOT flag) IS NOT DISTINCT FROM true)",
+            ),
+            (
+                is_distinct_from(col("a").is_true(), col("b").is_null()),
+                "((a IS TRUE) IS DISTINCT FROM (b IS NULL))",
+            ),
+            (
+                col("flag").not().between(lit(false), lit(true)),
+                "((NOT flag) BETWEEN false AND true)",
+            ),
+            (
+                col("flag").between(col("a").not(), col("b").is_true()),
+                "(flag BETWEEN (NOT a) AND (b IS TRUE))",
+            ),
+            (
+                col("flag").eq(col("s").like(lit("a%"))),
+                "(flag = (s LIKE 'a%'))",
+            ),
+            (
+                col("flag").eq(col("s").ilike(lit("a%"))),
+                "(flag = (s ILIKE 'a%'))",
+            ),
+            (
+                col("flag").eq(col("s").not_like(lit("a%"))),
+                "(flag = (s NOT LIKE 'a%'))",
+            ),
+            (
+                is_in(col("b").is_true(), vec![lit(true)]),
+                "(b IS TRUE) IN (true)",
+            ),
+            (col("a").is_null().is_true(), "(a IS NULL) IS TRUE"),
+            (col("s").like(lit("a%")).is_true(), "(s LIKE 'a%') IS TRUE"),
             // These keep their meaning without extra parentheses.
             (is_in(col("id"), vec![lit(1i64)]), "id IN (1)"),
             (col("a").is_null().not(), "NOT a IS NULL"),
+            (col("a").is_true().not(), "NOT a IS TRUE"),
+            (
+                Expr::Not(Box::new(col("s").like(lit("a%")))),
+                "NOT s LIKE 'a%'",
+            ),
             (col("a").and(col("b").not()), "(a AND NOT b)"),
+            (col("a").and(col("b").is_true()), "(a AND b IS TRUE)"),
             // Without parentheses, "--" would start a comment.
             (-(-col("a")), "-(-a)"),
             (-(-(-col("a"))), "-(-(-a))"),
             (-lit(-5i64), "-(-5)"),
             (-lit(-0.5), "-(-0.5)"),
             (-(col("a").is_null()), "-(a IS NULL)"),
+            (-(col("a").is_true()), "-(a IS TRUE)"),
+            (-(col("s").like(lit("a%"))), "-(s LIKE 'a%')"),
             (-is_in(col("a"), vec![lit(1i64)]), "-(a IN (1))"),
             (-(col("a") + lit(1i64)), "-(a + 1)"),
             (-abs(col("a")), "-abs(a)"),
@@ -590,6 +670,103 @@ mod tests {
             (-col("a") % lit(3i64), "(-a % 3)"),
         ] {
             assert_eq!(expr_to_sql_string(&expr).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn test_predicate_operand_parentheses_round_trip() {
+        use std::ops::Not;
+        use std::sync::Arc;
+
+        use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
+        use lance_datafusion::planner::Planner;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(false),
+                    None,
+                    Some(true),
+                ])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                ])) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec![
+                    Some("abc"),
+                    Some("ABC"),
+                    Some("xyz"),
+                    None,
+                    Some("a1"),
+                    Some("b2"),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let evaluate = |expr: Expr| {
+            let expr = planner.optimize_expr(expr).unwrap();
+            let expr = planner.create_physical_expr(&expr).unwrap();
+            expr.evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        let is_distinct_from = |left: Expr, right: Expr| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(left),
+                Operator::IsDistinctFrom,
+                Box::new(right),
+            ))
+        };
+        let is_not_distinct_from = |left: Expr, right: Expr| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(left),
+                Operator::IsNotDistinctFrom,
+                Box::new(right),
+            ))
+        };
+
+        for expr in [
+            col("a").not().is_true(),
+            col("a").not().is_not_true(),
+            col("a").not().is_false(),
+            col("a").not().is_not_false(),
+            col("a").eq(col("b").is_true()),
+            col("a").eq(col("b").is_false()),
+            is_distinct_from(col("a").not(), lit(true)),
+            is_distinct_from(col("a"), col("b").not()),
+            is_not_distinct_from(col("a").not(), lit(true)),
+            is_distinct_from(col("a").is_true(), col("b").is_null()),
+            col("a").not().between(lit(false), lit(true)),
+            col("a").between(col("b").not(), col("b").is_true()),
+            col("a").eq(col("s").like(lit("a%"))),
+            col("a").eq(col("s").ilike(lit("a%"))),
+            col("a").eq(col("s").not_like(lit("a%"))),
+            is_in(col("b").is_true(), vec![lit(true)]),
+            col("a").is_null().is_true(),
+            col("s").like(lit("a%")).is_true(),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            let direct = evaluate(resolve_filter_expr(&expr, &schema).unwrap());
+            let parsed = evaluate(planner.parse_filter(&sql).unwrap());
+            assert_eq!(direct.as_ref(), parsed.as_ref(), "mismatch for SQL: {sql}");
         }
     }
 

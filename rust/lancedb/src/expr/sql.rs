@@ -334,6 +334,32 @@ fn is_not(expr: &SqlExpr) -> bool {
     )
 }
 
+fn is_predicate(expr: &SqlExpr) -> bool {
+    matches!(
+        expr,
+        SqlExpr::InList { .. }
+            | SqlExpr::IsNull(_)
+            | SqlExpr::IsNotNull(_)
+            | SqlExpr::IsTrue(_)
+            | SqlExpr::IsNotTrue(_)
+            | SqlExpr::IsFalse(_)
+            | SqlExpr::IsNotFalse(_)
+            | SqlExpr::IsUnknown(_)
+            | SqlExpr::IsNotUnknown(_)
+            | SqlExpr::IsDistinctFrom(_, _)
+            | SqlExpr::IsNotDistinctFrom(_, _)
+            | SqlExpr::Between { .. }
+            | SqlExpr::Like { .. }
+            | SqlExpr::ILike { .. }
+            | SqlExpr::SimilarTo { .. }
+            | SqlExpr::RLike { .. }
+    )
+}
+
+fn needs_operand_parens(expr: &SqlExpr) -> bool {
+    is_not(expr) || is_predicate(expr)
+}
+
 /// Whether the SQL for `expr` starts with a minus sign.
 fn is_negative(expr: &SqlExpr) -> bool {
     match expr {
@@ -353,12 +379,18 @@ fn parenthesize(expr: &mut SqlExpr) {
     *expr = SqlExpr::Nested(Box::new(inner));
 }
 
-/// Add the parentheses that DataFusion's unparser omits around `NOT`, `IN`,
-/// `IS [NOT] NULL` and negative operands.
+/// Add the parentheses that DataFusion's unparser omits around `NOT`, SQL
+/// predicates (`IN`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`,
+/// `IS [NOT] DISTINCT FROM`, `BETWEEN`, `LIKE`/`ILIKE`/`SIMILAR TO`/`RLIKE`),
+/// and negative operands.
 ///
-/// SQL applies `NOT` after `IN`, `IS NULL` and comparisons, so `(NOT a) IN (b)`
-/// means something else without them. `a = (b IN (c))` and `a = (b IS NULL)`
-/// also need them, because SQL would apply the comparison first.
+/// SQL applies `NOT` after predicates and comparisons, so `(NOT a) IN (b)`,
+/// `(NOT a) IS TRUE`, `(NOT a) IS DISTINCT FROM b`, and
+/// `(NOT a) BETWEEN b AND c` change meaning without them. Comparisons and
+/// nested predicates like `a = (b IS TRUE)`, `a = (s LIKE 'x%')`,
+/// `(a IS TRUE) IN (true)`, and `a IS DISTINCT FROM (b IS NULL)` also need
+/// parentheses because SQL precedence would otherwise reassociate or reject
+/// them.
 ///
 /// A minus sign binds tighter than all of these. It also needs parentheses
 /// around an operand that starts with a minus sign, because `--` starts a
@@ -369,20 +401,47 @@ fn parenthesize_operands(ast: &mut SqlExpr) {
             SqlExpr::InList { expr: operand, .. }
             | SqlExpr::IsNull(operand)
             | SqlExpr::IsNotNull(operand)
-                if is_not(operand) =>
+            | SqlExpr::IsTrue(operand)
+            | SqlExpr::IsNotTrue(operand)
+            | SqlExpr::IsFalse(operand)
+            | SqlExpr::IsNotFalse(operand)
+            | SqlExpr::IsUnknown(operand)
+            | SqlExpr::IsNotUnknown(operand)
+                if needs_operand_parens(operand) =>
             {
                 parenthesize(operand);
+            }
+            SqlExpr::IsDistinctFrom(left, right) | SqlExpr::IsNotDistinctFrom(left, right) => {
+                for operand in [left, right] {
+                    if needs_operand_parens(operand) {
+                        parenthesize(operand);
+                    }
+                }
+            }
+            SqlExpr::Between {
+                expr, low, high, ..
+            } => {
+                for operand in [expr, low, high] {
+                    if needs_operand_parens(operand) {
+                        parenthesize(operand);
+                    }
+                }
+            }
+            SqlExpr::Like { expr, pattern, .. }
+            | SqlExpr::ILike { expr, pattern, .. }
+            | SqlExpr::SimilarTo { expr, pattern, .. }
+            | SqlExpr::RLike { expr, pattern, .. } => {
+                for operand in [expr, pattern] {
+                    if needs_operand_parens(operand) {
+                        parenthesize(operand);
+                    }
+                }
             }
             SqlExpr::BinaryOp { left, op, right }
                 if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
             {
                 for operand in [left, right] {
-                    if is_not(operand)
-                        || matches!(
-                            **operand,
-                            SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
-                        )
-                    {
+                    if needs_operand_parens(operand) {
                         parenthesize(operand);
                     }
                 }
@@ -390,13 +449,7 @@ fn parenthesize_operands(ast: &mut SqlExpr) {
             SqlExpr::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr: operand,
-            } if is_negative(operand)
-                || is_not(operand)
-                || matches!(
-                    **operand,
-                    SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
-                ) =>
-            {
+            } if is_negative(operand) || needs_operand_parens(operand) => {
                 parenthesize(operand);
             }
             _ => {}
