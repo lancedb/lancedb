@@ -270,6 +270,16 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         false
     }
 
+    /// Whether [`Self::rerank_hybrid`] reads nothing but `_rowid`, `_distance` and
+    /// `_score`.
+    ///
+    /// When this returns `true`, a hybrid query may leave the selected columns out
+    /// of both results and fetch them once for the rows it returns, instead of for
+    /// every candidate. The default, `false`, passes every selected column.
+    fn ranks_without_columns(&self) -> bool {
+        false
+    }
+
     fn merge_results(
         &self,
         vector_results: RecordBatch,

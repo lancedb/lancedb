@@ -559,6 +559,10 @@ In Python, `explain_plan` starts with the reranker and indents the two sub-plans
 below it. In TypeScript and Rust, it labels them `Vector Search Plan:` and
 `FTS Search Plan:` and leaves out the reranker.
 
+A last line that starts with `Final ordered take` means that both sub-plans return
+only row IDs and scores. The query then fetches the selected columns once, for the
+rows it returns.
+
 `analyze_plan` executes both sub-queries and uses these two labels. Python's async
 API labels them `Vector Search Query:` and `FTS Search Query:` instead. Compare
 their filter placement and execution measurements.
