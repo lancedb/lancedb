@@ -468,7 +468,6 @@ def test_blob_v2_column_paths_include_list_children():
     ]
 
 
-
 def test_blob_column_paths_include_map_children():
     from lancedb.schema import row_addressable_blob_paths
 
