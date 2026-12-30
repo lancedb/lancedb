@@ -1933,6 +1933,7 @@ mod tests {
             when_not_matched_by_source_delete_filt: None,
             use_index: true,
             use_rte: None,
+            write_mode: None,
         };
 
         let input: Arc<dyn ExecutionPlan> = Arc::new(ErroringExec::new());
