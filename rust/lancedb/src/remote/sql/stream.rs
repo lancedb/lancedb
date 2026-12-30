@@ -193,8 +193,16 @@ impl StreamingQuery {
             client.set_execution_timeout(&mut request);
             tokio::time::timeout(read_timeout, flight.do_get(request)).await
         }
-        .map_err(|_| sql_error(&request_id, "SQL query submission timed out"))?
-        .map_err(|error| sql_status_error(&request_id, &error))?;
+        .map_err(|_| {
+            sql_error(
+                &request_id,
+                format!(
+                    "SQL query submission timed out{}",
+                    connection.endpoint_context(client.endpoint_hint)
+                ),
+            )
+        })?
+        .map_err(|error| connection.status_error(&request_id, &error, client.endpoint_hint))?;
         let response_job_id = super::sql_job_id_from_metadata(response.metadata());
         let negotiated = response
             .metadata()

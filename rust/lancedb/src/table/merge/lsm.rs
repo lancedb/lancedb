@@ -16,7 +16,7 @@
 //! time; its writer is cached in the [`ShardWriterCache`] held alongside the
 //! dataset, and [`close_rte_writers`] closes it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -78,6 +78,140 @@ const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_52
 // enable_rte
 // =============================================================================
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook fired after `enable_rte` validates its pinned snapshot and
+    /// before `InitializeMemWalBuilder::execute` commits `__lance_mem_wal`.
+    pub(crate) static BEFORE_ENABLE_RTE_COMMIT_HOOK: (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
+}
+
+/// Validate computed / Function columns before installing an [`RTEWriteSpec`].
+///
+/// Unregistered SQL computed columns (`ComputedColumnKind::Sql`) and unknown
+/// future kinds remain refused. Registered Function columns
+/// (`ComputedColumnKind::Function`) are admitted only when nullable, outside
+/// the unenforced primary key and shard key (resolved through Lance's path /
+/// backtick ancestry rules), and backed by strictly valid Function metadata
+/// including physical assignment columns and persisted `output_schema`.
+fn validate_computed_columns_for_rte(
+    dataset: &Dataset,
+    schema: &ArrowSchema,
+    spec: &RTEWriteSpec,
+) -> Result<()> {
+    use crate::table::computed_columns::{
+        COMPUTED_COLUMN_META_KEY, ComputedColumnKind, FUNCTION_BINDINGS_META_KEY,
+        computed_column_from_field, computed_columns, ensure_rte_function_metadata,
+    };
+
+    let lance_schema = dataset.schema();
+    let declared = computed_columns(schema);
+    let has_function_metadata = schema.metadata().contains_key(FUNCTION_BINDINGS_META_KEY)
+        || declared
+            .iter()
+            .any(|col| matches!(col.kind, ComputedColumnKind::Function { .. }));
+
+    // Collect top-level names of all unenforced primary-key fields (including
+    // root ancestors if a key path is nested).
+    let mut pk_roots = HashSet::<&str>::new();
+    for pk_field in lance_schema.unenforced_primary_key() {
+        pk_roots.insert(pk_field.name.as_str());
+        if let Some(ancestry) = lance_schema.field_ancestry_by_id(pk_field.id)
+            && let Some(root) = ancestry.first()
+        {
+            pk_roots.insert(root.name.as_str());
+        }
+    }
+
+    for col in &declared {
+        match &col.kind {
+            ComputedColumnKind::Function { .. } => {
+                let field = schema
+                    .field_with_name(&col.name)
+                    .map_err(|_| Error::InvalidInput {
+                        message: format!(
+                            "an RTE write spec cannot find Function column '{}' in table schema",
+                            col.name
+                        ),
+                    })?;
+                if !field.is_nullable() {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "an RTE write spec requires Function column '{}' to be nullable",
+                            col.name
+                        ),
+                    });
+                }
+                if pk_roots.contains(col.name.as_str()) {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "an RTE write spec cannot use Function column '{}' in the unenforced primary key",
+                            col.name
+                        ),
+                    });
+                }
+            }
+            ComputedColumnKind::Sql { .. } => {
+                return Err(Error::NotSupported {
+                    message: "an RTE write spec cannot be installed on a table with computed \
+                              columns: rows in un-compacted tiers are invisible to refresh"
+                        .into(),
+                });
+            }
+            ComputedColumnKind::Unrecognized { kind } => {
+                return Err(Error::NotSupported {
+                    message: format!(
+                        "an RTE write spec cannot be installed on a table with unsupported \
+                         computed column '{}' (kind '{}')",
+                        col.name, kind
+                    ),
+                });
+            }
+        }
+    }
+
+    // Resolve shard column via Lance's exact field resolution (supports
+    // backtick-quoted names and nested struct paths) and refuse if the leaf
+    // field or any ancestor (including its top-level root) is computed/Function.
+    let shard_column = match spec {
+        RTEWriteSpec::Bucket { column, .. } | RTEWriteSpec::Identity { column, .. } => {
+            Some(column.as_str())
+        }
+        RTEWriteSpec::Unsharded { .. } => None,
+    };
+    if let Some(shard_col) = shard_column
+        && let Some(shard_field) = lance_schema.field(shard_col)
+    {
+        let ancestry = lance_schema.field_ancestry_by_id(shard_field.id);
+        let root_name = ancestry
+            .as_deref()
+            .and_then(|chain| chain.first())
+            .map(|f| f.name.as_str())
+            .unwrap_or(shard_field.name.as_str());
+        let root_is_computed = schema
+            .field_with_name(root_name)
+            .ok()
+            .is_some_and(|f| computed_column_from_field(f).is_some());
+        let any_ancestor_marked = ancestry
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(std::iter::once(shard_field))
+            .any(|f| f.metadata.get(COMPUTED_COLUMN_META_KEY).map(String::as_str) == Some("true"));
+        if root_is_computed || any_ancestor_marked {
+            return Err(Error::InvalidInput {
+                message: format!("an RTE write spec cannot shard on Function column '{shard_col}'"),
+            });
+        }
+    }
+
+    if has_function_metadata {
+        ensure_rte_function_metadata(schema)?;
+    }
+
+    Ok(())
+}
+
 /// Install an [`RTEWriteSpec`] on the table.
 ///
 /// The bucket / identity / unsharded sharding spec is constructed and validated
@@ -128,13 +262,7 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
         .await?)
         .clone();
     let schema = arrow_schema::Schema::from(dataset.schema());
-    if !crate::table::computed_columns::computed_columns(&schema).is_empty() {
-        return Err(Error::NotSupported {
-            message: "an RTE write spec cannot be installed on a table with computed \
-                      columns: rows in un-compacted tiers are invisible to refresh"
-                .into(),
-        });
-    }
+    validate_computed_columns_for_rte(&dataset, &schema, &spec)?;
     if crate::materialized_view::read_definition(&dataset.schema().metadata)?.is_some() {
         return Err(Error::NotSupported {
             message: "an RTE write spec cannot be installed on a materialized view: \
@@ -187,6 +315,13 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
     }
     for (key, value) in writer_config_defaults {
         builder = builder.add_writer_config_default(key, value);
+    }
+    #[cfg(test)]
+    if let Ok((entered, proceed)) =
+        BEFORE_ENABLE_RTE_COMMIT_HOOK.try_with(|(e, p)| (Arc::clone(e), Arc::clone(p)))
+    {
+        entered.wait().await;
+        proceed.wait().await;
     }
     builder.execute().await?;
     table.dataset.update(dataset);
@@ -1476,11 +1611,19 @@ pub(crate) async fn execute_lsm_merge_insert(
     };
     align_batch_schema(empty_batch, &target_schema)?;
 
+    // Build shard writer config upfront so pre-allocation NULL synthesis
+    // budgeting uses the exact `max_memtable_size` before any batch allocates
+    // synthesized Function NULL arrays.
+    let mut config = shard_writer_config_from_defaults(&plan.writer_config_defaults);
+    config.mem_index_registry = table.mem_index_registry();
+
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
     // failure raised here leaves the RTE untouched.
     let mut batches: Vec<RecordBatch> = Vec::new();
     let mut total_rows: u64 = 0;
+    let mut cumulative_aligned_bytes: usize = 0;
+    let mut cumulative_synth_bytes: usize = 0;
 
     while let Some(batch) = new_data.try_next().await? {
         if batch.num_rows() == 0 {
@@ -1492,6 +1635,22 @@ pub(crate) async fn execute_lsm_merge_insert(
         } else {
             batch
         };
+        validate_batch_present_columns_for_lsm(&batch, &target_schema)?;
+        let batch_synth_bytes = estimate_omitted_function_null_bytes(&batch, &target_schema);
+        cumulative_synth_bytes = cumulative_synth_bytes.saturating_add(batch_synth_bytes);
+        cumulative_aligned_bytes = cumulative_aligned_bytes
+            .saturating_add(batch.get_array_memory_size())
+            .saturating_add(batch_synth_bytes);
+        if batch_synth_bytes > 0 && cumulative_aligned_bytes > config.max_memtable_size {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "merge_insert: aligned RTE write would allocate ~{cumulative_aligned_bytes} bytes \
+                     (including ~{cumulative_synth_bytes} bytes of synthesized Function NULL columns), \
+                     exceeding max_memtable_size ({} bytes); split the write into smaller batches",
+                    config.max_memtable_size
+                ),
+            });
+        }
         let batch = align_batch_schema(batch, &target_schema)?;
         total_rows += batch.num_rows() as u64;
         batches.push(batch);
@@ -1508,8 +1667,6 @@ pub(crate) async fn execute_lsm_merge_insert(
         return Ok(lsm_merge_result(0));
     };
 
-    let mut config = shard_writer_config_from_defaults(&plan.writer_config_defaults);
-    config.mem_index_registry = table.mem_index_registry();
     let writer = table
         .dataset
         .shard_writer()
@@ -1919,36 +2076,248 @@ pub fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> 
 /// Columns are matched by name; column order in the input is irrelevant.
 /// Unknown and duplicate source fields are rejected rather than silently
 /// dropped.
-fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
-    if batch.schema() == *target {
-        return Ok(batch);
+/// Arrow buffers are 64-byte aligned; non-empty buffers reserve at least one
+/// 64-byte slab.
+const ARROW_BUFFER_ALIGNMENT: usize = 64;
+
+/// Conservative per-array overhead covering the `Array` wrapper, `ArrayData`,
+/// `Vec<Buffer>` / `Vec<ArrayData>` headers, and `NullBuffer` struct so small
+/// batches with many omitted Function outputs cannot undercount retained Arrow
+/// memory relative to `Array::get_array_memory_size()`.
+const ARROW_ARRAY_OVERHEAD_BYTES: usize = 320;
+
+fn aligned_arrow_buffer(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.next_multiple_of(ARROW_BUFFER_ALIGNMENT)
     }
+}
+
+/// Conservative pre-allocation byte footprint of `arrow_array::new_null_array(dt, rows)`,
+/// including Arrow 64-byte buffer alignment and recursive per-array object overhead.
+fn estimate_null_array_bytes(dt: &DataType, rows: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    estimate_null_array_bytes_recursive(dt, rows)
+}
+
+fn estimate_null_array_bytes_recursive(dt: &DataType, rows: usize) -> usize {
+    let bitmap = aligned_arrow_buffer(rows.div_ceil(8));
+    let buf_bytes = match dt {
+        DataType::Null => 0,
+        DataType::Boolean => bitmap.saturating_mul(2),
+        DataType::Int8 | DataType::UInt8 => aligned_arrow_buffer(rows).saturating_add(bitmap),
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => {
+            aligned_arrow_buffer(rows.saturating_mul(2)).saturating_add(bitmap)
+        }
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
+        | DataType::Decimal32(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(4)).saturating_add(bitmap)
+        }
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(arrow_schema::IntervalUnit::DayTime)
+        | DataType::Decimal64(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(8)).saturating_add(bitmap)
+        }
+        DataType::Decimal128(_, _)
+        | DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => {
+            aligned_arrow_buffer(rows.saturating_mul(16)).saturating_add(bitmap)
+        }
+        DataType::Decimal256(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(32)).saturating_add(bitmap)
+        }
+        DataType::FixedSizeBinary(w) => {
+            aligned_arrow_buffer(rows.saturating_mul((*w).max(0) as usize)).saturating_add(bitmap)
+        }
+        DataType::Utf8 | DataType::Binary => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(4)).saturating_add(bitmap)
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(8)).saturating_add(bitmap)
+        }
+        DataType::Utf8View | DataType::BinaryView => {
+            aligned_arrow_buffer(rows.saturating_mul(16)).saturating_add(bitmap)
+        }
+        DataType::List(child) | DataType::Map(child, _) => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(4))
+                .saturating_add(bitmap)
+                .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0))
+        }
+        DataType::LargeList(child) => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(8))
+                .saturating_add(bitmap)
+                .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0))
+        }
+        DataType::ListView(child) => aligned_arrow_buffer(rows.saturating_mul(4))
+            .saturating_mul(2)
+            .saturating_add(bitmap)
+            .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0)),
+        DataType::LargeListView(child) => aligned_arrow_buffer(rows.saturating_mul(8))
+            .saturating_mul(2)
+            .saturating_add(bitmap)
+            .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0)),
+        DataType::FixedSizeList(child, len) => {
+            let child_rows = rows.saturating_mul((*len).max(0) as usize);
+            bitmap.saturating_add(estimate_null_array_bytes_recursive(
+                child.data_type(),
+                child_rows,
+            ))
+        }
+        DataType::Struct(fields) => {
+            let mut sum = bitmap;
+            for f in fields {
+                sum = sum.saturating_add(estimate_null_array_bytes_recursive(f.data_type(), rows));
+            }
+            sum
+        }
+        DataType::Dictionary(k, v) => estimate_null_array_bytes_recursive(k, rows)
+            .saturating_add(estimate_null_array_bytes_recursive(v, 0)),
+        DataType::RunEndEncoded(r, v) => {
+            let ree_rows = usize::from(rows > 0);
+            estimate_null_array_bytes_recursive(r.data_type(), ree_rows)
+                .saturating_add(estimate_null_array_bytes_recursive(v.data_type(), ree_rows))
+        }
+        DataType::Union(fields, mode) => {
+            let offsets = match mode {
+                arrow_schema::UnionMode::Dense => aligned_arrow_buffer(rows.saturating_mul(4)),
+                arrow_schema::UnionMode::Sparse => 0,
+            };
+            let mut sum = aligned_arrow_buffer(rows).saturating_add(offsets);
+            let child_rows = match mode {
+                arrow_schema::UnionMode::Dense => usize::from(rows > 0),
+                arrow_schema::UnionMode::Sparse => rows,
+            };
+            for (_, f) in fields.iter() {
+                sum = sum.saturating_add(estimate_null_array_bytes_recursive(
+                    f.data_type(),
+                    child_rows,
+                ));
+            }
+            sum
+        }
+    };
+    ARROW_ARRAY_OVERHEAD_BYTES.saturating_add(buf_bytes)
+}
+
+/// Zero-copy validation of caller-supplied columns before pricing or allocating
+/// synthesized Function NULL arrays.
+fn validate_batch_present_columns_for_lsm(batch: &RecordBatch, target: &SchemaRef) -> Result<()> {
+    use crate::table::computed_columns::{ComputedColumnKind, computed_column_from_field};
+
     crate::table::merge::validate_merge_source_fields(
         batch.schema().fields(),
         target.fields(),
         "",
     )?;
+    for field in target.fields() {
+        let computed = computed_column_from_field(field);
+        match batch.column_by_name(field.name()) {
+            Some(column) => {
+                if computed.is_some() {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "merge_insert: computed column '{}' cannot be written directly; omit it so the server computes it on refresh",
+                            field.name()
+                        ),
+                    });
+                }
+                if column.data_type() != field.data_type() {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "merge_insert: input column '{}' has dtype {:?}, expected {:?}",
+                            field.name(),
+                            column.data_type(),
+                            field.data_type()
+                        ),
+                    });
+                }
+            }
+            None => match computed.map(|c| c.kind) {
+                Some(ComputedColumnKind::Function { .. }) => {
+                    if !field.is_nullable() {
+                        return Err(Error::InvalidInput {
+                            message: format!(
+                                "merge_insert: Function column '{}' must be nullable for RTE writes",
+                                field.name()
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "merge_insert: input is missing column '{}' required by the table schema",
+                            field.name()
+                        ),
+                    });
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Pre-allocation byte estimate for all omitted nullable Function columns in `batch`.
+fn estimate_omitted_function_null_bytes(batch: &RecordBatch, target: &SchemaRef) -> usize {
+    use crate::table::computed_columns::{ComputedColumnKind, computed_column_from_field};
+
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for field in target.fields() {
+        if batch.column_by_name(field.name()).is_none()
+            && matches!(
+                computed_column_from_field(field).map(|c| c.kind),
+                Some(ComputedColumnKind::Function { .. })
+            )
+        {
+            total = total.saturating_add(estimate_null_array_bytes(field.data_type(), rows));
+        }
+    }
+    total
+}
+
+fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    use crate::table::computed_columns::{ComputedColumnKind, computed_column_from_field};
+
+    // Always reject caller-supplied computed/Function columns even if the
+    // caller's schema matches `target` identically.
+    let target_has_computed = target
+        .fields()
+        .iter()
+        .any(|field| computed_column_from_field(field).is_some());
+    if !target_has_computed && batch.schema() == *target {
+        return Ok(batch);
+    }
+    validate_batch_present_columns_for_lsm(&batch, target)?;
     let mut columns = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
-        let column = batch
-            .column_by_name(field.name())
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "merge_insert: input is missing column '{}' required by the table schema",
-                    field.name()
-                ),
-            })?;
-        if column.data_type() != field.data_type() {
-            return Err(Error::InvalidInput {
-                message: format!(
-                    "merge_insert: input column '{}' has dtype {:?}, expected {:?}",
-                    field.name(),
-                    column.data_type(),
-                    field.data_type()
-                ),
-            });
-        }
-        columns.push(column.clone());
+        let column = match batch.column_by_name(field.name()) {
+            Some(column) => column.clone(),
+            None => {
+                debug_assert!(matches!(
+                    computed_column_from_field(field).map(|c| c.kind),
+                    Some(ComputedColumnKind::Function { .. })
+                ));
+                arrow_array::new_null_array(field.data_type(), batch.num_rows())
+            }
+        };
+        columns.push(column);
     }
     RecordBatch::try_new(target.clone(), columns).map_err(|e| Error::Arrow { source: e })
 }
@@ -2646,6 +3015,801 @@ mod tests {
         assert_eq!(query.await.unwrap(), expected);
         replacement.await.unwrap().unwrap();
         assert_eq!(rows(&table).await, expected);
+    }
+
+    fn test_function_binding(
+        binding_id: &str,
+        input_name: &str,
+        input_type: &str,
+        output_name: &str,
+        output_type: &str,
+        output_nullable: bool,
+        assignment_name: Option<&str>,
+    ) -> crate::function::FunctionBinding {
+        let mut output_fields = vec![serde_json::json!({
+            "name": output_name,
+            "nullable": true,
+            "type": parse_simple_json_type(output_type),
+        })];
+        let mut raw = serde_json::json!({
+            "binding_id": binding_id,
+            "function": {
+                "name": "test_fn",
+                "version": "1",
+                "object_id": "fixture",
+                "location": "memory:///fixture",
+                "manifest_digest": "sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"
+            },
+            "inputs": [{
+                "parameter": input_name,
+                "field_id": 1,
+                "field_path": input_name,
+                "arrow_type": input_type,
+                "nullable": true
+            }],
+            "outputs": [{
+                "result_field": "$value",
+                "output_name": output_name,
+                "output_field_id": 10,
+                "output_ordinal": 0,
+                "arrow_type": output_type,
+                "nullable": output_nullable
+            }],
+            "input_schema": {
+                "fields": [{
+                    "name": input_name,
+                    "nullable": true,
+                    "type": parse_simple_json_type(input_type)
+                }]
+            }
+        });
+        if let Some(assign) = assignment_name {
+            raw["assignment"] = serde_json::json!({
+                "output_name": assign,
+                "output_field_id": -1
+            });
+            output_fields.push(serde_json::json!({
+                "name": assign,
+                "nullable": true,
+                "type": {"type": "bool"}
+            }));
+        }
+        raw["output_schema"] = serde_json::json!({ "fields": output_fields });
+        serde_json::from_value(raw).unwrap()
+    }
+
+    fn parse_simple_json_type(raw: &str) -> serde_json::Value {
+        if raw.starts_with('{') {
+            serde_json::from_str(raw).unwrap()
+        } else if let Some(inner) = raw
+            .strip_prefix("fixed_size_list<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            let (elem, len) = inner.split_once(',').unwrap();
+            serde_json::json!({
+                "type": "fixed_size_list",
+                "length": len.trim().parse::<i64>().unwrap(),
+                "fields": [{
+                    "name": "item",
+                    "nullable": false,
+                    "type": {"type": elem.trim()}
+                }]
+            })
+        } else {
+            serde_json::json!({"type": raw})
+        }
+    }
+
+    #[tokio::test]
+    async fn enable_rte_and_embedded_upsert_on_function_table() {
+        use crate::table::computed_columns::{
+            FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL, FUNCTION_BINDINGS_META_KEY,
+            function_bindings_metadata, function_computed_column_metadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let assign_col = "__function_assignment_fb_oci";
+        let oci_binding = test_function_binding(
+            "fb_oci",
+            "text",
+            "utf8",
+            "fn_summary",
+            "utf8",
+            true,
+            Some(assign_col),
+        );
+        let sql_binding =
+            test_function_binding("fb_sql", "text", "utf8", "sql_score", "int64", false, None);
+
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("fn_summary", DataType::Utf8, true).with_metadata(
+                    function_computed_column_metadata("fb_oci", 0, &["text".into()]),
+                ),
+                Field::new(assign_col, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(
+                        "fb_oci",
+                        FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                        &["text".into()],
+                    ),
+                ),
+                Field::new("sql_score", DataType::Int64, true).with_metadata(
+                    function_computed_column_metadata("fb_sql", 0, &["text".into()]),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[oci_binding, sql_binding]).unwrap(),
+            )]),
+        ));
+
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("alpha"), Some("beta")])),
+                Arc::new(StringArray::from(vec![Some("sum_a"), Some("sum_b")])),
+                Arc::new(BooleanArray::from(vec![Some(true), Some(true)])),
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+            ],
+        )
+        .unwrap();
+        let table_uri = dir.path().join("fn_rte.lance");
+        Dataset::write(
+            RecordBatchIterator::new([Ok(initial)], schema.clone()),
+            table_uri.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = db.open_table("fn_rte").execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+
+        // Reverse order: enable RTE on a table that already carries registered Function columns.
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Embedded WAL upsert omitting Function columns succeeds and synthesizes typed NULLs.
+        let caller_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(StringArray::from(vec![Some("beta_v2"), Some("gamma")])),
+            ],
+        )
+        .unwrap();
+        let caller_schema = caller_batch.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(caller_batch)],
+                caller_schema,
+            )))
+            .await
+            .unwrap();
+
+        // Supplying a Function output column or assignment column is rejected.
+        for bad_col in ["fn_summary", assign_col, "sql_score"] {
+            let bad_field = schema.field_with_name(bad_col).unwrap().clone();
+            let bad_array = arrow_array::new_null_array(bad_field.data_type(), 1);
+            let bad_batch = RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("text", DataType::Utf8, true),
+                    bad_field,
+                ])),
+                vec![
+                    Arc::new(Int32Array::from(vec![4])),
+                    Arc::new(StringArray::from(vec![Some("delta")])),
+                    bad_array,
+                ],
+            )
+            .unwrap();
+            let bad_schema = bad_batch.schema();
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all()
+                .use_rte(true);
+            let err = merge
+                .execute(Box::new(RecordBatchIterator::new(
+                    [Ok(bad_batch)],
+                    bad_schema,
+                )))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(bad_col)),
+                "{bad_col}: {err:?}"
+            );
+        }
+
+        // Verify untouched base row 1 retains its Function values while WAL rows 2 and 3 hold NULL.
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        for b in batches {
+            let ids = b["id"].as_primitive::<Int32Type>();
+            let summaries = b["fn_summary"].as_string::<i32>();
+            let assigns = b[assign_col].as_boolean();
+            let scores = b["sql_score"].as_primitive::<Int64Type>();
+            for i in 0..b.num_rows() {
+                seen.push((
+                    ids.value(i),
+                    summaries
+                        .is_valid(i)
+                        .then(|| summaries.value(i).to_string()),
+                    assigns.is_valid(i).then(|| assigns.value(i)),
+                    scores.is_valid(i).then(|| scores.value(i)),
+                ));
+            }
+        }
+        seen.sort_by_key(|r| r.0);
+        assert_eq!(
+            seen,
+            vec![
+                (1, Some("sum_a".to_string()), Some(true), Some(10)),
+                (2, None, None, None),
+                (3, None, None, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_rte_refuses_invalid_computed_and_function_columns() {
+        use crate::table::computed_columns::{
+            COMPUTED_COLUMN_META_KEY, FUNCTION_BINDINGS_META_KEY, KIND_META_KEY,
+            function_bindings_metadata, function_computed_column_metadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let write_raw_table = |name: &str, s: SchemaRef| {
+            let path = dir.path().join(format!("{name}.lance"));
+            async move {
+                Dataset::write(
+                    RecordBatchIterator::new([Ok(RecordBatch::new_empty(s.clone()))], s),
+                    path.to_str().unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        // 1. Unrecognized computed kind -> NotSupported.
+        let unrecognized_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("future_col", DataType::Int64, true).with_metadata(HashMap::from([
+                (COMPUTED_COLUMN_META_KEY.into(), "true".into()),
+                (KIND_META_KEY.into(), "future_kind".into()),
+            ])),
+        ]));
+        write_raw_table("t_unrecognized", unrecognized_schema).await;
+        let t1 = db.open_table("t_unrecognized").execute().await.unwrap();
+        t1.set_unenforced_primary_key(["id"]).await.unwrap();
+        let err = t1.enable_rte(RTEWriteSpec::unsharded()).await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+
+        // 2. Non-nullable Function column -> InvalidInput.
+        let score_binding =
+            test_function_binding("fb_nn", "text", "utf8", "score", "int64", false, None);
+        let non_null_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("score", DataType::Int64, false).with_metadata(
+                    function_computed_column_metadata("fb_nn", 0, &["text".into()]),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&score_binding)).unwrap(),
+            )]),
+        ));
+        write_raw_table("t_non_null", non_null_schema).await;
+        let t2 = db.open_table("t_non_null").execute().await.unwrap();
+        t2.set_unenforced_primary_key(["id"]).await.unwrap();
+        let err = t2.enable_rte(RTEWriteSpec::unsharded()).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("nullable")),
+            "{err:?}"
+        );
+
+        // 3. Function column in unenforced primary key -> InvalidInput.
+        let pk_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("score", DataType::Int64, false).with_metadata({
+                    let mut m = function_computed_column_metadata("fb_nn", 0, &["text".into()]);
+                    m.insert("lance-schema:unenforced-primary-key".into(), "true".into());
+                    m
+                }),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&score_binding)).unwrap(),
+            )]),
+        ));
+        write_raw_table("t_pk", pk_schema).await;
+        let t3 = db.open_table("t_pk").execute().await.unwrap();
+        let err = t3.enable_rte(RTEWriteSpec::unsharded()).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        // 4. Function column as shard key: bare, backtick-quoted, and nested struct path.
+        let struct_type = serde_json::json!({
+            "type": "struct",
+            "fields": [{"name": "child", "nullable": false, "type": {"type": "int64"}}]
+        })
+        .to_string();
+        let struct_binding = test_function_binding(
+            "fb_struct",
+            "text",
+            "utf8",
+            "fn_struct",
+            &struct_type,
+            false,
+            None,
+        );
+        let shard_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("score", DataType::Int64, true).with_metadata(
+                    function_computed_column_metadata("fb_nn", 0, &["text".into()]),
+                ),
+                Field::new(
+                    "fn_struct",
+                    DataType::Struct(vec![Field::new("child", DataType::Int64, false)].into()),
+                    true,
+                )
+                .with_metadata(function_computed_column_metadata(
+                    "fb_struct",
+                    0,
+                    &["text".into()],
+                )),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[score_binding, struct_binding]).unwrap(),
+            )]),
+        ));
+        let t4 = db
+            .create_empty_table("t_shard", shard_schema)
+            .execute()
+            .await
+            .unwrap();
+        t4.set_unenforced_primary_key(["id"]).await.unwrap();
+        for bad_spec in [
+            RTEWriteSpec::bucket("score", 4),
+            RTEWriteSpec::identity("score"),
+            RTEWriteSpec::bucket("`score`", 4),
+            RTEWriteSpec::identity("`score`"),
+            RTEWriteSpec::bucket("fn_struct.child", 4),
+            RTEWriteSpec::identity("fn_struct.child"),
+        ] {
+            let err = t4.enable_rte(bad_spec.clone()).await.unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains("shard on Function column")),
+                "{bad_spec:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn estimate_null_array_bytes_accounts_for_wide_and_nested_types() {
+        use arrow_schema::TimeUnit;
+
+        assert_eq!(estimate_null_array_bytes(&DataType::Int64, 0), 0);
+
+        let fsl =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
+        let one_m = estimate_null_array_bytes(&fsl, 1_000_000);
+        assert!(
+            one_m >= 1_000_000 * 1536 * 4,
+            "1M rows of 1536-dim f32 must exceed 6 GiB, got {one_m}"
+        );
+
+        let struct_dt = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Float32, true),
+            ]
+            .into(),
+        );
+        let list_dt = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let large_list_dt = DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let map_dt = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Int64, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+
+        // Verify estimator never undercounts Arrow's actual `get_array_memory_size()`
+        // across small and medium batches for scalar, binary, temporal, and nested types.
+        let types = [
+            DataType::Null,
+            DataType::Boolean,
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(38, 4),
+            DataType::FixedSizeBinary(32),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Second),
+            fsl,
+            struct_dt,
+            list_dt,
+            large_list_dt,
+            map_dt,
+            dict_dt,
+        ];
+        for dt in &types {
+            for rows in [1usize, 8, 1000] {
+                let actual = arrow_array::new_null_array(dt, rows).get_array_memory_size();
+                let est = estimate_null_array_bytes(dt, rows);
+                assert!(
+                    est >= actual,
+                    "estimator undercounted {dt:?} ({rows} rows): est={est} < actual={actual}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_lsm_merge_insert_enforces_pre_allocation_null_budget() {
+        use crate::table::computed_columns::{
+            FUNCTION_BINDINGS_META_KEY, function_bindings_metadata,
+            function_computed_column_metadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let emb_binding = test_function_binding(
+            "fb_emb",
+            "text",
+            "utf8",
+            "emb",
+            "fixed_size_list<float32, 1536>",
+            false,
+            None,
+        );
+        let fsl_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
+        let schema =
+            Arc::new(ArrowSchema::new_with_metadata(
+                vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("text", DataType::Utf8, true),
+                    Field::new("emb", fsl_type, true).with_metadata(
+                        function_computed_column_metadata("fb_emb", 0, &["text".into()]),
+                    ),
+                ],
+                HashMap::from([(
+                    FUNCTION_BINDINGS_META_KEY.to_string(),
+                    function_bindings_metadata(&[emb_binding]).unwrap(),
+                )]),
+            ));
+        let table = db
+            .create_empty_table("fn_budget", schema)
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        // 64 KiB budget: each synthesized 1536-dim f32 NULL row costs ~6.14 KiB + bitmap.
+        table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_writer_config_defaults([("max_memtable_size", "65536")]),
+            )
+            .await
+            .unwrap();
+
+        let make_caller = |ids: Vec<i32>| {
+            let texts: Vec<Option<&str>> = vec![Some("row"); ids.len()];
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("text", DataType::Utf8, true),
+                ])),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let live_row_count = || async {
+            table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>()
+        };
+
+        // 1. Small batch (4 rows -> ~25 KiB) succeeds.
+        let small = make_caller(vec![1, 2, 3, 4]);
+        let small_schema = small.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(small)],
+                small_schema,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(live_row_count().await, 4);
+
+        // 2. Single over-budget batch (16 rows -> ~98 KiB > 64 KiB) rejected before allocation.
+        let big = make_caller((10..26).collect());
+        let big_schema = big.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(big)], big_schema)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        assert_eq!(live_row_count().await, 4);
+
+        // 3. Multi-batch cumulative over-budget (6 + 6 rows -> ~37 KiB each, ~74 KiB total)
+        //    rejected before `writer.put`, leaving zero partial writes.
+        let b1 = make_caller((30..36).collect());
+        let b2 = make_caller((36..42).collect());
+        let multi_schema = b1.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(b1), Ok(b2)],
+                multi_schema,
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        assert_eq!(live_row_count().await, 4);
+
+        // 4. Many tiny batches (128 x 1-row) with 16 omitted Int64 Function outputs:
+        //    per-array Arrow object + 64-byte buffer alignment overhead exceeds 64 KiB
+        //    and MUST reject cumulatively before `writer.put` leaves any rows.
+        let mut tiny_fields = vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, true),
+        ];
+        let mut tiny_bindings = Vec::with_capacity(16);
+        for i in 0..16 {
+            let bid = format!("fb_i64_{i}");
+            let col = format!("score_{i}");
+            tiny_bindings.push(test_function_binding(
+                &bid, "text", "utf8", &col, "int64", false, None,
+            ));
+            tiny_fields.push(
+                Field::new(&col, DataType::Int64, true)
+                    .with_metadata(function_computed_column_metadata(&bid, 0, &["text".into()])),
+            );
+        }
+        let tiny_schema = Arc::new(ArrowSchema::new_with_metadata(
+            tiny_fields,
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&tiny_bindings).unwrap(),
+            )]),
+        ));
+        let tiny_table = db
+            .create_empty_table("fn_tiny_budget", tiny_schema)
+            .execute()
+            .await
+            .unwrap();
+        tiny_table.set_unenforced_primary_key(["id"]).await.unwrap();
+        tiny_table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_writer_config_defaults([("max_memtable_size", "65536")]),
+            )
+            .await
+            .unwrap();
+        let tiny_batches: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> =
+            (0..128).map(|id| Ok(make_caller(vec![id]))).collect();
+        let caller_schema = make_caller(vec![0]).schema();
+        let mut merge = tiny_table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                tiny_batches,
+                caller_schema,
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        let tiny_rows: usize = tiny_table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(tiny_rows, 0);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn concurrent_enable_rte_and_sql_declare_mutually_exclude_in_both_orders() {
+        use tokio::sync::Barrier;
+
+        for enable_wins in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let table = db
+                .create_table("race", tagged(&[1, 2], "init"))
+                .execute()
+                .await
+                .unwrap();
+            table.set_unenforced_primary_key(["id"]).await.unwrap();
+
+            let t_enable = db.open_table("race").execute().await.unwrap();
+            let t_declare = db.open_table("race").execute().await.unwrap();
+
+            let enable_entered = Arc::new(Barrier::new(2));
+            let enable_proceed = Arc::new(Barrier::new(2));
+            let declare_entered = Arc::new(Barrier::new(2));
+            let declare_proceed = Arc::new(Barrier::new(2));
+
+            let enable_task = tokio::spawn({
+                let entered = Arc::clone(&enable_entered);
+                let proceed = Arc::clone(&enable_proceed);
+                async move {
+                    BEFORE_ENABLE_RTE_COMMIT_HOOK
+                        .scope((entered, proceed), async move {
+                            t_enable.enable_rte(RTEWriteSpec::unsharded()).await
+                        })
+                        .await
+                }
+            });
+            let declare_task = tokio::spawn({
+                let entered = Arc::clone(&declare_entered);
+                let proceed = Arc::clone(&declare_proceed);
+                async move {
+                    crate::table::schema_evolution::BEFORE_DECLARE_COMMIT_HOOK
+                        .scope((entered, proceed), async move {
+                            t_declare
+                                .add_columns()
+                                .computed("doubled", "id * 2")
+                                .execute()
+                                .await
+                        })
+                        .await
+                }
+            });
+
+            // Both operations finish snapshot validation concurrently before either commits.
+            tokio::join!(enable_entered.wait(), declare_entered.wait());
+
+            if enable_wins {
+                enable_proceed.wait().await;
+                enable_task.await.unwrap().unwrap();
+                declare_proceed.wait().await;
+                let err = declare_task.await.unwrap().unwrap_err();
+                let reopened = db.open_table("race").execute().await.unwrap();
+                assert!(
+                    reopened.get_rte_spec().await.unwrap().is_some(),
+                    "enable_rte won so RTE must be enabled"
+                );
+                assert!(
+                    reopened
+                        .schema()
+                        .await
+                        .unwrap()
+                        .field_with_name("doubled")
+                        .is_err(),
+                    "losing SQL declare must not commit alongside RTE; err was {err:?}"
+                );
+            } else {
+                declare_proceed.wait().await;
+                declare_task.await.unwrap().unwrap();
+                enable_proceed.wait().await;
+                let err = enable_task.await.unwrap().unwrap_err();
+                let reopened = db.open_table("race").execute().await.unwrap();
+                assert!(
+                    reopened.get_rte_spec().await.unwrap().is_none(),
+                    "losing enable_rte must not commit alongside SQL computed column; err was {err:?}"
+                );
+                assert!(
+                    reopened
+                        .schema()
+                        .await
+                        .unwrap()
+                        .field_with_name("doubled")
+                        .is_ok(),
+                    "SQL declare won so doubled column must exist"
+                );
+            }
+        }
     }
 }
 

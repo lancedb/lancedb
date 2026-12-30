@@ -103,6 +103,17 @@ struct SqlConnection {
     // install a per-call interceptor that records whether a request was dispatched.
     channel: Channel,
     client: FlightServiceClient<Channel>,
+    target: SqlTarget,
+}
+
+impl SqlConnection {
+    fn endpoint_context(&self, endpoint_hint: &str) -> String {
+        endpoint_connection_context(&self.target, endpoint_hint)
+    }
+
+    fn status_error(&self, request_id: &str, status: &tonic::Status, endpoint_hint: &str) -> Error {
+        sql_connection_status_error(request_id, status, &self.target, endpoint_hint)
+    }
 }
 
 struct ResultEndpointStream {
@@ -238,13 +249,13 @@ impl SqlClient {
                 &request_id,
                 format!(
                     "SQL server accepted the connection but sent no reply within {reply_timeout:?}{}",
-                    self.inner.endpoint_hint
+                    connection.endpoint_context(self.inner.endpoint_hint)
                 ),
             )
         })?;
         match reply {
             Err(status) if status.code() == tonic::Code::Unavailable => {
-                Err(sql_status_error(&request_id, &status))
+                Err(connection.status_error(&request_id, &status, self.inner.endpoint_hint))
             }
             _ => Ok(()),
         }
@@ -775,7 +786,11 @@ impl SqlClientInner {
                         .await?;
                 let client = FlightServiceClient::new(channel.clone())
                     .max_decoding_message_size(MAX_SQL_MESSAGE_SIZE);
-                Ok::<_, Error>(SqlConnection { channel, client })
+                Ok::<_, Error>(SqlConnection {
+                    channel,
+                    client,
+                    target,
+                })
             })
             .await
     }
@@ -1814,6 +1829,7 @@ fn query_expiration(poll_info: &PollInfo) -> Result<Option<chrono::DateTime<chro
 struct SqlTarget {
     uri: String,
     tls: bool,
+    derived_from_host_override: bool,
 }
 
 fn resolve_sql_host_override(
@@ -1826,7 +1842,7 @@ fn resolve_sql_host_override(
     }
     let host_override = host_override.ok_or_else(|| Error::InvalidInput {
         message: format!(
-            "sql_host_override is required when the SQL service endpoint cannot be derived from host_override{endpoint_hint}"
+            "SQL uses Flight SQL; sql_host_override is required when the Flight SQL endpoint cannot be derived from host_override{endpoint_hint}"
         ),
     })?;
     let parsed = url::Url::parse(host_override).map_err(|err| Error::InvalidInput {
@@ -1835,7 +1851,7 @@ fn resolve_sql_host_override(
     if parsed.scheme() != "http" {
         return Err(Error::InvalidInput {
             message: format!(
-                "sql_host_override is required for TLS or non-HTTP host overrides{endpoint_hint}"
+                "SQL uses Flight SQL; sql_host_override is required for TLS or non-HTTP host overrides{endpoint_hint}"
             ),
         });
     }
@@ -1844,7 +1860,7 @@ fn resolve_sql_host_override(
         Some(u16::MAX) => {
             return Err(Error::InvalidInput {
                 message: format!(
-                    "sql_host_override is required when host_override uses port 65535{endpoint_hint}"
+                    "SQL uses Flight SQL; sql_host_override is required when host_override uses port 65535{endpoint_hint}"
                 ),
             });
         }
@@ -1854,6 +1870,7 @@ fn resolve_sql_host_override(
     Ok(SqlTarget {
         uri: endpoint_uri("http", parsed.host_str().unwrap(), port),
         tls: false,
+        derived_from_host_override: true,
     })
 }
 
@@ -1890,6 +1907,7 @@ fn normalize_sql_host_override(uri: &str) -> Result<SqlTarget> {
             port,
         ),
         tls,
+        derived_from_host_override: false,
     })
 }
 
@@ -1935,6 +1953,42 @@ fn endpoint_uri(scheme: &str, host: &str, port: u16) -> String {
     }
 }
 
+fn endpoint_connection_context(target: &SqlTarget, endpoint_hint: &str) -> String {
+    if target.derived_from_host_override {
+        format!(
+            "\nAttempted Flight SQL endpoint: {} (derived from host_override because sql_host_override was not set). \
+             SQL uses Flight SQL; pass sql_host_override with your Flight SQL endpoint URI \
+             (for example, \"grpc://<host>:10025\" or \"grpc+tls://<host>:10026\").{endpoint_hint}",
+            target.uri
+        )
+    } else {
+        format!(
+            "\nAttempted Flight SQL endpoint: {} (from sql_host_override).{endpoint_hint}",
+            target.uri
+        )
+    }
+}
+
+fn sql_connection_status_error(
+    request_id: &str,
+    status: &tonic::Status,
+    target: &SqlTarget,
+    endpoint_hint: &str,
+) -> Error {
+    let mut error = sql_status_error(request_id, status);
+    if std::error::Error::source(status).is_some()
+        && let Error::Sql {
+            message, metadata, ..
+        } = &mut error
+        && metadata.server.is_none()
+        && metadata.error_code.is_none()
+        && metadata.job_id.is_none()
+    {
+        message.push_str(&endpoint_connection_context(target, endpoint_hint));
+    }
+    error
+}
+
 async fn connect_channel(
     target: &SqlTarget,
     config: &ClientConfig,
@@ -1960,7 +2014,10 @@ async fn connect_channel(
         .map_err(|_| {
             sql_error(
                 request_id,
-                format!("SQL connection timed out{endpoint_hint}"),
+                format!(
+                    "SQL connection timed out{}",
+                    endpoint_connection_context(target, endpoint_hint)
+                ),
             )
         })?
         .map_err(|err| {
@@ -1973,7 +2030,7 @@ async fn connect_channel(
                 message.push_str(&error.to_string());
                 source = error.source();
             }
-            message.push_str(endpoint_hint);
+            message.push_str(&endpoint_connection_context(target, endpoint_hint));
             sql_error(request_id, message)
         })
 }

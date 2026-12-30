@@ -63,30 +63,9 @@ the merge result
 useIndex(useIndex): MergeInsertBuilder
 ```
 
-Controls the join and write strategy for the merge operation.
-
-When `true` (the default), the operation can use scalar indexes on the join
-keys when the operation supports the indexed path and all join keys have
-usable indexes. When a partial-column update actually takes this path, it
-patches the supplied non-key columns, rewriting those columns for every row
-in each fragment containing a match.
-
-An indexed partial update preserves index coverage on the join keys, but indexes
-on the rewritten non-key columns, including vector indexes, lose coverage in the
-patched fragments. Newly written rows, including inserted rows and full-row
-replacements, are not covered by existing indexes until the indexes are
-optimized.
-
-When `false`, the operation performs a full-scan join and rewrites matched rows
-by deleting and appending them. This can also happen with `true`, for example
-when a join key lacks a usable index or a partial-column update includes a
-blob column. Any full-scan plan can materialize the entire target table on the
-hash-join build side and exhaust the server on large tables. The default flag
-alone is not a memory safeguard. Do not treat `false` as a general-purpose
-row-rewrite switch.
-
-See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
-for the tradeoffs between rewriting rows and rewriting columns.
+Allow the join to use scalar indexes on its keys when supported.
+With `false`, the join can require scanning the entire target.
+Use [writeMode](MergeInsertBuilder.md#writemode) to choose how the rows are written.
 
 #### Parameters
 
@@ -223,3 +202,38 @@ be inserted into the target table.
 #### Returns
 
 [`MergeInsertBuilder`](MergeInsertBuilder.md)
+
+***
+
+### writeMode()
+
+```ts
+writeMode(mode): MergeInsertBuilder
+```
+
+Choose how matched rows are written. The default is `"auto"`.
+
+`"rewrite_rows"` writes complete rows into new fragments.
+For partial updates, supplied columns must match the target types,
+including nested field nullability.
+`"rewrite_columns"` patches non-key columns for matched partial updates
+and preserves existing join-key scalar index coverage. It requires a
+source that supplies a non-key column and omits a target column or, in
+LanceDB Embedded, fields within a struct. Insert and delete arms and
+sources containing blob columns are rejected.
+Explicit rewrites require a supporting Enterprise server and a base-table write.
+
+#### Parameters
+
+* **mode**: `"auto"` \| `"rewrite_rows"` \| `"rewrite_columns"`
+
+#### Returns
+
+[`MergeInsertBuilder`](MergeInsertBuilder.md)
+
+#### Example
+
+```ts
+await table.mergeInsert("id").whenMatchedUpdateAll()
+  .writeMode("rewrite_columns").execute([{ id: 7, status: "reviewed" }]);
+```

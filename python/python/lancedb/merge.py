@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 from datetime import timedelta
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Literal, Optional, Union
 
 from .expr import Expr
 
@@ -38,6 +38,9 @@ class LanceMergeInsertBuilder(object):
         self._when_not_matched_by_source_condition_expr = None
         self._timeout = None
         self._use_index = True
+        self._write_mode: Optional[
+            Literal["auto", "rewrite_rows", "rewrite_columns"]
+        ] = None
         self._use_rte = None
         self._validate_single_shard = None
         self._allow_external_blob_outside_bases = False
@@ -102,37 +105,43 @@ class LanceMergeInsertBuilder(object):
 
     def use_index(self, use_index: bool) -> LanceMergeInsertBuilder:
         """
-        Controls the join and write strategy for the merge operation.
-
-        When ``True`` (the default), the operation can use scalar indexes on the
-        join keys when the operation supports the indexed path and all join keys
-        have usable indexes. When a partial-column update actually takes this path,
-        it patches the supplied non-key columns, rewriting those columns for every
-        row in each fragment containing a match.
-
-        An indexed partial update preserves index coverage on the join keys, but indexes
-        on the rewritten non-key columns, including vector indexes, lose coverage in the
-        patched fragments. Newly written rows, including inserted rows and full-row
-        replacements, are not covered by existing indexes until the indexes are
-        optimized.
-
-        When ``False``, the operation performs a full-scan join and rewrites matched
-        rows by deleting and appending them. This can also happen with ``True``, for
-        example when a join key lacks a usable index or a partial-column update
-        includes a blob column. Any full-scan plan can materialize the entire target
-        table on the hash-join build side and exhaust the server on large tables.
-        The default flag alone is not a memory safeguard. Do not treat ``False`` as
-        a general-purpose row-rewrite switch.
-
-        See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
-        for the tradeoffs between rewriting rows and rewriting columns.
-
-        Parameters
-        ----------
-        use_index: bool
-            Whether to allow index use for the merge. Defaults to ``True``.
+        Allow the join to use scalar indexes on its keys when supported.
+        Defaults to ``True``. With ``False``, the join can require scanning the
+        entire target. Use ``write_mode`` to choose how the rows are written.
         """
         self._use_index = use_index
+        return self
+
+    def write_mode(
+        self, mode: Literal["auto", "rewrite_rows", "rewrite_columns"]
+    ) -> LanceMergeInsertBuilder:
+        """Choose how matched rows are written. The default is ``"auto"``.
+
+        ``"rewrite_rows"`` writes complete rows into new fragments and can
+        leave the rewritten rows unindexed until index maintenance.
+        For partial updates, supplied columns must match the target types,
+        including nested field nullability.
+
+        ``"rewrite_columns"`` patches non-key columns for matched partial updates
+        and preserves existing join-key scalar index coverage. It requires a
+        source that supplies a non-key column and omits a target column or, in
+        LanceDB Embedded, fields within a struct. Insert and delete arms and
+        sources containing blob columns are rejected.
+        Explicit rewrites require a supporting Enterprise server and a
+        base-table write.
+
+        ```python
+        (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .write_mode("rewrite_columns")
+            .execute([{"id": 7, "status": "reviewed"}])
+        )
+        ```
+        """
+        if mode not in ("auto", "rewrite_rows", "rewrite_columns"):
+            raise ValueError(f"Invalid merge write mode: {mode!r}")
+        self._write_mode = mode
         return self
 
     def use_rte(self, enable: bool) -> LanceMergeInsertBuilder:

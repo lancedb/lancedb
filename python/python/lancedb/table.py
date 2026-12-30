@@ -13950,6 +13950,7 @@ class AsyncTable:
                 when_not_matched_by_source_condition_expr=merge._when_not_matched_by_source_condition_expr,
                 timeout=merge._timeout,
                 use_index=merge._use_index,
+                write_mode=merge._write_mode,
                 use_rte=merge._use_rte,
                 validate_single_shard=merge._validate_single_shard,
                 allow_external_blob_outside_bases=merge._allow_external_blob_outside_bases,

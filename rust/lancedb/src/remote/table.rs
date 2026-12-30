@@ -75,7 +75,8 @@ use crate::{
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
         AddDataBuilder, AddDataMode, BaseTable, OptimizeAction, OptimizeStats, StagedWriteId,
-        TableDefinition, UpdateBuilder, merge::MergeInsertBuilder,
+        TableDefinition, UpdateBuilder,
+        merge::{MergeInsertBuilder, MergeInsertWriteMode},
     },
 };
 #[cfg(test)]
@@ -1539,6 +1540,10 @@ impl<S: HttpSend> RemoteTable<S> {
             .headers()
             .get("x-lancedb-batch-function-refresh")
             .is_some_and(|value| value == "1");
+        let merge_write_mode = response
+            .headers()
+            .get("x-lancedb-merge-write-mode")
+            .is_some_and(|value| value == "1");
 
         match response.text().await {
             Ok(body) => {
@@ -1553,6 +1558,7 @@ impl<S: HttpSend> RemoteTable<S> {
                 }
                 description.batch_function_declaration = batch_function_declaration;
                 description.batch_function_refresh = batch_function_refresh;
+                description.merge_write_mode = merge_write_mode;
                 Ok(description)
             }
             Err(err) => {
@@ -2945,6 +2951,8 @@ struct TableDescription {
     batch_function_declaration: bool,
     #[serde(skip)]
     batch_function_refresh: bool,
+    #[serde(skip)]
+    merge_write_mode: bool,
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
@@ -5338,6 +5346,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let timeout = params.timeout;
         let client = self.client.with_retries(params.retries);
         let query = MergeInsertRequest::try_from(params)?;
+        if query.write_mode.unwrap_or_default() != MergeInsertWriteMode::Auto
+            && !self.describe().await?.merge_write_mode
+        {
+            return Err(Error::NotSupported {
+                message:
+                    "This LanceDB Enterprise server does not support explicit merge write modes"
+                        .into(),
+            });
+        }
 
         // Drive merge_insert through the same RemoteWriteExec streaming path as
         // add(). This routes the request body through the error side-channel so
@@ -6678,6 +6695,8 @@ pub struct MergeInsertRequest {
     // it ignores the field and routes as it would by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     use_rte: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_mode: Option<MergeInsertWriteMode>,
 }
 
 impl MergeInsertRequest {
@@ -6736,6 +6755,7 @@ impl TryFrom<MergeInsertBuilder> for MergeInsertRequest {
             // Only serialize use_index when it's false for backwards compatibility
             use_index: value.use_index,
             use_rte: value.use_rte,
+            write_mode: value.write_mode,
         })
     }
 }
@@ -8106,10 +8126,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(true)]
-    #[case(false)]
+    #[case::old_server(true, None)]
+    #[case::default(false, None)]
+    #[case::auto(false, Some("auto"))]
+    #[case::rewrite_rows(false, Some("rewrite_rows"))]
+    #[case::rewrite_columns(false, Some("rewrite_columns"))]
     #[tokio::test]
-    async fn test_merge_insert(#[case] old_server: bool) {
+    async fn test_merge_insert(#[case] old_server: bool, #[case] write_mode: Option<&'static str>) {
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
@@ -8124,6 +8147,10 @@ mod tests {
             if request.url().path().ends_with("/describe/") {
                 return http::Response::builder()
                     .status(200)
+                    .header(
+                        "x-lancedb-merge-write-mode",
+                        if old_server { "0" } else { "1" },
+                    )
                     .body(r#"{"version": 1, "schema": {"fields": []}}"#)
                     .unwrap();
             }
@@ -8138,6 +8165,10 @@ mod tests {
                 assert_eq!(params["when_matched_update_all_filt"], "target.`A` > 0");
                 assert!(!params.contains_key("when_not_matched_by_source_delete_filt"));
                 assert!(!params.contains_key("use_index"));
+                assert_eq!(
+                    params.get("write_mode").map(|mode| mode.as_ref()),
+                    write_mode
+                );
 
                 if old_server {
                     http::Response::builder().status(200).body("{}").unwrap()
@@ -8154,6 +8185,9 @@ mod tests {
 
         let mut merge = table.merge_insert(&["some_col"]);
         merge.when_matched_update_all(Some(r#"target."A" > 0"#.into()));
+        if let Some(mode) = write_mode {
+            merge.write_mode(mode.parse().unwrap());
+        }
         let result = table
             .base_table()
             .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
@@ -8166,6 +8200,24 @@ mod tests {
             assert_eq!(result.num_inserted_rows, 3);
             assert_eq!(result.num_updated_rows, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn merge_write_mode_is_refused_before_sending_data_to_old_server() {
+        let table = Table::new_with_handler("my_table", |request| {
+            assert!(request.url().path().ends_with("/describe/"));
+            http::Response::builder()
+                .status(200)
+                .body(r#"{"version": 1, "schema": {"fields": []}}"#)
+                .unwrap()
+        });
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .write_mode(MergeInsertWriteMode::RewriteColumns);
+        let batch = record_batch!(("id", Int32, [1]), ("value", Int32, [2])).unwrap();
+        let error = merge.execute(vec![batch]).await.unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
     }
 
     #[rstest]
