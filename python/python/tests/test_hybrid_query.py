@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import asyncio
+from datetime import timedelta
 import importlib.util
 import math
 import random
@@ -11,6 +12,7 @@ import lancedb
 
 from lancedb.query import (
     AsyncFTSQuery,
+    AsyncTakeQuery,
     AsyncVectorQuery,
     LanceHybridQueryBuilder,
     LanceQueryBuilder,
@@ -652,7 +654,7 @@ def wide_hybrid_table(tmp_path):
     return table
 
 
-@pytest.mark.parametrize(
+final_page_cases = pytest.mark.parametrize(
     "offset, predicate, prefilter, all_scores, projection",
     [
         (0, None, True, False, None),
@@ -663,6 +665,9 @@ def wide_hybrid_table(tmp_path):
         (300, None, True, False, None),
     ],
 )
+
+
+@final_page_cases
 def test_hybrid_rrf_fetches_only_the_final_page(
     wide_hybrid_table, monkeypatch, offset, predicate, prefilter, all_scores, projection
 ):
@@ -796,6 +801,153 @@ def test_hybrid_rrf_retains_the_ranked_snapshot(wide_hybrid_table, monkeypatch):
     result = query.to_arrow()
     assert result.equals(expected, check_metadata=True)
     assert len(calls) == 1
+
+
+async def _no_snapshot(schema=None):
+    return None
+
+
+@pytest.mark.asyncio
+@final_page_cases
+async def test_async_hybrid_rrf_fetches_only_the_final_page(
+    wide_hybrid_table,
+    tmp_path,
+    monkeypatch,
+    offset,
+    predicate,
+    prefilter,
+    all_scores,
+    projection,
+):
+    table = await (await lancedb.connect_async(tmp_path)).open_table("wide_hybrid")
+    query = (
+        table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text("alpha")
+        .limit(10)
+        .offset(offset)
+        .with_row_id()
+    )
+    if all_scores:
+        query.rerank(RRFReranker(K=31, return_score="all"), normalize="rank")
+    if predicate is not None:
+        query.where(predicate)
+        if not prefilter:
+            query.postfilter()
+    if projection is not None:
+        query.select(projection)
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", _no_snapshot)
+        expected = await query.to_arrow()
+
+    takes = []
+    take_row_ids = AsyncTable.take_row_ids
+
+    def record_take(table, row_ids, **kwargs):
+        takes.append(row_ids)
+        return take_row_ids(table, row_ids, **kwargs)
+
+    monkeypatch.setattr(AsyncTable, "take_row_ids", record_take)
+    result = await query.to_arrow()
+    assert result.equals(expected, check_metadata=True)
+    assert takes == [expected["_rowid"].to_pylist()]
+
+    batches = await query.to_batches(max_batch_length=3)
+    batches = pa.Table.from_batches(await batches.read_all(), schema=batches.schema)
+    assert batches.equals(expected, check_metadata=True)
+
+    explained = await query.explain_plan()
+    analyzed = await query.analyze_plan()
+    for plan in (explained, analyzed):
+        assert "Final ordered take after RRF offset and limit" in plan
+        assert "payload" not in plan
+    assert "(unprofiled)" in analyzed
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_rrf_retains_the_ranked_snapshot(
+    wide_hybrid_table, tmp_path, monkeypatch
+):
+    table = await (await lancedb.connect_async(tmp_path)).open_table("wide_hybrid")
+    query = table.query().nearest_to([1.0, 0.0]).nearest_to_text("alpha").limit(3)
+    expected = await query.to_arrow()
+    assert "_rowid" not in expected.column_names
+    execute_legs = lancedb.query._execute_hybrid_legs
+
+    async def advance_table(*args):
+        results = await execute_legs(*args)
+        first = expected["id"][0].as_py()
+        await table.update(where=f"id = {first}", updates={"text": "changed"})
+        return results
+
+    monkeypatch.setattr(lancedb.query, "_execute_hybrid_legs", advance_table)
+    assert (await query.to_arrow()).equals(expected, check_metadata=True)
+    assert await table.count_rows("text = 'changed'") == 1
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_rrf_fetches_within_the_remaining_timeout(
+    wide_hybrid_table, tmp_path, monkeypatch
+):
+    table = await (await lancedb.connect_async(tmp_path)).open_table("wide_hybrid")
+    query = table.query().nearest_to([1.0, 0.0]).nearest_to_text("alpha").limit(3)
+    now = 0.0
+    monkeypatch.setattr(lancedb.query, "monotonic", lambda: now)
+    execute_legs = lancedb.query._execute_hybrid_legs
+
+    async def spend_time(*args):
+        nonlocal now
+        now += 40.0
+        return await execute_legs(*args)
+
+    monkeypatch.setattr(lancedb.query, "_execute_hybrid_legs", spend_time)
+    to_arrow = AsyncTakeQuery.to_arrow
+    with mock.patch.object(AsyncTakeQuery, "to_arrow", autospec=True) as fetch:
+        fetch.side_effect = to_arrow
+        await query.to_arrow(timeout=timedelta(seconds=60))
+    assert fetch.call_args.kwargs["timeout"] == timedelta(seconds=20)
+
+
+class _OwnRRFReranker(RRFReranker):
+    """May read any column, unlike its parent."""
+
+
+def _with_pushdown(query):
+    query._table._pushdown_operations = {"QueryTable"}
+    return query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vector, adapt",
+    [
+        ([1.0, 0.0], lambda query: query.select({"id": "id * 2"})),
+        ([1.0, 0.0], lambda query: query.select(["id", "_rowid"])),
+        ([1.0, 0.0], lambda query: query.batch_size_bytes(4096)),
+        ([1.0, 0.0], lambda query: query.rerank(LinearCombinationReranker())),
+        ([1.0, 0.0], lambda query: query.rerank(_OwnRRFReranker())),
+        ([1.0, 0.0], _with_pushdown),
+        ([[1.0, 0.0], [2.0, 0.0]], lambda query: query),
+    ],
+    ids=[
+        "expression",
+        "row_id",
+        "memory_bounds",
+        "other_reranker",
+        "own_reranker",
+        "namespace_pushdown",
+        "several_vectors",
+    ],
+)
+async def test_async_hybrid_keeps_columns_in_both_searches(
+    wide_hybrid_table, tmp_path, vector, adapt
+):
+    table = await (await lancedb.connect_async(tmp_path)).open_table("wide_hybrid")
+    query = adapt(table.query().nearest_to(vector).nearest_to_text("alpha").limit(5))
+    with mock.patch.object(AsyncTable, "take_row_ids") as take:
+        assert len(await query.to_arrow()) >= 5
+    take.assert_not_called()
+    assert "Final ordered take" not in await query.explain_plan()
 
 
 def test_hybrid_rrf_subclass_keeps_payload_candidates(wide_hybrid_table, monkeypatch):

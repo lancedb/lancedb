@@ -10,6 +10,7 @@ import sys
 import textwrap
 import types
 from contextlib import suppress
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -5772,6 +5773,24 @@ async def test_async_hybrid_blob_prepared_children_and_modes():
     await desc_reader.read_all()
     assert "_rowid" not in desc_reader.schema.names
     assert "_lance_row_id" not in str(desc_reader.schema)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blob_mode", ["lazy", "bytes", "descriptions"])
+async def test_async_hybrid_fetches_columns_of_a_blob_table_after_fusion(blob_mode):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().nearest_to([1.0, 0.0]).nearest_to_text("hello").limit(2)
+    take_row_ids = type(table).take_row_ids
+    with mock.patch.object(type(table), "take_row_ids", autospec=True) as take:
+        take.side_effect = take_row_ids
+        with_blobs = await query.to_arrow(blob_mode=blob_mode)
+        take.assert_not_called()
+        result = await query.select(["id"]).to_arrow(blob_mode=blob_mode)
+        take.assert_called_once()
+    expected = with_blobs.select(["id", "_relevance_score"])
+    assert result.to_pylist() == expected.to_pylist()
+    assert result.column_names == expected.column_names
 
 
 @pytest.mark.asyncio
