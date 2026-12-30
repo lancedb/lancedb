@@ -414,26 +414,37 @@ async fn exist_ok_reopens_table_created_with_legacy_blob_schema(
     Ok(())
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn exist_ok_reopens_table_with_legacy_and_v2_blob_columns() -> Result<()> {
+async fn exist_ok_reopens_table_with_legacy_and_v2_blob_columns(
+    #[values(false, true)] nested: bool,
+) -> Result<()> {
     let tmp = tempdir().unwrap();
     let db = connect(tmp.path().to_str().unwrap()).execute().await?;
-    let legacy = |name| {
-        Field::new(name, DataType::LargeBinary, true)
+    let legacy = |name: &&str| {
+        Field::new(*name, DataType::LargeBinary, true)
             .with_metadata([("lance-encoding:blob".to_string(), "true".to_string())].into())
     };
-    let schema = Arc::new(Schema::new(vec![legacy("a"), legacy("b")]));
+    let schema = |names: &[&str]| {
+        let fields = names.iter().map(legacy).collect::<Fields>();
+        Arc::new(if nested {
+            Schema::new(vec![Field::new("info", DataType::Struct(fields), true)])
+        } else {
+            Schema::new(fields)
+        })
+    };
     let table = db
-        .create_empty_table("t", schema.clone())
+        .create_empty_table("t", schema(&["a", "b"]))
         .storage_option(OPT_NEW_TABLE_STORAGE_VERSION, "2.1")
         .execute()
         .await?;
     // Appending only `a` in format 2.2 stores it as blob v2 and leaves `b` as it is.
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![legacy("a")])),
-        vec![Arc::new(LargeBinaryArray::from_iter_values([b"x"]))],
-    )
-    .unwrap();
+    let input = schema(&["a"]);
+    let mut column: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values([b"x"]));
+    if let DataType::Struct(fields) = input.field(0).data_type() {
+        column = Arc::new(StructArray::new(fields.clone(), vec![column], None));
+    }
+    let batch = RecordBatch::try_new(input, vec![column]).unwrap();
     table
         .add(batch)
         .write_options(WriteOptions {
@@ -446,9 +457,13 @@ async fn exist_ok_reopens_table_with_legacy_and_v2_blob_columns() -> Result<()> 
         .execute()
         .await?;
     let stored = table.schema().await?;
-    assert_ne!(stored.field(0).data_type(), stored.field(1).data_type());
+    let fields = match stored.field(0).data_type() {
+        DataType::Struct(fields) if nested => fields,
+        _ => stored.fields(),
+    };
+    assert_ne!(fields[0].data_type(), fields[1].data_type());
 
-    for schema in [schema, stored] {
+    for schema in [schema(&["a", "b"]), stored] {
         db.create_empty_table("t", schema)
             .mode(CreateTableMode::exist_ok(|request| request))
             .execute()
