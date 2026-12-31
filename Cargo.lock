@@ -6356,6 +6356,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "aws-lc-sys",
+ "base64 0.22.1",
  "chrono",
  "env_logger",
  "futures",
