@@ -4086,4 +4086,142 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_napi_optimize_recovers_after_deferred_compaction_t2() {
+        use std::sync::Arc;
+
+        use arrow_array::{Int32Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use lancedb::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use lancedb::index::{
+            Index,
+            scalar::{BTreeIndexBuilder, FtsIndexBuilder},
+        };
+        use lancedb::table::{CompactionOptions as RustCompactionOptions, OptimizeAction};
+
+        use super::{OptimizeIndicesOptions, Table};
+
+        let make_batch = |start: i32, count: i32| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, false),
+            ]));
+            let ids: Vec<i32> = (start..start + count).collect();
+            let texts: Vec<String> = ids.iter().map(|i| format!("doc tok{i}")).collect();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let fri_versions = |dir: &tempfile::TempDir| {
+            let table_uri = dir.path().join("t2.lance").to_string_lossy().into_owned();
+            async move {
+                let ds = lance::Dataset::open(&table_uri).await.unwrap();
+                ds.frag_reuse_index()
+                    .await
+                    .unwrap()
+                    .map(|fri| fri.details.versions.len())
+                    .unwrap_or(0)
+            }
+        };
+
+        let setup = || async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = lancedb::connect(dir.path().to_str().unwrap())
+                .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+                .execute()
+                .await
+                .unwrap();
+            let tbl = db
+                .create_table("t2", make_batch(0, 60))
+                .execute()
+                .await
+                .unwrap();
+            tbl.add(make_batch(60, 60)).execute().await.unwrap();
+            tbl.create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+                .execute()
+                .await
+                .unwrap();
+            tbl.create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+                .execute()
+                .await
+                .unwrap();
+
+            let deferred = tbl
+                .optimize(OptimizeAction::Compact {
+                    options: RustCompactionOptions {
+                        target_rows_per_fragment: 1000,
+                        defer_index_remap: true,
+                        ..Default::default()
+                    },
+                    remap_options: None,
+                })
+                .await
+                .unwrap();
+            assert!(deferred.compaction.unwrap().fragments_removed > 0);
+            assert!(
+                fri_versions(&dir).await > 0,
+                "expected pending FRI after deferred compaction"
+            );
+
+            for s in 0..3 {
+                tbl.add(make_batch(2000 + s * 50, 50))
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+            (dir, tbl)
+        };
+
+        // Repro t2.mjs path 1: direct Node.js Table::optimize() over pending FRI.
+        let (dir1, rust_tbl1) = setup().await;
+        let napi_tbl1 = Table {
+            name: rust_tbl1.name().to_string(),
+            inner: Some(rust_tbl1.clone()),
+        };
+        let stats1 = napi_tbl1.optimize(None, None, None, None).await.unwrap();
+        assert!(stats1.compaction.fragments_removed > 0);
+        assert_eq!(fri_versions(&dir1).await, 0);
+        assert_eq!(
+            rust_tbl1
+                .count_rows(Some("id = 2010".into()))
+                .await
+                .unwrap(),
+            1
+        );
+
+        // Repro t2.mjs path 2: Node.js Table::optimize_indices({ retrain: true }) -> Table::optimize().
+        let (dir2, rust_tbl2) = setup().await;
+        let napi_tbl2 = Table {
+            name: rust_tbl2.name().to_string(),
+            inner: Some(rust_tbl2.clone()),
+        };
+        napi_tbl2
+            .optimize_indices(Some(OptimizeIndicesOptions {
+                retrain: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            fri_versions(&dir2).await,
+            0,
+            "optimizeIndices({{ retrain: true }}) must drain pending FRI"
+        );
+        let stats2 = napi_tbl2.optimize(None, None, None, None).await.unwrap();
+        assert!(stats2.compaction.fragments_removed > 0);
+        assert_eq!(
+            rust_tbl2
+                .count_rows(Some("id = 2010".into()))
+                .await
+                .unwrap(),
+            1
+        );
+    }
 }

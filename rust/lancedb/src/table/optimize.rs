@@ -13,8 +13,10 @@ use std::{
 
 use arrow_schema::DataType;
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use lance::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats};
 use lance::dataset::index::DatasetIndexRemapperOptions;
+use lance::dataset::index::frag_reuse::cleanup_frag_reuse_index;
 use lance::dataset::optimize::{
     CompactionMetrics, CompactionPlan, CompactionPlanner, DefaultCompactionPlanner,
     IndexRemapperOptions, compact_files_with_planner,
@@ -22,9 +24,10 @@ use lance::dataset::optimize::{
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance_core::utils::tracing::{DATASET_COMPACTING_EVENT, TRACE_DATASET_EVENTS};
 use lance_index::IndexType;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
-use log::{debug, info};
+use log::{debug, info, warn};
 
 use super::NativeTable;
 use crate::error::{Error, Result};
@@ -431,6 +434,69 @@ async fn writable_dataset_for_step(
     }
 }
 
+const MAX_FRI_CLEANUP_ATTEMPTS: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingFragReuse {
+    None,
+    V0,
+    Tagged,
+}
+
+async fn pending_frag_reuse(dataset: &lance::Dataset) -> Result<PendingFragReuse> {
+    let indices = dataset.load_indices().await?;
+    let Some(fri_meta) = indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) else {
+        return Ok(PendingFragReuse::None);
+    };
+    if fri_meta.index_version == 0 {
+        match dataset.frag_reuse_index().await? {
+            Some(fri) if !fri.is_empty() => Ok(PendingFragReuse::V0),
+            _ => Ok(PendingFragReuse::None),
+        }
+    } else {
+        Ok(PendingFragReuse::Tagged)
+    }
+}
+
+async fn cleanup_pending_frag_reuse_index_on_branch(
+    table: &NativeTable,
+    mut dataset: lance::Dataset,
+    expected_branch: Option<&str>,
+) -> Result<lance::Dataset> {
+    for attempt in 1..=MAX_FRI_CLEANUP_ATTEMPTS {
+        table.dataset.ensure_mutable_on_branch(expected_branch)?;
+        if pending_frag_reuse(&dataset).await? == PendingFragReuse::None {
+            return Ok(dataset);
+        }
+
+        let version_before = dataset.manifest().version;
+        let result = cleanup_frag_reuse_index(&mut dataset).boxed().await;
+        if dataset.manifest().version != version_before {
+            table.dataset.update(dataset.clone());
+        }
+        match result {
+            Ok(()) => return Ok(dataset),
+            Err(lance::Error::RetryableCommitConflict { .. })
+                if attempt < MAX_FRI_CLEANUP_ATTEMPTS =>
+            {
+                dataset = (*table
+                    .dataset
+                    .refresh_writable_dataset(Some(expected_branch))
+                    .await?)
+                    .clone();
+            }
+            Err(err @ lance::Error::NotSupported { .. }) => {
+                warn!(
+                    "Skipping fragment reuse index cleanup due to unsupported FRI history: {err}"
+                );
+                return Ok(dataset);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("FRI cleanup retry loop always returns before exhausting attempts")
+}
+
 /// Internal implementation of optimize_indices
 ///
 /// This logic was moved from NativeTable to keep table.rs clean.
@@ -441,8 +507,17 @@ async fn optimize_indices_on_branch(
 ) -> Result<()> {
     info!("LanceDB: optimizing indices: {:?}", options);
     let mut dataset = (*writable_dataset_for_step(table, expected_branch).await?).clone();
-    dataset.optimize_indices(options).await?;
-    table.dataset.update(dataset);
+    let branch = dataset.manifest().branch.clone();
+    // Box large Lance maintenance futures so unoptimized CI builds stay within
+    // the default 2 MiB Tokio worker stack on macOS ARM64.
+    dataset.optimize_indices(options).boxed().await?;
+    table.dataset.update(dataset.clone());
+    if pending_frag_reuse(&dataset).await? != PendingFragReuse::None {
+        let latest = (*writable_dataset_for_step(table, Some(branch.as_deref())).await?).clone();
+        cleanup_pending_frag_reuse_index_on_branch(table, latest, branch.as_deref())
+            .boxed()
+            .await?;
+    }
     Ok(())
 }
 
@@ -481,6 +556,7 @@ async fn cleanup_old_versions_on_branch(
             delete_unverified,
             Some(error_if_tagged_old_versions.unwrap_or(false)),
         )
+        .boxed()
         .await?;
     // Computed-column signature sidecars live outside lance's directories;
     // drop the ones the surviving versions no longer reference.
@@ -523,7 +599,7 @@ async fn cleanup_old_versions_before_on_branch(
     }
     // Tagged versions are retained rather than raising an error unless asked.
     policy = policy.error_if_tagged_old_versions(error_if_tagged_old_versions.unwrap_or(false));
-    let stats = dataset.cleanup_with_policy(policy.build()).await?;
+    let stats = dataset.cleanup_with_policy(policy.build()).boxed().await?;
     // Computed-column signature sidecars live outside lance's directories;
     // drop the ones the surviving versions no longer reference.
     let removed =
@@ -532,6 +608,24 @@ async fn cleanup_old_versions_before_on_branch(
         log::debug!("removed {removed} unreferenced computed-column signature sidecars");
     }
     Ok(stats)
+}
+
+async fn compact_files_with_dataset(
+    table: &NativeTable,
+    mut dataset: lance::Dataset,
+    options: CompactionOptions,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+) -> Result<CompactionMetrics> {
+    tracing::info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = dataset.uri());
+    let plan = validate_sq_index_remapping(&dataset, &options, remap_options.as_deref())
+        .boxed()
+        .await?;
+    let planner = PrecomputedCompactionPlanner::new(plan);
+    let metrics = compact_files_with_planner(&mut dataset, remap_options, &planner)
+        .boxed()
+        .await?;
+    table.dataset.update(dataset);
+    Ok(metrics)
 }
 
 /// Compact files in the dataset and return the metrics plus the branch that
@@ -546,27 +640,51 @@ async fn compact_files_with_branch(
     options: CompactionOptions,
     remap_options: Option<Arc<dyn IndexRemapperOptions>>,
 ) -> Result<(CompactionMetrics, Option<String>)> {
-    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
+    let dataset = (*table.dataset.writable_dataset().await?).clone();
     let branch = dataset.manifest().branch.clone();
-    tracing::info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = dataset.uri());
-    let plan = validate_sq_index_remapping(&dataset, &options, remap_options.as_deref()).await?;
-    let planner = PrecomputedCompactionPlanner::new(plan);
-    let metrics = compact_files_with_planner(&mut dataset, remap_options, &planner).await?;
-    table.dataset.update(dataset);
+    let metrics = compact_files_with_dataset(table, dataset, options, remap_options).await?;
     Ok((metrics, branch))
 }
 
 /// Run compaction, pruning, and index optimization on one branch.
 pub(crate) async fn execute_optimize_full(
     table: &NativeTable,
-    compaction_options: CompactionOptions,
+    mut compaction_options: CompactionOptions,
     older_than: Option<Duration>,
     before_timestamp: Option<DateTime<Utc>>,
     delete_unverified: Option<bool>,
     index_options: OptimizeOptions,
 ) -> Result<OptimizeStats> {
-    let (compaction, expected_branch) =
-        compact_files_with_branch(table, compaction_options, None).await?;
+    compaction_options.validate()?;
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
+    let expected_branch = dataset.manifest().branch.clone();
+    let mut indices_optimized = false;
+
+    if !compaction_options.defer_index_remap
+        && pending_frag_reuse(&dataset).await? != PendingFragReuse::None
+    {
+        dataset =
+            cleanup_pending_frag_reuse_index_on_branch(table, dataset, expected_branch.as_deref())
+                .boxed()
+                .await?;
+
+        if pending_frag_reuse(&dataset).await? != PendingFragReuse::None {
+            optimize_indices_on_branch(table, &index_options, Some(expected_branch.as_deref()))
+                .boxed()
+                .await?;
+            indices_optimized = true;
+        }
+
+        // Re-verify the handle stayed mutable and on `expected_branch` after
+        // pre-compaction drain (including a fast-path metadata-only trim)
+        // before planning or committing compaction.
+        dataset =
+            (*writable_dataset_for_step(table, Some(expected_branch.as_deref())).await?).clone();
+    }
+
+    let compaction = compact_files_with_dataset(table, dataset, compaction_options, None)
+        .boxed()
+        .await?;
     let prune = if let Some(before_timestamp) = before_timestamp {
         cleanup_old_versions_before_on_branch(
             table,
@@ -575,6 +693,7 @@ pub(crate) async fn execute_optimize_full(
             None,
             Some(expected_branch.as_deref()),
         )
+        .boxed()
         .await?
     } else {
         cleanup_old_versions_on_branch(
@@ -584,9 +703,14 @@ pub(crate) async fn execute_optimize_full(
             None,
             Some(expected_branch.as_deref()),
         )
+        .boxed()
         .await?
     };
-    optimize_indices_on_branch(table, &index_options, Some(expected_branch.as_deref())).await?;
+    if !indices_optimized {
+        optimize_indices_on_branch(table, &index_options, Some(expected_branch.as_deref()))
+            .boxed()
+            .await?;
+    }
     Ok(OptimizeStats {
         compaction: Some(compaction),
         prune: Some(prune),
@@ -614,6 +738,7 @@ pub(crate) async fn execute_optimize(
                 None,
                 OptimizeOptions::default(),
             )
+            .boxed()
             .await;
         }
         OptimizeAction::Compact {
@@ -622,6 +747,7 @@ pub(crate) async fn execute_optimize(
         } => {
             stats.compaction = Some(
                 compact_files_with_branch(table, options, remap_options)
+                    .boxed()
                     .await?
                     .0,
             );
@@ -639,11 +765,14 @@ pub(crate) async fn execute_optimize(
                     error_if_tagged_old_versions,
                     None,
                 )
+                .boxed()
                 .await?,
             );
         }
         OptimizeAction::Index(options) => {
-            optimize_indices_on_branch(table, &options, None).await?;
+            optimize_indices_on_branch(table, &options, None)
+                .boxed()
+                .await?;
         }
     }
     Ok(stats)
@@ -651,7 +780,9 @@ pub(crate) async fn execute_optimize(
 
 #[cfg(test)]
 mod tests {
-    use super::{oversized_sq_partition, segment_touches_fragments, sq_vector_dimension};
+    use super::{
+        CompactionOverrides, oversized_sq_partition, segment_touches_fragments, sq_vector_dimension,
+    };
     use arrow::compute::concat_batches;
     use arrow_array::{
         Array, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray,
@@ -1940,16 +2071,22 @@ mod tests {
         );
     }
 
+    #[derive(Debug, Clone, Copy)]
+    enum OnCommitHandleAction {
+        SwitchBranch(&'static str),
+        CheckoutVersion(u64),
+    }
+
     #[derive(Debug)]
-    struct SwitchBranchOnCommitNamespace {
+    struct MutateHandleOnCommitNamespace {
         inner: Arc<dyn lance_namespace::LanceNamespace>,
         remaining_commits: Arc<std::sync::atomic::AtomicUsize>,
         handle: Arc<tokio::sync::Mutex<Option<crate::Table>>>,
-        branch: &'static str,
+        action: OnCommitHandleAction,
     }
 
     #[async_trait::async_trait]
-    impl lance_namespace::LanceNamespace for SwitchBranchOnCommitNamespace {
+    impl lance_namespace::LanceNamespace for MutateHandleOnCommitNamespace {
         fn namespace_id(&self) -> String {
             self.inner.namespace_id()
         }
@@ -2007,12 +2144,22 @@ mod tests {
             if should_switch {
                 let handle = self.handle.lock().await.take();
                 if let Some(handle) = handle {
-                    handle
-                        .dataset()
-                        .unwrap()
-                        .as_branch(self.branch)
-                        .await
-                        .map_err(|e| lance_core::Error::io(e.to_string()))?;
+                    match self.action {
+                        OnCommitHandleAction::SwitchBranch(branch) => {
+                            handle
+                                .dataset()
+                                .unwrap()
+                                .as_branch(branch)
+                                .await
+                                .map_err(|e| lance_core::Error::io(e.to_string()))?;
+                        }
+                        OnCommitHandleAction::CheckoutVersion(version) => {
+                            handle
+                                .checkout(version)
+                                .await
+                                .map_err(|e| lance_core::Error::io(e.to_string()))?;
+                        }
+                    }
                 }
             }
             Ok(response)
@@ -2104,11 +2251,11 @@ mod tests {
 
         let remaining_commits = Arc::new(AtomicUsize::new(0));
         let handle_slot = Arc::new(tokio::sync::Mutex::new(None));
-        let race_ns = Arc::new(SwitchBranchOnCommitNamespace {
+        let race_ns = Arc::new(MutateHandleOnCommitNamespace {
             inner,
             remaining_commits: remaining_commits.clone(),
             handle: handle_slot.clone(),
-            branch: "exp",
+            action: OnCommitHandleAction::SwitchBranch("exp"),
         });
         let race_db = crate::database::namespace::LanceNamespaceDatabase::from_namespace_client(
             race_ns,
@@ -2227,5 +2374,1104 @@ mod tests {
                 .len(),
             exp_versions_before
         );
+    }
+
+    fn make_fri_test_batch(start_id: i32, count: i32) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let ids: Vec<i32> = (start_id..start_id + count).collect();
+        let texts: Vec<String> = ids
+            .iter()
+            .map(|id| format!("document tok{id} shared"))
+            .collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(texts)),
+            ],
+        )
+        .unwrap()
+    }
+
+    async fn fri_version_count(table: &crate::Table) -> usize {
+        let ds = table.as_native().unwrap().dataset.get().await.unwrap();
+        match ds.frag_reuse_index().await.unwrap() {
+            Some(fri) => fri.details.versions.len(),
+            None => 0,
+        }
+    }
+
+    async fn create_fri_btree_fts_table(
+        enable_stable_row_ids: bool,
+    ) -> (tempfile::TempDir, crate::Table) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .storage_option(
+                OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
+                if enable_stable_row_ids {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("fri_tbl", make_fri_test_batch(0, 60))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add(make_fri_test_batch(60, 60))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(
+                &["text"],
+                Index::FTS(crate::index::scalar::FtsIndexBuilder::default()),
+            )
+            .execute()
+            .await
+            .unwrap();
+        (dir, table)
+    }
+
+    async fn run_deferred_compact(
+        table: &crate::Table,
+    ) -> lance::dataset::optimize::CompactionMetrics {
+        let stats = table
+            .optimize(OptimizeAction::Compact {
+                options: CompactionOptions {
+                    target_rows_per_fragment: 1000,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        stats.compaction.unwrap()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_optimize_all_recovers_after_deferred_compaction_zero_new_rows(
+        #[values(true, false)] enable_stable_row_ids: bool,
+    ) {
+        let (_dir, table) = create_fri_btree_fts_table(enable_stable_row_ids).await;
+
+        let deferred = run_deferred_compact(&table).await;
+        assert!(deferred.fragments_removed > 0);
+        assert!(
+            fri_version_count(&table).await > 0,
+            "deferred compaction must record a pending FRI version"
+        );
+
+        // Delete rows without adding any new rows so eager compaction has real work.
+        table.delete("id < 30").await.unwrap();
+
+        let stats = table.optimize(OptimizeAction::All).await.unwrap();
+        assert!(
+            stats.compaction.unwrap().fragments_removed > 0,
+            "subsequent eager optimize() must actually compact fragments"
+        );
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        assert_eq!(table.count_rows(Some("id = 75".into())).await.unwrap(), 1);
+        assert_eq!(table.count_rows(Some("id = 10".into())).await.unwrap(), 0);
+        let fts_batches: Vec<RecordBatch> = table
+            .query()
+            .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "tok75".into(),
+            ))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let fts_ids: Vec<i32> = fts_batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(fts_ids, vec![75]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_optimize_full_recovers_after_deferred_compaction_p6(
+        #[values(true, false)] enable_stable_row_ids: bool,
+    ) {
+        let (_dir, table) = create_fri_btree_fts_table(enable_stable_row_ids).await;
+
+        let deferred = run_deferred_compact(&table).await;
+        assert!(deferred.fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        for s in 0..3 {
+            table
+                .add(make_fri_test_batch(2000 + s * 50, 50))
+                .execute()
+                .await
+                .unwrap();
+        }
+
+        // optimize_indices() must catch up behind segments and drain FRI.
+        table
+            .optimize_indices(OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        // Subsequent default optimize_full() (Python/TS shared path) must succeed and compact.
+        let stats = table
+            .optimize_full(CompactionOptions::default(), None, None, None)
+            .await
+            .unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        assert_eq!(table.count_rows(Some("id = 2010".into())).await.unwrap(), 1);
+        let fts_batches: Vec<RecordBatch> = table
+            .query()
+            .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "tok100".into(),
+            ))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let fts_ids: Vec<i32> = fts_batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(fts_ids, vec![100]);
+    }
+
+    #[tokio::test]
+    async fn test_repeated_deferred_optimize_full_drains_fri_each_round() {
+        let (_dir, table) = create_fri_btree_fts_table(true).await;
+
+        for round in 0..3 {
+            let base = 1000 + round * 200;
+            table
+                .add(make_fri_test_batch(base, 40))
+                .execute()
+                .await
+                .unwrap();
+            table
+                .add(make_fri_test_batch(base + 40, 40))
+                .execute()
+                .await
+                .unwrap();
+            let stats = table
+                .optimize_full(
+                    CompactionOptions {
+                        target_rows_per_fragment: 1000,
+                        defer_index_remap: true,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                stats.compaction.unwrap().fragments_removed > 0,
+                "round {round} should compact fragments"
+            );
+            assert_eq!(
+                fri_version_count(&table).await,
+                0,
+                "round {round} must drain FRI instead of growing versions"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_optimize_index_action_drains_fri_for_eager_compact() {
+        let (_dir, table) = create_fri_btree_fts_table(true).await;
+
+        let deferred = run_deferred_compact(&table).await;
+        assert!(deferred.fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        table
+            .optimize(OptimizeAction::Index(OptimizeOptions::default()))
+            .await
+            .unwrap();
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        table.delete("id < 20").await.unwrap();
+        let compact = table
+            .optimize(OptimizeAction::Compact {
+                options: CompactionOptions::default(),
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        assert!(compact.compaction.unwrap().fragments_removed > 0);
+    }
+
+    #[tokio::test]
+    async fn test_optimize_all_fast_path_trims_already_caught_up_fri() {
+        let (_dir, table) = create_fri_btree_fts_table(true).await;
+
+        let deferred = run_deferred_compact(&table).await;
+        assert!(deferred.fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        // Simulate a direct Lance optimize_indices() call that caught up indices
+        // without calling cleanup_frag_reuse_index().
+        let native = table.as_native().unwrap();
+        let mut raw_ds = (*native.dataset.get().await.unwrap()).clone();
+        raw_ds
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        native.dataset.update(raw_ds);
+        assert!(
+            fri_version_count(&table).await > 0,
+            "raw Lance optimize_indices leaves FRI untrimmed"
+        );
+
+        table.delete("id < 25").await.unwrap();
+        let stats = table.optimize(OptimizeAction::All).await.unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&table).await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_optimize_with_options_merge_2_three_segments_keeps_base_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .execute()
+            .await
+            .unwrap();
+
+        // Build [base(500), delta1(50), delta2(50)] on id_idx.
+        let table = db
+            .create_table("merge2_tbl", make_fri_test_batch(0, 500))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        table
+            .add(make_fri_test_batch(500, 50))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .optimize_indices(OptimizeOptions::append())
+            .await
+            .unwrap();
+        table
+            .add(make_fri_test_batch(550, 50))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .optimize_indices(OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        let ds = table.as_native().unwrap().dataset.get().await.unwrap();
+        let segs_before = ds.load_indices_by_name("id_idx").await.unwrap();
+        assert_eq!(segs_before.len(), 3);
+        let base_frag_count = segs_before[0].fragment_bitmap.as_ref().unwrap().len();
+        assert_eq!(base_frag_count, 1);
+
+        // Delete from base fragment (frag 0) and defer compaction of base alone.
+        table.delete("id < 100").await.unwrap();
+        let deferred = table
+            .optimize(OptimizeAction::Compact {
+                options: CompactionOptions {
+                    target_rows_per_fragment: 1000,
+                    materialize_deletions_threshold: 0.1,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        assert!(deferred.compaction.unwrap().fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        // Ensure subsequent eager compaction has real compaction work.
+        table.delete("id >= 500 AND id < 520").await.unwrap();
+
+        // Single-invocation merge(2) must catch up base in place at slot 0 and merge
+        // ONLY [delta1, delta2] -> [base', merged_delta], NEVER replaying merge(2)
+        // after compaction to collapse everything into [merged_all].
+        let stats = table
+            .optimize_with_options(
+                CompactionOverrides {
+                    target_rows_per_fragment: Some(1000),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+                Some(OptimizeOptions::merge(2)),
+            )
+            .await
+            .unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        let ds_after = table.as_native().unwrap().dataset.get().await.unwrap();
+        let segs_after = ds_after.load_indices_by_name("id_idx").await.unwrap();
+        assert_eq!(
+            segs_after.len(),
+            2,
+            "merge(2) must merge only [delta1, delta2] and keep base separate"
+        );
+        // Slot 0 must remain the larger base segment (400 surviving rows vs <= 80 in merged delta).
+        let slot0_frags = segs_after[0].fragment_bitmap.as_ref().unwrap();
+        let slot1_frags = segs_after[1].fragment_bitmap.as_ref().unwrap();
+        let mut slot0_rows = 0usize;
+        for fid in slot0_frags.iter() {
+            slot0_rows += ds_after
+                .get_fragment(fid as usize)
+                .unwrap()
+                .physical_rows()
+                .await
+                .unwrap();
+        }
+        let mut slot1_rows = 0usize;
+        for fid in slot1_frags.iter() {
+            slot1_rows += ds_after
+                .get_fragment(fid as usize)
+                .unwrap()
+                .physical_rows()
+                .await
+                .unwrap();
+        }
+        assert!(
+            slot0_rows > slot1_rows,
+            "slot 0 must remain base ({slot0_rows} rows) ahead of merged delta ({slot1_rows} rows)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optimize_with_options_preserves_segment_order_size_ratio_and_merge_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .execute()
+            .await
+            .unwrap();
+
+        // Build [base(500), delta(50)] on id_idx.
+        let table = db
+            .create_table("order_tbl", make_fri_test_batch(0, 500))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add(make_fri_test_batch(500, 50))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .optimize_indices(OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        // Delete from base only and defer compaction of base alone.
+        table.delete("id < 100").await.unwrap();
+        let deferred = table
+            .optimize(OptimizeAction::Compact {
+                options: CompactionOptions {
+                    target_rows_per_fragment: 1000,
+                    materialize_deletions_threshold: 0.1,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        assert!(deferred.compaction.unwrap().fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        // Give eager compaction real work on delta without merging base + delta.
+        table.delete("id >= 500 AND id < 520").await.unwrap();
+
+        let stats = table
+            .optimize_with_options(
+                CompactionOverrides {
+                    target_rows_per_fragment: Some(1000),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+                Some(OptimizeOptions::default().segment_size_ratio(Some(1.5))),
+            )
+            .await
+            .unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        let ds_after = table.as_native().unwrap().dataset.get().await.unwrap();
+        let segs_after = ds_after.load_indices_by_name("id_idx").await.unwrap();
+        assert_eq!(
+            segs_after.len(),
+            2,
+            "segment_size_ratio(1.5) must keep base and delta separate"
+        );
+        let base_uuid = segs_after[0].uuid;
+        let delta_uuid = segs_after[1].uuid;
+        let mut slot0_rows = 0usize;
+        for fid in segs_after[0].fragment_bitmap.as_ref().unwrap().iter() {
+            slot0_rows += ds_after
+                .get_fragment(fid as usize)
+                .unwrap()
+                .physical_rows()
+                .await
+                .unwrap();
+        }
+        let mut slot1_rows = 0usize;
+        for fid in segs_after[1].fragment_bitmap.as_ref().unwrap().iter() {
+            slot1_rows += ds_after
+                .get_fragment(fid as usize)
+                .unwrap()
+                .physical_rows()
+                .await
+                .unwrap();
+        }
+        assert!(
+            slot0_rows > slot1_rows,
+            "slot 0 must stay base ({slot0_rows} rows) ahead of delta ({slot1_rows} rows)"
+        );
+
+        // Append fresh rows and run merge(1): must merge ONLY slot 1 (delta) and
+        // leave slot 0 (base) untouched (non-vacuous check: delta UUID changes).
+        table
+            .add(make_fri_test_batch(600, 10))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .optimize(OptimizeAction::Index(OptimizeOptions::merge(1)))
+            .await
+            .unwrap();
+        let ds_final = table.as_native().unwrap().dataset.get().await.unwrap();
+        let segs_final = ds_final.load_indices_by_name("id_idx").await.unwrap();
+        assert_eq!(segs_final.len(), 2);
+        assert_eq!(
+            segs_final[0].uuid, base_uuid,
+            "merge(1) must leave base untouched"
+        );
+        assert_ne!(
+            segs_final[1].uuid, delta_uuid,
+            "merge(1) must merge the new rows into trailing delta"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optimize_with_options_restrictive_index_names_and_append_only() {
+        // Case A: index_names excludes a behind index -> fails closed without touching it.
+        let (_dir, table) = create_fri_btree_fts_table(true).await;
+        let deferred = run_deferred_compact(&table).await;
+        assert!(deferred.fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        let id_uuid_before = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .load_indices_by_name("id_idx")
+            .await
+            .unwrap()[0]
+            .uuid;
+        table
+            .add(make_fri_test_batch(500, 20))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add(make_fri_test_batch(520, 20))
+            .execute()
+            .await
+            .unwrap();
+
+        let err = table
+            .optimize_with_options(
+                CompactionOverrides::default(),
+                None,
+                None,
+                None,
+                Some(OptimizeOptions::new().index_names(vec!["text_idx".into()])),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pending remaps"),
+            "expected pending remaps refusal when unselected id_idx is behind, got: {err}"
+        );
+        assert!(fri_version_count(&table).await > 0);
+        let id_uuid_after = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .load_indices_by_name("id_idx")
+            .await
+            .unwrap()[0]
+            .uuid;
+        assert_eq!(
+            id_uuid_after, id_uuid_before,
+            "unselected id_idx must remain untouched"
+        );
+        assert!(
+            table
+                .index_stats("id_idx")
+                .await
+                .unwrap()
+                .unwrap()
+                .num_unindexed_rows
+                > 0
+        );
+
+        // Case B: index_names covers the only remaining behind index -> succeeds and keeps
+        // the unselected index's unindexed rows untouched!
+        table
+            .optimize_indices(OptimizeOptions::new().index_names(vec!["id_idx".into()]))
+            .await
+            .unwrap();
+        // Now id_idx is caught up, FRI is drained because text_idx was caught up in Case A!
+        assert_eq!(fri_version_count(&table).await, 0);
+
+        // Create a fresh table where ONLY text_idx is behind FRI and id_idx is created after.
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = connect(dir2.path().to_str().unwrap())
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .execute()
+            .await
+            .unwrap();
+        let t2 = db2
+            .create_table("subset_ok", make_fri_test_batch(0, 60))
+            .execute()
+            .await
+            .unwrap();
+        t2.add(make_fri_test_batch(60, 60)).execute().await.unwrap();
+        t2.create_index(
+            &["text"],
+            Index::FTS(crate::index::scalar::FtsIndexBuilder::default()),
+        )
+        .execute()
+        .await
+        .unwrap();
+        let d2 = run_deferred_compact(&t2).await;
+        assert!(d2.fragments_removed > 0);
+        assert!(fri_version_count(&t2).await > 0);
+        // id_idx is built AFTER the deferred compaction so only text_idx is behind FRI.
+        t2.create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        t2.add(make_fri_test_batch(500, 20))
+            .execute()
+            .await
+            .unwrap();
+        t2.add(make_fri_test_batch(520, 20))
+            .execute()
+            .await
+            .unwrap();
+
+        let stats = t2
+            .optimize_with_options(
+                CompactionOverrides::default(),
+                None,
+                None,
+                None,
+                Some(OptimizeOptions::new().index_names(vec!["text_idx".into()])),
+            )
+            .await
+            .unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&t2).await, 0);
+        assert_eq!(
+            t2.index_stats("id_idx")
+                .await
+                .unwrap()
+                .unwrap()
+                .num_unindexed_rows,
+            40,
+            "unselected id_idx must retain its unindexed appended rows"
+        );
+
+        // Case C: num_indices_to_merge: Some(0) fails closed when behind segments remain,
+        // and succeeds via fast-path trim once indices are already caught up!
+        let (_dir3, t3) = create_fri_btree_fts_table(true).await;
+        let d3 = run_deferred_compact(&t3).await;
+        assert!(d3.fragments_removed > 0);
+        assert!(fri_version_count(&t3).await > 0);
+        t3.delete("id < 20").await.unwrap();
+
+        let err3 = t3
+            .optimize_with_options(
+                CompactionOverrides::default(),
+                None,
+                None,
+                None,
+                Some(OptimizeOptions::append()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err3.to_string().contains("pending remaps"),
+            "append-only optimize must fail closed when segments are still behind FRI: {err3}"
+        );
+        assert!(fri_version_count(&t3).await > 0);
+
+        // Catch up indices via raw Lance (leaving FRI untrimmed), append rows, and run
+        // optimize_with_options(append): fast-path trim drains FRI and keeps 2 delta segments!
+        let native3 = t3.as_native().unwrap();
+        let mut raw_ds3 = (*native3.dataset.get().await.unwrap()).clone();
+        raw_ds3
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        native3.dataset.update(raw_ds3);
+        assert!(fri_version_count(&t3).await > 0);
+        t3.add(make_fri_test_batch(900, 10))
+            .execute()
+            .await
+            .unwrap();
+
+        let stats3 = t3
+            .optimize_with_options(
+                CompactionOverrides::default(),
+                None,
+                None,
+                None,
+                Some(OptimizeOptions::append()),
+            )
+            .await
+            .unwrap();
+        assert!(stats3.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&t3).await, 0);
+        assert_eq!(
+            t3.index_stats("id_idx").await.unwrap().unwrap().num_indices,
+            Some(2),
+            "append-only option must preserve 2 unmerged delta segments"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_pending_fri_retries_stale_lazy_handle_on_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        // Default Lazy consistency (no read_consistency_interval).
+        let db = connect(uri)
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .execute()
+            .await
+            .unwrap();
+        let table_a = db
+            .create_table("lazy_conflict", make_fri_test_batch(0, 60))
+            .execute()
+            .await
+            .unwrap();
+        table_a
+            .add(make_fri_test_batch(60, 60))
+            .execute()
+            .await
+            .unwrap();
+        table_a
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let deferred = run_deferred_compact(&table_a).await;
+        assert!(deferred.fragments_removed > 0);
+        // Catch up indices via raw Lance so FRI is trimmable at version V_a.
+        let native_a = table_a.as_native().unwrap();
+        let mut raw_a = (*native_a.dataset.get().await.unwrap()).clone();
+        raw_a
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        native_a.dataset.update(raw_a);
+        let stale_version_a = table_a.version().await.unwrap();
+        assert!(fri_version_count(&table_a).await > 0);
+
+        // Independent handle B opens at V_a, performs a second deferred compaction +
+        // raw index catch-up so the FRI entry changes in storage while handle A remains
+        // cached at stale_version_a under Lazy consistency.
+        let table_b = db.open_table("lazy_conflict").execute().await.unwrap();
+        table_b
+            .add(make_fri_test_batch(200, 40))
+            .execute()
+            .await
+            .unwrap();
+        table_b
+            .add(make_fri_test_batch(240, 40))
+            .execute()
+            .await
+            .unwrap();
+        let deferred_b = run_deferred_compact(&table_b).await;
+        assert!(deferred_b.fragments_removed > 0);
+        let native_b = table_b.as_native().unwrap();
+        let mut raw_b = (*native_b.dataset.get().await.unwrap()).clone();
+        raw_b
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        native_b.dataset.update(raw_b);
+        let latest_version_b = table_b.version().await.unwrap();
+        assert!(latest_version_b > stale_version_a);
+        assert_eq!(
+            table_a.version().await.unwrap(),
+            stale_version_a,
+            "handle A must still hold stale snapshot under Lazy consistency"
+        );
+
+        // Handle A attempts FRI cleanup from its stale snapshot: attempt 1 hits
+        // RetryableCommitConflict because handle B changed the FRI; handle A must
+        // force checkout_latest() via refresh_writable_dataset and succeed!
+        let stale_ds = (*native_a.dataset.get().await.unwrap()).clone();
+        let cleaned = super::cleanup_pending_frag_reuse_index_on_branch(native_a, stale_ds, None)
+            .await
+            .unwrap();
+        assert!(cleaned.manifest().version > latest_version_b);
+        assert_eq!(table_a.version().await.unwrap(), cleaned.manifest().version);
+        assert_eq!(fri_version_count(&table_a).await, 0);
+    }
+
+    async fn setup_fast_trim_race_table(
+        action: OnCommitHandleAction,
+    ) -> (
+        tempfile::TempDir,
+        crate::Table,
+        crate::Table,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Mutex<Option<crate::Table>>>,
+        u64,
+        usize,
+    ) {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let mut storage_opts = HashMap::new();
+        storage_opts.insert(
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+            "true".to_string(),
+        );
+        let direct_db = crate::database::namespace::LanceNamespaceDatabase::from_namespace_client(
+            inner.clone(),
+            "dir".into(),
+            storage_opts.clone(),
+            HashMap::new(),
+            Some(std::time::Duration::ZERO),
+            None,
+            HashSet::new(),
+        );
+        let direct_conn = crate::Connection::new(
+            Arc::new(direct_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+
+        let other = direct_conn
+            .create_table("fri_race", make_fri_test_batch(0, 60))
+            .execute()
+            .await
+            .unwrap();
+        other
+            .add(make_fri_test_batch(60, 60))
+            .execute()
+            .await
+            .unwrap();
+        other
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        let deferred = run_deferred_compact(&other).await;
+        assert!(deferred.fragments_removed > 0);
+        // Catch up indices via raw Lance so execute_optimize_full hits the fast-path trim.
+        let native_other = other.as_native().unwrap();
+        let mut raw_ds = (*native_other.dataset.get().await.unwrap()).clone();
+        raw_ds
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        native_other.dataset.update(raw_ds);
+        // Give eager compaction real work on main if it were ever reached.
+        other.delete("id < 25").await.unwrap();
+        let main_version_before = other.version().await.unwrap();
+        assert!(fri_version_count(&other).await > 0);
+
+        let exp = other
+            .create_branch("exp", main_version_before)
+            .await
+            .unwrap();
+        exp.add(make_fri_test_batch(500, 10))
+            .execute()
+            .await
+            .unwrap();
+        let exp_versions_before = exp.list_versions().await.unwrap().len();
+
+        let remaining_commits = Arc::new(AtomicUsize::new(0));
+        let handle_slot = Arc::new(tokio::sync::Mutex::new(None));
+        let race_ns = Arc::new(MutateHandleOnCommitNamespace {
+            inner,
+            remaining_commits: remaining_commits.clone(),
+            handle: handle_slot.clone(),
+            action,
+        });
+        let race_db = crate::database::namespace::LanceNamespaceDatabase::from_namespace_client(
+            race_ns,
+            "dir".into(),
+            storage_opts,
+            HashMap::new(),
+            Some(std::time::Duration::ZERO),
+            None,
+            HashSet::new(),
+        );
+        let race_conn = crate::Connection::new(
+            Arc::new(race_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = race_conn.open_table("fri_race").execute().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), main_version_before);
+        *handle_slot.lock().await = Some(table.clone());
+        (
+            dir,
+            table,
+            other,
+            remaining_commits,
+            handle_slot,
+            main_version_before,
+            exp_versions_before,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_optimize_all_fast_trim_rejects_concurrent_as_branch() {
+        let (
+            _dir,
+            table,
+            other,
+            remaining_commits,
+            handle_slot,
+            main_version_before,
+            exp_versions_before,
+        ) = setup_fast_trim_race_table(OnCommitHandleAction::SwitchBranch("exp")).await;
+        // Fire as_branch("exp") immediately when the fast-path FRI trim commits (commit #1).
+        remaining_commits.store(1, std::sync::atomic::Ordering::Release);
+
+        let err = table.optimize(OptimizeAction::All).await.unwrap_err();
+        assert!(handle_slot.lock().await.is_none());
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        // Only the fast-path trim commit landed on main; compaction MUST NOT have committed.
+        assert_eq!(other.version().await.unwrap(), main_version_before + 1);
+        assert_eq!(
+            other
+                .checkout_branch("exp", None)
+                .await
+                .unwrap()
+                .list_versions()
+                .await
+                .unwrap()
+                .len(),
+            exp_versions_before
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optimize_all_fast_trim_rejects_concurrent_checkout() {
+        let (
+            _dir,
+            table,
+            other,
+            remaining_commits,
+            handle_slot,
+            main_version_before,
+            exp_versions_before,
+        ) = setup_fast_trim_race_table(OnCommitHandleAction::CheckoutVersion(1)).await;
+        // Fire checkout(1) immediately when the fast-path FRI trim commits (commit #1).
+        remaining_commits.store(1, std::sync::atomic::Ordering::Release);
+
+        let err = table.optimize(OptimizeAction::All).await.unwrap_err();
+        assert!(handle_slot.lock().await.is_none());
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if message.contains("checked out")),
+            "{err:?}"
+        );
+        // Only the fast-path trim commit landed on main; compaction MUST NOT have committed.
+        assert_eq!(other.version().await.unwrap(), main_version_before + 1);
+        assert_eq!(
+            other
+                .checkout_branch("exp", None)
+                .await
+                .unwrap()
+                .list_versions()
+                .await
+                .unwrap()
+                .len(),
+            exp_versions_before
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optimize_partial_failure_retains_fri_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let make_batch = |start: i32, count: i32| {
+            let ids: Vec<i32> = (start..start + count).collect();
+            let vals: Vec<i32> = ids.iter().map(|i| i * 10).collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+        let table = db
+            .create_table("partial_fail", make_batch(0, 60))
+            .execute()
+            .await
+            .unwrap();
+        table.add(make_batch(60, 60)).execute().await.unwrap();
+        table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("ok_idx".into())
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["val"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("bad_idx".into())
+            .execute()
+            .await
+            .unwrap();
+
+        let deferred = run_deferred_compact(&table).await;
+        assert!(deferred.fragments_removed > 0);
+        assert!(fri_version_count(&table).await > 0);
+
+        let ds = table.as_native().unwrap().dataset.get().await.unwrap();
+        let ok_uuid_before = ds.load_indices_by_name("ok_idx").await.unwrap()[0].uuid;
+        let bad_uuid = ds.load_indices_by_name("bad_idx").await.unwrap()[0].uuid;
+        let bad_dir = dir
+            .path()
+            .join("partial_fail.lance")
+            .join("_indices")
+            .join(bad_uuid.to_string());
+        let hidden_dir = dir
+            .path()
+            .join("partial_fail.lance")
+            .join("_indices")
+            .join(format!("{bad_uuid}.hidden"));
+        std::fs::rename(&bad_dir, &hidden_dir).unwrap();
+
+        // optimize_indices isolates the failing segment: ok_idx catches up, bad_idx stays
+        // intact, and FRI stays pinned!
+        table
+            .optimize(OptimizeAction::Index(OptimizeOptions::default()))
+            .await
+            .unwrap();
+        let ds_mid = table.as_native().unwrap().dataset.get().await.unwrap();
+        assert_ne!(
+            ds_mid.load_indices_by_name("ok_idx").await.unwrap()[0].uuid,
+            ok_uuid_before
+        );
+        assert_eq!(
+            ds_mid.load_indices_by_name("bad_idx").await.unwrap()[0].uuid,
+            bad_uuid
+        );
+        assert!(
+            fri_version_count(&table).await > 0,
+            "FRI must remain pinned while bad_idx is still behind"
+        );
+
+        // Eager optimize() must fail closed without compacting while bad_idx keeps FRI pinned.
+        table.delete("id < 20").await.unwrap();
+        let version_before_fail = table.version().await.unwrap();
+        let err = table.optimize(OptimizeAction::All).await.unwrap_err();
+        assert!(
+            err.to_string().contains("pending remaps"),
+            "expected pending remaps refusal, got: {err}"
+        );
+        assert_eq!(table.version().await.unwrap(), version_before_fail);
+        assert!(fri_version_count(&table).await > 0);
+
+        // Once the transient fault clears, optimize() drains FRI and compacts cleanly.
+        std::fs::rename(&hidden_dir, &bad_dir).unwrap();
+        let stats = table.optimize(OptimizeAction::All).await.unwrap();
+        assert!(stats.compaction.unwrap().fragments_removed > 0);
+        assert_eq!(fri_version_count(&table).await, 0);
+        assert_eq!(table.count_rows(Some("val = 750".into())).await.unwrap(), 1);
     }
 }
