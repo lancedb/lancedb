@@ -15,6 +15,7 @@ from .utils import (
     TEXT,
     MissingApiKeyError,
     _is_float32_coordinate,
+    _isolated_openai_client,
     retry_with_exponential_backoff,
 )
 
@@ -231,7 +232,8 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
             raise MissingApiKeyError(
                 "Set NVIDIA_API_KEY or provide api_key via a registry variable"
             )
-        return openai.OpenAI(
+        return _isolated_openai_client(
+            openai,
             base_url=self.base_url,
             api_key=api_key or "not-required",
             max_retries=0,
