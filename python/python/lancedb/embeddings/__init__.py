@@ -18,6 +18,7 @@ from .oci_genai import OCIGenAIEmbeddings
 from .ollama import OllamaEmbeddings
 from .open_clip import OpenClipEmbeddings
 from .openai import OpenAIEmbeddings
+from .aiapi_network import AIAPINetworkEmbeddings
 from .assetfeed import AssetFeedEmbeddings
 from .hopscotch import HopscotchEmbeddings
 from .martllm import MartLLMEmbeddings
@@ -49,6 +50,7 @@ __all__ = [
     "register",
     "SentenceTransformerEmbeddings",
     "OpenAIEmbeddings",
+    "AIAPINetworkEmbeddings",
     "AssetFeedEmbeddings",
     "HopscotchEmbeddings",
     "MartLLMEmbeddings",
