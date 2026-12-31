@@ -95,6 +95,10 @@ stored in the schema. Restore registry variables in each process. Before using
 a custom endpoint restored from table metadata in a new process, call
 `get_registry().allow_endpoint("http://localhost:8000/v1")`.
 
+The NVIDIA provider ignores `OPENAI_CUSTOM_HEADERS`, `OPENAI_ORG_ID`, and
+`OPENAI_PROJECT_ID`. If your gateway relied on headers from
+`OPENAI_CUSTOM_HEADERS`, those headers are no longer sent.
+
 ### Output dimensions {#output-dimensions}
 
 The NIM 2.4 support matrix lists `nvidia/Nemotron-3.5-Embed-8B-BF16` at 2048
