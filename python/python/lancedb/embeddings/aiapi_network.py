@@ -247,8 +247,14 @@ class AIAPINetworkEmbeddings(TextEmbeddingFunction):
             raise MissingApiKeyError(
                 "Set AI_API_KEY or provide api_key via a registry variable"
             )
-        return openai.OpenAI(
+        client = openai.OpenAI(
             base_url=AIAPI_NETWORK_BASE_URL,
             api_key=api_key,
             max_retries=0,
         )
+        # The SDK reads these from OPENAI_* variables. They can hold another
+        # service's credentials, which must not reach AI API or replace its key.
+        client._custom_headers = {}
+        client.organization = None
+        client.project = None
+        return client

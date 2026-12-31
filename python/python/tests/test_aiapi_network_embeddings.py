@@ -92,6 +92,21 @@ def test_request_shape(aiapi_network_api):
         }
 
 
+def test_inherited_openai_settings_are_not_sent(aiapi_network_api, monkeypatch):
+    requests, _ = aiapi_network_api
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS", "authorization: Bearer other\nX-API-Key: other"
+    )
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-other")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-other")
+    AIAPINetworkEmbeddings.create().compute_query_embeddings("alpha")
+    headers = requests[0].headers
+    assert headers.get_list("authorization") == ["Bearer test-aiapi-key"]
+    assert "x-api-key" not in headers
+    assert "openai-organization" not in headers
+    assert "openai-project" not in headers
+
+
 @pytest.mark.parametrize(
     "name, size",
     [
