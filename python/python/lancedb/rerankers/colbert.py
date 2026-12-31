@@ -16,7 +16,7 @@ class ColbertReranker(AnswerdotaiRerankers):
 
     Parameters
     ----------
-    model_name : str, default "colbert" (colbert-ir/colbert-v2.0)
+    model_name : str, default "colbert-ir/colbertv2.0"
         The name of the cross encoder model to use.
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
