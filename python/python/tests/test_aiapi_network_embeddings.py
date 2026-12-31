@@ -18,7 +18,6 @@ from lancedb.pydantic import LanceModel, Vector
 
 
 SIZES = {
-    "text-embedding-3-small": 1536,
     "text-embedding-3-large": 3072,
     "text-embedding-ada-002": 1536,
     "qwen3-embedding-4b": 2560,
@@ -78,15 +77,15 @@ def test_request_shape(aiapi_network_api):
     requests, _ = aiapi_network_api
     func = get_registry().get("aiapi-network").create()
     assert isinstance(func, AIAPINetworkEmbeddings)
-    assert func.ndims() == 1536
-    assert len(func.compute_source_embeddings(["alpha"])[0]) == 1536
-    assert len(func.compute_query_embeddings("alpha")[0]) == 1536
+    assert func.ndims() == 3072
+    assert len(func.compute_source_embeddings(["alpha"])[0]) == 3072
+    assert len(func.compute_query_embeddings("alpha")[0]) == 3072
     assert len(requests) == 2
     for request in requests:
         assert str(request.url) == f"{AIAPI_NETWORK_BASE_URL}/embeddings"
         assert request.headers["authorization"] == "Bearer test-aiapi-key"
         assert json.loads(request.content) == {
-            "model": "text-embedding-3-small",
+            "model": "text-embedding-3-large",
             "input": ["alpha"],
             "encoding_format": "float",
         }
@@ -127,7 +126,7 @@ def test_known_model_sizes(aiapi_network_api, name, size):
 
 def test_dimensions_sent_only_for_flexible_models(aiapi_network_api):
     requests, _ = aiapi_network_api
-    func = AIAPINetworkEmbeddings.create(name="text-embedding-3-small", dim=256)
+    func = AIAPINetworkEmbeddings.create(name="text-embedding-3-large", dim=256)
     assert func.ndims() == 256
     assert len(func.compute_query_embeddings("alpha")[0]) == 256
     AIAPINetworkEmbeddings.create(
@@ -152,7 +151,7 @@ def test_other_model_needs_dim(aiapi_network_api):
     [
         {"name": "text-embedding-ada-002", "dim": 512},
         {"name": "qwen3-embedding-4b", "dim": 1536},
-        {"name": "text-embedding-3-small", "dim": 1537},
+        {"name": "text-embedding-3-large", "dim": 3073},
         {"name": "custom-embed"},
         {"batch_size": 2049},
         {"dim": True},
@@ -213,7 +212,7 @@ def test_concurrent_batches_retry_only_failed_request(monkeypatch):
     monkeypatch.setattr(AIAPINetworkEmbeddings, "_request", request)
     func = AIAPINetworkEmbeddings.create(batch_size=1, max_concurrency=2, max_retries=1)
     result = func.compute_source_embeddings_with_retry(["alpha", None, "", "beta"])
-    assert result == [[1.0] * 1536, None, None, [2.0] * 1536]
+    assert result == [[1.0] * 3072, None, None, [2.0] * 3072]
     assert sorted(requests) == ["alpha", "alpha", "beta"]
 
 
@@ -274,8 +273,8 @@ def test_api_key_is_sensitive(monkeypatch):
     [
         {"data": []},
         {"data": [{"index": 0, "embedding": [0.0, 1.0]}]},
-        {"data": [{"index": 3, "embedding": [0.0] * 1536}]},
-        {"data": [{"index": 0, "embedding": [float("nan")] + [0.0] * 1535}]},
+        {"data": [{"index": 3, "embedding": [0.0] * 3072}]},
+        {"data": [{"index": 0, "embedding": [float("nan")] + [0.0] * 3071}]},
     ],
 )
 def test_invalid_responses(aiapi_network_api, payload):

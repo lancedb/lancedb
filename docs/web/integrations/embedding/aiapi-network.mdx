@@ -6,7 +6,7 @@ description: Text embeddings through the AI API (aiapi.network) embeddings API i
 
 The Python SDK registers `aiapi-network` for client-side text embedding with the
 [AI API (aiapi.network)](https://docs.aiapi.network/api-reference/embeddings) embeddings API, an
-OpenAI-compatible `/v1/embeddings` endpoint. The default model is `text-embedding-3-small`. Null
+OpenAI-compatible `/v1/embeddings` endpoint. The default model is `text-embedding-3-large`. Null
 and empty text values get a null vector without a request.
 
 Create an API key at [aiapi.network/keys](https://aiapi.network/keys), then install the optional
@@ -89,7 +89,6 @@ These model IDs have known output sizes, so `dim` can be left unset:
 
 | Model ID | Dimensions | Smaller `dim` |
 |---|---|---|
-| `text-embedding-3-small` | 1536 | yes |
 | `text-embedding-3-large` | 3072 | yes |
 | `text-embedding-ada-002` | 1536 | no |
 | `qwen3-embedding-4b` | 2560 | no |
@@ -102,7 +101,7 @@ so keep one model for a table.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `name` | `text-embedding-3-small` | Model ID. |
+| `name` | `text-embedding-3-large` | Model ID. |
 | `dim` | the model's size | Output dimensions. Required for model IDs not in the table above. |
 | `api_key` | `AI_API_KEY` | Alternatively, a registry reference such as `$var:ai-api-key`. |
 | `batch_size` | `256` | Maximum inputs per request, up to 2048. |

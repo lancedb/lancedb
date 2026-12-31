@@ -33,7 +33,6 @@ FIXED_DIMENSIONS = {
 # Full output sizes of models that can return shorter vectors.
 FLEXIBLE_DIMENSIONS = {
     "text-embedding-3-large": 3072,
-    "text-embedding-3-small": 1536,
 }
 
 
@@ -48,7 +47,7 @@ class AIAPINetworkEmbeddings(TextEmbeddingFunction):
     Parameters
     ----------
     name : str
-        Model ID. Defaults to ``text-embedding-3-small`` (1536 dimensions).
+        Model ID. Defaults to ``text-embedding-3-large`` (3072 dimensions).
     dim : int, optional
         Output dimensions. Known models default to their native size. For
         the ``text-embedding-3`` models a value you set is sent as
@@ -77,7 +76,7 @@ class AIAPINetworkEmbeddings(TextEmbeddingFunction):
     ...     vector: Vector(func.ndims()) = func.VectorField()
     """
 
-    name: str = "text-embedding-3-small"
+    name: str = "text-embedding-3-large"
     dim: Optional[int] = Field(default=None, gt=0)
     api_key: Optional[str] = Field(default=None, repr=False)
     batch_size: int = Field(default=DEFAULT_BATCH_SIZE, gt=0, le=MAX_BATCH_SIZE)
