@@ -452,6 +452,25 @@ def test_clip_extreme_scale(provider, scale):
 
 
 @pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([-128, 0], dtype=np.int8),
+        np.array([-128, -128], dtype=np.int8),
+        np.ones(65536, dtype=np.float16),
+    ],
+    ids=["minimum-and-zero", "minimum", "wide-half"],
+)
+def test_clip_normalization_precision(provider, values):
+    from lancedb.embeddings import get_registry
+
+    func = get_registry().get(provider).model_construct(normalize=True)
+    result = func._feature_vector(values[None, :].view(_Tensor))
+    expected = values.astype(np.float64)
+    np.testing.assert_allclose(result, expected / np.linalg.norm(expected), rtol=1e-5)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
 @pytest.mark.parametrize("shape", [(2, 3), (0,), ()])
 def test_clip_probe_width(monkeypatch, provider, shape):
     from lancedb.embeddings import get_registry
