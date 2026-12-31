@@ -85,6 +85,7 @@ from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
+    _check_rows_are_dict_like,
     _empty_table_for_schema,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
@@ -1725,6 +1726,8 @@ def _rows_to_arrow(
     Returns None when no column needs it, so the caller can infer every type.
     """
     is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    if is_rows:
+        _check_rows_are_dict_like(data)
     is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
     is_columnar = isinstance(data, Mapping)
     # An overwrite keeps the inferred types. So does a batch of an iterator: the
@@ -1898,6 +1901,7 @@ def _into_pyarrow_reader(
         elif isinstance(data[0], pa.RecordBatch):
             return _table_from_batches(data, schema).to_reader()
         else:
+            _check_rows_are_dict_like(data)
             return _rows_to_reader(
                 data,
                 schema,
