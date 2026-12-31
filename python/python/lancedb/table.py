@@ -5609,7 +5609,12 @@ class Table(ABC):
         data: DATA
             The data to insert into the table. Acceptable types are:
 
-            - list-of-dict
+            - list-of-dict. Every row must be a dictionary or another mapping, or
+              every row must be a [LanceModel][lancedb.pydantic.LanceModel].
+              A list, a tuple, `None`, or a LanceModel after a dictionary raises
+              a `TypeError` that gives the row's position and type. Convert such
+              rows first, for example with `row.model_dump()`. Convert a
+              `sqlite3.Row` with `dict(row)`.
 
             - pandas.DataFrame
 
@@ -13139,7 +13144,12 @@ class AsyncTable:
         data: DATA
             The data to insert into the table. Acceptable types are:
 
-            - list-of-dict
+            - list-of-dict. Every row must be a dictionary or another mapping, or
+              every row must be a [LanceModel][lancedb.pydantic.LanceModel].
+              A list, a tuple, `None`, or a LanceModel after a dictionary raises
+              a `TypeError` that gives the row's position and type. Convert such
+              rows first, for example with `row.model_dump()`. Convert a
+              `sqlite3.Row` with `dict(row)`.
 
             - pandas.DataFrame
 

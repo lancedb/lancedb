@@ -546,7 +546,12 @@ class DBConnection(EnforceOverrides):
             User must provide at least one of `data` or `schema`.
             Acceptable types are:
 
-            - list-of-dict
+            - list-of-dict. Every row must be a dictionary or another mapping, or
+              every row must be a [LanceModel][lancedb.pydantic.LanceModel].
+              A list, a tuple, `None`, or a LanceModel after a dictionary raises
+              a `TypeError` that gives the row's position and type. Convert such
+              rows first, for example with `row.model_dump()`. Convert a
+              `sqlite3.Row` with `dict(row)`.
 
             - columnar mapping of column names to equal-length 1D/2D
               `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
@@ -633,7 +638,7 @@ class DBConnection(EnforceOverrides):
         Examples
         --------
 
-        Can create with list of tuples or dictionaries:
+        Can create with a list of dictionaries:
 
         >>> import lancedb
         >>> db = lancedb.connect("./.lancedb")
@@ -3656,7 +3661,12 @@ class AsyncConnection(object):
             User must provide at least one of `data` or `schema`.
             Acceptable types are:
 
-            - list-of-dict
+            - list-of-dict. Every row must be a dictionary or another mapping, or
+              every row must be a [LanceModel][lancedb.pydantic.LanceModel].
+              A list, a tuple, `None`, or a LanceModel after a dictionary raises
+              a `TypeError` that gives the row's position and type. Convert such
+              rows first, for example with `row.model_dump()`. Convert a
+              `sqlite3.Row` with `dict(row)`.
 
             - columnar mapping of column names to equal-length 1D/2D
               `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
@@ -3738,7 +3748,7 @@ class AsyncConnection(object):
         Examples
         --------
 
-        Can create with list of tuples or dictionaries:
+        Can create with a list of dictionaries:
 
         >>> import lancedb
         >>> async def doctest_example():
