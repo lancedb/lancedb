@@ -1012,7 +1012,11 @@ def _validate_external_plan(
     row_hash_sum = 0
     read_columns = [*columns, "_rowoffset"] if unordered else columns
 
-    for batch in plan_table.search().select(read_columns).limit(None).to_batches():
+    # A pinned plan is read from its published base table: rows still in an RTE
+    # write log are not part of the snapshot, and Enterprise rejects reading them
+    # at a historical version.
+    query = plan_table.search().select(read_columns).use_rte(False).limit(None)
+    for batch in query.to_batches():
         if batch.num_rows == 0:
             continue
         for name in columns:

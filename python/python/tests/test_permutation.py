@@ -371,6 +371,51 @@ def test_enterprise_plan_keeps_memory_base_order(tmp_path):
         assert ids(restored[0]) == ids(splits[0])
 
 
+def test_enterprise_plan_at_an_earlier_rte_version_reads_the_base_table(tmp_path):
+    """A plan checked out to an earlier version of an Enterprise table with RTE
+    enabled is counted and read at that version from the base table only, which
+    is all Enterprise allows at a historical version."""
+    db = connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": range(20)}))
+    plan = (
+        permutation_builder(base)
+        .split_random(ratios=[0.5, 0.5], seed=3)
+        .shuffle(seed=5)
+        .persist(db, "plan")
+        .execute()
+    )
+    earlier = plan.version
+
+    def ids(permutation):
+        return [
+            row["id"]
+            for batch in permutation.iter(3, skip_last_batch=False)
+            for row in batch
+        ]
+
+    expected = ids(Permutation.from_tables(base, plan, 0))
+    # A later version the reader must not see.
+    plan.delete("split_id = 0")
+
+    plan_server = TableServer(plan)
+    plan_server.historical_rte = True
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+        remote_plan.checkout(earlier)
+        permutation = Permutation.from_tables(remote_base, remote_plan, 0)
+        assert permutation._plan_version == earlier
+        assert ids(permutation) == expected
+        assert ids(permutation.with_skip(2).with_take(4)) == expected[2:6]
+
+    bodies = plan_server.count_bodies + plan_server.query_bodies
+    assert plan_server.count_bodies and plan_server.query_bodies
+    for body in bodies:
+        assert body.get("version") == earlier, body
+        assert body.get("use_rte") is False, body
+
+
 def test_permutations_keep_split_names_and_rows_together(tmp_path):
     from datetime import timedelta
 

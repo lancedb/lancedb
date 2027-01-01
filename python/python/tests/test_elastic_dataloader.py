@@ -6897,6 +6897,45 @@ def test_enterprise_plan_with_memory_base_reaches_spawned_workers(tmp_path):
         assert spawned == expected
 
 
+def test_persisted_plan_at_an_earlier_rte_version_reads_the_base_table(tmp_path):
+    """StreamingDataset reads a plan checked out to an earlier version of an
+    Enterprise table with RTE enabled from the base table only."""
+    from lancedb.permutation import permutation_builder
+    from utils import TableServer, mock_remote_tables
+
+    db = lancedb.connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": list(range(24))}))
+    plan = (
+        permutation_builder(base)
+        .split_random(fixed=2, seed=SHUFFLE_SEED)
+        .persist(db, "plan")
+        .execute()
+    )
+    earlier = plan.version
+    expected = [
+        row["id"]
+        for row in StreamingDataset(base, permutation_table=plan, rank=0, world_size=2)
+    ]
+    plan.delete("split_id = 0")
+
+    plan_server = TableServer(plan)
+    plan_server.historical_rte = True
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+        remote_plan.checkout(earlier)
+        dataset = StreamingDataset(
+            remote_base, permutation_table=remote_plan, rank=0, world_size=2
+        )
+        assert [row["id"] for row in dataset] == expected
+
+    assert plan_server.query_bodies
+    for body in plan_server.count_bodies + plan_server.query_bodies:
+        assert body.get("version") == earlier, body
+        assert body.get("use_rte") is False, body
+
+
 def test_persisted_plan_pickle_reopens_by_reference_without_arrow_copy(tmp_path):
     """Persisted plan pickles drop _perm_table and stay O(1) in plan row count."""
     from lancedb.permutation import permutation_builder

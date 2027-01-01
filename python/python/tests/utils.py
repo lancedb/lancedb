@@ -235,6 +235,9 @@ class TableServer(MockPermutationServer):
         self.missing = set(missing)
         # A remote scan promises no order; "ascending" answers in storage order.
         self.scan_order = "descending"
+        # Like Enterprise on a table with RTE enabled: a count or scan of an earlier
+        # version is rejected unless it reads the base table only (use_rte=false).
+        self.historical_rte = False
 
     def _at(self, version):
         table = self.table._pin_current_snapshot()
@@ -264,12 +267,32 @@ class TableServer(MockPermutationServer):
         if path == f"/v1/table/{self.name}/count_rows/":
             body = self._read_body(request)
             self.count_bodies.append(body)
+            if self._reads_historical_fresh_tier(body):
+                return self._bad_request(request, _HISTORICAL_RTE_ERROR)
             table = self._at(body.get("version"))
             return self._json(request, table.count_rows(body.get("predicate")))
         return super().__call__(request)
 
+    def _reads_historical_fresh_tier(self, body):
+        version = body.get("version")
+        return (
+            self.historical_rte
+            and version is not None
+            and version != self.table.version
+            and body.get("use_rte") is not False
+        )
+
+    @staticmethod
+    def _bad_request(request, message):
+        request.send_response(400)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps({"error": message}).encode())
+
     def _query(self, request, body):
         self.query_bodies.append(body)
+        if self._reads_historical_fresh_tier(body):
+            return self._bad_request(request, _HISTORICAL_RTE_ERROR)
         columns = body.get("columns") or self.table.schema.names
         projection = (
             dict(columns)
@@ -295,6 +318,10 @@ class TableServer(MockPermutationServer):
             rows = rows.filter(pa.array(keep, pa.bool_()))
         return self._arrow(request, rows.select(list(projection)))
 
+
+_HISTORICAL_RTE_ERROR = (
+    "the RTE fresh tier cannot be read at a historical version; set use_rte=false"
+)
 
 _JSON_TYPE_NAMES = {
     pa.bool_(): "bool",

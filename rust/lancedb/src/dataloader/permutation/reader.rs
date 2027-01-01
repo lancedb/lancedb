@@ -23,7 +23,7 @@ use crate::query::{
 };
 use crate::table::take_ranges::collect_batch;
 use crate::table::{
-    AnyQuery, BaseTable, DatasetRecordBatchStream, Filter, NativeTableExt, TakeRangesRequest,
+    AnyQuery, BaseTable, DatasetRecordBatchStream, NativeTableExt, TakeRangesRequest,
 };
 use crate::{Result, Table};
 use arrow::array::AsArray;
@@ -223,14 +223,24 @@ impl PermutationReader {
         Ok(table.count_base_rows(None, None).await? as u64)
     }
 
+    /// Count a plan's rows in its published base table only.
+    ///
+    /// A plan is read at a pinned version. At a historical version, Enterprise
+    /// rejects a count or scan that would include rows still in the RTE write log,
+    /// and those rows are not part of the snapshot anyway, so every count and read
+    /// of the plan asks for the base table.
+    async fn count_plan_rows(
+        permutation_table: &Arc<dyn BaseTable>,
+        filter: Option<String>,
+    ) -> Result<u64> {
+        let table = Table::from(permutation_table.clone());
+        Ok(table.count_base_rows(filter, None).await? as u64)
+    }
+
     async fn verify_limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> Result<u64> {
         let available_rows = if let Some(permutation_table) = &self.permutation_table {
-            permutation_table
-                .count_rows(Some(Filter::Sql(format!(
-                    "{} = {}",
-                    SPLIT_ID_COLUMN, self.split
-                ))))
-                .await? as u64
+            let filter = format!("{} = {}", SPLIT_ID_COLUMN, self.split);
+            Self::count_plan_rows(permutation_table, Some(filter)).await?
         } else {
             self.count_base_rows().await?
         };
@@ -298,7 +308,7 @@ impl PermutationReader {
             }
         }
         let avail_rows = if let Some(permutation_table) = &self.permutation_table {
-            permutation_table.count_rows(None).await? as u64
+            Self::count_plan_rows(permutation_table, None).await?
         } else {
             self.count_base_rows().await?
         };
@@ -354,6 +364,8 @@ impl PermutationReader {
                             ))),
                             offset: self.offset.map(|o| o as usize),
                             limit: self.limit.map(|l| l as usize),
+                            // See count_plan_rows.
+                            use_rte: Some(false),
                             ..Default::default()
                         }),
                         execution_options,
@@ -473,6 +485,8 @@ impl PermutationReader {
             .query()
             .select(Select::columns(&[&[ROW_OFFSET], columns].concat()))
             .only_if(format!("{} = {}", SPLIT_ID_COLUMN, self.split))
+            // See count_plan_rows.
+            .use_rte(false)
             .execute()
             .await?;
         let schema = entries.schema();
@@ -518,7 +532,9 @@ impl PermutationReader {
         let mut row_ids_query = Table::from(permutation_table.clone())
             .query()
             .select(Select::Columns(vec![SRC_ROW_ID_COL.to_string()]))
-            .only_if(format!("{} = {}", SPLIT_ID_COLUMN, self.split));
+            .only_if(format!("{} = {}", SPLIT_ID_COLUMN, self.split))
+            // See count_plan_rows.
+            .use_rte(false);
         if let Some(offset) = self.offset {
             row_ids_query = row_ids_query.offset(offset as usize);
         }
@@ -764,6 +780,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::table::Filter;
 
     fn assert_null_id_error(err: Error) {
         assert!(
@@ -1288,33 +1305,57 @@ mod tests {
         assert_eq!(*requests.lock().unwrap(), [vec![5, 2]]);
     }
 
-    /// An Enterprise table answers a scan in no fixed order, so a plan stored there is
-    /// read by stored position, with the skip and the limit applied in that order.
+    /// A plan in an Enterprise table, answering scans in reverse stored order, as a
+    /// distributed scan may. Like Enterprise at a historical version, it rejects a
+    /// count or a scan that does not set `use_rte=false`. `requests` records each
+    /// count and scan body.
     #[cfg(feature = "remote")]
-    #[tokio::test]
-    async fn test_remote_plan_reads_in_stored_order() {
+    fn remote_plan(
+        stored: Vec<u64>,
+        requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) -> Table {
         use arrow_array::ArrayRef;
 
-        let (base_table, _, row_ids) = setup_permutation_tables(10).await;
         let plan_schema = Schema::new(vec![
             Field::new(SRC_ROW_ID_COL, DataType::UInt64, false),
             Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
         ]);
-        let describe = serde_json::json!({
-            "version": 1,
-            "schema": lance::arrow::json::JsonSchema::try_from(&plan_schema).unwrap(),
-        })
-        .to_string();
-        let stored = row_ids.clone();
-        let plan = Table::new_with_handler("plan", move |request| {
-            let body = match request.url().path() {
-                "/v1/table/plan/describe/" => describe.clone().into_bytes(),
-                "/v1/table/plan/count_rows/" => stored.len().to_string().into_bytes(),
+        let schema =
+            serde_json::to_value(lance::arrow::json::JsonSchema::try_from(&plan_schema).unwrap())
+                .unwrap();
+        Table::new_with_handler("plan", move |request| {
+            let path = request.url().path().to_string();
+            let body = request
+                .body()
+                .and_then(|body| body.as_bytes())
+                .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+                .unwrap_or_default();
+            if path == "/v1/table/plan/describe/" {
+                // Version 2 is the latest; a checkout asks for an earlier one.
+                let version = body["version"].as_u64().unwrap_or(2);
+                let describe = serde_json::json!({ "version": version, "schema": schema });
+                return http::Response::builder()
+                    .status(200)
+                    .body(describe.to_string().into_bytes())
+                    .unwrap();
+            }
+            requests.lock().unwrap().push(body.clone());
+            if body["use_rte"] != serde_json::Value::Bool(false) {
+                return http::Response::builder()
+                    .status(400)
+                    .body(
+                        br#"{"error":"the RTE fresh tier cannot be read at a historical version; set use_rte=false"}"#
+                            .to_vec(),
+                    )
+                    .unwrap();
+            }
+            match path.as_str() {
+                "/v1/table/plan/count_rows/" => http::Response::builder()
+                    .status(200)
+                    .body(stored.len().to_string().into_bytes())
+                    .unwrap(),
                 "/v1/table/plan/query/" => {
-                    let body = request.body().unwrap().as_bytes().unwrap();
-                    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
                     assert!(body["columns"].to_string().contains(ROW_OFFSET), "{body}");
-                    // Answer in reverse, as a distributed scan may.
                     let offsets = (0..stored.len() as u64).rev().collect::<Vec<_>>();
                     let ids = offsets
                         .iter()
@@ -1333,16 +1374,25 @@ mod tests {
                         writer.write(&batch).unwrap();
                         writer.finish().unwrap();
                     }
-                    return http::Response::builder()
+                    http::Response::builder()
                         .status(200)
                         .header("content-type", "application/vnd.apache.arrow.file")
                         .body(bytes)
-                        .unwrap();
+                        .unwrap()
                 }
                 path => panic!("unexpected request to {path}"),
-            };
-            http::Response::builder().status(200).body(body).unwrap()
-        });
+            }
+        })
+    }
+
+    /// An Enterprise table answers a scan in no fixed order, so a plan stored there is
+    /// read by stored position, with the skip and the limit applied in that order.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_plan_reads_in_stored_order() {
+        let (base_table, _, row_ids) = setup_permutation_tables(10).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = remote_plan(row_ids.clone(), requests.clone());
         let reader = PermutationReader::try_from_tables(
             base_table.base_table().clone(),
             plan.base_table().clone(),
@@ -1390,6 +1440,58 @@ mod tests {
             collect_from_stream::<Int32Type>(stream, "idx").await,
             &expected[2..7]
         );
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|body| body["use_rte"] == false),
+            "{requests:?}"
+        );
+    }
+
+    /// A plan checked out to an earlier version of an RTE table is counted and read
+    /// at that version from the base table only: Enterprise rejects a historical
+    /// count or scan of the RTE fresh tier.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_plan_at_an_earlier_rte_version_reads_the_base_table() {
+        let (base_table, _, row_ids) = setup_permutation_tables(10).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = remote_plan(row_ids.clone(), requests.clone());
+        plan.checkout(1).await.unwrap();
+        let reader = PermutationReader::try_from_tables(
+            base_table.base_table().clone(),
+            plan.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap()
+        .with_offset(1)
+        .await
+        .unwrap()
+        .with_limit(4)
+        .await
+        .unwrap();
+        let stream = reader
+            .read(Select::columns(&["idx"]), QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        let expected = row_ids[1..5]
+            .iter()
+            .map(|id| *id as i32)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            collect_from_stream::<Int32Type>(stream, "idx").await,
+            expected
+        );
+
+        // Every count and scan of the plan, at validation, for the offset and the
+        // limit, and for the entries, asked for version 1 of the base table.
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() >= 4, "{requests:?}");
+        for body in requests.iter() {
+            assert_eq!(body["version"], 1, "{body}");
+            assert_eq!(body["use_rte"], false, "{body}");
+        }
     }
 
     #[tokio::test]
