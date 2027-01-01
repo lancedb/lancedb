@@ -644,11 +644,8 @@ impl PySelect {
             Select::Expr(pairs) => Some(
                 pairs
                     .iter()
-                    .filter_map(|(output, expr)| match expr {
-                        lancedb::expr::DfExpr::Column(column) if column.relation.is_none() => {
-                            Some((output.clone(), column.name.clone()))
-                        }
-                        _ => None,
+                    .filter_map(|(output, expr)| {
+                        lancedb::expr::column_path(expr).map(|path| (output.clone(), path))
                     })
                     .collect(),
             ),

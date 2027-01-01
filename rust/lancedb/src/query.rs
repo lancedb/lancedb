@@ -5581,6 +5581,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_col_dotted_field_path_embedded() {
+        use crate::expr::{col, expr_to_sql_string, lit};
+        use crate::index::Index;
+        use crate::table::Predicate;
+        use arrow_array::cast::AsArray;
+        use arrow_array::{Float32Array, Int32Array, StringArray, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+
+        let in_fields = Fields::from(vec![Field::new("k", DataType::Int32, false)]);
+        let in_struct = StructArray::new(
+            in_fields.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+            None,
+        );
+        let meta_fields = Fields::from(vec![
+            Field::new("source", DataType::Utf8, false),
+            Field::new("page", DataType::Int32, false),
+            Field::new("score", DataType::Float32, false),
+            Field::new("In", DataType::Struct(in_fields), false),
+        ]);
+        let meta_struct = StructArray::new(
+            meta_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Int32Array::from(vec![1, 5, 10])),
+                Arc::new(Float32Array::from(vec![0.1_f32, 0.3_f32, 0.5_f32])),
+                Arc::new(in_struct),
+            ],
+            None,
+        );
+        let parent_fields = Fields::from(vec![Field::new("leaf.name", DataType::Utf8, false)]);
+        let parent_struct = StructArray::new(
+            parent_fields.clone(),
+            vec![Arc::new(StringArray::from(vec!["miss", "hit", "miss"]))],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("metadata", DataType::Struct(meta_fields), false),
+            Field::new("parent", DataType::Struct(parent_fields), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(meta_struct),
+                Arc::new(parent_struct),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["metadata.page"], Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let collect_ids = |batches: Vec<RecordBatch>| -> Vec<i32> {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    b["id"]
+                        .as_primitive::<arrow_array::types::Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+
+        // only_if_expr, SQL round-trip, and BTree-indexed dotted field
+        let page_gt_5 = col("metadata.page").gt(lit(5));
+        let sql = expr_to_sql_string(&page_gt_5).unwrap();
+        for query in [
+            table.query().only_if("metadata.page > 5"),
+            table.query().only_if(&sql),
+            table.query().only_if_expr(page_gt_5),
+        ] {
+            let batches = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(collect_ids(batches), vec![3]);
+        }
+
+        // Select::Expr projection on nested field
+        let projected = table
+            .query()
+            .select(Select::Expr(vec![("p".to_string(), col("metadata.page"))]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let pages: Vec<i32> = projected
+            .iter()
+            .flat_map(|b| {
+                b["p"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(pages, vec![1, 5, 10]);
+
+        // Float32 coercion: 0.3_f32 is not > 0.3
+        let score_batches = table
+            .query()
+            .only_if_expr(col("metadata.score").gt(lit(0.3)))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(score_batches), vec![3]);
+
+        // 2-level nested struct with SQL keyword segment
+        let nested_batches = table
+            .query()
+            .only_if_expr(col("metadata.In.k").eq(lit(2)))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(nested_batches), vec![2]);
+
+        // Backtick-quoted leaf containing a literal dot
+        let dotted_leaf_batches = table
+            .query()
+            .only_if_expr(col("parent.`leaf.name`").eq(lit("hit")))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(dotted_leaf_batches), vec![2]);
+
+        // delete_with_predicate using Predicate::Expr
+        table
+            .delete(&col("metadata.page").eq(lit(1)))
+            .await
+            .unwrap();
+        let remaining = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(remaining), vec![2, 3]);
+
+        // merge_insert when_not_matched_by_source_delete_expr
+        let source_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(StructArray::new(
+                    Fields::from(vec![
+                        Field::new("source", DataType::Utf8, false),
+                        Field::new("page", DataType::Int32, false),
+                        Field::new("score", DataType::Float32, false),
+                        Field::new(
+                            "In",
+                            DataType::Struct(Fields::from(vec![Field::new(
+                                "k",
+                                DataType::Int32,
+                                false,
+                            )])),
+                            false,
+                        ),
+                    ]),
+                    vec![
+                        Arc::new(StringArray::from(vec!["b"])),
+                        Arc::new(Int32Array::from(vec![5])),
+                        Arc::new(Float32Array::from(vec![0.3_f32])),
+                        Arc::new(StructArray::new(
+                            Fields::from(vec![Field::new("k", DataType::Int32, false)]),
+                            vec![Arc::new(Int32Array::from(vec![2]))],
+                            None,
+                        )),
+                    ],
+                    None,
+                )),
+                Arc::new(StructArray::new(
+                    Fields::from(vec![Field::new("leaf.name", DataType::Utf8, false)]),
+                    vec![Arc::new(StringArray::from(vec!["hit"]))],
+                    None,
+                )),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete_expr(col("metadata.page").gt(lit(5)));
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                vec![Ok(source_batch)],
+                schema,
+            )))
+            .await
+            .unwrap();
+        let after_merge = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(after_merge), vec![2]);
+    }
+
+    #[tokio::test]
     async fn test_expr_filter_with_a_float_literal_on_a_decimal_column() {
         use crate::expr::{col, lit};
 
