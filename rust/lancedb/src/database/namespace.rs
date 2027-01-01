@@ -1211,7 +1211,8 @@ mod tests {
     use crate::connect_namespace;
     use crate::query::ExecutableQuery;
     use crate::table::merge::MergeInsertWriteMode;
-    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_array::types::Float32Type;
+    use arrow_array::{Array, FixedSizeListArray, Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
     use lance_io::storage::StorageOptionsAccessor;
@@ -1299,6 +1300,71 @@ mod tests {
         let requests = namespace.retrieve_ops_metrics();
         assert!(requests["list_table_versions"] > 0);
         assert_eq!(requests["merge_insert_into_table"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_update_pushdown_rejects_stale_embedding_before_any_request() {
+        let dir = tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .ops_metrics_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::from([NamespaceClientPushdownOperation::UpdateTable]),
+        );
+        let conn = crate::Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let embedding = serde_json::json!([{
+            "name": "test",
+            "source_column": "text",
+            "vector_column": "vector",
+            "model": {},
+        }]);
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), Some(0.0)])],
+            2,
+        );
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("text", DataType::Utf8, true),
+                Field::new("vector", vectors.data_type().clone(), true),
+            ],
+            HashMap::from([("embedding_functions".to_string(), embedding.to_string())]),
+        );
+        let docs = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a cat"])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("docs", docs).execute().await.unwrap();
+
+        let update = table.update().column("text", "'a dog'");
+        let err = update.clone().execute().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("vector column 'vector'")),
+            "{err:?}"
+        );
+        let requests = namespace.retrieve_ops_metrics();
+        assert!(!requests.contains_key("update_table"), "{requests:?}");
+
+        let result = update.column("vector", "[0.0, 1.0]").execute().await;
+        assert_eq!(result.unwrap().rows_updated, 1);
+        assert_eq!(namespace.retrieve_ops_metrics()["update_table"], 1);
     }
 
     /// A read after a write must ask the server for a snapshot at least as new

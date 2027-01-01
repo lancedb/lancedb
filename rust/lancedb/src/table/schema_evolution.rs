@@ -1358,6 +1358,31 @@ mod tests {
         );
     }
 
+    /// Old Python tables can store an empty object for no embeddings.
+    #[tokio::test]
+    async fn test_schema_evolution_accepts_empty_object_embedding_metadata() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("id", Int32, [1]), ("text", Utf8, ["hello"])).unwrap();
+        let schema = batch
+            .schema()
+            .as_ref()
+            .clone()
+            .with_metadata(HashMap::from([(
+                "embedding_functions".to_string(),
+                "{}".to_string(),
+            )]));
+        let batch = batch.with_schema(std::sync::Arc::new(schema)).unwrap();
+        let table = conn.create_table("test", batch).execute().await.unwrap();
+
+        table
+            .alter_columns(&[ColumnAlteration::new("text".into()).rename("title".into())])
+            .await
+            .unwrap();
+        table.drop_columns(&["title"]).await.unwrap();
+
+        assert_eq!(table.schema().await.unwrap().fields().len(), 1);
+    }
+
     #[tokio::test]
     async fn test_alter_columns_rejects_missing_changes() {
         let conn = connect("memory://").execute().await.unwrap();
