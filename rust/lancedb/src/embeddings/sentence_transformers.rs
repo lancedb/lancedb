@@ -291,7 +291,11 @@ fn max_seq_length(
         let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, commit.to_string());
         match hub.repo(repo).get(SENTENCE_CONFIG) {
             Ok(path) => path,
-            Err(ApiError::RequestError(e)) if matches!(&*e, ureq::Error::Status(404, _)) => {
+            // Any other 404, such as RepoNotFound, says nothing about the file.
+            Err(ApiError::RequestError(e))
+                if matches!(&*e, ureq::Error::Status(404, r)
+                    if r.header("x-error-code") == Some("EntryNotFound")) =>
+            {
                 if let Err(e) = std::fs::create_dir_all(missing.parent().unwrap_or(&missing))
                     .and_then(|_| std::fs::write(&missing, ""))
                 {
@@ -874,19 +878,31 @@ mod tests {
         assert!(!missing.exists());
 
         let server = failing.join().unwrap();
-        let not_found = std::thread::spawn(move || {
-            let (mut stream, _) = server.accept().unwrap();
-            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-            let request = lines.next().unwrap().unwrap();
-            while !lines.next().unwrap().unwrap().is_empty() {}
-            stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        let not_found = |server: TcpListener, code: &'static str| {
+            std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let request = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nX-Error-Code: {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
                 .unwrap();
-            request
-        });
+                (server, request)
+            })
+        };
+        // Without access to the repository, the file may still exist.
+        let no_access = not_found(server, "RepoNotFound");
+        assert!(limit().is_err());
+        assert!(!missing.exists());
+
+        let (server, _) = no_access.join().unwrap();
+        let no_file = not_found(server, "EntryNotFound");
         assert_eq!(limit().unwrap(), None);
         // The 404 is about the cached commit, not about whatever `main` is now.
-        let request = not_found.join().unwrap();
+        let (server, request) = no_file.join().unwrap();
+        drop(server);
         assert!(request.contains("/org/model/resolve/aaa/sentence_bert_config.json"));
         assert!(missing.exists());
 
