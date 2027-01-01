@@ -12,6 +12,8 @@ import {
   DateDay,
   DateMillisecond,
   Field,
+  Float32,
+  Int32,
   Int64,
   Schema,
   TimestampMicrosecond,
@@ -270,6 +272,112 @@ describe("expr", () => {
         db.close();
         tmpDir.removeCallback();
       }
+    });
+  });
+
+  describe("arithmetic: mod, neg and abs", () => {
+    let db: Awaited<ReturnType<typeof connect>>;
+    let table: Table;
+    let tmpDir: tmp.DirResult;
+
+    beforeAll(async () => {
+      tmpDir = tmp.dirSync({ unsafeCleanup: true });
+      db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int64(), false),
+        new Field("n", new Int32(), true),
+        new Field("f", new Float32(), true),
+        new Field("s", new Utf8(), true),
+      ]);
+      table = await db.createTable(
+        "numbers",
+        [
+          { id: 1, n: -7, f: -1.5, s: "a" },
+          { id: 2, n: -2, f: 0.3, s: "b" },
+          { id: 3, n: null, f: null, s: null },
+          { id: 4, n: 3, f: 2.5, s: "c" },
+          { id: 5, n: 8, f: Number.NaN, s: "d" },
+        ],
+        { schema },
+      );
+    });
+
+    afterAll(() => {
+      table.close();
+      db.close();
+      tmpDir.removeCallback();
+    });
+
+    it.each([
+      // As in SQL, the result of mod takes the sign of the left side.
+      [() => col("n").mod(3).eq(2), "((n % 3) = 2)", [5]],
+      [() => col("n").mod(3).eq(-1), "((n % 3) = -1)", [1]],
+      [() => lit(10).mod(col("n")).eq(1), "((10 % n) = 1)", [4]],
+      [() => col("f").mod(2).eq(0.5), "((f % 2) = 0.5)", [4]],
+      [() => col("n").mul(2).mod(5).eq(1), "(((n * 2) % 5) = 1)", [4, 5]],
+      [() => col("n").neg().gt(0), "(-n > 0)", [1, 2]],
+      [() => col("f").neg().lt(-1), "(-f < -1)", [4]],
+      [() => col("n").add(1).neg().gt(0), "(-(n + 1) > 0)", [1, 2]],
+      [() => col("n").neg().mod(4).eq(3), "((-n % 4) = 3)", [1]],
+      [() => col("n").neg().isIn([2, 7]), "-n IN (2, 7)", [1, 2]],
+      [() => col("n").neg().isNull(), "-n IS NULL", [3]],
+      // "--" starts a comment in SQL, so a repeated minus needs parentheses.
+      [() => col("n").neg().neg().gt(0), "(-(-n) > 0)", [4, 5]],
+      [() => col("n").neg().neg().neg().gt(0), "(-(-(-n)) > 0)", [1, 2]],
+      // A negated number stays a literal and takes the column's type.
+      [() => col("f").eq(lit(-0.3).neg()), "(f = 0.3)", [2]],
+      [() => col("f").isIn([lit(1.5).neg()]), "f IN (-1.5)", [1]],
+      [() => col("n").gt(lit(-5).neg()), "(n > 5)", [5]],
+      [() => col("n").abs().gt(5), "(abs(n) > 5)", [1, 5]],
+      [() => col("f").abs().eq(1.5), "(abs(f) = 1.5)", [1]],
+      [() => col("n").sub(5).abs().lt(4), "(abs((n - 5)) < 4)", [4, 5]],
+      [() => func("abs", col("n")).eq(3), "(abs(n) = 3)", [4]],
+      [() => col("n").abs().neg().eq(-2), "(-abs(n) = -2)", [2]],
+      [() => col("n").neg().mod(3).abs().eq(1), "(abs((-n % 3)) = 1)", [1]],
+    ])("%#: %s", async (build, sql, ids) => {
+      const expr = build();
+      expect(expr.toSql()).toBe(sql);
+      const rows = await table.query().where(expr).toArray();
+      expect(rows.map((r) => Number(r.id)).sort()).toEqual(ids);
+    });
+
+    it("projects mod, neg and abs", async () => {
+      const rows = await table
+        .query()
+        .select({
+          id: col("id"),
+          mod: col("n").mod(3),
+          neg: col("n").neg(),
+          doubleNeg: col("n").neg().neg(),
+          abs: col("n").abs(),
+        })
+        .toArray();
+      rows.sort((a, b) => Number(a.id) - Number(b.id));
+      expect(rows.map((r) => [r.mod, r.neg, r.doubleNeg, r.abs])).toEqual([
+        [-1, 7, -7, 7],
+        [-2, 2, -2, 2],
+        [null, null, null, null],
+        [0, -3, 3, 3],
+        [2, -8, 8, 8],
+      ]);
+    });
+
+    it("negates safe integer literals at the limits", () => {
+      const max = Number.MAX_SAFE_INTEGER;
+      expect(litInt(max).neg().toSql()).toBe(`-${max}`);
+      expect(litInt(-max).neg().toSql()).toBe(`${max}`);
+    });
+
+    it("rejects negating a string column", async () => {
+      await expect(
+        table.query().where(col("s").neg().eq(1)).toArray(),
+      ).rejects.toThrow("Negation only supports numeric");
+    });
+
+    it("throws on integer mod by zero", async () => {
+      await expect(
+        table.query().where(col("n").mod(0).eq(1)).toArray(),
+      ).rejects.toThrow();
     });
   });
 
