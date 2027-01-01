@@ -5584,7 +5584,6 @@ mod tests {
     async fn test_col_dotted_field_path_embedded() {
         use crate::expr::{col, expr_to_sql_string, lit};
         use crate::index::Index;
-        use crate::table::Predicate;
         use arrow_array::cast::AsArray;
         use arrow_array::{Float32Array, Int32Array, StringArray, StructArray};
         use arrow_schema::{DataType, Field, Fields, Schema};
