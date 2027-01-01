@@ -389,6 +389,12 @@ const NESTED_DEFINITIONS = `[
     "source_column": "info", "dest_column": "vector", "embedding_name": "animals"
   }}}
 ]`;
+const HYBRID_DEFINITIONS = `[
+  {"kind": "Physical"},
+  {"kind": {"Embedding": {
+    "source_column": "title", "dest_column": "vector", "embedding_name": "animals"
+  }}}
+]`;
 const BACKTICK_DEFINITIONS = `[
   {"kind": "Physical"},
   {"kind": "Physical"},
@@ -561,6 +567,33 @@ describe("update of an embedding source column", () => {
       expect(row.info.title).toBe("a cat");
     },
   );
+
+  it("rejects a change of only one field of the vector column", async () => {
+    const vectorType = new FixedSizeList(2, new Field("item", new Float32()));
+    const hybridType = new Struct([
+      new Field("dense", vectorType),
+      new Field("model", new Utf8()),
+    ]);
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "hybrid",
+      [{ title: "a cat", vector: { dense: [1, 0], model: "v1" } }],
+      {
+        schema: new Schema(
+          [new Field("title", new Utf8()), new Field("vector", hybridType)],
+          new Map([["lancedb::column_definitions", HYBRID_DEFINITIONS]]),
+        ),
+      },
+    );
+
+    const update = table.update({
+      values: { title: "a dog", "vector.model": "v2" },
+    });
+
+    await expect(update).rejects.toThrow('vector column "vector"');
+    const [row] = await table.query().toArray();
+    expect(row.title).toBe("a cat");
+  });
 
   it("uses the options from the time of the call", async () => {
     const table = await createArticles();

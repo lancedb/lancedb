@@ -3450,24 +3450,28 @@ function selectEmbeddingEntry(
   return entries[0];
 }
 
-/** The plain name of the column that holds the field at `path`. A segment of the
- * path can be quoted with backticks, and a column name can't contain a dot. */
-function topLevelColumn(path: string): string {
-  const quoted = /^`((?:[^`]|``)*)`(?:\.|$)/.exec(path);
-  return quoted !== null
-    ? quoted[1].replaceAll("``", "`")
-    : path.split(".", 1)[0];
+/** The plain names in a field path, from the column down. A name can be quoted
+ * with backticks. */
+function parseFieldPath(path: string): string[] {
+  return [...path.matchAll(/`((?:[^`]|``)*)`|[^.]+/g)].map(
+    ([name, quoted]) => quoted?.replaceAll("``", "`") ?? name,
+  );
 }
 
 /** Reject an update that changes an embedding source column but keeps the
- * vector computed from its old value. */
+ * vector computed from its old value. A change of any field inside the source
+ * counts, but the vector column must be set as a whole. */
 function checkEmbeddingUpdate(
   metadata: Record<string, string>,
   updatedColumns: string[],
 ): void {
-  const updated = new Set(updatedColumns.map(topLevelColumn));
+  const paths = updatedColumns.map(parseFieldPath);
+  const changed = new Set(paths.map(([column]) => column));
+  const replaced = new Set(
+    paths.filter((path) => path.length === 1).map(([column]) => column),
+  );
   for (const { sourceColumn, vectorColumn } of embeddingColumnPairs(metadata)) {
-    if (updated.has(sourceColumn) && !updated.has(vectorColumn)) {
+    if (changed.has(sourceColumn) && !replaced.has(vectorColumn)) {
       throw new Error(
         `Updating embedding source column "${sourceColumn}" requires updating vector column "${vectorColumn}" in the same call, because update does not compute embeddings`,
       );
