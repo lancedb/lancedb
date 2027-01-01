@@ -11,7 +11,7 @@ Every Lance dataset is already a LanceDB table:
 
 ```python
 db = lancedb.connect("/data")
-tbl = db.open_table("frames")   # opens /data/frames.lance
+tbl = db.open_table("frames")  # opens /data/frames.lance
 ```
 
 Docs: https://docs.lancedb.com
@@ -108,8 +108,9 @@ for the current defaults and tuning guidance.
 
 ```python
 import lancedb
-db = lancedb.connect('<PATH_TO_LANCEDB_DATASET>')
-table = db.open_table('my_table')
+
+db = lancedb.connect("<PATH_TO_LANCEDB_DATASET>")
+table = db.open_table("my_table")
 results = table.search([0.1, 0.3]).limit(20).to_list()
 print(results)
 ```
@@ -129,15 +130,40 @@ from lancedb.streaming import StreamingDataset
 
 # A few images: a caption, the image size and an embedding for each
 data = [
-    {"caption": "cat on a sofa",        "width": 1024, "height": 768,  "vector": [0.9, 0.1, 0.0, 0.2]},
-    {"caption": "cat in a window",      "width": 800,  "height": 600,  "vector": [0.8, 0.2, 0.1, 0.1]},
-    {"caption": "dog at the beach",     "width": 1280, "height": 720,  "vector": [0.1, 0.9, 0.2, 0.0]},
-    {"caption": "portrait of a dog",    "width": 600,  "height": 900,  "vector": [0.2, 0.8, 0.1, 0.1]},
-    {"caption": None,                   "width": 1024, "height": 768,  "vector": [0.5, 0.5, 0.5, 0.5]},
-    {"caption": "city street at night", "width": 1920, "height": 1080, "vector": [0.0, 0.1, 0.9, 0.8]},
+    {
+        "caption": "cat on a sofa",
+        "width": 1024,
+        "height": 768,
+        "vector": [0.9, 0.1, 0.0, 0.2],
+    },
+    {
+        "caption": "cat in a window",
+        "width": 800,
+        "height": 600,
+        "vector": [0.8, 0.2, 0.1, 0.1],
+    },
+    {
+        "caption": "dog at the beach",
+        "width": 1280,
+        "height": 720,
+        "vector": [0.1, 0.9, 0.2, 0.0],
+    },
+    {
+        "caption": "portrait of a dog",
+        "width": 600,
+        "height": 900,
+        "vector": [0.2, 0.8, 0.1, 0.1],
+    },
+    {"caption": None, "width": 1024, "height": 768, "vector": [0.5, 0.5, 0.5, 0.5]},
+    {
+        "caption": "city street at night",
+        "width": 1920,
+        "height": 1080,
+        "vector": [0.0, 0.1, 0.9, 0.8],
+    },
 ]
 
-db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
+db = lancedb.connect("./lancedb-quickstart")  # or s3://bucket/path
 tbl = db.create_table("images", data)
 
 # Transform: add a feature column without rewriting the table
@@ -152,7 +178,9 @@ tbl.delete("aspect_ratio < 1 OR caption IS NULL")
 
 # Train: pin this version, then stream shuffled batches into PyTorch
 tbl.tags.create("train-v1", tbl.version)
-loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
+loader = torch.utils.data.DataLoader(
+    StreamingDataset(tbl, shuffle_seed=42), batch_size=64
+)
 ```
 
 ### Opening an existing Lance dataset

@@ -22,12 +22,15 @@ use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
 use crate::table::take_ranges::collect_batch;
-use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, TakeRangesRequest};
+use crate::table::{
+    AnyQuery, BaseTable, DatasetRecordBatchStream, Filter, NativeTableExt, TakeRangesRequest,
+};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::refs::MAIN_BRANCH;
@@ -337,21 +340,26 @@ impl PermutationReader {
         }
         // Note: this relies on the row ids query here being returned in consistent order
         let row_ids = if let Some(permutation_table) = &self.permutation_table {
-            permutation_table
-                .query(
-                    &AnyQuery::Query(QueryRequest {
-                        select: Select::Columns(vec![SRC_ROW_ID_COL.to_string()]),
-                        filter: Some(QueryFilter::Sql(format!(
-                            "{} = {}",
-                            SPLIT_ID_COLUMN, self.split
-                        ))),
-                        offset: self.offset.map(|o| o as usize),
-                        limit: self.limit.map(|l| l as usize),
-                        ..Default::default()
-                    }),
-                    execution_options,
-                )
-                .await?
+            if Self::scans_unordered(permutation_table) {
+                let entries = self.get_entries_by_offset(permutation_table).await?;
+                Self::entry_batches(entries, execution_options.max_batch_length as usize)
+            } else {
+                permutation_table
+                    .query(
+                        &AnyQuery::Query(QueryRequest {
+                            select: Select::Columns(vec![SRC_ROW_ID_COL.to_string()]),
+                            filter: Some(QueryFilter::Sql(format!(
+                                "{} = {}",
+                                SPLIT_ID_COLUMN, self.split
+                            ))),
+                            offset: self.offset.map(|o| o as usize),
+                            limit: self.limit.map(|l| l as usize),
+                            ..Default::default()
+                        }),
+                        execution_options,
+                    )
+                    .await?
+            }
         } else {
             self.base_table
                 .query(
@@ -424,13 +432,39 @@ impl PermutationReader {
         Ok(())
     }
 
-    /// Load the columns that locate this reader's windows, by their position in the
-    /// permutation table.
+    /// Whether a scan of the plan may return its rows in another order than they are
+    /// stored. An Enterprise table answers a scan in no fixed order, so its plan is
+    /// read by stored position instead.
+    fn scans_unordered(permutation_table: &Arc<dyn BaseTable>) -> bool {
+        permutation_table.as_native().is_none()
+    }
+
+    /// Row ids that are already in plan order, as batches of at most `per_batch` rows
+    /// (all of them for 0).
+    fn entry_batches(entries: RecordBatch, per_batch: usize) -> DatasetRecordBatchStream {
+        let num_rows = entries.num_rows();
+        let per_batch = match per_batch {
+            0 => num_rows.max(1),
+            per_batch => per_batch,
+        };
+        let schema = entries.schema();
+        let batches = (0..num_rows)
+            .step_by(per_batch)
+            .map(|first| Ok(entries.slice(first, per_batch.min(num_rows - first))))
+            .collect::<Vec<_>>();
+        DatasetRecordBatchStream::new(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(batches),
+        )))
+    }
+
+    /// Load the columns that say what this reader's entries read, by their position in
+    /// the permutation table.
     ///
     /// A filtered scan may return rows in another order. Skipping within that
-    /// order would repeat some windows and lose others, so sort by the stored
+    /// order would repeat some entries and lose others, so sort by the stored
     /// position before applying the skip and the limit.
-    async fn load_window_entries(
+    async fn load_entries_in_stored_order(
         &self,
         permutation_table: &Arc<dyn BaseTable>,
     ) -> Result<RecordBatch> {
@@ -466,7 +500,8 @@ impl PermutationReader {
     }
 
     /// Load the row IDs for this reader's split and window once, in scan order.
-    /// For a permutation of windows, load what locates them, in stored order.
+    /// For a permutation of windows, or a plan whose scans are unordered, load the
+    /// entries in stored order.
     async fn get_entries_by_offset(
         &self,
         permutation_table: &Arc<dyn BaseTable>,
@@ -475,8 +510,8 @@ impl PermutationReader {
         if let Some(entries) = &*cached {
             return Ok(entries.clone());
         }
-        if self.windows.is_some() {
-            let entries = self.load_window_entries(permutation_table).await?;
+        if self.windows.is_some() || Self::scans_unordered(permutation_table) {
+            let entries = self.load_entries_in_stored_order(permutation_table).await?;
             *cached = Some(entries.clone());
             return Ok(entries);
         }
@@ -705,8 +740,6 @@ impl PermutationReader {
 
 #[cfg(test)]
 mod tests {
-    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-    use lance::dataset::scanner::DatasetRecordBatchStream;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1253,6 +1286,110 @@ mod tests {
             &[50, 20, 50, 50]
         );
         assert_eq!(*requests.lock().unwrap(), [vec![5, 2]]);
+    }
+
+    /// An Enterprise table answers a scan in no fixed order, so a plan stored there is
+    /// read by stored position, with the skip and the limit applied in that order.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_plan_reads_in_stored_order() {
+        use arrow_array::ArrayRef;
+
+        let (base_table, _, row_ids) = setup_permutation_tables(10).await;
+        let plan_schema = Schema::new(vec![
+            Field::new(SRC_ROW_ID_COL, DataType::UInt64, false),
+            Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
+        ]);
+        let describe = serde_json::json!({
+            "version": 1,
+            "schema": lance::arrow::json::JsonSchema::try_from(&plan_schema).unwrap(),
+        })
+        .to_string();
+        let stored = row_ids.clone();
+        let plan = Table::new_with_handler("plan", move |request| {
+            let body = match request.url().path() {
+                "/v1/table/plan/describe/" => describe.clone().into_bytes(),
+                "/v1/table/plan/count_rows/" => stored.len().to_string().into_bytes(),
+                "/v1/table/plan/query/" => {
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert!(body["columns"].to_string().contains(ROW_OFFSET), "{body}");
+                    // Answer in reverse, as a distributed scan may.
+                    let offsets = (0..stored.len() as u64).rev().collect::<Vec<_>>();
+                    let ids = offsets
+                        .iter()
+                        .map(|offset| stored[*offset as usize])
+                        .collect::<Vec<_>>();
+                    let batch = RecordBatch::try_from_iter([
+                        (ROW_OFFSET, Arc::new(UInt64Array::from(offsets)) as ArrayRef),
+                        (SRC_ROW_ID_COL, Arc::new(UInt64Array::from(ids)) as ArrayRef),
+                    ])
+                    .unwrap();
+                    let mut bytes = Vec::new();
+                    {
+                        let mut writer =
+                            arrow_ipc::writer::FileWriter::try_new(&mut bytes, &batch.schema())
+                                .unwrap();
+                        writer.write(&batch).unwrap();
+                        writer.finish().unwrap();
+                    }
+                    return http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/vnd.apache.arrow.file")
+                        .body(bytes)
+                        .unwrap();
+                }
+                path => panic!("unexpected request to {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        let reader = PermutationReader::try_from_tables(
+            base_table.base_table().clone(),
+            plan.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+
+        // In this single-fragment table a row's id equals its idx.
+        let expected = row_ids.iter().map(|id| *id as i32).collect::<Vec<_>>();
+        let options = QueryExecutionOptions {
+            max_batch_length: 3,
+            ..Default::default()
+        };
+        let stream = reader
+            .read(Select::columns(&["idx"]), options)
+            .await
+            .unwrap();
+        assert_eq!(
+            collect_from_stream::<Int32Type>(stream, "idx").await,
+            expected
+        );
+        let batch = reader
+            .take_offsets(&[9, 0, 4], Select::columns(&["idx"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["idx"].as_primitive::<Int32Type>().values(),
+            &[expected[9], expected[0], expected[4]]
+        );
+
+        let window = reader
+            .clone()
+            .with_offset(2)
+            .await
+            .unwrap()
+            .with_limit(5)
+            .await
+            .unwrap();
+        let stream = window
+            .read(Select::columns(&["idx"]), QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            collect_from_stream::<Int32Type>(stream, "idx").await,
+            &expected[2..7]
+        );
     }
 
     #[tokio::test]

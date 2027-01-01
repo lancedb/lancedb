@@ -1639,6 +1639,10 @@ and sample positions.
 
 ::: lancedb.streaming.summarize_latency_observations
 
+::: lancedb.packed_plan.PackedPlanDataset
+
+::: lancedb.packed_plan.PackedBatch
+
 ::: lancedb.permutation.permutation_builder
 
 ::: lancedb.permutation.PermutationBuilder

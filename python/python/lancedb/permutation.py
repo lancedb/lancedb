@@ -973,7 +973,15 @@ class _MapTransform:
 
 
 def _is_persisted_plan(table: Table) -> bool:
-    """Whether a permutation table lives in reopenable storage rather than memory."""
+    """Whether a permutation table lives in reopenable storage rather than memory.
+
+    An Embedded table in storage and an Enterprise table both qualify: either can be
+    reopened by reference at a pinned version, so the plan is never copied.
+    """
+    from .remote.table import RemoteTable
+
+    if isinstance(table, RemoteTable):
+        return True
     return isinstance(table, LanceTable) and not table._conn.uri.startswith("memory://")
 
 
@@ -1064,6 +1072,42 @@ def _table_to_pickle_state(
         "kind": "lance",
         "state": state,
     }
+
+
+def _plan_to_pickle_state(
+    plan: Table, version: Optional[int], branch: Optional[str]
+) -> dict[str, Any]:
+    """Reopen state for a persisted plan, pinned to ``version`` on ``branch``.
+
+    The pin is written into the state rather than read back from the live handle,
+    so a later overwrite of the plan's name cannot change what the pickle reads.
+    The state holds no plan rows.
+    """
+    state = _table_to_pickle_state(plan)
+    if version is not None:
+        # An Enterprise table pickles itself; its pin sits beside it.
+        target = state if state["kind"] == "remote" else state["state"]
+        target["checkout_version"] = version
+        # None is the main branch. Restore it explicitly because the live handle
+        # may have moved to another branch since capture.
+        target["branch"] = branch
+    return state
+
+
+def _plan_from_pickle_state(
+    state: dict[str, Any],
+) -> tuple[Table, Optional[int], Optional[str]]:
+    """Reopen a plan from ``_plan_to_pickle_state`` with its version and branch."""
+    table = _table_from_pickle_state(state)
+    if state["kind"] == "remote":
+        version, branch = state.get("checkout_version"), state.get("branch")
+        if version is not None:
+            # The handle reopens lazily, on the branch and version it records.
+            table._checkout_version = version
+            table._branch = branch
+        return table, version, branch
+    nested_state = state.get("state", {})
+    return table, nested_state.get("checkout_version"), nested_state.get("branch")
 
 
 @dataclass(frozen=True, eq=False)
@@ -1764,16 +1808,11 @@ class Permutation:
             and _is_persisted_plan(self.permutation_table)
             and not base_is_memory
         ):
-            plan_state = _table_to_pickle_state(self.permutation_table)
             # Keep the plan's own branch/version coordinate. A later overwrite
             # of the destination must not change what this pickle reads.
-            table_state = plan_state["state"]
-            if self._plan_version is not None:
-                table_state["checkout_version"] = self._plan_version
-                # None is the main branch. Restore it explicitly because the
-                # live handle may have moved to another branch since capture.
-                table_state["branch"] = self._plan_branch
-            permutation_table_state = plan_state
+            permutation_table_state = _plan_to_pickle_state(
+                self.permutation_table, self._plan_version, self._plan_branch
+            )
         elif self.permutation_table is not None:
             permutation_data = self.permutation_table.to_arrow()
 
@@ -1842,11 +1881,9 @@ class Permutation:
         plan_version = None
         plan_branch = None
         if "permutation_table_state" in state:
-            plan_state = state["permutation_table_state"]
-            permutation_table = _table_from_pickle_state(plan_state)
-            nested_state = plan_state.get("state", {})
-            plan_version = nested_state.get("checkout_version")
-            plan_branch = nested_state.get("branch")
+            permutation_table, plan_version, plan_branch = _plan_from_pickle_state(
+                state["permutation_table_state"]
+            )
             plan_metadata = dict(permutation_table.schema.metadata or {})
         else:
             permutation_data = state.get("permutation_data")

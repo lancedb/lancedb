@@ -60,6 +60,8 @@ from .permutation import (
     _extract_plan_base_pin,
     _is_persisted_plan,
     _is_window_plan,
+    _plan_from_pickle_state,
+    _plan_to_pickle_state,
     _rebase_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
@@ -901,8 +903,20 @@ def _plan_entries(schema: pa.Schema) -> tuple[list[str], bytes]:
     return ["row_id"], b""
 
 
+def _u64_values(column: pa.Array) -> np.ndarray:
+    return np.asarray(column.to_numpy(zero_copy_only=False), dtype="<u8")
+
+
+def _mix64(values: np.ndarray) -> np.ndarray:
+    """splitmix64's output function applied to each value, wrapping on overflow."""
+    z = values + np.uint64(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return z ^ (z >> np.uint64(31))
+
+
 def _validate_external_plan(
-    plan_table: LanceTable,
+    plan_table: Table,
     requested_num_splits: Optional[int],
 ) -> tuple[int, str, Optional[int], Optional[str]]:
     """Validate a caller-supplied permutation table and compute its identity.
@@ -991,8 +1005,13 @@ def _validate_external_plan(
     counts_by_split: dict[int, int] = {}
     total_rows = 0
     hashers = {name: hashlib.sha256() for name in columns}
+    # An Enterprise scan returns rows in no fixed order, so hash each row together
+    # with its stored position and add the hashes up instead.
+    unordered = not isinstance(plan_table, LanceTable)
+    row_hash_sum = 0
+    read_columns = [*columns, "_rowoffset"] if unordered else columns
 
-    for batch in plan_table.search().select(columns).limit(None).to_batches():
+    for batch in plan_table.search().select(read_columns).limit(None).to_batches():
         if batch.num_rows == 0:
             continue
         for name in columns:
@@ -1015,9 +1034,14 @@ def _validate_external_plan(
                 )
             counts_by_split[split_int] = counts_by_split.get(split_int, 0) + int(count)
 
+        if unordered:
+            row_hashes = _mix64(_u64_values(batch.column("_rowoffset")))
+            for name in columns:
+                row_hashes = _mix64(row_hashes ^ _u64_values(batch.column(name)))
+            row_hash_sum = (row_hash_sum + int(row_hashes.sum(dtype=np.uint64))) % 2**64
+            continue
         for name, column_hasher in hashers.items():
-            values = batch.column(name).to_numpy(zero_copy_only=False)
-            column_hasher.update(np.asarray(values, dtype="<u8").tobytes())
+            column_hasher.update(_u64_values(batch.column(name)).tobytes())
 
     if total_rows == 0:
         raise ValueError("permutation_table is empty")
@@ -1048,8 +1072,11 @@ def _validate_external_plan(
 
     hasher = hashlib.sha256()
     hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
-    for column_hasher in hashers.values():
-        hasher.update(column_hasher.digest())
+    if unordered:
+        hasher.update(f"rows:{row_hash_sum}:".encode("utf-8"))
+    else:
+        for column_hasher in hashers.values():
+            hasher.update(column_hasher.digest())
     hasher.update(window_shape)
     return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
@@ -2016,7 +2043,7 @@ class StreamingDataset(IterableDataset):
         ``num_splits``, the surplus rows — at most ``num_splits - 1`` per epoch
         — are silently dropped to keep all splits the same length.
     permutation_table:
-        Optional prebuilt or persisted permutation ``LanceTable`` (for example,
+        Optional prebuilt or persisted permutation table (for example,
         produced by ``permutation_builder(table).split_random(fixed=num_splits,
         seed=42).persist(plan_db, "plan_v1").execute()``).  When supplied,
         construction skips building a new permutation and performs no
@@ -2035,7 +2062,9 @@ class StreamingDataset(IterableDataset):
         ``split_strategy``, or ``block_size``; passing any of those alongside
         ``permutation_table`` raises ``ValueError``.
         With more than one rank, every rank must use the same plan; see ``rank``.
-        Enterprise permutation tables are not supported.
+        The plan can live in an Enterprise table too: it is pinned the same way,
+        and each worker reads only the plan rows of its own splits.  To read a
+        plan at an earlier version, pass a handle checked out to that version.
 
         ```python
         plan = (
@@ -2698,7 +2727,7 @@ class StreamingDataset(IterableDataset):
                 "before creating the StreamingDataset, or pass rank and world_size"
             )
 
-        pinned_external_plan: Optional[LanceTable] = None
+        pinned_external_plan: Optional[Table] = None
         plan_version: Optional[int] = None
         plan_branch: Optional[str] = None
         plan_fingerprint: Optional[str] = None
@@ -2710,12 +2739,6 @@ class StreamingDataset(IterableDataset):
                 raise TypeError(
                     "permutation_table must be a LanceDB Table, "
                     f"got {type(permutation_table).__name__}"
-                )
-            if not isinstance(permutation_table, LanceTable):
-                raise NotImplementedError(
-                    "Enterprise permutation tables are not supported; "
-                    "persist the permutation plan to a LanceDB Embedded table "
-                    "(local disk or object storage) instead"
                 )
             if split_strategy is not None:
                 raise ValueError(
@@ -5162,13 +5185,11 @@ class StreamingDataset(IterableDataset):
             and self._plan_version is not None
             and not base_is_memory
         ):
-            plan_state = _table_to_pickle_state(self._perm_table)
-            nested_state = plan_state["state"]
-            nested_state["checkout_version"] = self._plan_version
-            # None is the main branch; keep it explicit so a later checkout
-            # on another handle cannot shift what workers reopen.
-            nested_state["branch"] = self._plan_branch
-            state["_perm_table_state"] = plan_state
+            # Keep the branch explicit (None is main) so a later checkout on
+            # another handle cannot shift what workers reopen.
+            state["_perm_table_state"] = _plan_to_pickle_state(
+                self._perm_table, self._plan_version, self._plan_branch
+            )
         elif self._perm_table is not None:
             state["_perm_table"] = (
                 self._perm_table.name,
@@ -5254,10 +5275,11 @@ class StreamingDataset(IterableDataset):
             )
             self._table = _table_from_pickle_state(table_state)
         if perm_table_state is not None:
-            self._perm_table = _table_from_pickle_state(perm_table_state)
-            nested_state = perm_table_state.get("state", {})
-            self._plan_version = nested_state.get("checkout_version")
-            self._plan_branch = nested_state.get("branch")
+            (
+                self._perm_table,
+                self._plan_version,
+                self._plan_branch,
+            ) = _plan_from_pickle_state(perm_table_state)
         elif perm_table_inline is not None:
             self._perm_table = self._open_inline_plan(*perm_table_inline)
         else:

@@ -28,6 +28,7 @@ from utils import (
     TableServer,
     assert_server_safe_row_id_requests,
     mock_remote_table,
+    mock_remote_tables,
 )
 
 
@@ -287,6 +288,58 @@ def test_persist_embedded_plan_for_remote_base(tmp_path):
         assert None in describe_versions
         assert 1 in describe_versions
         assert all(body.get("branch") is None for body in server.describe_bodies)
+
+
+def test_enterprise_plan_is_pinned_and_pickled_by_reference(tmp_path):
+    """A plan in an Enterprise table reads in stored order at its pinned version,
+    and a pickle reopens it by reference instead of copying its rows."""
+    import pickle
+
+    db = connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": range(20)}))
+    plan = (
+        permutation_builder(base)
+        .split_random(ratios=[0.5, 0.5], seed=3, split_names=["train", "test"])
+        .shuffle(seed=5)
+        .persist(db, "plan")
+        .execute()
+    )
+
+    def ids(permutation):
+        return [
+            row["id"]
+            for batch in permutation.iter(3, skip_last_batch=False)
+            for row in batch
+        ]
+
+    expected = ids(Permutation.from_tables(base, plan, "train"))
+    assert len(expected) == 10
+    pinned = plan.version
+
+    # The stand-in server answers scans in reverse storage order.
+    plan_server = TableServer(plan)
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+        permutation = Permutation.from_tables(remote_base, remote_plan, "train")
+        assert permutation._plan_version == pinned
+        assert ids(permutation) == expected
+        assert [row["id"] for row in permutation.__getitems__([3, 0, 3])] == [
+            expected[i] for i in [3, 0, 3]
+        ]
+
+        payload = pickle.dumps(permutation)
+        assert len(payload) < 16 * 1024, len(payload)
+        # A later version of the plan does not reach the pickled copy.
+        plan.delete("split_id = 0")
+        restored = pickle.loads(payload)
+        assert restored._plan_version == pinned
+        assert ids(restored) == expected
+
+    assert plan_server.query_bodies
+    for body in plan_server.query_bodies:
+        assert body.get("version") == pinned, body
 
 
 def test_permutations_keep_split_names_and_rows_together(tmp_path):

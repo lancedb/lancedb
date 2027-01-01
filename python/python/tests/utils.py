@@ -233,6 +233,8 @@ class TableServer(MockPermutationServer):
         super().__init__(name=table.name)
         self.table = table
         self.missing = set(missing)
+        # A remote scan promises no order; "ascending" answers in storage order.
+        self.scan_order = "descending"
 
     def _at(self, version):
         table = self.table._pin_current_snapshot()
@@ -246,21 +248,8 @@ class TableServer(MockPermutationServer):
             body = self._read_body(request)
             self.describe_bodies.append(body)
             table = self._at(body.get("version"))
-            types = {
-                pa.int64(): "int64",
-                pa.string(): "string",
-                pa.float64(): "double",
-            }
-            fields = [
-                {
-                    "name": field.name,
-                    "type": {"type": types[field.type]},
-                    "nullable": field.nullable,
-                }
-                for field in table.schema
-            ]
             return self._json(
-                request, {"version": table.version, "schema": {"fields": fields}}
+                request, {"version": table.version, "schema": json_schema(table.schema)}
             )
         if path == f"/v1/table/{self.name}/version/list/":
             self._read_body(request)
@@ -297,7 +286,7 @@ class TableServer(MockPermutationServer):
             query.select({**projection, "server_offset": "_rowoffset"})
             .limit(limit if limit and limit < 2**31 else None)
             .to_arrow()
-            .sort_by([("server_offset", "descending")])
+            .sort_by([("server_offset", self.scan_order)])
         )
         if body.get("with_row_id"):
             projection["_rowid"] = "_rowid"
@@ -305,6 +294,65 @@ class TableServer(MockPermutationServer):
             keep = [o not in self.missing for o in rows["server_offset"].to_pylist()]
             rows = rows.filter(pa.array(keep, pa.bool_()))
         return self._arrow(request, rows.select(list(projection)))
+
+
+_JSON_TYPE_NAMES = {
+    pa.bool_(): "bool",
+    pa.int8(): "int8",
+    pa.int16(): "int16",
+    pa.int32(): "int32",
+    pa.int64(): "int64",
+    pa.uint8(): "uint8",
+    pa.uint16(): "uint16",
+    pa.uint32(): "uint32",
+    pa.uint64(): "uint64",
+    pa.float32(): "float",
+    pa.float64(): "double",
+    pa.string(): "string",
+    pa.large_string(): "large_string",
+    pa.binary(): "binary",
+    pa.large_binary(): "large_binary",
+}
+
+
+def _json_field(field: pa.Field) -> dict:
+    data_type = field.type
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
+        json_type = {
+            "type": "list" if pa.types.is_list(data_type) else "large_list",
+            "fields": [_json_field(data_type.value_field)],
+        }
+    else:
+        json_type = {"type": _JSON_TYPE_NAMES[data_type]}
+    return {"name": field.name, "type": json_type, "nullable": field.nullable}
+
+
+def json_schema(schema: pa.Schema) -> dict:
+    """The describe endpoint's JSON form of a schema, with its metadata."""
+    result = {"fields": [_json_field(field) for field in schema]}
+    if schema.metadata:
+        result["metadata"] = {
+            key.decode(): value.decode() for key, value in schema.metadata.items()
+        }
+    return result
+
+
+class MultiTableServer:
+    """Serves several stand-in tables on one port, routed by table name."""
+
+    def __init__(self, *servers):
+        self.servers = {server.name: server for server in servers}
+
+    def __call__(self, request):
+        # /v1/table/<name>/<route>/
+        parts = request.path.split("/")
+        server = self.servers.get(parts[3]) if len(parts) > 4 else None
+        if server is None:
+            MockPermutationServer._read_body(request)
+            request.send_response(404)
+            request.end_headers()
+            return
+        server(request)
 
 
 def start_server_thread(server, daemon=False) -> threading.Thread:
@@ -328,6 +376,29 @@ def _make_handler(serve):
             pass  # keep pytest output readable
 
     return MockLanceDBHandler
+
+
+@contextlib.contextmanager
+def mock_remote_tables(*servers):
+    """Like ``mock_remote_table``, for several tables in one database.
+
+    Yields the open remote tables in the order of ``servers``.
+    """
+    with http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), _make_handler(MultiTableServer(*servers))
+    ) as srv:
+        thread = start_server_thread(srv)
+        try:
+            db = lancedb.connect(
+                "db://dev",
+                api_key="fake",
+                host_override=f"http://127.0.0.1:{srv.server_address[1]}",
+                client_config={"timeout_config": {"connect_timeout": 5}},
+            )
+            yield tuple(db.open_table(server.name) for server in servers)
+        finally:
+            srv.shutdown()
+            thread.join()
 
 
 @contextlib.contextmanager
