@@ -1176,7 +1176,27 @@ function assertStructValue(path: string[], value: unknown, row: number): void {
   );
 }
 
-function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
+/**
+ * Splits a column path into field names as Lance does. Dots separate nested
+ * fields, and backticks quote a name, doubled for a literal backtick. Returns
+ * undefined for a malformed path.
+ */
+export function parseFieldPath(column: string): string[] | undefined {
+  const segment = /(?:`((?:[^`]|``)+)`|([^`.]+))(\.|$)/y;
+  const path: string[] = [];
+  while (true) {
+    const match = segment.exec(column);
+    if (match === null) {
+      return undefined;
+    }
+    path.push(match[1]?.replace(/``/g, "`") ?? match[2]);
+    if (match[3] === "") {
+      return path;
+    }
+  }
+}
+
+export function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
   let fields = schema.fields;
   let field: Field | undefined;
   for (const [index, name] of path.entries()) {

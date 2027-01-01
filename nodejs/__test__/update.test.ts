@@ -397,6 +397,96 @@ describe("Embedded update with Arrow values", () => {
       expect(await read()).toEqual({ src: "S", dst: "D" });
     });
 
+    describe("nested field paths", () => {
+      const initial = {
+        links: [{ src: "old", dst: "value" }],
+        nested: { a: "old", b: "value" },
+        "with.dot": { x: "old", y: "value" },
+        "tick`.s": { x: "old", y: "value" },
+        at: new Date(0),
+      };
+      let nested: Table;
+
+      const readMeta = async () => {
+        const [row] = await nested.query().toArray();
+        return JSON.parse(JSON.stringify(row.meta));
+      };
+
+      beforeEach(async () => {
+        const pair = (...names: string[]) =>
+          new Struct(names.map((name) => new Field(name, new Utf8(), true)));
+        const db = await connect(tmpDir.name);
+        nested = await db.createTable("nested_paths", [{ meta: initial }], {
+          schema: new Schema([
+            new Field(
+              "meta",
+              new Struct([
+                new Field("links", new FixedSizeList(1, item), true),
+                new Field("nested", pair("a", "b"), true),
+                new Field("with.dot", pair("x", "y"), true),
+                new Field("tick`.s", pair("x", "y"), true),
+                new Field("at", new TimestampMillisecond("UTC"), true),
+              ]),
+              true,
+            ),
+          ]),
+        });
+      });
+
+      it.each<[string, IntoSql, string]>([
+        ["meta.links", [{ src: "S", label: "L" }], "label"],
+        ["`meta`.`links`", [{ src: "S", label: "L" }], "label"],
+        ["`meta`", { links: [{ src: "S", label: "L" }] }, "label"],
+        ["meta.nested", { a: "A", extra: "X" }, "extra"],
+        ["meta.`with.dot`", { x: "X", bad: "Z" }, "bad"],
+        ["meta.`tick``.s`", { x: "X", bad: "Z" }, "bad"],
+      ])("rejects unknown struct keys in %s", async (path, value, key) => {
+        const before = await readMeta();
+        const version = await nested.version();
+        for (const values of [{ [path]: value }, new Map([[path, value]])]) {
+          await expect(nested.update({ values })).rejects.toThrow(
+            `Unknown struct field '${key}'`,
+          );
+        }
+        expect(await nested.version()).toBe(version);
+        expect(await readMeta()).toEqual(before);
+      });
+
+      it.each<[string, string, IntoSql, unknown]>([
+        [
+          "meta.links",
+          "links",
+          [{ dst: "D", src: "S" }],
+          [{ src: "S", dst: "D" }],
+        ],
+        ["`meta`.`links`", "links", [{ dst: "D" }], [{ src: null, dst: "D" }]],
+        ["meta.nested", "nested", { b: "B" }, { a: null, b: "B" }],
+        ["meta.`with.dot`", "with.dot", { y: "Y", x: "X" }, { x: "X", y: "Y" }],
+        ["meta.`tick``.s`", "tick`.s", { y: "Y" }, { x: null, y: "Y" }],
+      ])("updates only %s", async (path, name, value, expected) => {
+        const before = await readMeta();
+        await nested.update({ values: { [path]: value } });
+        expect(await readMeta()).toEqual({ ...before, [name]: expected });
+      });
+
+      it("serializes extended dates with the nested field type", async () => {
+        const at = new Date("+010000-01-01T00:00:00.000Z");
+        await nested.update({ values: { "meta.at": at } });
+        expect((await readMeta()).at).toBe(at.getTime());
+      });
+
+      it.each(["meta.missing", "meta.", "meta..nested", "meta.`nested"])(
+        "rejects the unresolvable path %s",
+        async (path) => {
+          const version = await nested.version();
+          await expect(
+            nested.update({ values: { [path]: { a: "A" } } }),
+          ).rejects.toThrow("does not exist");
+          expect(await nested.version()).toBe(version);
+        },
+      );
+    });
+
     it("updates struct columns with plain objects, nested structs, and lists of structs", async () => {
       const db = await connect(tmpDir.name);
       const itemStruct = new Struct([

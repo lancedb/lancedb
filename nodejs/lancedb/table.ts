@@ -242,6 +242,7 @@ import {
   instanceOfFullTextQuery,
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
+import { fieldAtPath, parseFieldPath } from "./schema";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, needsDestinationType, toSQL } from "./util";
 export type { BasePath } from "./native";
@@ -2370,9 +2371,14 @@ export class LocalTable extends Table {
           ? await this.schema()
           : undefined;
         columns = entries.map(([name, value]) => {
-          const type =
+          // A path that does not resolve is rejected by the native update.
+          const path =
             schema !== undefined && needsDestinationType(value)
-              ? schema.fields.find((field) => field.name === name)?.type
+              ? parseFieldPath(name)
+              : undefined;
+          const type =
+            schema !== undefined && path !== undefined
+              ? fieldAtPath(schema, path)?.type
               : undefined;
           return [name, toSQL(value, type)];
         });

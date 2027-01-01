@@ -10,6 +10,7 @@ import {
   TimestampMillisecond,
   type Vector,
 } from "apache-arrow";
+import { parseFieldPath } from "../lancedb/schema";
 import { IntoSql, needsDestinationType, toSQL } from "../lancedb/util";
 import { arrowVersions } from "./arrow_versions";
 test.each([
@@ -172,6 +173,26 @@ test("toSQL passes child types into named_struct for extended dates", () => {
   ).toBe(
     `make_array(named_struct('id', 1, 'ts', arrow_cast(arrow_cast(${extended.getTime()}, 'Timestamp(Millisecond, Some("UTC"))'), 'Timestamp(Millisecond, Some("UTC"))')), named_struct('id', 2, 'ts', arrow_cast('2024-01-01T00:00:00.000Z', 'Timestamp(Millisecond, Some("UTC"))')))`,
   );
+});
+
+test.each<[string, string[] | undefined]>([
+  ["meta", ["meta"]],
+  ["meta.links", ["meta", "links"]],
+  ["`meta`.links", ["meta", "links"]],
+  ["meta.`with.dot`.x", ["meta", "with.dot", "x"]],
+  ["`a``b`.````", ["a`b", "`"]],
+  ["user id.é", ["user id", "é"]],
+  ["", undefined],
+  [".meta", undefined],
+  ["meta.", undefined],
+  ["meta..links", undefined],
+  ["``", undefined],
+  ["`meta", undefined],
+  ["`meta``", undefined],
+  ["me`ta`", undefined],
+  ["`meta`links", undefined],
+])("parseFieldPath(%j) is %j", (column, expected) => {
+  expect(parseFieldPath(column)).toEqual(expected);
 });
 
 test("toSQL rejects non-plain objects such as Map and class instances", () => {
