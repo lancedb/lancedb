@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{Schema, SchemaRef};
 use lance::dataset::UpdateBuilder as LanceUpdateBuilder;
 use serde::{Deserialize, Serialize};
 
-use super::{BaseTable, NativeTable};
+use super::definition::embedding_columns;
+use super::{BaseTable, NativeTable, computed_columns};
 use crate::Error;
 use crate::Result;
 
@@ -76,6 +78,9 @@ impl UpdateBuilder {
     /// handle is checked out to a specific version, including when a concurrent
     /// checkout lands before the update captures its snapshot. The error is
     /// [`Error::InvalidInput`] on Embedded and [`Error::NotSupported`] on Enterprise.
+    ///
+    /// Also fails on Embedded if the update would leave a stale embedding. See
+    /// [`Table::update`](crate::table::Table::update).
     pub async fn execute(mut self) -> Result<UpdateResult> {
         if self.columns.is_empty() {
             Err(Error::InvalidInput {
@@ -106,10 +111,12 @@ pub(crate) async fn execute_update(
     // 1. Capture one writable snapshot of the dataset
     let dataset = table.dataset.writable_dataset().await?;
     crate::materialized_view::ensure_not_a_view(&table.name, &dataset.schema().metadata, "update")?;
-    super::computed_columns::ensure_not_written(
-        &arrow_schema::Schema::from(dataset.schema()),
+    let schema = Arc::new(Schema::from(dataset.schema()));
+    computed_columns::ensure_not_written(
+        &schema,
         update.columns.iter().map(|(name, _)| name.as_str()),
     )?;
+    ensure_no_stale_embeddings(&schema, &update.columns)?;
 
     // 2. Initialize the Lance Core builder
     let mut builder = LanceUpdateBuilder::new(dataset);
@@ -153,6 +160,36 @@ pub(crate) async fn execute_update(
         rows_updated: res.rows_updated,
         version,
     })
+}
+
+/// Reject an update that changes an embedding source column but keeps a vector
+/// computed from its old value.
+pub(super) fn ensure_no_stale_embeddings(
+    schema: &SchemaRef,
+    columns: &[(String, String)],
+) -> Result<()> {
+    for embedding in embedding_columns(schema)? {
+        let source = &embedding.source_column;
+        let vector = &embedding.vector_column;
+        // A change of one field also changes the value of its whole column.
+        let updates_source = columns
+            .iter()
+            .any(|(path, _)| computed_columns::root(path) == *source);
+        let updates_vector = columns.iter().any(|(path, _)| {
+            computed_columns::whole_column(path).is_ok_and(|column| column.as_ref() == Some(vector))
+        });
+        // Older versions could drop the vector column and keep its definition.
+        let has_vector = schema.column_with_name(vector).is_some();
+        if updates_source && !updates_vector && has_vector {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Updating embedding source column '{source}' requires updating vector column \
+                     '{vector}' in the same call, because update does not compute embeddings"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

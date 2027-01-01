@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::NativeTable;
 use super::add_columns::MixedColumns;
 use super::computed_columns;
-use super::{ColumnKind, NativeTable, TableDefinition};
+use super::definition::embedding_columns;
 use crate::{Error, Result};
 
 /// The result of an add columns operation.
@@ -596,37 +597,7 @@ fn ensure_not_embedding_column<'a>(
     operation: &str,
     paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
-    #[derive(Deserialize)]
-    struct EmbeddingColumns {
-        #[serde(alias = "sourceColumn")]
-        source_column: String,
-        #[serde(alias = "vectorColumn", alias = "dest_column", alias = "destColumn")]
-        vector_column: String,
-    }
-    let mut embeddings: Vec<EmbeddingColumns> = match schema.metadata.get("embedding_functions") {
-        Some(raw) => serde_json::from_str(raw).map_err(|error| Error::InvalidInput {
-            message: format!("Invalid embedding_functions metadata: {error}"),
-        })?,
-        None => Vec::new(),
-    };
-    let definition = TableDefinition::try_from_rich_schema(schema.clone())?;
-    embeddings.extend(
-        definition
-            .column_definitions
-            .into_iter()
-            .filter_map(|column| {
-                let ColumnKind::Embedding(embedding) = column.kind else {
-                    return None;
-                };
-                let vector_column = embedding
-                    .dest_column
-                    .unwrap_or_else(|| format!("{}_embedding", embedding.source_column));
-                Some(EmbeddingColumns {
-                    source_column: embedding.source_column,
-                    vector_column,
-                })
-            }),
-    );
+    let embeddings = embedding_columns(schema)?;
     for path in paths {
         // Use Lance's path grammar so quoting or a nested path cannot bypass
         // the check. Altering a child also changes the embedding's input.

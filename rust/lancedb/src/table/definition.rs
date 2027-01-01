@@ -83,3 +83,47 @@ impl TableDefinition {
         Arc::new(schema_with_metadata)
     }
 }
+
+/// The source and vector columns of an embedding, by their top-level names.
+#[derive(Debug, Deserialize)]
+pub(super) struct EmbeddingColumns {
+    #[serde(alias = "sourceColumn")]
+    pub source_column: String,
+    #[serde(alias = "vectorColumn", alias = "dest_column", alias = "destColumn")]
+    pub vector_column: String,
+}
+
+/// The columns of every embedding that the schema metadata defines, whichever
+/// SDK stored it. Does not load the embedding functions.
+pub(super) fn embedding_columns(schema: &SchemaRef) -> Result<Vec<EmbeddingColumns>> {
+    let mut embeddings = match schema.metadata.get("embedding_functions") {
+        Some(raw) => parse_embedding_functions(raw).map_err(|error| Error::InvalidInput {
+            message: format!("Invalid embedding_functions metadata: {error}"),
+        })?,
+        None => Vec::new(),
+    };
+    let definition = TableDefinition::try_from_rich_schema(schema.clone())?;
+    embeddings.extend(
+        definition
+            .column_definitions
+            .into_iter()
+            .filter_map(|column| {
+                let ColumnKind::Embedding(embedding) = column.kind else {
+                    return None;
+                };
+                Some(EmbeddingColumns {
+                    vector_column: embedding.dest_name(),
+                    source_column: embedding.source_column,
+                })
+            }),
+    );
+    Ok(embeddings)
+}
+
+fn parse_embedding_functions(raw: &str) -> serde_json::Result<Vec<EmbeddingColumns>> {
+    match serde_json::from_str(raw)? {
+        // Old Python tables can store an empty object for no embeddings.
+        serde_json::Value::Object(entries) if entries.is_empty() => Ok(Vec::new()),
+        entries => serde_json::from_value(entries),
+    }
+}
