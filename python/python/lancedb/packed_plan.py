@@ -29,8 +29,13 @@ from .permutation import (
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
-from .streaming import _check_rank_pair, _checkout_private_snapshot, _infer_rank
-from .table import Table
+from .streaming import (
+    _check_rank_pair,
+    _checkout_private_snapshot,
+    _infer_rank,
+    _resolve_output_schema,
+)
+from .table import LanceTable, Table
 
 __all__ = ["PackedBatch", "PackedPlanDataset", "PACKED_PLAN_FORMATS"]
 
@@ -346,11 +351,12 @@ class PackedPlanDataset(IterableDataset):
     neither the plan nor the rows are ever loaded whole.  For a large plan,
     create scalar indexes on its ``step`` and ``slot`` columns, so that each
     query reads only the rows it needs rather than scanning the whole plan.
-    Both tables can be Embedded or Enterprise tables.  A plan in storage is
-    pinned to its current version when the dataset is created; to read an
-    earlier version, pass a handle checked out to it.  Pickling the dataset, as
-    a DataLoader does for its workers, copies only how to reopen the two tables,
-    never their rows.
+    Both tables can be Embedded or Enterprise tables.  The plan is pinned to its
+    current version when the dataset is created, so later writes to it are not
+    seen; to read an earlier version, pass a handle checked out to it.  Pickling
+    the dataset, as a DataLoader does for its workers, copies only how to reopen
+    the two tables, never their rows, except for a table in memory, which cannot
+    be reopened and is copied at its pinned version.
 
     With DataLoader workers, use ``batch_size=None``, because each item is already
     a batch.  The workers take turns: worker ``i`` reads every ``num_workers``-th
@@ -433,6 +439,11 @@ class PackedPlanDataset(IterableDataset):
             plan_table = plan_table._pin_current_snapshot()
             plan_version = plan_table.version
             plan_branch = plan_table.current_branch()
+        elif isinstance(plan_table, LanceTable):
+            # A plan in memory cannot be reopened by reference, but it is still
+            # read from one snapshot: writes through the caller's handle after
+            # this point must not change the batches.
+            plan_table = plan_table._pin_current_snapshot()
         layout = _read_layout(plan_table.schema, split)
         if layout.num_slots % world_size:
             raise ValueError(
@@ -530,10 +541,8 @@ class PackedPlanDataset(IterableDataset):
 
     def _empty_rows(self) -> pa.RecordBatch:
         if self._empty_schema is None:
-            schema = self._base.schema
-            if self._columns is not None:
-                schema = pa.schema([schema.field(name) for name in self._columns])
-            self._empty_schema = schema
+            # Resolves nested paths such as "nested.z" the way a take does.
+            self._empty_schema = _resolve_output_schema(self._base, self._columns)
         return pa.RecordBatch.from_pylist([], schema=self._empty_schema)
 
     def _position_after(self, batch: PackedBatch) -> tuple[int, Optional[int]]:

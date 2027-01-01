@@ -470,3 +470,29 @@ def test_each_plan_row_is_read_once_in_one_query_per_block(
         assert len(reads[0]) == math.ceil(NUM_STEPS / 2)
     for worker_reads in reads:
         assert len(worker_reads) <= math.ceil(NUM_STEPS / 2)
+
+
+def test_memory_plan_is_read_from_one_snapshot():
+    """Writes to an in-memory plan after the dataset is created do not change
+    its batches, as for a plan in storage."""
+    db = lancedb.connect("memory://")
+    base = db.create_table("base", pa.table({"id": [10, 11]}))
+    bins = {(0, 0): [10], (0, 1): [11]}
+    plan = _plan_table(db, "plan", base, {0: bins}, num_slots=1, num_steps="2")
+    it = iter(PackedPlanDataset(base, plan, rank=0, world_size=1, steps_per_read=1))
+    assert next(it).rows["id"].to_pylist() == [10]
+    plan.update(where="step = 1", values_sql={"row_id": f"[{_row_ids(base)[10]}]"})
+    second = next(it).rows["id"].to_pylist()
+    assert second == [11], second
+
+
+def test_empty_batch_of_a_nested_projection_has_the_batch_schema():
+    db = lancedb.connect("memory://")
+    base = db.create_table("base", pa.table({"id": [0], "nested": [{"z": 1}]}))
+    bins = {(0, 0): [0], (0, 1): []}
+    plan = _plan_table(db, "plan", base, {0: bins}, num_slots=1, num_steps="2")
+    it = iter(PackedPlanDataset(base, plan, rank=0, world_size=1, columns=["nested.z"]))
+    first = next(it).rows
+    assert first.num_rows == 1
+    empty = next(it).rows
+    assert empty.num_rows == 0 and empty.schema == first.schema

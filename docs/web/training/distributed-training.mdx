@@ -177,7 +177,8 @@ table the row ids refer to.
 one batch for each of its slots. The batches are the same at every world size. The plan is read a block of steps at a
 time, in one query for all of the rank's slots, and each batch's rows are fetched by row id. For a large plan, create
 scalar indexes on its `step` and `slot` columns so that these queries do not scan the whole plan. Both tables can be
-Embedded or Enterprise tables, and both are pinned to one version when the dataset is created.
+Embedded or Enterprise tables, and both are pinned to one version when the dataset is created, so later writes to
+either table do not change the batches.
 
 <CodeGroup>
 ```py Python icon=Python
