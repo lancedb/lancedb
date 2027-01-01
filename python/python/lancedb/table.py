@@ -14117,10 +14117,14 @@ class AsyncTable:
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.
-            updated_columns = {tuple(_parse_field_path(name)) for name in updates_sql}
+            # Any field inside the source changes it, but the vector must be set
+            # as a whole.
+            updated_paths = [_parse_field_path(name) for name in updates_sql]
+            changed_columns = {path[0] for path in updated_paths}
+            replaced_columns = {path[0] for path in updated_paths if len(path) == 1}
             for source_column, vector_column in column_pairs:
-                source_updated = (source_column,) in updated_columns
-                vector_updated = (vector_column,) in updated_columns
+                source_updated = source_column in changed_columns
+                vector_updated = vector_column in replaced_columns
                 if source_updated and not vector_updated:
                     raise ValueError(
                         f"Updating embedding source column {source_column!r} requires "
