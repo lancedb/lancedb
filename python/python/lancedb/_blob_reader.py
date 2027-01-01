@@ -157,6 +157,34 @@ class BlobReader(io.RawIOBase):
         self._position += len(data)
         return data
 
+    def readline(self, size: Optional[int] = -1) -> bytes:
+        """Read through the next newline, with bounded range reads.
+
+        Bytes fetched beyond the newline do not advance the cursor.
+        Use a buffered reader when reading many short lines in sequence.
+        """
+        self._checkClosed()
+        size = -1 if size is None else operator.index(size)
+        remaining = max(0, self._size - self._position)
+        if size >= 0:
+            remaining = min(remaining, size)
+
+        chunks = []
+        while remaining:
+            count = min(remaining, io.DEFAULT_BUFFER_SIZE)
+            chunk = self.read_range(self._position, count)
+            newline = chunk.find(b"\n")
+            if newline >= 0:
+                line_end = newline + 1
+                chunks.append(chunk[:line_end])
+                self._position += line_end
+                break
+            chunks.append(chunk)
+            self._position += count
+            remaining -= count
+
+        return b"".join(chunks)
+
     def readinto(self, buffer) -> int:
         with memoryview(buffer) as view:
             if view.readonly:

@@ -200,3 +200,46 @@ def test_closed_reader_capability_checks_raise_value_error():
         reader.seekable()
     with pytest.raises(ValueError, match="closed"):
         io.BufferedReader(reader)
+
+
+def test_readline_reads_bounded_ranges_and_preserves_cursor():
+    chunk_size = io.DEFAULT_BUFFER_SIZE
+    line = b"x" * (4 * chunk_size) + b"\n"
+    payload = line + b"next\ntail"
+    requests = []
+
+    def read_range(offset, length):
+        requests.append((offset, length))
+        return payload[offset : offset + length]
+
+    with BlobReader(read_range, len(payload)) as reader:
+        assert reader.readline() == line
+        assert reader.tell() == len(line)
+        assert len(requests) == 5
+        assert all(0 < length <= chunk_size for _, length in requests)
+        assert reader.readline(2) == b"ne"
+        assert reader.tell() == len(line) + 2
+        assert reader.readline(None) == b"xt\n"
+        assert reader.read() == b"tail"
+        assert reader.readline() == b""
+        reader.seek(0)
+        assert reader.readline(0) == b""
+        assert reader.tell() == 0
+
+
+def test_readline_preserves_binary_line_boundaries():
+    payload = b"\n\r\nlast line without a newline"
+    with (
+        BlobReader(
+            lambda offset, length: payload[offset : offset + length], len(payload)
+        ) as reader,
+        io.BytesIO(payload) as reference,
+    ):
+        for size in (1, -1, 4, -1, -1):
+            assert reader.readline(size) == reference.readline(size)
+            assert reader.tell() == reference.tell()
+        reader.seek(100)
+        assert reader.readline() == b""
+        assert reader.tell() == 100
+    with pytest.raises(ValueError, match="closed"):
+        reader.readline()
