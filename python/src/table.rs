@@ -37,11 +37,11 @@ use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::query::Select;
 use lancedb::table::merge::MergeInsertWriteMode;
 use lancedb::table::{
-    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
-    Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
-    FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
-    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
-    TakeRangesRequest, Transaction as LanceDbTransaction,
+    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, CountRowsOptions, DeltaRef,
+    DeltaScanOptions, Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    FunctionRefreshPlanningConfig, FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform,
+    Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
+    TableDelta as LanceDbTableDelta, TakeRangesRequest, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -1843,14 +1843,22 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (filter=None))]
+    #[pyo3(signature = (filter=None, *, use_scalar_index=None, ignored_scalar_indices=None))]
     pub fn count_rows(
         self_: PyRef<'_, Self>,
         filter: Option<String>,
+        use_scalar_index: Option<bool>,
+        ignored_scalar_indices: Option<Vec<String>>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
+        let mut options = CountRowsOptions::new()
+            .ignored_scalar_indices(ignored_scalar_indices.unwrap_or_default());
+        options.use_scalar_index = use_scalar_index;
         future_into_py(self_.py(), async move {
-            inner.count_rows(filter).await.infer_error()
+            inner
+                .count_rows_with_options(filter, options)
+                .await
+                .infer_error()
         })
     }
 

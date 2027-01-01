@@ -1798,9 +1798,13 @@ export class StandardQueryBase<
    * the index with a scan. Vector and full-text search
    * indexes are not affected.
    *
-   * LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
-   * raise an error. Queries routed through the RTE scanner (see
-   * {@link StandardQueryBase#useRTE}) ignore it.
+   * Enterprise tables send `useScalarIndex(false)` with the request. A
+   * LanceDB Enterprise server that does not support the option ignores it and
+   * uses every eligible scalar index, with the same results. On Enterprise,
+   * vector, full-text and MinHash search prefilters accept the option but keep
+   * the indexes the server plans. Queries routed through the RTE scanner (see
+   * {@link StandardQueryBase#useRTE}) ignore it. To skip only some indexes,
+   * use {@link StandardQueryBase#ignoredScalarIndices}.
    *
    * @param enabled - `false` evaluates the filter without scalar indexes.
    * `true` (the default) keeps the default behavior.
@@ -1815,6 +1819,46 @@ export class StandardQueryBase<
    */
   useScalarIndex(enabled: boolean = true): this {
     this.doCall((inner: NativeQueryType) => inner.useScalarIndex(enabled));
+    return this;
+  }
+
+  /**
+   * Evaluate the filter without the named scalar indexes.
+   *
+   * The conditions those indexes would answer stay in the filter and are
+   * checked on the rows the rest of the plan selects, while other scalar
+   * indexes are still used. This helps a filter that combines a selective
+   * condition with a broad one: keep the index on the selective column and
+   * skip the index on the broad one. The query returns the same rows either
+   * way, with the same `fastSearch()` exception as
+   * {@link StandardQueryBase#useScalarIndex}.
+   *
+   * Each call replaces the names given before, and an empty list uses every
+   * index again. A name that is not an index of the table is an error. This
+   * option has no effect when `useScalarIndex(false)` is set.
+   *
+   * Enterprise tables send the names with the request. A LanceDB Enterprise
+   * server that does not support the option ignores it, uses every eligible
+   * scalar index and does not check the names. On Enterprise, vector,
+   * full-text and MinHash search prefilters accept the option but keep the
+   * indexes the server plans. Queries routed through the RTE scanner (see
+   * {@link StandardQueryBase#useRTE}) ignore it.
+   *
+   * @param names - Names of the scalar indexes to skip, as listed by
+   * `listIndices()`.
+   * @example
+   * ```ts
+   * const rows = await table
+   *   .query()
+   *   .where("task = 't42' AND ts < 1700000000")
+   *   .ignoredScalarIndices(["ts_idx"])
+   *   .toArray();
+   * ```
+   */
+  ignoredScalarIndices(names: string[]): this {
+    this.doCall((inner: NativeQueryType) =>
+      inner.ignoredScalarIndices([...names]),
+    );
     return this;
   }
 }

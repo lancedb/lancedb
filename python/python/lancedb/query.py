@@ -2686,6 +2686,10 @@ class Query(pydantic.BaseModel):
     # evaluates the filter by scanning column data
     use_scalar_index: Optional[bool] = None
 
+    # scalar indexes the filter is evaluated without; None or empty uses every
+    # eligible index
+    ignored_scalar_indices: Optional[List[str]] = None
+
     # size of the nearest neighbor list maintained during HNSW search
     ef: Optional[int] = None
 
@@ -2764,6 +2768,7 @@ class Query(pydantic.BaseModel):
         # so a round-tripped query keeps an explicit False.
         query.use_rte = req.use_rte
         query.use_scalar_index = req.use_scalar_index
+        query.ignored_scalar_indices = req.ignored_scalar_indices
         query.vector_column = req.column
         query.vector = req.query_vector
         query.distance_type = req.distance_type
@@ -3074,6 +3079,7 @@ class LanceQueryBuilder(ABC):
         self._fragment_ids = None
         self._use_rte = None
         self._use_scalar_index = None
+        self._ignored_scalar_indices = None
         self._vector = None
         self._text = None
         self._ef = None
@@ -4205,9 +4211,13 @@ class LanceQueryBuilder(ABC):
         indexes are not affected; use ``bypass_vector_index()`` to skip a
         vector index.
 
-        LanceDB Enterprise tables do not support ``use_scalar_index(False)``
-        yet and raise an error. Queries routed through the RTE scanner (see
-        ``use_rte``) ignore it.
+        Enterprise tables send ``use_scalar_index(False)`` with the request. A
+        LanceDB Enterprise server that does not support the option ignores it
+        and uses every eligible scalar index, with the same results. On
+        Enterprise, vector, full-text and MinHash search prefilters accept the
+        option but keep the indexes the server plans. Queries routed through
+        the RTE scanner (see ``use_rte``) ignore it. To skip only some
+        indexes, use ``ignored_scalar_indices``.
 
         Parameters
         ----------
@@ -4239,6 +4249,64 @@ class LanceQueryBuilder(ABC):
         [{'id': 2}, {'id': 3}]
         """
         self._use_scalar_index = enabled
+        return self
+
+    def ignored_scalar_indices(self, names: List[str]) -> Self:
+        """Evaluate the filter without the named scalar indexes.
+
+        The conditions those indexes would answer stay in the filter and are
+        checked on the rows the rest of the plan selects, while other scalar
+        indexes are still used. This helps a filter that combines a selective
+        condition with a broad one: keep the index on the selective column and
+        skip the index on the broad one. The query returns the same rows either
+        way, with the same ``fast_search()`` exception as
+        ``use_scalar_index``.
+
+        Each call replaces the names given before, and an empty list uses every
+        index again. A name that is not an index of the table raises an error.
+        This option has no effect when ``use_scalar_index(False)`` is set.
+
+        Enterprise tables send the names with the request. A LanceDB Enterprise
+        server that does not support the option ignores it, uses every eligible
+        scalar index and does not check the names. On Enterprise, vector,
+        full-text and MinHash search prefilters accept the option but keep the
+        indexes the server plans. Queries routed through the RTE scanner (see
+        ``use_rte``) ignore it.
+
+        Parameters
+        ----------
+        names : list of str
+            Names of the scalar indexes to skip, as listed by
+            ``list_indices()``.
+
+        Returns
+        -------
+        LanceQueryBuilder
+            The LanceQueryBuilder object.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.index import BTree
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "ignored_scalar_indices",
+        ...     [{"task": i % 10, "ts": i} for i in range(100)],
+        ... )
+        >>> table.create_index("task", config=BTree(), name="task_idx")
+        >>> table.create_index("ts", config=BTree(), name="ts_idx")
+        >>> (
+        ...     table.search()
+        ...     .where("task = 3 AND ts < 50")
+        ...     .ignored_scalar_indices(["ts_idx"])
+        ...     .select(["ts"])
+        ...     .to_arrow()
+        ...     .sort_by("ts")
+        ...     .to_pylist()
+        ... )
+        [{'ts': 3}, {'ts': 13}, {'ts': 23}, {'ts': 33}, {'ts': 43}]
+        """
+        self._ignored_scalar_indices = list(names)
         return self
 
     def io_buffer_size(self, size: Optional[int]) -> Self:
@@ -4521,7 +4589,9 @@ class LanceQueryBuilder(ABC):
         **kwargs,
     ) -> Optional["pd.DataFrame"]:
         query = self._execution_query_object()
-        if not _query_is_plain_scan(query):
+        # Lance's scanner ignores unknown ignored_scalar_indices names; the
+        # LanceDB path checks them.
+        if not _query_is_plain_scan(query) or query.ignored_scalar_indices:
             return None
         if _plain_scan_bypasses_querytable_pushdown(self._table):
             return None
@@ -5127,6 +5197,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fragment_ids=self._fragment_ids,
             use_rte=self._use_rte,
             use_scalar_index=self._use_scalar_index,
+            ignored_scalar_indices=self._ignored_scalar_indices,
             offset=self._offset,
             fast_search=self._fast_search,
             ordered=False
@@ -5520,6 +5591,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fragment_ids=self._fragment_ids,
             use_rte=self._use_rte,
             use_scalar_index=self._use_scalar_index,
+            ignored_scalar_indices=self._ignored_scalar_indices,
             full_text_query=FullTextSearchQuery(
                 query=resolved_fts_query,
                 columns=self._fts_columns,
@@ -5832,6 +5904,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 fragment_ids=self._fragment_ids,
                 use_rte=self._use_rte,
                 use_scalar_index=self._use_scalar_index,
+                ignored_scalar_indices=self._ignored_scalar_indices,
                 offset=self._offset,
                 order_by=self._order_by,
                 scan_in_order=self._scan_in_order,
@@ -7322,6 +7395,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._use_scalar_index is not None:
             self._vector_query.use_scalar_index(self._use_scalar_index)
             self._fts_query.use_scalar_index(self._use_scalar_index)
+        if self._ignored_scalar_indices is not None:
+            self._vector_query.ignored_scalar_indices(self._ignored_scalar_indices)
+            self._fts_query.ignored_scalar_indices(self._ignored_scalar_indices)
         if self._io_buffer_size is not None:
             self._vector_query.io_buffer_size(self._io_buffer_size)
             self._fts_query.io_buffer_size(self._io_buffer_size)
@@ -8579,7 +8655,9 @@ class AsyncQueryBase(object):
             return None
 
         query = self.to_query_object()
-        if not _query_is_plain_scan(query):
+        # Lance's scanner ignores unknown ignored_scalar_indices names; the
+        # LanceDB path checks them.
+        if not _query_is_plain_scan(query) or query.ignored_scalar_indices:
             return None
 
         schema = await self._table.schema() if _schema is None else _schema
@@ -9060,9 +9138,13 @@ class AsyncStandardQuery(AsyncQueryBase):
         index with a scan. Vector and full-text search
         indexes are not affected.
 
-        LanceDB Enterprise tables do not support ``use_scalar_index(False)``
-        yet and raise an error. Queries routed through the RTE scanner (see
-        ``use_rte``) ignore it.
+        Enterprise tables send ``use_scalar_index(False)`` with the request. A
+        LanceDB Enterprise server that does not support the option ignores it
+        and uses every eligible scalar index, with the same results. On
+        Enterprise, vector, full-text and MinHash search prefilters accept the
+        option but keep the indexes the server plans. Queries routed through
+        the RTE scanner (see ``use_rte``) ignore it. To skip only some
+        indexes, use ``ignored_scalar_indices``.
 
         Parameters
         ----------
@@ -9071,6 +9153,37 @@ class AsyncStandardQuery(AsyncQueryBase):
             keeps the default behavior.
         """
         self._inner.use_scalar_index(enabled)
+        return self
+
+    def ignored_scalar_indices(self, names: List[str]) -> Self:
+        """Evaluate the filter without the named scalar indexes.
+
+        The conditions those indexes would answer stay in the filter and are
+        checked on the rows the rest of the plan selects, while other scalar
+        indexes are still used. This helps a filter that combines a selective
+        condition with a broad one: keep the index on the selective column and
+        skip the index on the broad one. The query returns the same rows either
+        way, with the same ``fast_search()`` exception as
+        ``use_scalar_index``.
+
+        Each call replaces the names given before, and an empty list uses every
+        index again. A name that is not an index of the table raises an error.
+        This option has no effect when ``use_scalar_index(False)`` is set.
+
+        Enterprise tables send the names with the request. A LanceDB Enterprise
+        server that does not support the option ignores it, uses every eligible
+        scalar index and does not check the names. On Enterprise, vector,
+        full-text and MinHash search prefilters accept the option but keep the
+        indexes the server plans. Queries routed through the RTE scanner (see
+        ``use_rte``) ignore it.
+
+        Parameters
+        ----------
+        names : list of str
+            Names of the scalar indexes to skip, as listed by
+            ``list_indices()``.
+        """
+        self._inner.ignored_scalar_indices(list(names))
         return self
 
     def postfilter(self) -> Self:

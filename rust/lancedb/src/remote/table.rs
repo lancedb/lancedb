@@ -45,6 +45,7 @@ use crate::table::AddColumnsResult;
 use crate::table::AddResult;
 use crate::table::BranchDiff;
 use crate::table::CherryPickResult;
+use crate::table::CountRowsOptions;
 use crate::table::DeleteResult;
 use crate::table::DropColumnsResult;
 use crate::table::MergeResult;
@@ -191,6 +192,25 @@ const INDEX_TYPE_KEY: &str = "index_type";
 const SCHEMA_CACHE_TTL: Duration = Duration::from_secs(30);
 const SCHEMA_CACHE_REFRESH_WINDOW: Duration = Duration::from_secs(5);
 const SCHEMA_SELECTOR_CHANGED: &str = "table selector changed while fetching schema";
+
+/// Add the scalar index controls to a `/query`, `/explain_plan`,
+/// `/analyze_plan` or `/count_rows` request body. `use_scalar_index` is sent
+/// only when `false` and `ignored_scalar_indices` only when it names an
+/// index, so a request that sets neither matches what servers without the
+/// controls expect. Those servers ignore the fields and use every eligible
+/// scalar index, with the same results.
+fn apply_scalar_index_controls(
+    body: &mut serde_json::Value,
+    use_scalar_index: Option<bool>,
+    ignored_scalar_indices: &[String],
+) {
+    if use_scalar_index == Some(false) {
+        body["use_scalar_index"] = serde_json::Value::Bool(false);
+    }
+    if !ignored_scalar_indices.is_empty() {
+        body["ignored_scalar_indices"] = serde_json::json!(ignored_scalar_indices);
+    }
+}
 
 fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
     match query {
@@ -1874,6 +1894,7 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         filter: Option<Filter>,
         use_rte: Option<bool>,
+        options: &CountRowsOptions,
     ) -> Result<usize> {
         let mut request = self
             .client
@@ -1894,6 +1915,11 @@ impl<S: HttpSend> RemoteTable<S> {
         if let Some(use_rte) = use_rte {
             body["use_rte"] = use_rte.into();
         }
+        apply_scalar_index_controls(
+            &mut body,
+            options.use_scalar_index,
+            &options.ignored_scalar_indices,
+        );
         request = request.json(&body);
 
         let (request_id, response) = match self
@@ -1934,15 +1960,12 @@ impl<S: HttpSend> RemoteTable<S> {
                     .to_string(),
             });
         }
-        if params.use_scalar_index == Some(false) {
-            return Err(Error::NotSupported {
-                message: "use_scalar_index(false) is not supported for LanceDB Enterprise \
-                          tables yet; remove it to let the server choose how to \
-                          evaluate the filter"
-                    .to_string(),
-            });
-        }
         body["prefilter"] = params.prefilter.into();
+        apply_scalar_index_controls(
+            body,
+            params.use_scalar_index,
+            &params.ignored_scalar_indices,
+        );
         if !params.ordered_results {
             body["ordered"] = serde_json::Value::Bool(false);
         }
@@ -4607,7 +4630,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
-        self.count_rows_with_rte(filter, None).await
+        self.count_rows_with_rte(filter, None, &CountRowsOptions::default())
+            .await
+    }
+
+    async fn count_rows_with_options(
+        &self,
+        filter: Option<Filter>,
+        options: CountRowsOptions,
+    ) -> Result<usize> {
+        self.count_rows_with_rte(filter, None, &options).await
     }
 
     async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
@@ -8819,37 +8851,174 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_query_use_scalar_index_false_is_not_supported() {
-        let table = Table::new_with_handler::<&str>("my_table", |_| {
-            panic!("use_scalar_index(false) must fail before sending a request")
-        });
+    /// Request bodies a mock table received, with their paths, in order.
+    type RecordedBodies = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 
-        for err in [
-            table
-                .query()
-                .only_if("id > 1")
-                .use_scalar_index(false)
-                .execute()
-                .await
-                .err(),
-            table
-                .query()
-                .nearest_to(&[1.0_f32, 2.0])
-                .unwrap()
-                .use_scalar_index(false)
-                .execute()
-                .await
-                .err(),
-        ] {
-            let err = err.expect("Enterprise tables cannot honor use_scalar_index(false)");
-            assert!(
-                matches!(&err, Error::NotSupported { message }
-                    if message.contains("use_scalar_index(false)")
-                        && message.contains("Enterprise")),
-                "unexpected error: {err}"
+    /// A table whose handler records each request body by path. Queries get
+    /// `query_status` with `query_body`; counts return 42 and plans "plan".
+    fn table_recording_bodies(
+        query_status: u16,
+        query_body: &'static str,
+    ) -> (Table, RecordedBodies) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            let body = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            recorded.lock().unwrap().push((path.clone(), body));
+            match path.as_str() {
+                "/v1/table/my_table/count_rows/" => {
+                    http::Response::builder().status(200).body("42").unwrap()
+                }
+                "/v1/table/my_table/explain_plan/" | "/v1/table/my_table/analyze_plan/" => {
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#""plan""#)
+                        .unwrap()
+                }
+                _ => http::Response::builder()
+                    .status(query_status)
+                    .body(query_body)
+                    .unwrap(),
+            }
+        });
+        (table, bodies)
+    }
+
+    #[tokio::test]
+    async fn test_query_sends_scalar_index_controls() {
+        // The queries fail at the stubbed server; only their bodies matter.
+        let (table, bodies) = table_recording_bodies(400, "stop");
+        let _ = table
+            .query()
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx", "label_idx"])
+            .execute()
+            .await;
+        let _ = table
+            .query()
+            .nearest_to(&[1.0_f32, 2.0])
+            .unwrap()
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx"])
+            .execute()
+            .await;
+        let _ = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("hello".into()))
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx"])
+            .execute()
+            .await;
+        table
+            .query()
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx"])
+            .explain_plan(false)
+            .await
+            .unwrap();
+        let count = table
+            .count_rows_with_options(
+                Some("id > 1".to_string()),
+                CountRowsOptions::new()
+                    .use_scalar_index(false)
+                    .ignored_scalar_indices(["id_idx"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 42);
+
+        let bodies = bodies.lock().unwrap();
+        let paths: Vec<&str> = bodies.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/table/my_table/query/",
+                "/v1/table/my_table/query/",
+                "/v1/table/my_table/query/",
+                "/v1/table/my_table/explain_plan/",
+                "/v1/table/my_table/count_rows/",
+            ]
+        );
+        let (_, first) = &bodies[0];
+        assert_eq!(first["use_scalar_index"], false, "{first}");
+        assert_eq!(
+            first["ignored_scalar_indices"],
+            serde_json::json!(["id_idx", "label_idx"]),
+            "{first}"
+        );
+        for (path, body) in &bodies[1..] {
+            // explain_plan wraps the query body as `{"verbose", "query"}`.
+            let body = if path.ends_with("/explain_plan/") {
+                &body["query"]
+            } else {
+                body
+            };
+            assert_eq!(body["use_scalar_index"], false, "{path}: {body}");
+            assert_eq!(
+                body["ignored_scalar_indices"],
+                serde_json::json!(["id_idx"]),
+                "{path}: {body}"
             );
         }
+        let (_, count_body) = &bodies[4];
+        assert_eq!(count_body["predicate"], "id > 1", "{count_body}");
+    }
+
+    #[tokio::test]
+    async fn test_query_omits_default_scalar_index_controls() {
+        // Servers without the controls receive the same body as before:
+        // use_scalar_index is sent only when false, and an empty list of
+        // ignored indexes is not sent.
+        let (table, bodies) = table_recording_bodies(400, "stop");
+        let _ = table.query().only_if("id > 1").execute().await;
+        let _ = table
+            .query()
+            .only_if("id > 1")
+            .use_scalar_index(true)
+            .ignored_scalar_indices(Vec::<String>::new())
+            .execute()
+            .await;
+        table
+            .count_rows_with_options(
+                Some("id > 1".to_string()),
+                CountRowsOptions::new().use_scalar_index(true),
+            )
+            .await
+            .unwrap();
+        table.count_rows(Some("id > 1".to_string())).await.unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        for (path, body) in bodies.iter() {
+            assert!(body.get("use_scalar_index").is_none(), "{path}: {body}");
+            assert!(
+                body.get("ignored_scalar_indices").is_none(),
+                "{path}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_query_reports_unknown_ignored_scalar_index() {
+        // The server rejects a name that is not an index of the table; the
+        // client reports its message rather than dropping the option.
+        let message = "ignored_scalar_indices names indexes this table does not have: \
+                       [missing_idx]; its indexes are [id_idx]";
+        let (table, _) = table_recording_bodies(400, message);
+        let err = table
+            .query()
+            .only_if("id > 1")
+            .ignored_scalar_indices(["missing_idx"])
+            .execute()
+            .await
+            .err()
+            .expect("the server rejects an unknown index name");
+        assert!(err.to_string().contains(message), "unexpected error: {err}");
     }
 
     #[tokio::test]

@@ -175,6 +175,7 @@ struct BoundedDatasetProvider {
     dataset: Arc<Dataset>,
     options: QueryExecutionOptions,
     use_scalar_index: Option<bool>,
+    ignored_scalar_indices: Vec<String>,
     has_blob_v2: bool,
 }
 
@@ -183,6 +184,7 @@ impl BoundedDatasetProvider {
         dataset: Arc<Dataset>,
         options: &QueryExecutionOptions,
         use_scalar_index: Option<bool>,
+        ignored_scalar_indices: Vec<String>,
     ) -> Self {
         let mut scan_options = QueryExecutionOptions::default();
         scan_options.copy_scan_memory_bounds_from(options);
@@ -192,6 +194,7 @@ impl BoundedDatasetProvider {
             dataset,
             options: scan_options,
             use_scalar_index,
+            ignored_scalar_indices,
             has_blob_v2,
         }
     }
@@ -214,9 +217,13 @@ impl TableProvider for BoundedDatasetProvider {
         filters: &[DfExpr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // The default provider cannot carry use_scalar_index, so a query
-        // that sets it builds its own scanner like a memory-bounded one.
-        if !self.options.has_scan_memory_bounds() && self.use_scalar_index.is_none() {
+        // The default provider cannot carry use_scalar_index or
+        // ignored_scalar_indices, so a query that sets either builds its own
+        // scanner like a memory-bounded one.
+        if !self.options.has_scan_memory_bounds()
+            && self.use_scalar_index.is_none()
+            && self.ignored_scalar_indices.is_empty()
+        {
             return self.inner.scan(state, projection, filters, limit).await;
         }
 
@@ -269,6 +276,9 @@ impl TableProvider for BoundedDatasetProvider {
         scan.scan_in_order(false);
         if let Some(use_scalar_index) = self.use_scalar_index {
             scan.use_scalar_index(use_scalar_index);
+        }
+        if !self.ignored_scalar_indices.is_empty() {
+            scan.with_ignored_scalar_indices(self.ignored_scalar_indices.iter().cloned());
         }
 
         let plan = scan
@@ -470,7 +480,14 @@ impl PreparedSubquery {
 
         // Use the same snapshot for the outer scan and the ranked scan.
         let use_scalar_index = query.use_scalar_index;
-        let provider = BoundedDatasetProvider::new(dataset.clone(), options, use_scalar_index);
+        // Index names belong to this table, so only its own scans skip them.
+        super::validate_ignored_scalar_indices(&dataset, &query.ignored_scalar_indices).await?;
+        let provider = BoundedDatasetProvider::new(
+            dataset.clone(),
+            options,
+            use_scalar_index,
+            query.ignored_scalar_indices.clone(),
+        );
         let schema = provider.schema();
         let sql = predicate.to_string().to_ascii_lowercase();
         let mut slots = MembershipSlots {

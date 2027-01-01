@@ -217,7 +217,9 @@ impl PermutationReader {
     /// RTE do not count.
     async fn count_base_rows(&self) -> Result<u64> {
         let table = Table::from(self.base_table.clone());
-        Ok(table.count_base_rows(None, None).await? as u64)
+        Ok(table
+            .count_base_rows(None, crate::table::CountRowsOptions::default())
+            .await? as u64)
     }
 
     async fn verify_limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> Result<u64> {

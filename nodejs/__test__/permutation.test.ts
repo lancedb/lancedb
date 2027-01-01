@@ -184,6 +184,22 @@ describe("PermutationBuilder", () => {
     expect(rowCount).toBe(5); // Values 60, 70, 80, 90, 100
   });
 
+  test("should keep rows when the filter skips scalar indexes", async () => {
+    await table.createIndex("value", { name: "value_idx" });
+    const rowCount = async (builder: ReturnType<typeof permutationBuilder>) =>
+      await (await builder.execute()).countRows();
+
+    const filtered = () => permutationBuilder(table).filter("value > 50");
+    expect(await rowCount(filtered())).toBe(5);
+    expect(await rowCount(filtered().useScalarIndex(false))).toBe(5);
+    expect(await rowCount(filtered().ignoredScalarIndices(["value_idx"]))).toBe(
+      5,
+    );
+    await expect(
+      filtered().ignoredScalarIndices(["missing_idx"]).execute(),
+    ).rejects.toThrow("missing_idx");
+  });
+
   test("should chain multiple operations", async () => {
     const builder = permutationBuilder(table)
       .filter("value <= 80")

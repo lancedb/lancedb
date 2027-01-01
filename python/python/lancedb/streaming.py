@@ -2318,8 +2318,10 @@ class StreamingDataset(IterableDataset):
         (the default) uses a scalar index on a filtered column when one is
         available.  ``False`` evaluates the filter by scanning the column data
         instead, which can be faster for filters that select a large share of
-        the table.  The selected rows are the same either way.  LanceDB
-        Enterprise tables do not support ``False`` yet and raise an error.
+        the table.  The selected rows are the same either way.  Enterprise
+        tables send the option with the request; a LanceDB Enterprise server
+        that does not support it ignores it and uses every eligible scalar
+        index.
     transform:
         Optional callable applied to each ``pyarrow.RecordBatch`` before rows
         are yielded.  Receives one batch at a time and must return an iterable

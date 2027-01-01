@@ -456,6 +456,7 @@ fn rows_to_windows(
 pub(super) struct ScanOptions {
     pub filter: Option<String>,
     pub use_scalar_index: Option<bool>,
+    pub ignored_scalar_indices: Vec<String>,
     pub temp_dir: TemporaryDirectory,
     pub memory_limit: usize,
 }
@@ -467,6 +468,9 @@ impl ScanOptions {
         }
         if let Some(use_scalar_index) = self.use_scalar_index {
             query = query.use_scalar_index(use_scalar_index);
+        }
+        if !self.ignored_scalar_indices.is_empty() {
+            query = query.ignored_scalar_indices(self.ignored_scalar_indices.iter().cloned());
         }
         query.use_rte(false)
     }
@@ -530,7 +534,9 @@ impl FixedWindows {
             .map_or(length, |fields| fields.extent(stride).0);
         let mut runs = Runs::new(length, stride, fields);
         if key.is_none() && time_column.is_none() && scan.filter.is_none() {
-            let num_rows = base_table.count_base_rows(None, None).await? as u64;
+            let num_rows = base_table
+                .count_base_rows(None, crate::table::CountRowsOptions::default())
+                .await? as u64;
             runs.push(0..num_rows, None)?;
             return runs.finish(None);
         }

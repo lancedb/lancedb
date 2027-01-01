@@ -406,7 +406,7 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
 
     // The namespace QueryTable request cannot represent Substrait filters,
     // approx_mode, search_effort, query_parallelism, use_rte, order_by,
-    // scan_in_order, use_scalar_index or row addresses.
+    // scan_in_order, use_scalar_index, ignored_scalar_indices or row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
     // return stale base-only data.
     // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
@@ -420,6 +420,7 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
         || query.base().use_scalar_index == Some(false)
+        || !query.base().ignored_scalar_indices.is_empty()
         || query
             .base()
             .order_by
@@ -1233,6 +1234,36 @@ async fn reject_legacy_v1_ivf_for_pagination(
     Ok(())
 }
 
+/// Reject names in [`QueryRequest::ignored_scalar_indices`] that are not
+/// indexes of `dataset`, so a misspelled name fails instead of leaving the
+/// index in use. Lance itself ignores unknown names.
+pub(crate) async fn validate_ignored_scalar_indices(
+    dataset: &lance::Dataset,
+    names: &[String],
+) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let indices = dataset.load_indices().await?;
+    let known: std::collections::BTreeSet<&str> =
+        indices.iter().map(|index| index.name.as_str()).collect();
+    let unknown: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !known.contains(name))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(Error::InvalidInput {
+        message: format!(
+            "ignored_scalar_indices names indexes this table does not have: [{}]; its indexes are [{}]",
+            unknown.join(", "),
+            known.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    })
+}
+
 async fn configure_scanner(
     table: &NativeTable,
     ds_ref: &Arc<lance::Dataset>,
@@ -1376,6 +1407,10 @@ async fn configure_scanner(
 
     if let Some(use_scalar_index) = base.use_scalar_index {
         scanner.use_scalar_index(use_scalar_index);
+    }
+    if !base.ignored_scalar_indices.is_empty() {
+        validate_ignored_scalar_indices(ds_ref, &base.ignored_scalar_indices).await?;
+        scanner.with_ignored_scalar_indices(base.ignored_scalar_indices.iter().cloned());
     }
 
     // Must stay after use_scalar_index: an ordered scan overrides it.
@@ -6613,6 +6648,157 @@ mod tests {
             .query()
             .only_if(filter)
             .use_scalar_index(false)
+            .into_request();
+        assert!(requires_local_namespace_execution(&AnyQuery::Query(
+            request
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_ignored_scalar_indices_skips_named_index() {
+        use crate::connect;
+        use crate::index::Index;
+        use crate::query::Query;
+        use crate::table::CountRowsOptions;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..1000)),
+                Arc::new(Int32Array::from_iter_values((0..1000).map(|i| i % 100))),
+            ],
+        )
+        .unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("ignored_scalar_indices", batch)
+            .execute()
+            .await
+            .unwrap();
+        for column in ["a", "b"] {
+            table
+                .create_index(&[column], Index::BTree(Default::default()))
+                .name(format!("{column}_idx"))
+                .execute()
+                .await
+                .unwrap();
+        }
+
+        let filter = "a < 500 AND b < 50";
+        let default_plan = table
+            .query()
+            .only_if(filter)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(default_plan.contains("@a_idx"), "{default_plan}");
+        assert!(default_plan.contains("@b_idx"), "{default_plan}");
+
+        // The skipped index is not searched, and its condition is checked on
+        // the rows the other index selects.
+        let ignored_plan = table
+            .query()
+            .only_if(filter)
+            .ignored_scalar_indices(["b_idx"])
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(ignored_plan.contains("@a_idx"), "{ignored_plan}");
+        assert!(!ignored_plan.contains("@b_idx"), "{ignored_plan}");
+        let refine_filter = ignored_plan
+            .split("refine_filter=")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .unwrap_or_else(|| panic!("no refine filter in:\n{ignored_plan}"));
+        assert!(refine_filter.contains("b <"), "{ignored_plan}");
+
+        let read = |query: Query| async move {
+            let batches = query
+                .select(Select::columns(&["a"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = collect_i32(&batches);
+            ids.sort();
+            ids
+        };
+        let expected: Vec<i32> = (0..500).filter(|a| a % 100 < 50).collect();
+        assert_eq!(read(table.query().only_if(filter)).await, expected);
+        for ignored in [vec!["b_idx"], vec!["a_idx"], vec!["a_idx", "b_idx"]] {
+            let rows = read(
+                table
+                    .query()
+                    .only_if(filter)
+                    .ignored_scalar_indices(ignored.clone()),
+            )
+            .await;
+            assert_eq!(rows, expected, "ignoring {ignored:?}");
+        }
+        // An empty list uses every index again.
+        let reset_plan = table
+            .query()
+            .only_if(filter)
+            .ignored_scalar_indices(["b_idx"])
+            .ignored_scalar_indices(Vec::<String>::new())
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(reset_plan.contains("@b_idx"), "{reset_plan}");
+
+        // A filtered count with the same options plans the filter the same
+        // way and counts the same rows.
+        for options in [
+            CountRowsOptions::new(),
+            CountRowsOptions::new().use_scalar_index(false),
+            CountRowsOptions::new().ignored_scalar_indices(["b_idx"]),
+        ] {
+            let count = table
+                .count_rows_with_options(Some(filter.to_string()), options.clone())
+                .await
+                .unwrap();
+            assert_eq!(count, expected.len(), "{options:?}");
+        }
+
+        // A name that is not an index of the table fails the query and the
+        // count instead of leaving the index in use.
+        let err = table
+            .query()
+            .only_if(filter)
+            .ignored_scalar_indices(["b_idx", "missing_idx"])
+            .execute()
+            .await
+            .err()
+            .expect("an unknown index name is an error");
+        assert!(
+            matches!(&err, Error::InvalidInput { message }
+                if message.contains("[missing_idx]") && message.contains("a_idx, b_idx")),
+            "unexpected error: {err}"
+        );
+        let err = table
+            .count_rows_with_options(
+                Some(filter.to_string()),
+                CountRowsOptions::new().ignored_scalar_indices(["missing_idx"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("[missing_idx]")),
+            "unexpected error: {err}"
+        );
+
+        // The namespace QueryTable request cannot carry the option.
+        let request = table
+            .query()
+            .only_if(filter)
+            .ignored_scalar_indices(["b_idx"])
             .into_request();
         assert!(requires_local_namespace_execution(&AnyQuery::Query(
             request

@@ -87,6 +87,14 @@ impl PrewarmDataOptions {
     }
 }
 
+/// How `countRows` evaluates its filter.
+#[napi(object)]
+#[derive(Default)]
+pub struct CountRowsOptions {
+    pub use_scalar_index: Option<bool>,
+    pub ignored_scalar_indices: Option<Vec<String>>,
+}
+
 /// Index settings shared by optimize and optimizeIndices.
 #[napi(object)]
 #[derive(Default)]
@@ -623,9 +631,17 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
-    pub async fn count_rows(&self, filter: Option<String>) -> napi::Result<i64> {
+    pub async fn count_rows(
+        &self,
+        filter: Option<String>,
+        options: Option<CountRowsOptions>,
+    ) -> napi::Result<i64> {
+        let options = options.unwrap_or_default();
+        let mut count_options = lancedb::table::CountRowsOptions::new()
+            .ignored_scalar_indices(options.ignored_scalar_indices.unwrap_or_default());
+        count_options.use_scalar_index = options.use_scalar_index;
         self.inner_ref()?
-            .count_rows(filter)
+            .count_rows_with_options(filter, count_options)
             .await
             .map(|val| val as i64)
             .default_error()

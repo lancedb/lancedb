@@ -303,6 +303,7 @@ def _requires_local_namespace_execution(
         # The request has no scalar-index field either; dropping it would let
         # the server use the index the caller asked to skip.
         or query.use_scalar_index is False
+        or bool(query.ignored_scalar_indices)
         or (
             query.full_text_query is not None
             and query.fast_search is True
@@ -409,14 +410,23 @@ def _bounded_count_column(schema: pa.Schema) -> Optional[str]:
     return min(candidates)[2]
 
 
-def _count_query(filter_sql: Optional[str]) -> Query:
+def _count_query(
+    filter_sql: Optional[str],
+    use_scalar_index: Optional[bool] = None,
+    ignored_scalar_indices: Optional[List[str]] = None,
+) -> Query:
     """The admission probe for a namespace count.
 
     The count itself runs through the scalar count operation (see
     ``_count_via_namespace``); this query only decides whether the
-    filter may execute server-side.
+    filter may execute server-side. The namespace count cannot carry the
+    scalar index options, so a count that sets them runs locally.
     """
-    return Query(filter=filter_sql) if filter_sql is not None else Query()
+    return Query(
+        filter=filter_sql,
+        use_scalar_index=use_scalar_index,
+        ignored_scalar_indices=ignored_scalar_indices,
+    )
 
 
 def _check_analyze_plan_allowed(
@@ -4664,7 +4674,13 @@ class Table(ABC):
         return cached[1]
 
     @abstractmethod
-    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
+    def count_rows(
+        self,
+        filter: Optional[Union[str, Expr]] = None,
+        *,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+    ) -> int:
         """
         Count the number of rows in the table.
 
@@ -4672,6 +4688,15 @@ class Table(ABC):
         ----------
         filter: str or [Expr][lancedb.expr.Expr], optional
             A SQL where clause or expression to filter the rows to count.
+        use_scalar_index: bool, optional
+            ``False`` evaluates the filter without scalar indexes, as
+            ``use_scalar_index(False)`` does for a query. The count is the same
+            either way.
+        ignored_scalar_indices: list of str, optional
+            Evaluate the filter without these scalar indexes, as
+            ``ignored_scalar_indices`` does for a query. A name that is not an
+            index of the table raises an error. The count is the same either
+            way.
         """
         raise NotImplementedError("count_rows is not supported for this table type")
 
@@ -8944,12 +8969,18 @@ class LanceTable(Table):
             # checked-out snapshot; mirror that pin instead of clearing it.
             self._sync_checkout_version_from_native()
 
-    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
+    def count_rows(
+        self,
+        filter: Optional[Union[str, Expr]] = None,
+        *,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+    ) -> int:
         # Dispatch at this level: the inner AsyncTable holds no namespace
         # client, so delegating would count in Embedded and bypass server
         # authorization on branch/pinned handles.
         sql = _filter_to_sql(filter)
-        query = _count_query(sql)
+        query = _count_query(sql, use_scalar_index, ignored_scalar_indices)
         if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _count_via_namespace
 
@@ -8964,7 +8995,13 @@ class LanceTable(Table):
             )
             self._validate_snapshot_branch_guard(guard)
             return count
-        return LOOP.run(self._table.count_rows(filter))
+        return LOOP.run(
+            self._table.count_rows(
+                filter,
+                use_scalar_index=use_scalar_index,
+                ignored_scalar_indices=ignored_scalar_indices,
+            )
+        )
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(name={self.name!r}, _conn={self._conn!r})"
@@ -12361,7 +12398,13 @@ class AsyncTable:
             embedding_executor(), registry.parse_functions, schema.metadata
         )
 
-    async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
+    async def count_rows(
+        self,
+        filter: Optional[Union[str, Expr]] = None,
+        *,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+    ) -> int:
         """
         Count the number of rows in the table.
 
@@ -12369,9 +12412,18 @@ class AsyncTable:
         ----------
         filter: str or [Expr][lancedb.expr.Expr], optional
             A SQL where clause or expression to filter the rows to count.
+        use_scalar_index: bool, optional
+            ``False`` evaluates the filter without scalar indexes, as
+            ``use_scalar_index(False)`` does for a query. The count is the same
+            either way.
+        ignored_scalar_indices: list of str, optional
+            Evaluate the filter without these scalar indexes, as
+            ``ignored_scalar_indices`` does for a query. A name that is not an
+            index of the table raises an error. The count is the same either
+            way.
         """
         sql = _filter_to_sql(filter)
-        query = _count_query(sql)
+        query = _count_query(sql, use_scalar_index, ignored_scalar_indices)
         if await self._uses_python_query_pushdown(query):
             # Count on the namespace server (scalar count operation,
             # payload-free QueryTable fallback) with the handle's
@@ -12391,7 +12443,15 @@ class AsyncTable:
             )
             await self._validate_snapshot_branch_guard(guard)
             return count
-        return await self._inner.count_rows(sql)
+        return await self._inner.count_rows(
+            sql,
+            use_scalar_index=use_scalar_index,
+            ignored_scalar_indices=(
+                list(ignored_scalar_indices)
+                if ignored_scalar_indices is not None
+                else None
+            ),
+        )
 
     async def head(self, n=5) -> pa.Table:
         """
@@ -13746,6 +13806,10 @@ class AsyncTable:
             async_query = async_query.scan_in_order(query.scan_in_order)
         if query.use_scalar_index is not None:
             async_query = async_query.use_scalar_index(query.use_scalar_index)
+        if query.ignored_scalar_indices is not None:
+            async_query = async_query.ignored_scalar_indices(
+                query.ignored_scalar_indices
+            )
         if query.io_buffer_size is not None:
             async_query = async_query.io_buffer_size(query.io_buffer_size)
         if query.batch_readahead is not None:

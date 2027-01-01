@@ -428,6 +428,23 @@ export interface OptimizeOptions {
   deleteUnverified: boolean;
 }
 
+/**
+ * How {@link Table#countRows} evaluates its filter.
+ *
+ * The options plan the filter the same way `Query.useScalarIndex` and
+ * `Query.ignoredScalarIndices` plan a query's filter. The count is the same
+ * either way.
+ */
+export interface CountRowsOptions {
+  /** `false` evaluates the filter without scalar indexes. */
+  useScalarIndex?: boolean;
+  /**
+   * Evaluate the filter without these scalar indexes. A name that is not an
+   * index of the table is an error.
+   */
+  ignoredScalarIndices?: string[];
+}
+
 /** Settings for index maintenance on LanceDB Embedded. */
 export interface OptimizeIndicesOptions {
   /** Positive safe integer limiting parallel workers for index builds. This is not a process-wide thread limit. */
@@ -783,8 +800,23 @@ export abstract class Table {
    * fixed 8-byte width is independent of user column types, so the
    * count still succeeds without transferring payloads.
    * Authorization failures never fall back: they propagate.
+   *
+   * `options` control whether the filter uses scalar indexes, as
+   * `Query.useScalarIndex` and `Query.ignoredScalarIndices` do for a query. A count
+   * with options runs locally rather than on a namespace server. Enterprise
+   * tables send them with the request; a LanceDB Enterprise server that does
+   * not support them ignores them and uses every eligible scalar index.
+   * @example
+   * ```ts
+   * const count = await table.countRows("ts < 1700000000", {
+   *   useScalarIndex: false,
+   * });
+   * ```
    */
-  abstract countRows(filter?: string): Promise<number>;
+  abstract countRows(
+    filter?: string,
+    options?: CountRowsOptions,
+  ): Promise<number>;
   /**
    * Delete the rows that satisfy the predicate.
    * @returns {Promise<DeleteResult>} A promise that resolves to an object
@@ -2404,8 +2436,11 @@ export class LocalTable extends Table {
     return await inner.update(predicate, columns);
   }
 
-  async countRows(filter?: string): Promise<number> {
-    return await this.inner.countRows(filter);
+  async countRows(
+    filter?: string,
+    options?: CountRowsOptions,
+  ): Promise<number> {
+    return await this.inner.countRows(filter, options);
   }
 
   async delete(predicate: string): Promise<DeleteResult> {
