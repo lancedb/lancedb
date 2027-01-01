@@ -496,3 +496,84 @@ def test_empty_batch_of_a_nested_projection_has_the_batch_schema():
     assert first.num_rows == 1
     empty = next(it).rows
     assert empty.num_rows == 0 and empty.schema == first.schema
+
+
+def test_checkpoint_rejects_a_different_base(tables):
+    db, base, plan = tables
+    source = PackedPlanDataset(base, plan, rank=0, world_size=4, columns=["id"])
+    next(iter(source))
+    state = source.state_dict()
+    other = db.create_table("other", pa.table({"id": range(1000, 1400)}))
+    target = PackedPlanDataset(other, plan, rank=0, world_size=4, columns=["id"])
+    with pytest.raises(ValueError, match="differs in tables"):
+        target.load_state_dict(state)
+
+
+def test_checkpoint_rejects_a_same_named_plan_elsewhere_or_a_recreated_base(
+    tables, tmp_path
+):
+    db, base, plan = tables
+    source = PackedPlanDataset(base, plan, rank=0, world_size=4, columns=["id"])
+    next(iter(source))
+    state = source.state_dict()
+
+    # The same plan and base, written to another database at the same versions.
+    elsewhere = lancedb.connect(tmp_path / "elsewhere")
+    other_base = elsewhere.create_table("frames", base.to_arrow())
+    other_plan = elsewhere.create_table("plan", plan.to_arrow())
+    assert (other_base.version, other_plan.version) == (base.version, plan.version)
+    target = PackedPlanDataset(
+        other_base, other_plan, rank=0, world_size=4, columns=["id"]
+    )
+    with pytest.raises(ValueError, match="differs in tables"):
+        target.load_state_dict(state)
+
+    # The base dropped and created again, at the same version and with the same
+    # rows.
+    rows = base.to_arrow()
+    db.drop_table("frames")
+    recreated = db.create_table("frames", rows)
+    assert recreated.version == base.version
+    target = PackedPlanDataset(recreated, plan, rank=0, world_size=4, columns=["id"])
+    with pytest.raises(ValueError, match="differs in tables"):
+        target.load_state_dict(state)
+
+
+@pytest.mark.parametrize("rte_on", ["base", "plan"])
+def test_packed_plan_reads_the_published_rte_base(tmp_path, rte_on):
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
+    base = db.create_table("base", pa.table({"id": range(400)}, schema=schema))
+    ids = _row_ids(base)
+    if rte_on == "base":
+        base.set_unenforced_primary_key("id")
+        base.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    plan = _plan_table(db, "plan", base, {0: _bins()}, ids=ids)
+    if rte_on == "plan":
+        plan.set_unenforced_primary_key("step")
+        plan.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    batch = next(iter(PackedPlanDataset(base, plan, rank=0, world_size=4)))
+    assert batch.rows["id"].to_pylist() == [1, 0]
+
+
+def test_empty_nested_projection_reads_published_rte_schema(tmp_path):
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("nested", pa.struct([pa.field("z", pa.int64())])),
+        ]
+    )
+    base = db.create_table(
+        "base", pa.table({"id": [0], "nested": [{"z": 1}]}, schema=schema)
+    )
+    ids = _row_ids(base)
+    base.set_unenforced_primary_key("id")
+    base.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    plan = _plan_table(
+        db, "plan", base, {0: {(0, 0): []}}, ids=ids, num_slots=1, num_steps="1"
+    )
+    batch = next(
+        iter(PackedPlanDataset(base, plan, rank=0, world_size=1, columns=["nested.z"]))
+    )
+    assert batch.rows.num_rows == 0

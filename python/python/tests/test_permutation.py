@@ -342,6 +342,35 @@ def test_enterprise_plan_is_pinned_and_pickled_by_reference(tmp_path):
         assert body.get("version") == pinned, body
 
 
+def test_enterprise_plan_keeps_memory_base_order(tmp_path):
+    """An Enterprise plan whose base is in memory travels with its rows when
+    pickled; they are read through the query API in stored order."""
+    import pickle
+
+    import lancedb
+
+    base = lancedb.connect("memory://").create_table("base", pa.table({"id": range(6)}))
+    plan = (
+        permutation_builder(base)
+        .shuffle(seed=7)
+        .persist(lancedb.connect(tmp_path), "plan")
+        .execute()
+    )
+
+    def ids(view):
+        return [
+            row["id"] for batch in view.iter(2, skip_last_batch=False) for row in batch
+        ]
+
+    # The stand-in server answers scans in reverse storage order.
+    with mock_remote_tables(TableServer(plan)) as (enterprise_plan,):
+        p = Permutation.from_tables(base, enterprise_plan)
+        assert ids(pickle.loads(pickle.dumps(p))) == ids(p)
+        splits = Permutations(base, enterprise_plan)
+        restored = pickle.loads(pickle.dumps(splits))
+        assert ids(restored[0]) == ids(splits[0])
+
+
 def test_permutations_keep_split_names_and_rows_together(tmp_path):
     from datetime import timedelta
 

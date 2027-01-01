@@ -6865,6 +6865,38 @@ def test_persisted_plan_in_enterprise_table(tmp_path):
         assert body.get("version") == plan.version, body
 
 
+def test_enterprise_plan_with_memory_base_reaches_spawned_workers(tmp_path):
+    """An Enterprise plan whose base is in memory is sent to workers with its
+    rows, read through the query API in stored order, not with to_arrow()."""
+    from lancedb.permutation import permutation_builder
+    from utils import TableServer, mock_remote_tables
+
+    base = lancedb.connect("memory://").create_table(
+        "base", pa.table({"id": list(range(12))})
+    )
+    plan = (
+        permutation_builder(base)
+        .split_random(fixed=2, seed=SHUFFLE_SEED)
+        .persist(lancedb.connect(tmp_path), "plan")
+        .execute()
+    )
+    # The stand-in server answers scans in reverse storage order.
+    with mock_remote_tables(TableServer(plan)) as (enterprise_plan,):
+        dataset = StreamingDataset(
+            base, permutation_table=enterprise_plan, rank=0, world_size=2
+        )
+        expected = [row["id"] for row in dataset]
+        assert expected
+        spawned = _drain_spawned_loader(
+            StreamingDataset(
+                base, permutation_table=enterprise_plan, rank=0, world_size=2
+            ),
+            batch_size=2,
+            num_workers=1,
+        )
+        assert spawned == expected
+
+
 def test_persisted_plan_pickle_reopens_by_reference_without_arrow_copy(tmp_path):
     """Persisted plan pickles drop _perm_table and stay O(1) in plan row count."""
     from lancedb.permutation import permutation_builder

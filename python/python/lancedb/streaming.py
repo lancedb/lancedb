@@ -61,6 +61,7 @@ from .permutation import (
     _is_persisted_plan,
     _is_window_plan,
     _plan_from_pickle_state,
+    _plan_rows_in_stored_order,
     _plan_to_pickle_state,
     _rebase_plan,
     _table_from_pickle_state,
@@ -3644,7 +3645,7 @@ class StreamingDataset(IterableDataset):
         # Other plans never change: workers keep the one they started with.
         plan = None
         if self._plan_mode == "default":
-            plan = (self._perm_table.name, self._perm_table.to_arrow())
+            plan = (self._perm_table.name, _plan_rows_in_stored_order(self._perm_table))
         return state, plan
 
     def _apply_worker_assignment(
@@ -5191,9 +5192,11 @@ class StreamingDataset(IterableDataset):
                 self._perm_table, self._plan_version, self._plan_branch
             )
         elif self._perm_table is not None:
+            # Read through the query API: an Enterprise plan with a base in
+            # memory has no to_arrow(), and its scans have no fixed order.
             state["_perm_table"] = (
                 self._perm_table.name,
-                self._perm_table.to_arrow(),
+                _plan_rows_in_stored_order(self._perm_table),
             )
         else:
             # None in 2-phase mode, which never builds a permutation table.

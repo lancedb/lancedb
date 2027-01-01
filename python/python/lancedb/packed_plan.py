@@ -32,6 +32,7 @@ from .permutation import (
 from .streaming import (
     _check_rank_pair,
     _checkout_private_snapshot,
+    _compute_table_identity,
     _infer_rank,
     _resolve_output_schema,
 )
@@ -271,6 +272,8 @@ class _PlanReader:
             self._plan.search()
             .where(f"{self._where} AND step >= {start} AND step < {end}")
             .select(["slot", "step", "row_id"])
+            # A pinned version is all the plan's snapshot can see.
+            .use_rte(False)
             .limit(None)
         )
         keys: list[tuple[int, int]] = []
@@ -459,6 +462,15 @@ class PackedPlanDataset(IterableDataset):
         self._layout = layout
         self._base = base
         self._base_pin = (base.version, base.current_branch())
+        # Which tables the checkpoint belongs to: their backend and name, and the
+        # generation of the pinned version, so a checkpoint cannot resume against
+        # another table, a same-named one elsewhere, or a recreated one.
+        self._tables_identity = {
+            name: dict(
+                zip(("table", "generation"), _compute_table_identity(t, t.version))
+            )
+            for name, t in (("base", base), ("plan", plan_table))
+        }
         self._rank = rank
         self._world_size = world_size
         self._slots = tuple(range(rank * share, (rank + 1) * share))
@@ -522,7 +534,8 @@ class PackedPlanDataset(IterableDataset):
     def _fetch(self, slot: int, step: int, ids: list[int]) -> pa.RecordBatch:
         if not ids:
             return self._empty_rows()
-        query = self._base.take_row_ids(ids, with_row_id=True)
+        # Read the pinned version of the base, not rows still in a write log.
+        query = self._base.take_row_ids(ids, with_row_id=True).use_rte(False)
         if self._columns is not None:
             query = query.select(self._columns)
         batches = list(query.to_batches())
@@ -542,7 +555,9 @@ class PackedPlanDataset(IterableDataset):
     def _empty_rows(self) -> pa.RecordBatch:
         if self._empty_schema is None:
             # Resolves nested paths such as "nested.z" the way a take does.
-            self._empty_schema = _resolve_output_schema(self._base, self._columns)
+            self._empty_schema = _resolve_output_schema(
+                self._base, self._columns, base_only=True
+            )
         return pa.RecordBatch.from_pylist([], schema=self._empty_schema)
 
     def _position_after(self, batch: PackedBatch) -> tuple[int, Optional[int]]:
@@ -565,6 +580,7 @@ class PackedPlanDataset(IterableDataset):
             "num_steps": self._layout.num_steps,
             "base_version": self._base_pin[0],
             "base_branch": self._base_pin[1],
+            "tables": self._tables_identity,
         }
 
     def state_dict(self, after: Optional[PackedBatch] = None) -> dict[str, Any]:
@@ -595,17 +611,22 @@ class PackedPlanDataset(IterableDataset):
         """Continue from a position that ``state_dict`` saved.
 
         Call it before iterating, or before the DataLoader starts its workers.
-        The plan, split, and table versions must be the ones the position was
-        saved with.
+        The position must have been saved with the same plan and base tables, at
+        the same versions, and the same split: a checkpoint of another table, of a
+        same-named table in another database, or of a table dropped and created
+        again raises ``ValueError``.
         """
         if state.get("format") != _CHECKPOINT_FORMAT:
             raise ValueError(
                 f"not a packed plan checkpoint: format is {state.get('format')!r}"
             )
-        saved = {key: state.get(key) for key in self._identity()}
-        if saved != self._identity():
+        ours = self._identity()
+        saved = {key: state.get(key) for key in ours}
+        if saved != ours:
+            differing = ", ".join(key for key in ours if saved[key] != ours[key])
             raise ValueError(
-                f"the checkpoint is of plan {saved}, not {self._identity()}"
+                f"the checkpoint is of plan {saved}, not {ours}; it differs in "
+                f"{differing}"
             )
         step, slot = state["next_step"], state["next_slot"]
         if not 0 <= step <= self._layout.num_steps:

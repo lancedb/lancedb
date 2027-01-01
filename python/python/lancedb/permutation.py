@@ -799,7 +799,9 @@ class Permutations:
             # was made for, with their row ids.
             del state["base_table"], state["permutation_table"]
             state["base_table_state"] = base_state
-            state["permutation_data"] = self.permutation_table.to_arrow()
+            state["permutation_data"] = _plan_rows_in_stored_order(
+                self.permutation_table
+            )
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -983,6 +985,25 @@ def _is_persisted_plan(table: Table) -> bool:
     if isinstance(table, RemoteTable):
         return True
     return isinstance(table, LanceTable) and not table._conn.uri.startswith("memory://")
+
+
+def _plan_rows_in_stored_order(plan: Table) -> pa.Table:
+    """All of a plan's rows, in stored order, read through the query API.
+
+    For a plan that has to travel with its rows, as when its base table is in
+    memory and workers rebuild both. An Enterprise scan returns rows in no fixed
+    order, so the rows are sorted by their stored position. ``use_rte(False)``
+    reads the pinned version of the plan, which is all a pin can see.
+    """
+    schema = plan.schema
+    query = (
+        plan.search().select([*schema.names, "_rowoffset"]).use_rte(False).limit(None)
+    )
+    batches = list(query.to_batches())
+    if not batches:
+        return schema.empty_table()
+    rows = pa.Table.from_batches(batches).sort_by("_rowoffset")
+    return rows.select(schema.names).cast(schema)
 
 
 def _extract_plan_base_pin(
@@ -1814,7 +1835,7 @@ class Permutation:
                 self.permutation_table, self._plan_version, self._plan_branch
             )
         elif self.permutation_table is not None:
-            permutation_data = self.permutation_table.to_arrow()
+            permutation_data = _plan_rows_in_stored_order(self.permutation_table)
 
         common = {
             "base_table_name": self.base_table.name,
