@@ -175,8 +175,9 @@ table the row ids refer to.
 `PackedPlanDataset` reads the batches of one rank in step order. Rank `r` of `world_size` W owns the slots from
 `r * num_slots / W` to `(r + 1) * num_slots / W - 1`, so W must divide the number of slots, and at each step it gets
 one batch for each of its slots. The batches are the same at every world size. The plan is read a block of steps at a
-time, for the rank's own slots only, and each batch's rows are fetched by row id. Both tables can be Embedded or
-Enterprise tables, and both are pinned to one version when the dataset is created.
+time, in one query for all of the rank's slots, and each batch's rows are fetched by row id. For a large plan, create
+scalar indexes on its `step` and `slot` columns so that these queries do not scan the whole plan. Both tables can be
+Embedded or Enterprise tables, and both are pinned to one version when the dataset is created.
 
 <CodeGroup>
 ```py Python icon=Python
@@ -199,6 +200,8 @@ for batch in dataset:
 batch with `last_in_step` can be loaded at any world size; one saved in the middle of a step needs the same rank and
 world size. With DataLoader workers, pass `batch_size=None`, since each item is already a batch, and pass the last
 batch the training loop finished to `state_dict(after=batch)`, because the position then advances in the workers.
+Each worker reads only the plan rows of its own batches, so no plan row is read twice, whatever the number of
+workers. Use a DataLoader `collate_fn` to turn each batch's rows into tensors.
 
 ## Next steps {#next}
 

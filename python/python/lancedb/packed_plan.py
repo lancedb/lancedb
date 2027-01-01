@@ -14,7 +14,7 @@ slots it owns rather than a share of the rows.
 import json
 import operator
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional, Sequence, Union
+from typing import Any, Iterator, Optional, Sequence, Union
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -38,7 +38,7 @@ __all__ = ["PackedBatch", "PackedPlanDataset", "PACKED_PLAN_FORMATS"]
 #: ``packed/1`` has no splits; ``packed/2`` adds a ``split_id`` column.
 PACKED_PLAN_FORMATS = ("packed/1", "packed/2")
 
-#: Steps of one slot that are read from the plan table in one query.
+#: Steps that are read from the plan table in one query.
 DEFAULT_STEPS_PER_READ = 1024
 
 _CHECKPOINT_FORMAT = "lancedb.packed_plan/1"
@@ -54,10 +54,9 @@ class PackedBatch:
         The step, counted from 0.
     slot: int
         The slot the batch belongs to.
-    rows: Any
-        The batch's rows in plan order, as a ``pyarrow.RecordBatch``, or whatever
-        the dataset's ``transform`` returned for them.  A slot that the last step
-        cannot fill has no rows.
+    rows: pyarrow.RecordBatch
+        The batch's rows in plan order.  A slot that the last step cannot fill
+        has no rows.
     last_in_step: bool
         Whether this is the rank's last batch of the step.  Step the optimizer
         after it.
@@ -65,7 +64,7 @@ class PackedBatch:
 
     step: int
     slot: int
-    rows: Any
+    rows: pa.RecordBatch
     last_in_step: bool
 
 
@@ -216,59 +215,92 @@ def _read_layout(schema: pa.Schema, split: Union[str, int, None]) -> _Layout:
     return _Layout(num_slots, num_steps, split_id, base_version, base_branch)
 
 
-class _SlotCursor:
-    """Reads the row ids of one slot, a block of steps at a time, in step order."""
+class _PlanReader:
+    """Reads the row ids of one worker's batches, a block of steps at a time.
+
+    The rank's batches are numbered in reading order from the plan's first step,
+    ``step * len(slots) + index`` for the slot at ``index``, and a worker reads
+    the batches whose number leaves ``residue`` when divided by ``num_workers``.
+    One query reads a block of steps for all of the worker's batches, and no two
+    workers read the same plan row.
+    """
 
     def __init__(
-        self, plan: Table, layout: _Layout, slot: int, steps_per_read: int
+        self,
+        plan: Table,
+        layout: _Layout,
+        slots: Sequence[int],
+        steps_per_read: int,
+        num_workers: int,
+        residue: int,
     ) -> None:
         self._plan = plan
-        self._slot = slot
         self._num_steps = layout.num_steps
         self._steps_per_read = steps_per_read
-        split = "" if layout.split_id is None else f"split_id = {layout.split_id} AND "
-        self._prefix = f"{split}slot = {slot}"
-        self._start = 0
-        self._block: list[list[int]] = []
+        self._slots = slots
+        self._num_workers = num_workers
+        self._residue = residue
+        where = [] if layout.split_id is None else [f"split_id = {layout.split_id}"]
+        where.append(f"slot >= {slots[0]} AND slot <= {slots[-1]}")
+        if num_workers > 1:
+            where.append(
+                f"(CAST(step AS BIGINT) * {len(slots)} + slot - {slots[0]}) "
+                f"% {num_workers} = {residue}"
+            )
+        self._where = " AND ".join(where)
+        self._start = self._end = 0
+        self._block: dict[tuple[int, int], list[int]] = {}
 
-    def row_ids(self, step: int) -> list[int]:
-        if not self._start <= step < self._start + len(self._block):
+    def owns(self, step: int, index: int) -> bool:
+        """Whether the batch of the slot at ``index`` at ``step`` is this worker's."""
+        return (step * len(self._slots) + index) % self._num_workers == self._residue
+
+    def row_ids(self, step: int, slot: int) -> list[int]:
+        if not self._start <= step < self._end:
             self._load(step)
-        return self._block[step - self._start]
+        return self._block[(slot, step)]
 
     def _load(self, start: int) -> None:
         end = min(start + self._steps_per_read, self._num_steps)
         query = (
             self._plan.search()
-            .where(f"{self._prefix} AND step >= {start} AND step < {end}")
-            .select(["step", "row_id"])
+            .where(f"{self._where} AND step >= {start} AND step < {end}")
+            .select(["slot", "step", "row_id"])
             .limit(None)
         )
-        steps: list[int] = []
+        keys: list[tuple[int, int]] = []
         ids: list[list[int]] = []
         for batch in query.to_batches():
             column = batch.column("row_id")
             if column.null_count or pc.list_flatten(column).null_count:
                 raise ValueError(
-                    f"packed plan slot {self._slot} has a null row id between "
-                    f"steps {start} and {end - 1}"
+                    f"packed plan has a null row id in slots {self._slots[0]} to "
+                    f"{self._slots[-1]} between steps {start} and {end - 1}"
                 )
-            steps.extend(batch.column("step").to_pylist())
-            ids.extend(column.to_pylist())
-        # A query returns the rows in no particular order.
-        order = sorted(range(len(steps)), key=steps.__getitem__)
-        found = [steps[index] for index in order]
-        if found != list(range(start, end)):
-            raise ValueError(
-                f"packed plan slot {self._slot} must have exactly one row for each "
-                f"step from {start} to {end - 1}; found "
-                f"{len(found)} rows with steps {_summarize(found)}"
+            keys.extend(
+                zip(batch.column("slot").to_pylist(), batch.column("step").to_pylist())
             )
-        self._start = start
-        self._block = [ids[index] for index in order]
+            ids.extend(column.to_pylist())
+        expected = sorted(
+            (slot, step)
+            for step in range(start, end)
+            for index, slot in enumerate(self._slots)
+            if self.owns(step, index)
+        )
+        # A query returns the rows in no particular order.
+        if sorted(keys) != expected:
+            missing = sorted(set(expected) - set(keys))
+            raise ValueError(
+                "packed plan must have exactly one row for each slot and step; "
+                f"in slots {self._slots[0]} to {self._slots[-1]} and steps "
+                f"{start} to {end - 1}, found {len(keys)} rows for {len(expected)} "
+                f"batches, missing (slot, step) {_summarize(missing)}"
+            )
+        self._start, self._end = start, end
+        self._block = dict(zip(keys, ids))
 
 
-def _summarize(values: Sequence[int], limit: int = 8) -> str:
+def _summarize(values: Sequence[Any], limit: int = 8) -> str:
     shown = ", ".join(map(str, values[:limit]))
     return f"[{shown}{', ...' if len(values) > limit else ''}]"
 
@@ -309,17 +341,22 @@ class PackedPlanDataset(IterableDataset):
     [PackedBatch][lancedb.packed_plan.PackedBatch].  The batches are the same for
     every world size; only how many of them a rank gets at each step changes.
 
-    The dataset reads the plan a block of ``steps_per_read`` steps at a time, for
-    its own slots only, and fetches each batch's rows by row id, so neither the
-    plan nor the rows are ever loaded whole.  Both tables can be Embedded or
-    Enterprise tables.  A plan in storage is pinned to its current version when
-    the dataset is created; to read an earlier version, pass a handle checked out
-    to it.  Pickling the dataset, as a DataLoader does for its workers, copies
-    only how to reopen the two tables, never their rows.
+    The dataset reads the plan a block of ``steps_per_read`` steps at a time, in
+    one query for all of its slots, and fetches each batch's rows by row id, so
+    neither the plan nor the rows are ever loaded whole.  For a large plan,
+    create scalar indexes on its ``step`` and ``slot`` columns, so that each
+    query reads only the rows it needs rather than scanning the whole plan.
+    Both tables can be Embedded or Enterprise tables.  A plan in storage is
+    pinned to its current version when the dataset is created; to read an
+    earlier version, pass a handle checked out to it.  Pickling the dataset, as
+    a DataLoader does for its workers, copies only how to reopen the two tables,
+    never their rows.
 
     With DataLoader workers, use ``batch_size=None``, because each item is already
     a batch.  The workers take turns: worker ``i`` reads every ``num_workers``-th
-    batch, starting with the ``i``-th, which keeps the batches in order.
+    batch, starting with the ``i``-th, which keeps the batches in order.  Each
+    worker reads from the plan only the rows of its own batches, so no plan row is
+    read twice, whatever the number of workers.
 
     Parameters
     ----------
@@ -337,11 +374,8 @@ class PackedPlanDataset(IterableDataset):
         ``split_id`` column, and not allowed without one.
     columns:
         The columns of ``table`` to read.  All columns by default.
-    transform:
-        Called with each batch's rows, as a ``pyarrow.RecordBatch``, in the
-        process that reads them; its result becomes ``PackedBatch.rows``.
     steps_per_read:
-        How many steps of a slot to read from the plan table in one query.
+        How many steps to read from the plan table in one query.
 
     Examples
     --------
@@ -367,7 +401,6 @@ class PackedPlanDataset(IterableDataset):
         world_size: Optional[int] = None,
         split: Union[str, int, None] = None,
         columns: Optional[Sequence[str]] = None,
-        transform: Optional[Callable[[pa.RecordBatch], Any]] = None,
         steps_per_read: int = DEFAULT_STEPS_PER_READ,
     ):
         super().__init__()
@@ -419,7 +452,6 @@ class PackedPlanDataset(IterableDataset):
         self._world_size = world_size
         self._slots = tuple(range(rank * share, (rank + 1) * share))
         self._columns = None if columns is None else list(columns)
-        self._transform = transform
         self._steps_per_read = operator.index(steps_per_read)
         self._empty_schema: Optional[pa.Schema] = None
         # The next batch to read: its step, and its slot, or None at the start
@@ -455,23 +487,22 @@ class PackedPlanDataset(IterableDataset):
         )
         start_step = self._next_step
         first = 0 if self._next_slot is None else self._slots.index(self._next_slot)
-        cursors: dict[int, _SlotCursor] = {}
-        ordinal = 0
+        # The first batch to read goes to worker 0, the next to worker 1, and so on.
+        start = start_step * len(self._slots) + first
+        reader = _PlanReader(
+            self._plan_table,
+            self._layout,
+            self._slots,
+            self._steps_per_read,
+            num_workers,
+            (start + worker_id) % num_workers,
+        )
         for step in range(start_step, self._layout.num_steps):
             for index in range(first if step == start_step else 0, len(self._slots)):
-                ordinal += 1
-                if (ordinal - 1) % num_workers != worker_id:
+                if not reader.owns(step, index):
                     continue
                 slot = self._slots[index]
-                cursor = cursors.get(slot)
-                if cursor is None:
-                    cursor = _SlotCursor(
-                        self._plan_table, self._layout, slot, self._steps_per_read
-                    )
-                    cursors[slot] = cursor
-                rows = self._fetch(slot, step, cursor.row_ids(step))
-                if self._transform is not None:
-                    rows = self._transform(rows)
+                rows = self._fetch(slot, step, reader.row_ids(step, slot))
                 batch = PackedBatch(step, slot, rows, index == len(self._slots) - 1)
                 if worker is None:
                     self._next_step, self._next_slot = self._position_after(batch)

@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+import math
 import pickle
+from collections import Counter
+from types import SimpleNamespace
 
 import lancedb
 import pyarrow as pa
@@ -10,6 +13,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from lancedb import packed_plan  # noqa: E402
 from lancedb.packed_plan import PackedPlanDataset  # noqa: E402
 from utils import TableServer, mock_remote_tables  # noqa: E402
 
@@ -228,7 +232,7 @@ def test_pins_plan_and_base_versions(tables):
     replanned = PackedPlanDataset(base, plan, rank=0, world_size=4)
     with pytest.raises(ValueError, match="the checkpoint is of plan"):
         replanned.load_state_dict(state)
-    with pytest.raises(ValueError, match="exactly one row for each step"):
+    with pytest.raises(ValueError, match="exactly one row for each slot and step"):
         list(replanned)
 
     # Reading an earlier version takes a handle checked out to it.
@@ -337,11 +341,16 @@ def test_pickle_copies_no_rows_and_keeps_position(tables):
     assert _read(restored) == _expected([0, 1], start=(0, 1))
 
 
-def test_dataloader_workers_keep_the_plan_order(tables):
+# 5 workers neither divide the 4 slots nor are fewer than them.
+@pytest.mark.parametrize("num_workers", [2, 5])
+def test_dataloader_workers_keep_the_plan_order(tables, num_workers):
     _, base, plan = tables
     dataset = PackedPlanDataset(base, plan, rank=0, world_size=1, columns=["id"])
     loader = torch.utils.data.DataLoader(
-        dataset, batch_size=None, num_workers=2, multiprocessing_context="spawn"
+        dataset,
+        batch_size=None,
+        num_workers=num_workers,
+        multiprocessing_context="spawn",
     )
     batches = list(loader)
     assert [
@@ -355,7 +364,10 @@ def test_dataloader_workers_keep_the_plan_order(tables):
     resumed = PackedPlanDataset(base, plan, rank=0, world_size=1, columns=["id"])
     resumed.load_state_dict(state)
     loader = torch.utils.data.DataLoader(
-        resumed, batch_size=None, num_workers=2, multiprocessing_context="spawn"
+        resumed,
+        batch_size=None,
+        num_workers=num_workers,
+        multiprocessing_context="spawn",
     )
     assert [(batch.step, batch.slot) for batch in loader] == [
         (step, slot) for step, slot, _, _ in _expected([0, 1, 2, 3], start=(1, 2))
@@ -388,14 +400,73 @@ def test_enterprise_tables(tables):
         resumed.load_state_dict(state)
         assert _read(resumed) == _expected([2, 3])[3:]
 
-    # The plan is read a block of steps at a time, for this rank's slots only,
-    # and at the pinned version of each table.
+    # The plan is read for this rank's slots only, and at the pinned version of
+    # each table.
     plan_reads = plan_server.query_bodies
     assert plan_reads
     for body in plan_reads:
-        assert "slot = 2" in body["filter"] or "slot = 3" in body["filter"], body
-        assert "step >=" in body["filter"], body
+        assert {slot for slot, _ in _plan_rows_read(plan, body)} <= {2, 3}, body
         assert body.get("version") == plan.version
     assert base_server.takes
     for body in base_server.takes:
         assert body.get("version") == base.version
+
+
+def _plan_rows_read(plan, body):
+    """The (slot, step) rows of the plan that one query to the server selects."""
+    rows = (
+        plan.search()
+        .where(body["filter"])
+        .select(["slot", "step"])
+        .limit(None)
+        .to_arrow()
+    )
+    return list(zip(rows["slot"].to_pylist(), rows["step"].to_pylist()))
+
+
+@pytest.mark.parametrize("num_workers", [1, 2, 3, 5])
+def test_each_plan_row_is_read_once_in_one_query_per_block(
+    tables, monkeypatch, num_workers
+):
+    _, base, plan = tables
+    base_server, plan_server = TableServer(base), TableServer(plan)
+    with mock_remote_tables(base_server, plan_server) as (remote_base, remote_plan):
+        dataset = PackedPlanDataset(
+            remote_base,
+            remote_plan,
+            rank=1,
+            world_size=2,
+            columns=["id"],
+            steps_per_read=2,
+        )
+        streams, reads = [], []
+        for worker_id in range(num_workers):
+            worker = SimpleNamespace(id=worker_id, num_workers=num_workers)
+            monkeypatch.setattr(packed_plan, "get_worker_info", lambda w=worker: w)
+            before = len(plan_server.query_bodies)
+            streams.append(_read(dataset))
+            reads.append(plan_server.query_bodies[before:])
+
+    # A DataLoader takes one batch from each worker in turn.
+    interleaved = [
+        stream[turn]
+        for turn in range(max(map(len, streams)))
+        for stream in streams
+        if turn < len(stream)
+    ]
+    assert interleaved == _expected([2, 3])
+
+    rows_read = Counter(
+        row
+        for worker_reads in reads
+        for body in worker_reads
+        for row in _plan_rows_read(plan, body)
+    )
+    assert rows_read == Counter(
+        (slot, step) for slot in (2, 3) for step in range(NUM_STEPS)
+    )
+    # Without workers, a block of two steps of both slots takes one query.
+    if num_workers == 1:
+        assert len(reads[0]) == math.ceil(NUM_STEPS / 2)
+    for worker_reads in reads:
+        assert len(worker_reads) <= math.ceil(NUM_STEPS / 2)
