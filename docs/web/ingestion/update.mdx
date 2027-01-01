@@ -92,7 +92,8 @@ SDK.
 With LanceDB Embedded, you can also update a field inside a struct by its path, such
 as `info.title`. The other fields of the struct keep their values. This does not work
 for a struct inside a list. When `info` is an embedding source column, updating
-`info.title` also requires every associated vector column. TypeScript enforces this.
+`info.title` also requires every associated vector column. Set the whole vector column,
+not only a field inside it. TypeScript enforces this.
 Python only checks updates of the whole `info` column, so provide the vectors yourself.
 
 For schema changes, see [schema evolution](/management/table#schema). Treat derived
