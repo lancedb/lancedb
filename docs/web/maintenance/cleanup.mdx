@@ -9,6 +9,8 @@ availability:
   enterprise: available
 ---
 
+import { PyEmbeddedAutoCleanup } from '/snippets/auto_cleanup_docs.mdx';
+
 Every write keeps the version before it, which is what makes
 [time travel](/management/table#versioning) possible. Cleanup is what ends
 that: pruning versions older than a retention window, and the files that only
@@ -23,8 +25,25 @@ and table policy; authorized manual cleanup can run while automatic cleanup is d
 
 ## Retention {#retention}
 
-The Embedded examples below keep their existing behavior. For an explicit
-Enterprise job, use [manual cleanup](#enterprise-manual-cleanup).
+In LanceDB Embedded, you can enable automatic cleanup when creating a table:
+
+<CodeGroup>
+  <CodeBlock filename="Python" language="Python" icon="python">
+    {PyEmbeddedAutoCleanup}
+  </CodeBlock>
+</CodeGroup>
+
+The string `auto_cleanup_interval` is the number of versions between cleanup
+attempts, and `auto_cleanup_older_than_secs` is the age threshold in seconds.
+Automatic cleanup is disabled by default. If you set only one option, the
+other defaults to 20 versions or 14 days, respectively. An interval of `"0"`
+disables automatic cleanup even if an age is supplied. An age of `"0"` makes
+older versions eligible immediately, subject to the protections below.
+These creation settings do not change the policy of existing tables.
+
+To run cleanup manually in Embedded, call `optimize()`; its retention setting
+is independent of the automatic policy. For an explicit Enterprise job, use
+[manual cleanup](#enterprise-manual-cleanup).
 
 <CodeGroup>
 ```python Python icon="python"
