@@ -10,7 +10,7 @@ import {
   TimestampMillisecond,
   type Vector,
 } from "apache-arrow";
-import { IntoSql, containsExtendedDate, toSQL } from "../lancedb/util";
+import { IntoSql, needsDestinationType, toSQL } from "../lancedb/util";
 import { arrowVersions } from "./arrow_versions";
 test.each([
   ["string", "'string'"],
@@ -93,6 +93,18 @@ test("toSQL({}) throws on unsupported value type", () => {
   );
 });
 
+test("toSQL checks struct fields recursively against the destination", () => {
+  const point = new Struct([new Field("x", new Int32(), true)]);
+  const type = new Struct([new Field("point", point, true)]);
+  expect(() => toSQL({ typo: null }, type)).toThrow(
+    "Unknown struct field 'typo'",
+  );
+  expect(() => toSQL({ point: { y: undefined } }, type)).toThrow(
+    "Unknown struct field 'y'",
+  );
+  expect(toSQL({ point: null }, type)).toBe("named_struct('point', NULL)");
+});
+
 test("toSQL serializes plain objects as named_struct", () => {
   expect(toSQL({ a: 1, b: "it's", c: true, d: null })).toBe(
     "named_struct('a', 1, 'b', 'it''s', 'c', TRUE, 'd', NULL)",
@@ -138,10 +150,13 @@ test("toSQL passes child types into named_struct for extended dates", () => {
     new Field("id", new Int32(), true),
     new Field("ts", new TimestampMillisecond("UTC"), true),
   ]);
-  expect(containsExtendedDate({ id: 1, ts: extended })).toBe(true);
-  expect(
-    containsExtendedDate({ id: 1, ts: new Date("2024-01-01T00:00:00.000Z") }),
-  ).toBe(false);
+  expect(needsDestinationType({ id: 1, ts: extended })).toBe(true);
+  expect(needsDestinationType([{ id: 1 }])).toBe(true);
+  expect(needsDestinationType(new Date("2024-01-01T00:00:00.000Z"))).toBe(
+    false,
+  );
+  expect(needsDestinationType([])).toBe(false);
+  expect(needsDestinationType(null)).toBe(false);
   expect(toSQL({ id: 1, ts: extended }, structType)).toBe(
     `named_struct('id', 1, 'ts', arrow_cast(${extended.getTime()}, 'Timestamp(Millisecond, Some("UTC"))'))`,
   );

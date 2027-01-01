@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as arrow from "apache-arrow";
 import * as tmp from "tmp";
 import { type IntoSql, type Table, connect } from "../lancedb";
 import {
@@ -23,6 +24,8 @@ import {
   Uint64,
   Utf8,
 } from "../lancedb/arrow";
+
+import { latestArrow } from "./arrow_versions";
 
 describe("Embedded update with Arrow values", () => {
   let tmpDir: tmp.DirResult;
@@ -364,6 +367,36 @@ describe("Embedded update with Arrow values", () => {
   });
 
   describe("plain object struct values", () => {
+    const edge = new Struct([
+      new Field("src", new Utf8(), true),
+      new Field("dst", new Utf8(), true),
+    ]);
+    const item = new Field("item", edge, true);
+    const lists: DataType[] = [new List(item), new FixedSizeList(1, item)];
+    if ("LargeList" in arrow) {
+      lists.push(new latestArrow.LargeList(item));
+    }
+
+    it.each(lists)("checks struct keys before updating %s", async (type) => {
+      const db = await connect(tmpDir.name);
+      const edges = await db.createTable(
+        "edges",
+        [{ links: [{ src: "old", dst: "value" }] }],
+        { schema: new Schema([new Field("links", type)]) },
+      );
+      const version = await edges.version();
+      const read = async () =>
+        (await edges.query().toArray())[0].links.get(0).toJSON();
+      await expect(
+        edges.update({ values: { links: [{ src: "S", label: "L" }] } }),
+      ).rejects.toThrow("Unknown struct field 'label'");
+      expect(await edges.version()).toBe(version);
+      expect(await read()).toEqual({ src: "old", dst: "value" });
+
+      await edges.update({ values: { links: [{ dst: "D", src: "S" }] } });
+      expect(await read()).toEqual({ src: "S", dst: "D" });
+    });
+
     it("updates struct columns with plain objects, nested structs, and lists of structs", async () => {
       const db = await connect(tmpDir.name);
       const itemStruct = new Struct([

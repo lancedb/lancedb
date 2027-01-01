@@ -2243,6 +2243,9 @@ finite elements, and the Arrow vectors that queries return for vector
 and list columns. A vector of dates, times, timestamps, decimals, structs or
 maps is rejected.
 
+Assigning an object replaces the entire struct. Omitted fields become
+null, and unknown fields cause the update to fail, even inside lists.
+
 ##### Parameters
 
 * **opts**: `object` & `Partial`&lt;[`UpdateOptions`](../interfaces/UpdateOptions.md)&gt;
@@ -2258,6 +2261,9 @@ the number of rows updated and the new version number
 
 ```ts
 table.update({where:"x = 2", values:{"vector": [10, 10]}})
+
+// If address has city and street fields, this sets street to null.
+await table.update({ where: "id = 1", values: { address: { city: "Paris" } } });
 ```
 
 #### update(opts)

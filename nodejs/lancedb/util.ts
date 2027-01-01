@@ -40,19 +40,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
-/** Whether the update needs the destination type to serialize an extended date. */
-export function containsExtendedDate(value: unknown): boolean {
+/** Struct keys and extended dates require the destination schema. */
+export function needsDestinationType(value: unknown): boolean {
   if (isDate(value)) {
     const year = Date.prototype.getUTCFullYear.call(value);
     return year < 0 || year > 9999;
   }
   if (Array.isArray(value)) {
-    return value.some(containsExtendedDate);
+    return value.some(needsDestinationType);
   }
-  if (isPlainObject(value)) {
-    return Object.values(value).some(containsExtendedDate);
-  }
-  return false;
+  return isPlainObject(value);
 }
 
 export function toSQL(
@@ -374,10 +371,21 @@ function plainObjectToSql(
       `Unsupported value type: ${typeof value} value: (${Object.prototype.toString.call(value)})`,
     );
   }
+  if (type !== undefined && !DataType.isStruct(type)) {
+    throw new Error("Object update requires a struct destination");
+  }
+  const children = type?.children;
+  if (children !== undefined) {
+    for (const key of ownKeys) {
+      if (!children.some((field) => field.name === key)) {
+        throw new Error(`Unknown struct field '${key}'`);
+      }
+    }
+  }
+  // Some list casts match struct fields by position, including omitted fields.
   const objectKeys =
-    shape !== undefined ? Array.from(shape.fields.keys()) : ownKeys;
-  const children =
-    type !== undefined && DataType.isStruct(type) ? type.children : undefined;
+    children?.map((field) => field.name) ??
+    (shape !== undefined ? Array.from(shape.fields.keys()) : ownKeys);
   const args = objectKeys.flatMap((key) => {
     const childType = children?.find((field) => field.name === key)?.type;
     const childShape = shape?.fields.get(key);
