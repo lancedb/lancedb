@@ -1,0 +1,88 @@
+---
+title: "Automatio"
+sidebarTitle: "Automatio"
+description: "Ask an Automatio agent to store web pages in a LanceDB Embedded table and answer questions from it, with the source URL of every part."
+keywords: ["automatio", "ai agent", "web pages", "full-text search", "rag"]
+---
+
+import {
+  PyAutomatioSearch,
+  PyAutomatioStore,
+} from '/snippets/automatio.mdx';
+
+[Automatio](https://automatio.ai) is a hosted AI agent for automation, coding and research
+that you work with in a chat. It can write and run Python in a project, which is a small
+Linux computer of its own. LanceDB Embedded runs inside that Python process, so the agent can
+keep a searchable library of web pages there without a database server.
+
+Use this when you want to ask questions about the same set of pages more than once. The
+table stays in the project between questions, and each answer can name the page it came
+from. Automatio has no built-in LanceDB connector: the agent installs the `lancedb` package
+and writes the script itself.
+
+You need an [Automatio account](https://automatio.ai). It is free to start, and the agent's
+work uses credits. Full-text search needs no embedding model and no other API key.
+
+## Build a library of pages {#build-a-library-of-pages}
+
+Start a new chat and send a message like this one:
+
+```text
+Build me a small library of web pages that I can ask questions about later. Read these
+three pages: https://docs.lancedb.com/search/full-text-search ,
+https://docs.lancedb.com/search/hybrid-search , https://docs.lancedb.com/search/vector-search .
+In a project, split each page at its headings and store the parts in a LanceDB table
+(LanceDB Embedded, folder library.lancedb in the project) with the columns url, title and
+text, and make a full-text index on text. Then search the table to answer: when should I use
+hybrid search instead of full-text search? Name the url of every part you used. Keep the
+project so we can go on later.
+```
+
+The agent creates the project, downloads the pages, builds the table and answers with the
+URLs of the parts it used. With these three pages, the table had 74 rows.
+
+Naming the folder, the columns and the index in your message gives you a table you can rely
+on later. The rest of the script differs from run to run.
+
+## Ask again later {#ask-again-later}
+
+Stay in the same chat, and tell the agent to use the table it already has:
+
+```text
+Open the existing library.lancedb without rebuilding it, and search it for
+"distance range". Then answer in two sentences with the urls: what is a distance range for?
+```
+
+The table is saved with the project's files, so it is still there after the project restarts.
+Installed Python packages may be gone, and the agent then installs `lancedb` again.
+
+To add a page, send its URL and ask the agent to add its parts to the table.
+
+## Understand the table {#understand-the-table}
+
+These are the LanceDB calls behind such a library, with two short rows in place of real
+pages. The first program stores the parts and creates the full-text index:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyAutomatioStore}
+</CodeBlock>
+
+The second one opens the table again and searches it:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyAutomatioSearch}
+</CodeBlock>
+
+Full-text search matches words. If your questions use other words than the pages, ask the
+agent to add an embedding column and use [hybrid search](/search/hybrid-search). That needs
+an [embedding model](/embedding), which either runs in the project or needs an API key.
+
+<Warning>
+Everyone you invite to the project can read the files in it, including the table. When you
+ask the agent to rebuild or delete the table, it does so without a separate confirmation.
+</Warning>
+
+## Learn more {#learn-more}
+
+- [Full-text search in LanceDB](/search/full-text-search)
+- [Automatio documentation](https://automatio.ai/docs)
