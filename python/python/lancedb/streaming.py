@@ -5192,7 +5192,7 @@ class StreamingDataset(IterableDataset):
                 self._perm_table, self._plan_version, self._plan_branch
             )
         elif self._perm_table is not None:
-            # Read through the query API: an Enterprise plan with a base in
+            # Read in stored order: an Enterprise plan with a base in
             # memory has no to_arrow(), and its scans have no fixed order.
             state["_perm_table"] = (
                 self._perm_table.name,

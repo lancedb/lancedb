@@ -988,13 +988,17 @@ def _is_persisted_plan(table: Table) -> bool:
 
 
 def _plan_rows_in_stored_order(plan: Table) -> pa.Table:
-    """All of a plan's rows, in stored order, read through the query API.
+    """All of a plan's rows, in stored order.
 
     For a plan that has to travel with its rows, as when its base table is in
-    memory and workers rebuild both. An Enterprise scan returns rows in no fixed
-    order, so the rows are sorted by their stored position. ``use_rte(False)``
-    reads the pinned version of the plan, which is all a pin can see.
+    memory and workers rebuild both. An Embedded plan is read with one scan, which
+    already returns rows in stored order. An Enterprise plan is read through the
+    query API: its scans return rows in no fixed order, so the rows are sorted by
+    their stored position, and ``use_rte(False)`` reads the pinned version of the
+    plan, which is all a pin can see.
     """
+    if isinstance(plan, LanceTable):
+        return plan.to_arrow()
     schema = plan.schema
     query = (
         plan.search().select([*schema.names, "_rowoffset"]).use_rte(False).limit(None)
