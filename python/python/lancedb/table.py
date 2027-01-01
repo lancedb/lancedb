@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import logging
+import sys
 import threading
 import deprecation
 import warnings
@@ -152,7 +153,13 @@ from .functions import (
     RefreshColumnResult as RefreshColumnJobResult,
 )
 from .merge import LanceMergeInsertBuilder
-from .pydantic import LanceModel, _model_value_to_arrow_compatible, model_to_dict
+from .pydantic import (
+    LanceModel,
+    _is_arrow_ready,
+    _is_pandas_nat_or_na,
+    _model_value_to_arrow_compatible,
+    model_to_dict,
+)
 from .query import (
     _VECTOR_QUERY_TYPES,
     FullTextOperator,
@@ -3749,7 +3756,45 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
     return value
 
 
+def _without_pandas_nulls(value: Any) -> Any:
+    """``value`` with pandas ``NaT`` and ``NA`` replaced by ``None``.
+
+    Returns ``value`` itself when there is nothing to replace. A tuple stays a
+    tuple, because tuples are the key/value pairs of map columns.
+    """
+    if _is_pandas_nat_or_na(value):
+        return None
+    if isinstance(value, dict):
+        items = [(k, _without_pandas_nulls(v)) for k, v in value.items()]
+        if all(new is value[k] for k, new in items):
+            return value
+        return dict(items)
+    if isinstance(value, (list, tuple)):
+        items = [_without_pandas_nulls(v) for v in value]
+        if all(new is old for new, old in zip(items, value)):
+            return value
+        return tuple(items) if isinstance(value, tuple) else items
+    return value
+
+
+def _replace_pandas_nulls(data: Any) -> Any:
+    """Replace pandas ``NaT`` and ``NA`` in rows given as dicts with ``None``.
+
+    pandas itself writes them as nulls (``DataFrame`` input), but Arrow rejects
+    them in Python rows, e.g. those from ``df.to_dict("records")``, or worse,
+    stores them as a real value. The rows passed in are not modified.
+    """
+    if (
+        "pandas" not in sys.modules
+        or not isinstance(data, list)
+        or _is_arrow_ready(data)
+    ):
+        return data
+    return [_without_pandas_nulls(r) if isinstance(r, dict) else r for r in data]
+
+
 def _serialize_json_values(data: Any, target_schema: Optional[pa.Schema]) -> Any:
+    data = _replace_pandas_nulls(data)
     if target_schema is None:
         return data
     is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
