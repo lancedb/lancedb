@@ -65,6 +65,8 @@ import pyarrow as pa
 from packaging.requirements import Requirement
 from pydantic import (
     AfterValidator,
+    AliasChoices,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
@@ -4257,6 +4259,9 @@ class _SourcePackager:
             cls = type(value)
             if cls.__module__.partition(".")[0] not in ("pydantic", "annotated_types"):
                 return self._captured_source(name, value, builtin=emit_name)
+            if cls is AliasChoices or cls is AliasPath:  # take positional arguments
+                items = value.choices if cls is AliasChoices else value.path
+                return f"{emit_name(cls)}({', '.join(map(emit_value, items))})"
             # Rebuild the object here first, to be sure that it comes out the same.
             if isinstance(value, FieldInfo):
                 # Before 2.11, models that use it add names to `_attributes_set`.

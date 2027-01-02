@@ -4266,6 +4266,70 @@ def test_main_models_keep_type_aliases(tmp_path):
     assert result.stdout.strip() == expected
 
 
+def test_main_models_keep_alias_choices_and_alias_path(tmp_path):
+    """Both take positional arguments, unlike the other parts of a `Field`."""
+    script = tmp_path / "validation_aliases.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from typing import Annotated
+
+            from lancedb import function
+            from pydantic import AliasChoices, AliasPath, BaseModel, Field
+
+            class CustomPath(AliasPath):
+                pass
+
+            Choice = Annotated[int, Field(validation_alias=AliasChoices("a", "b"))]
+            Last = Annotated[int, Field(validation_alias=AliasPath("items", -1))]
+            Nested = Annotated[
+                int,
+                Field(
+                    validation_alias=AliasChoices("direct", AliasPath("deep", 1, "x")),
+                    gt=0,
+                ),
+            ]
+            Custom = Annotated[int, Field(validation_alias=CustomPath("c", 0))]
+
+            class Item(BaseModel):
+                choice: Choice
+                last: Last
+                nested: Nested
+
+            class Unused(BaseModel):
+                custom: Custom
+
+            @function
+            def checked(value: int) -> str:
+                rows = [
+                    {"b": value, "items": [0, 1], "deep": [{}, {"x": 2}]},
+                    {"a": value, "items": [3], "direct": 4},
+                ]
+                return f"{[Item.model_validate(row) for row in rows]} {Unused.__name__}"
+
+            print(checked(7))
+            content = checked.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "\nCustom = " not in source  # a subclass cannot be rebuilt
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_type_aliases_leave_other_globals_alone(tmp_path):
     """A model may never use its aliases, so one that cannot be rebuilt must not stop
     the Function, take the name of another global or send the value of one."""
