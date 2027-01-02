@@ -29,6 +29,7 @@ use super::merge::{
     DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES, MergeFilter, MergeInsertWriteMode,
     validate_merge_source_fields,
 };
+use super::update::ensure_no_stale_embeddings;
 use super::{
     AddDataBuilder, AddDataMode, AddResult, DeleteResult, MergeInsertBuilder, MergeResult,
     NativeTable, Predicate, TableDefinition, UpdateBuilder, UpdateResult, computed_columns,
@@ -182,11 +183,12 @@ impl NativeTable {
                 message: "update predicate must not be empty".into(),
             });
         }
-        let schema = Schema::from(dataset.schema());
+        let schema = Arc::new(Schema::from(dataset.schema()));
         computed_columns::ensure_not_written(
             &schema,
             update.columns.iter().map(|(name, _)| name.as_str()),
         )?;
+        ensure_no_stale_embeddings(&schema, &update.columns)?;
         if !computed_columns::function_bindings(&schema)?.is_empty() {
             return Err(unsupported_option(
                 "UpdateTable",

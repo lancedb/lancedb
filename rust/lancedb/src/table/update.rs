@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{Schema, SchemaRef};
 use lance::dataset::UpdateBuilder as LanceUpdateBuilder;
 use serde::{Deserialize, Serialize};
 
-use super::{BaseTable, NativeTable};
+use super::definition::embedding_columns;
+use super::{BaseTable, NativeTable, computed_columns};
 use crate::Error;
 use crate::Result;
 
@@ -76,6 +78,9 @@ impl UpdateBuilder {
     /// handle is checked out to a specific version, including when a concurrent
     /// checkout lands before the update captures its snapshot. The error is
     /// [`Error::InvalidInput`] on Embedded and [`Error::NotSupported`] on Enterprise.
+    ///
+    /// Also fails on Embedded if the update would leave a stale embedding. See
+    /// [`Table::update`](crate::table::Table::update).
     pub async fn execute(mut self) -> Result<UpdateResult> {
         if self.columns.is_empty() {
             Err(Error::InvalidInput {
@@ -106,10 +111,12 @@ pub(crate) async fn execute_update(
     // 1. Capture one writable snapshot of the dataset
     let dataset = table.dataset.writable_dataset().await?;
     crate::materialized_view::ensure_not_a_view(&table.name, &dataset.schema().metadata, "update")?;
-    super::computed_columns::ensure_not_written(
-        &arrow_schema::Schema::from(dataset.schema()),
+    let schema = Arc::new(Schema::from(dataset.schema()));
+    computed_columns::ensure_not_written(
+        &schema,
         update.columns.iter().map(|(name, _)| name.as_str()),
     )?;
+    ensure_no_stale_embeddings(&schema, &update.columns)?;
 
     // 2. Initialize the Lance Core builder
     let mut builder = LanceUpdateBuilder::new(dataset);
@@ -155,6 +162,36 @@ pub(crate) async fn execute_update(
     })
 }
 
+/// Reject an update that changes an embedding source column but keeps a vector
+/// computed from its old value.
+pub(super) fn ensure_no_stale_embeddings(
+    schema: &SchemaRef,
+    columns: &[(String, String)],
+) -> Result<()> {
+    for embedding in embedding_columns(schema)? {
+        let source = &embedding.source_column;
+        let vector = &embedding.vector_column;
+        // A change of one field also changes the value of its whole column.
+        let updates_source = columns
+            .iter()
+            .any(|(path, _)| computed_columns::root(path) == *source);
+        let updates_vector = columns.iter().any(|(path, _)| {
+            computed_columns::whole_column(path).is_ok_and(|column| column.as_ref() == Some(vector))
+        });
+        // Older versions could drop the vector column and keep its definition.
+        let has_vector = schema.column_with_name(vector).is_some();
+        if updates_source && !updates_vector && has_vector {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Updating embedding source column '{source}' requires updating vector column \
+                     '{vector}' in the same call, because update does not compute embeddings"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::connect;
@@ -162,7 +199,7 @@ mod tests {
     use crate::query::{ExecutableQuery, Select};
     use arrow_array::{
         Array, BooleanArray, Date32Array, FixedSizeListArray, Float32Array, Float64Array,
-        Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray,
         TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, record_batch,
     };
     use arrow_data::ArrayDataBuilder;
@@ -505,5 +542,233 @@ mod tests {
             );
             assert_eq!(table.version().await.unwrap(), version);
         }
+    }
+
+    /// The embedding of `text` into `vector`, as each SDK stores it.
+    const PYTHON_EMBEDDING: (&str, &str) = (
+        "embedding_functions",
+        r#"[{"name": "test", "source_column": "text", "vector_column": "vector", "model": {}}]"#,
+    );
+    const TYPESCRIPT_EMBEDDING: (&str, &str) = (
+        "embedding_functions",
+        r#"[{"name": "test", "sourceColumn": "text", "vectorColumn": "vector", "model": {}}]"#,
+    );
+    const RUST_EMBEDDING: (&str, &str) = (
+        "lancedb::column_definitions",
+        r#"[{"kind": "Physical"}, {"kind": {"Embedding": {"source_column": "text", "dest_column": "vector", "embedding_name": "test"}}}]"#,
+    );
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn update_rejects_embedding_source_without_its_vector(
+        #[values(PYTHON_EMBEDDING, TYPESCRIPT_EMBEDDING, RUST_EMBEDDING)] embedding: (&str, &str),
+        #[values("text", "`text`")] source: &str,
+    ) {
+        let table = create_docs_table(&[embedding]).await;
+
+        let update = table.update().only_if("id = 1").column(source, "'a dog'");
+
+        assert_stale_embedding(&table, update, "text", "vector").await;
+    }
+
+    #[rstest::rstest]
+    #[case("info", "named_struct('title', 'dogs')")]
+    #[case("info.title", "'dogs'")]
+    #[case("`info`.`title`", "'dogs'")]
+    #[tokio::test]
+    async fn update_rejects_struct_embedding_source_without_its_vector(
+        #[case] source: &str,
+        #[case] value: &str,
+    ) {
+        let embedding = PYTHON_EMBEDDING.1.replace("text", "info");
+        let table = create_docs_table(&[(PYTHON_EMBEDDING.0, &embedding)]).await;
+
+        let update = table.update().column(source, value);
+
+        assert_stale_embedding(&table, update, "info", "vector").await;
+    }
+
+    #[tokio::test]
+    async fn update_requires_every_vector_of_an_embedding_source() {
+        // No destination means `<source>_embedding`.
+        let default_vector = RUST_EMBEDDING.1.replace(r#""vector""#, "null");
+        let table =
+            create_docs_table(&[PYTHON_EMBEDDING, (RUST_EMBEDDING.0, &default_vector)]).await;
+
+        let update = table
+            .update()
+            .column("text", "'a dog'")
+            .column("vector", "[0.0, 1.0]");
+
+        assert_stale_embedding(&table, update.clone(), "text", "text_embedding").await;
+        let result = update
+            .column("`text_embedding`", "[0.0, 1.0]")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 2);
+    }
+
+    /// A part of a struct vector column leaves its other fields stale.
+    #[tokio::test]
+    async fn update_requires_the_whole_vector_column() {
+        let embedding = PYTHON_EMBEDDING.1.replace(r#""vector""#, r#""embedding""#);
+        let table = create_docs_table(&[(PYTHON_EMBEDDING.0, &embedding)]).await;
+        let update = table.update().column("text", "'a dog'");
+
+        let partial = update.clone().column("embedding.model", "'v2'");
+
+        assert_stale_embedding(&table, partial, "text", "embedding").await;
+        let result = update
+            .column(
+                "embedding",
+                "named_struct('dense', [0.0, 1.0], 'model', 'v2')",
+            )
+            .execute()
+            .await;
+        assert_eq!(result.unwrap().rows_updated, 2);
+    }
+
+    #[rstest::rstest]
+    #[case::vector_only("vector", "[0.0, 1.0]")]
+    #[case::unrelated_column("id", "id + 1")]
+    #[case::unrelated_field("info.title", "'dogs'")]
+    #[tokio::test]
+    async fn update_allows_columns_that_no_embedding_reads(
+        #[values(PYTHON_EMBEDDING, RUST_EMBEDDING)] embedding: (&str, &str),
+        #[case] column: &str,
+        #[case] value: &str,
+    ) {
+        let table = create_docs_table(&[embedding]).await;
+
+        let result = table.update().column(column, value).execute().await;
+
+        assert_eq!(result.unwrap().rows_updated, 2);
+    }
+
+    #[rstest::rstest]
+    // Old Python tables can store an empty object for no embeddings.
+    #[case::no_embeddings("{}")]
+    // Older versions could drop the vector column and keep its definition.
+    #[case::dropped_vector(
+        r#"[{"name": "test", "source_column": "text", "vector_column": "dropped", "model": {}}]"#
+    )]
+    #[tokio::test]
+    async fn update_allows_source_when_no_vector_can_be_stale(#[case] metadata: &str) {
+        let table = create_docs_table(&[(PYTHON_EMBEDDING.0, metadata)]).await;
+
+        let result = table.update().column("text", "'a dog'").execute().await;
+
+        assert_eq!(result.unwrap().rows_updated, 2);
+    }
+
+    #[rstest::rstest]
+    #[case(PYTHON_EMBEDDING.0, "Invalid embedding_functions metadata")]
+    #[case(RUST_EMBEDDING.0, "Failed to deserialize column definitions")]
+    #[tokio::test]
+    async fn update_rejects_unreadable_embedding_metadata(
+        #[case] key: &str,
+        #[case] expected: &str,
+    ) {
+        let table = create_docs_table(&[(key, "not json")]).await;
+        let version = table.version().await.unwrap();
+
+        let result = table.update().column("text", "'a dog'").execute().await;
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(table.version().await.unwrap(), version);
+    }
+
+    /// The handle may have read its schema before another writer added the
+    /// embedding, so the check must read the version that the update changes.
+    #[tokio::test]
+    async fn update_checks_embeddings_of_the_version_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .read_consistency_interval(Duration::ZERO)
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("docs", docs_batch(&[]))
+            .execute()
+            .await
+            .unwrap();
+        let update = table.update().column("text", "'a dog'");
+        assert!(table.schema().await.unwrap().metadata().is_empty());
+
+        let replacement = conn
+            .create_table("docs", docs_batch(&[RUST_EMBEDDING]))
+            .mode(crate::database::CreateTableMode::Overwrite)
+            .execute()
+            .await
+            .unwrap();
+        let version = replacement.version().await.unwrap();
+
+        // Any read of `table` before this call would refresh the handle.
+        let err = update.execute().await.unwrap_err();
+
+        assert!(err.to_string().contains("vector column 'vector'"), "{err}");
+        assert_eq!(replacement.version().await.unwrap(), version);
+    }
+
+    async fn assert_stale_embedding(
+        table: &crate::Table,
+        update: super::UpdateBuilder,
+        source: &str,
+        vector: &str,
+    ) {
+        let version = table.version().await.unwrap();
+        let err = update.execute().await.unwrap_err();
+        let crate::Error::InvalidInput { message } = &err else {
+            panic!("expected an invalid input error, got {err:?}");
+        };
+        assert!(
+            message.contains(&format!("source column '{source}'"))
+                && message.contains(&format!("vector column '{vector}'")),
+            "{message}"
+        );
+        assert_eq!(table.version().await.unwrap(), version);
+    }
+
+    async fn create_docs_table(metadata: &[(&str, &str)]) -> crate::Table {
+        connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("docs", docs_batch(metadata))
+            .execute()
+            .await
+            .unwrap()
+    }
+
+    fn docs_batch(metadata: &[(&str, &str)]) -> RecordBatch {
+        let vectors = || {
+            let values = Float32Array::from(vec![1.0, 0.0, 1.0, 0.0]);
+            Arc::new(create_fixed_size_list(values, 2).unwrap())
+        };
+        let texts = |value| Arc::new(StringArray::from(vec![value, value])) as Arc<dyn Array>;
+        let structs = |fields: Vec<(&str, Arc<dyn Array>)>| {
+            Arc::new(StructArray::try_from(fields).unwrap()) as Arc<dyn Array>
+        };
+        let columns: Vec<(&str, Arc<dyn Array>)> = vec![
+            ("id", Arc::new(Int32Array::from(vec![1, 2]))),
+            ("text", texts("a cat")),
+            ("info", structs(vec![("title", texts("cats"))])),
+            ("vector", vectors()),
+            ("text_embedding", vectors()),
+            (
+                "embedding",
+                structs(vec![("dense", vectors()), ("model", texts("v1"))]),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let schema = batch.schema().as_ref().clone().with_metadata(metadata);
+        batch.with_schema(Arc::new(schema)).unwrap()
     }
 }

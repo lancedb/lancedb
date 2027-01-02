@@ -571,6 +571,12 @@ impl Table {
     /// you are updating many rows (with different ids) then you will get
     /// better performance with a single [`merge_insert`] call instead of
     /// repeatedly calling this method.
+    ///
+    /// This method does not compute embeddings. On Embedded tables, an update of
+    /// an embedding source column must also set every vector column computed from
+    /// it. Otherwise it fails with [`Error::InvalidInput`] before it writes any
+    /// rows. This method does not check that on Enterprise tables, so set the
+    /// vector columns there too.
     pub fn update(&self) -> UpdateBuilder {
         UpdateBuilder::new(self.inner.clone())
     }

@@ -258,6 +258,41 @@ async fn test_schema_evolution_preserves_native_embeddings(
     Ok(())
 }
 
+#[rstest::rstest]
+#[case(Some("embeddings"), "embeddings")]
+#[case(None, "text_embedding")]
+#[tokio::test]
+async fn test_update_rejects_stale_native_embeddings(
+    #[case] dest_column: Option<&str>,
+    #[case] vector_column: &str,
+) -> Result<()> {
+    let tempdir = tempfile::tempdir().unwrap();
+    let uri = tempdir.path().to_str().unwrap();
+    let db = connect(uri).execute().await?;
+    db.embedding_registry()
+        .register("embed_fun", Arc::new(MockEmbed::new("embed_fun".into(), 2)))?;
+    db.create_table("test", create_some_records()?)
+        .add_embedding(EmbeddingDefinition::new("text", "embed_fun", dest_column))?
+        .execute()
+        .await?;
+
+    // The check must not require the embedding function to be loaded.
+    let unregistered_db = connect(uri).execute().await?;
+    let table = unregistered_db.open_table("test").execute().await?;
+    let version = table.version().await?;
+    let update = table.update().column("text", "'goodbye world'");
+    let err = update.clone().execute().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidInput { message } if message.contains(vector_column)),
+        "got {err:?}"
+    );
+    assert_eq!(table.version().await?, version);
+
+    let result = update.column(vector_column, "[2.0, 2.0]").execute().await?;
+    assert_eq!(result.rows_updated, 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_no_func_in_registry() -> Result<()> {
     let tempdir = tempfile::tempdir().unwrap();
