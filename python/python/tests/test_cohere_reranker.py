@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from lancedb.rerankers import CohereReranker
@@ -66,6 +67,58 @@ def test_cohere_single_mode_handles_missing_and_present_score_columns(
         top_n=None,
         model="rerank-english-v3.0",
     )
+
+
+@pytest.mark.parametrize("text_type", [pa.string(), pa.large_string()])
+def test_cohere_run_end_encoded_documents(mock_cohere, text_type):
+    text = pc.run_end_encode(pa.array(["skip", "first", None, None, "last"], text_type))
+    docs = pa.chunked_array([text.slice(1, 2), text.slice(3)])
+    field = pa.field("text", docs.type, metadata={b"source": b"body"})
+    schema = pa.schema([field, pa.field("_rowid", pa.uint64())])
+    candidates = pa.table({"text": docs, "_rowid": [1, 2, 3, 4]}, schema=schema)
+    reranker = CohereReranker(api_key="test-key")
+
+    result = reranker.rerank_vector("query", candidates)
+
+    assert mock_cohere.client.rerank.call_args.kwargs["documents"] == ["first", "last"]
+    assert result["_rowid"].to_pylist() == [4, 1]
+    assert result["text"].to_pylist() == ["last", "first"]
+    assert result.schema.field("text").equals(
+        field.with_type(text_type), check_metadata=True
+    )
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.2])
+
+
+@pytest.mark.parametrize("return_score", ["all", "relevance"])
+def test_cohere_run_end_encoded_hybrid_documents(mock_cohere, return_score):
+    text = pc.run_end_encode(pa.array(["first", None, "last"]))
+    vector = pa.table(
+        {"body": text.slice(0, 2), "_rowid": [1, 2], "_distance": [0.1, 0.2]}
+    )
+    fts = pa.table({"body": text.slice(1), "_rowid": [2, 3], "_score": [0.9, 0.8]})
+    reranker = CohereReranker(
+        api_key="test-key", column="body", return_score=return_score
+    )
+
+    result = reranker.rerank_hybrid("query", vector, fts)
+
+    assert mock_cohere.client.rerank.call_args.kwargs["documents"] == ["first", "last"]
+    assert result["_rowid"].to_pylist() == [3, 1]
+    if return_score == "all":
+        assert result["_distance"].to_pylist() == [None, 0.1]
+        assert result["_score"].to_pylist() == [0.8, None]
+
+
+def test_cohere_run_end_encoded_nulls_skip_request(mock_cohere):
+    mock_cohere.client.rerank.return_value = SimpleNamespace(results=[])
+    text = pc.run_end_encode(pa.array([None, None], type=pa.string()))
+    reranker = CohereReranker(api_key="test-key")
+
+    result = reranker.rerank_fts("query", pa.table({"text": text}))
+
+    mock_cohere.client.rerank.assert_not_called()
+    assert result.num_rows == 0
+    assert result.schema.field("_relevance_score").type == pa.float32()
 
 
 @pytest.mark.parametrize("explicit_key", [None, "", "   "])

@@ -21,6 +21,16 @@ from .util import vector_results_to_tables
 ARROW_VERSION = Version(pa.__version__)
 
 
+def _decode_run_end_documents(table: pa.Table, column: str) -> pa.Table:
+    # Nulls live in the run values, and Arrow cannot filter or take rows
+    # from a run-end encoded column. Decode only the documents.
+    index = table.schema.get_field_index(column)
+    if index < 0 or not pa.types.is_run_end_encoded(table.field(index).type):
+        return table
+    docs = pc.run_end_decode(table.column(index))
+    return table.set_column(index, table.field(index).with_type(docs.type), docs)
+
+
 class Reranker(ABC):
     @classmethod
     def _cached_property_names(cls) -> tuple[str, ...]:
@@ -107,6 +117,7 @@ class Reranker(ABC):
     def _filter_null_documents(results: pa.Table, column: str) -> pa.Table:
         if not len(results):
             return results
+        results = _decode_run_end_documents(results, column)
         docs = results[column]
         if pa.types.is_dictionary(docs.type) and any(
             chunk.dictionary.null_count for chunk in docs.chunks
@@ -298,6 +309,11 @@ class Reranker(ABC):
         self, vector_results: pa.Table, fts_results: pa.Table
     ) -> pa.Table:
         """Stack the vector results on the FTS results."""
+        # Hybrid rerankers select rows during deduplication, before scoring.
+        column = getattr(self, "column", None)
+        if isinstance(column, str):
+            vector_results = _decode_run_end_documents(vector_results, column)
+            fts_results = _decode_run_end_documents(fts_results, column)
         combined = pa.concat_tables(
             [
                 self._drop_relevance_scores(table)
