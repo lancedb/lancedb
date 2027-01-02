@@ -56,11 +56,20 @@ Initialize the OAuth provider.
     Function to fetch new tokens. Should return object with 'accessToken' and optionally 'expiresIn'.
 
 * **refreshBufferSeconds**: `number` = `300`
-    Seconds before expiry to refresh token. Default 300 (5 minutes).
+    How many seconds before expiry to refresh
+    the token. Must be finite and non-negative. Defaults to 300 (5 minutes).
 
 #### Returns
 
 [`OAuthHeaderProvider`](OAuthHeaderProvider.md)
+
+#### Throws
+
+`TypeError` if `tokenFetcher` is not a function.
+
+#### Throws
+
+`RangeError` if `refreshBufferSeconds` is not a finite, non-negative number.
 
 #### Overrides
 
