@@ -41,8 +41,8 @@ use crate::table::{AnyQuery, BaseTable};
 
 use super::{
     FreshnessHeaders, FreshnessState, QUERY_SNAPSHOT_HEADER, ReadSnapshot, RemoteTable,
-    VERSION_HEADER, check_query_snapshot_response, freshness_headers_snapshot,
-    query_response_snapshot, valid_query_snapshot_identity,
+    VERSION_HEADER, check_planned_snapshot_response, check_query_snapshot_response,
+    freshness_headers_snapshot, query_response_snapshot, valid_query_snapshot_identity,
 };
 
 // The Cloud route rejects larger row-id lists. Its separate 64 MiB byte limit
@@ -183,6 +183,7 @@ struct TableBlobRangeRequester<S: HttpSend> {
     branch: Option<String>,
     source_uri: Option<String>,
     expected_query_snapshot: Option<String>,
+    planned_query_snapshot: Option<String>,
     require_version_echo: bool,
     source_commit_micros: Option<u64>,
     row_is_address: bool,
@@ -243,6 +244,7 @@ impl<S: HttpSend> BlobRangeRequester for TableBlobRangeRequester<S> {
         if response.status().is_success() || response.status() == StatusCode::RANGE_NOT_SATISFIABLE
         {
             check_query_snapshot_response(self.expected_query_snapshot.as_deref(), &response)?;
+            check_planned_snapshot_response(self.planned_query_snapshot.as_deref(), &response)?;
             if self.require_version_echo {
                 let expected = version.expect("a guarded Blob range has a pinned version");
                 let actual = blob_response_version(&response, &request_id)?;
@@ -397,7 +399,7 @@ impl RemoteBlobFile {
         }
         let bytes = tokio::select! {
             _ = closed => return Err(lance_core::Error::invalid_input("blob file is already closed")),
-            result = self.requester.read_blob_range(range, self.version, self.size) => result.map_err(remote_blob_error)?,
+            result = self.requester.read_blob_range(range, self.version, self.size) => result.map_err(remote_blob_read_error)?,
         };
         self.ensure_open()?;
         Ok(bytes)
@@ -614,6 +616,15 @@ fn remote_blob_error(error: impl std::fmt::Display) -> lance_core::Error {
     lance_core::Error::io(format!("remote blob read failed: {error}"))
 }
 
+/// Keeps the type of an error that says the table was replaced, so that callers
+/// can tell it from a failed request.
+fn remote_blob_read_error(error: Error) -> lance_core::Error {
+    match error {
+        error @ Error::SnapshotVerification { .. } => lance_core::Error::external(error.into()),
+        error => remote_blob_error(error),
+    }
+}
+
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.strip_prefix("bytes ")?;
     let (range, total) = value.split_once('/')?;
@@ -810,6 +821,7 @@ struct BlobLocationsContext<S: HttpSend> {
     source_commit_micros: Option<u64>,
     row_is_address: bool,
     expected_query_snapshot: Option<String>,
+    planned_query_snapshot: Option<String>,
     freshness: Option<FreshnessHeaders>,
 }
 
@@ -905,10 +917,11 @@ impl<S: HttpSend> BlobLocationsContext<S> {
                 .as_ref()
                 .is_some_and(|expected| fresh.identity.as_ref() != Some(expected))
             {
-                return Err(Error::InvalidInput {
-                    message:
-                        "blob_locations returned a different identity from the cached snapshot"
-                            .into(),
+                return Err(Error::SnapshotVerification {
+                    message: "blob_locations returned a different identity from the cached \
+                              snapshot: the table was dropped and created again, or is now \
+                              stored at a different location"
+                        .into(),
                 });
             }
             if let Some((previous_offset, previous_size)) = previous_offset_and_size
@@ -1047,6 +1060,7 @@ impl<S: HttpSend> BlobLocationsContext<S> {
             &request_id,
             self.version,
             self.expected_query_snapshot.as_deref(),
+            self.planned_query_snapshot.as_deref(),
         )?;
 
         let body = response.text().await.err_to_http(request_id.clone())?;
@@ -1126,8 +1140,10 @@ fn blob_location_snapshot(
     request_id: &str,
     expected_version: Option<u64>,
     expected_identity: Option<&str>,
+    planned_identity: Option<&str>,
 ) -> Result<(u64, String)> {
     check_query_snapshot_response(expected_identity, response)?;
+    check_planned_snapshot_response(planned_identity, response)?;
     let version = response
         .headers()
         .get(&VERSION_HEADER)
@@ -2492,6 +2508,7 @@ impl<S: HttpSend> RemoteTable<S> {
         // Do not decode or accept any payload before establishing/verifying the
         // identity. A later partition can never replace the original expectation.
         check_query_snapshot_response(identity.as_deref(), &response)?;
+        check_planned_snapshot_response(self.planned_query_snapshot.as_deref(), &response)?;
         if identity.is_none() {
             let actual = response.headers().get(super::QUERY_SNAPSHOT_HEADER)
                 .and_then(|value| value.to_str().ok())
@@ -3298,6 +3315,7 @@ impl<S: HttpSend> RemoteTable<S> {
             &request_id,
             snapshot.read.version,
             snapshot.identity.as_deref(),
+            self.planned_query_snapshot.as_deref(),
         );
         let body = response.bytes().await.err_to_http(request_id.clone())?;
         let invalid = |message: String| Error::Http {
@@ -3603,6 +3621,7 @@ impl<S: HttpSend> RemoteTable<S> {
             source_commit_micros: source.map(|source| source.committed_at_micros),
             row_is_address: source.is_some_and(|source| source.row_is_address),
             expected_query_snapshot: identity,
+            planned_query_snapshot: self.planned_query_snapshot.clone(),
             freshness,
         }
     }
@@ -3692,6 +3711,7 @@ impl<S: HttpSend> RemoteTable<S> {
             branch: source.map_or_else(|| self.branch.clone(), |source| source.branch.clone()),
             source_uri: source.map(|source| source.uri.clone()),
             expected_query_snapshot: identity,
+            planned_query_snapshot: self.planned_query_snapshot.clone(),
             require_version_echo,
             source_commit_micros: source.map(|source| source.committed_at_micros),
             row_is_address: source.is_some_and(|source| source.row_is_address),
@@ -7277,6 +7297,124 @@ mod tests {
             calls.lock().unwrap()[10].0,
             "/v1/table/other_table/blob_locations/"
         );
+    }
+
+    /// Cached locations of a table do not mix with those of its replacement.
+    #[tokio::test]
+    async fn cached_blob_locations_of_a_recreated_table_are_rejected() {
+        let identity = Arc::new(StdMutex::new(SNAPSHOT_A));
+        let served = identity.clone();
+        let table = RemoteTable::new_mock_with_version_and_config(
+            "my_table".into(),
+            move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                let items: Vec<_> = body["row_ids"].as_array().unwrap().iter().map(|_| {
+                    serde_json::json!({"kind": "presigned", "source_index": 0, "offset": 2, "size": 4})
+                }).collect();
+                http::Response::builder()
+                    .status(200)
+                    .header(VERSION_HEADER, "7")
+                    .header(QUERY_SNAPSHOT_HEADER, *served.lock().unwrap())
+                    .body(serde_json::json!({
+                        "sources": [{"url": "https://objects.example/shared.blob", "expires_at_unix_secs": 4102444800u64}],
+                        "items": items,
+                    }).to_string().into_bytes())
+                    .unwrap()
+            },
+            Some(Version::new(1, 15, 0)),
+            crate::remote::ClientConfig::default(),
+        );
+        let source = descriptor_for_refresh_harness().source;
+        let context =
+            table.blob_locations_context("image", Some(7), None, Some(&source), None, None);
+        context.resolve(&[10], false).await.unwrap();
+        *identity.lock().unwrap() = SNAPSHOT_B;
+        let error = context.resolve(&[10, 11], false).await.err().unwrap();
+        assert!(
+            matches!(error, Error::SnapshotVerification { .. }),
+            "{error}"
+        );
+    }
+
+    /// A handle planned against a snapshot trusts blob responses that do not say
+    /// what they read, unless it is strict, but never ones that name another.
+    #[rstest::rstest]
+    #[case::same(Some(SNAPSHOT_A), true, true)]
+    #[case::omitted(None, true, false)]
+    #[case::recreated(Some(SNAPSHOT_B), false, false)]
+    #[tokio::test]
+    async fn planned_blob_reads_compare_the_reported_snapshot(
+        #[case] reported: Option<&'static str>,
+        #[case] default_reads: bool,
+        #[case] strict_reads: bool,
+    ) {
+        use crate::table::{BaseTable, SnapshotId};
+
+        let table = RemoteTable::new_mock_with_version_and_config(
+            "my_table".into(),
+            move |request| {
+                let mut response = if request.url().path().ends_with("/bytes") {
+                    range_response(&request, PAYLOAD)
+                } else {
+                    assert_eq!(request.url().path(), "/v1/table/my_table/fetch_blobs/");
+                    let blobs = LargeBinaryArray::from(vec![Some(PAYLOAD)]);
+                    let batch =
+                        RecordBatch::try_from_iter([("image", Arc::new(blobs) as Arc<dyn Array>)])
+                            .unwrap();
+                    let mut body = Vec::new();
+                    let mut writer =
+                        arrow_ipc::writer::FileWriter::try_new(&mut body, &batch.schema()).unwrap();
+                    writer.write(&batch).unwrap();
+                    writer.finish().unwrap();
+                    drop(writer);
+                    http::Response::builder().status(200).body(body).unwrap()
+                };
+                if let Some(identity) = reported {
+                    let identity = header::HeaderValue::from_static(identity);
+                    response
+                        .headers_mut()
+                        .insert(QUERY_SNAPSHOT_HEADER, identity);
+                }
+                response
+            },
+            Some(Version::new(1, 15, 0)),
+            crate::remote::ClientConfig::default(),
+        );
+        let id = SnapshotId {
+            identity: SNAPSHOT_A.into(),
+            commit: None,
+        };
+        for (strict, reads) in [(false, default_reads), (true, strict_reads)] {
+            let pinned = table.require_snapshot(7, &id, strict).await.unwrap();
+            let pinned = pinned
+                .as_any()
+                .downcast_ref::<RemoteTable<crate::remote::client::test_utils::MockSender>>()
+                .unwrap();
+            let requester = pinned.blob_range_requester_with_source(
+                "image",
+                10,
+                &pinned.snapshot_read_state().await,
+                None,
+            );
+            let range = requester
+                .request_range(0..4, RangeRequestMode::DataRead, None)
+                .await
+                .map(|_| ());
+            let blobs = pinned.fetch_blobs_impl("image", &[10]).await.map(|_| ());
+            for result in [range, blobs] {
+                match result {
+                    Ok(()) => assert!(reads, "strict={strict}"),
+                    Err(error) => {
+                        assert!(
+                            matches!(error, Error::SnapshotVerification { .. }),
+                            "{error}"
+                        );
+                        assert!(!reads, "strict={strict}: {error}");
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

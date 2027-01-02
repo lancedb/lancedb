@@ -591,6 +591,26 @@ class PermutationBuilder:
         self._async.use_scalar_index(enabled)
         return self
 
+    def strict_snapshot(self, enabled: bool = True) -> "PermutationBuilder":
+        """
+        Require every response to confirm which snapshot of the table it read.
+
+        A permutation is always planned against one version of the table, and
+        building it raises
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        if a server reports that the table was dropped and created again. By
+        default, a server that does not report which snapshot it read is trusted
+        to have read that version. With ``strict_snapshot()``, that is an error
+        too, and so is a table whose snapshots cannot be identified, such as one
+        in memory.
+
+        This applies to building. To read strictly as well, pass
+        ``strict_snapshot=True`` to
+        [Permutation.from_tables][lancedb.permutation.Permutation.from_tables].
+        """
+        self._async.strict_snapshot(enabled)
+        return self
+
     def persist(
         self,
         db: "DBConnection",
@@ -708,6 +728,9 @@ class Permutations:
         The base table that the permutations are based on.
     permutation_table: LanceTable
         The permutation table that defines the splits.
+    strict_snapshot: bool
+        Whether reads of every split are strict. See
+        [from_tables][lancedb.permutation.Permutation.from_tables].
     split_names: list[str]
         The names of the splits.
     split_dict: dict[str, int]
@@ -738,8 +761,15 @@ class Permutations:
     {'train': 0, 'test': 1}
     """
 
-    def __init__(self, base_table: Table, permutation_table: LanceTable):
+    def __init__(
+        self,
+        base_table: Table,
+        permutation_table: LanceTable,
+        *,
+        strict_snapshot: bool = False,
+    ):
         self.base_table = base_table
+        self.strict_snapshot = strict_snapshot
         if _is_persisted_plan(permutation_table):
             permutation_table = permutation_table._pin_current_snapshot()
         self.permutation_table = permutation_table
@@ -776,7 +806,12 @@ class Permutations:
         """
         Get a permutation by index.
         """
-        return Permutation.from_tables(self.base_table, self.permutation_table, index)
+        return Permutation.from_tables(
+            self.base_table,
+            self.permutation_table,
+            index,
+            strict_snapshot=self.strict_snapshot,
+        )
 
     def __getitem__(self, name: Union[str, int]) -> "Permutation":
         if isinstance(name, str):
@@ -813,6 +848,8 @@ class Permutations:
             state["permutation_table"] = connect("memory://").create_table(
                 "permutation", plan
             )
+        # Absent from pickles written by earlier releases.
+        state.setdefault("strict_snapshot", False)
         self.__dict__.update(state)
 
     def __copy__(self) -> "Permutations":
@@ -1000,6 +1037,18 @@ def _extract_plan_base_pin(
         except UnicodeDecodeError:
             base_branch = None
     return base_version, base_branch
+
+
+def _extract_plan_base_snapshot(
+    perm_table: Table,
+) -> Optional[tuple[str, Optional[str]]]:
+    """Read what identifies the commit of the pinned version, if it was recorded."""
+    metadata = dict(perm_table.schema.metadata or {})
+    identity = metadata.get(b"base_snapshot")
+    if identity is None:
+        return None
+    commit = metadata.get(b"base_commit")
+    return identity.decode(), commit.decode() if commit is not None else None
 
 
 def _table_to_pickle_state(
@@ -1320,7 +1369,8 @@ def _rebase_plan(permutation_data: pa.Table, base_table: Table) -> pa.Table:
     metadata = dict(permutation_data.schema.metadata or {})
     if metadata.pop(b"base_version", None) is None:
         return permutation_data
-    metadata.pop(b"base_branch", None)
+    for key in (b"base_branch", b"base_snapshot", b"base_commit"):
+        metadata.pop(key, None)
     if _is_window_plan(permutation_data.schema):
         metadata[b"base_version"] = str(base_table.version).encode()
     return permutation_data.replace_schema_metadata(metadata)
@@ -1420,6 +1470,8 @@ class Permutation:
         _plan_metadata: Optional[dict[bytes, bytes]] = None,
         _plan_version: Optional[int] = None,
         _plan_branch: Optional[str] = None,
+        _strict_snapshot: bool = False,
+        _base_snapshot: Optional[tuple] = None,
     ):
         """
         Internal constructor.  Use
@@ -1445,6 +1497,10 @@ class Permutation:
         self._plan_metadata = _plan_metadata
         self._plan_version = _plan_version
         self._plan_branch = _plan_branch
+        self._strict_snapshot = _strict_snapshot
+        # The snapshot that an identity permutation reads, if anything identifies
+        # it. Permutation tables record it themselves.
+        self._base_snapshot = _base_snapshot
         if _reader is None:
             _reader = LOOP.run(self._build_reader())
         self.reader: PermutationReader = _reader
@@ -1452,7 +1508,11 @@ class Permutation:
 
     async def _build_reader(self) -> PermutationReader:
         reader = await PermutationReader.from_tables(
-            self.base_table, self.permutation_table, self.split
+            self.base_table,
+            self.permutation_table,
+            self.split,
+            strict_snapshot=self._strict_snapshot,
+            _base_snapshot=self._base_snapshot,
         )
         if self.offset is not None:
             reader = await reader.with_offset(self.offset)
@@ -1632,7 +1692,11 @@ class Permutation:
         Reads the table's selected version in storage order.
 
         The permutation pins that version at construction and keeps it across
-        table writes and worker restarts.
+        table writes and worker restarts. Reads raise
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        if the table is found to have been dropped and created again since. If a
+        namespace runs the queries (``QueryTable`` pushdown) and a branch was
+        deleted and recreated, they raise a ``RuntimeError`` instead.
         """
         return Permutation.from_tables(table, None, None)
 
@@ -1642,6 +1706,8 @@ class Permutation:
         base_table: Table,
         permutation_table: Optional[Table] = None,
         split: Optional[Union[str, int]] = None,
+        *,
+        strict_snapshot: bool = False,
     ) -> "Permutation":
         """
         Creates a permutation from the given base table and permutation table.
@@ -1656,6 +1722,20 @@ class Permutation:
 
         The split parameter identifies which split to use.  If no split is provided
         then the first split will be used.
+
+        Reads use the version of the base table that the permutation was built for,
+        and raise
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        if the table is found to have been dropped and created again, or to be
+        stored at a different location.  By default, a server that does not report
+        which snapshot it read, for example during a rolling upgrade, is trusted to
+        have read that version.  With ``strict_snapshot=True``, that is an error
+        too, and so is a permutation table that does not record the snapshot, such
+        as one built by an earlier release or from a table in memory, or that was
+        built from a table opened directly and is read through a server, or the
+        other way round.  The setting is kept when the
+        permutation is pickled, so DataLoader workers use it too.  It requires a
+        permutation table.
         """
         assert base_table is not None, "base_table is required"
         persisted_plan = permutation_table is not None and _is_persisted_plan(
@@ -1714,7 +1794,10 @@ class Permutation:
 
         async def do_from_tables():
             reader = await PermutationReader.from_tables(
-                base_table, permutation_table, split
+                base_table,
+                permutation_table,
+                split,
+                strict_snapshot=strict_snapshot,
             )
             schema = await reader.output_schema(None)
             initial_selection = {name: name for name in schema.names}
@@ -1729,6 +1812,8 @@ class Permutation:
                 _plan_metadata=plan_metadata,
                 _plan_version=plan_version,
                 _plan_branch=plan_branch,
+                _strict_snapshot=strict_snapshot,
+                _base_snapshot=await reader._identity_snapshot(),
             )
 
         return LOOP.run(do_from_tables())
@@ -1777,6 +1862,14 @@ class Permutation:
         elif self.permutation_table is not None:
             permutation_data = self.permutation_table.to_arrow()
 
+        base_snapshot = self._base_snapshot
+        if self.reader is not None and self._pid == os.getpid():
+            # A reader that was built on first use identified the snapshot then.
+            async def do_identity_snapshot():
+                return await self.reader._identity_snapshot()
+
+            base_snapshot = LOOP.run(do_identity_snapshot())
+
         common = {
             "base_table_name": self.base_table.name,
             "split": self.split,
@@ -1787,6 +1880,8 @@ class Permutation:
             "offset": self.offset,
             "limit": self.limit,
             "connection_factory": self.connection_factory,
+            "strict_snapshot": self._strict_snapshot,
+            "base_snapshot": base_snapshot,
             "shared_rows": self._shared_rows,
         }
         if permutation_table_state is not None:
@@ -1864,6 +1959,9 @@ class Permutation:
         self._plan_metadata = plan_metadata
         self._plan_version = plan_version
         self._plan_branch = plan_branch
+        # Absent from pickles written by earlier releases.
+        self._strict_snapshot = state.get("strict_snapshot", False)
+        self._base_snapshot = state.get("base_snapshot")
         self.split = state["split"]
         self.selection = state["selection"]
         self.batch_size = state["batch_size"]

@@ -6277,6 +6277,9 @@ class Table(ABC):
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray:
         """Materialize row-specific byte ranges from a blob column.
 
@@ -6304,6 +6307,24 @@ class Table(ABC):
         reads. Both protocols read one exact branch and version without changing
         the table's checkout. Errors from an advertised endpoint propagate without
         switching protocols. The final output occupies memory.
+
+        On remote tables, pass ``version`` and ``snapshot_identity`` together to
+        read the snapshot that a query read. The read fails if the server has
+        another one, even at the same version, as after the table was dropped and
+        created again. The error is a
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError].
+        Both are in the schema metadata of the query result:
+
+        ```python
+        hits = table.search().with_row_id(True).select(["id"]).to_arrow()
+        metadata = hits.schema.metadata
+        table.fetch_blob_ranges(
+            "image",
+            [(row_id, 0, 16) for row_id in hits["_rowid"].to_pylist()],
+            version=int(metadata[b"lancedb:query_version"]),
+            snapshot_identity=metadata[b"lancedb:query_snapshot"].decode(),
+        )
+        ```
         """
 
     @abstractmethod
@@ -8665,8 +8686,18 @@ class LanceTable(Table):
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
+        return LOOP.run(
+            self._table.fetch_blob_ranges(
+                column,
+                requests,
+                version=version,
+                snapshot_identity=snapshot_identity,
+            )
+        )
 
     def fetch_blob_files(
         self,
@@ -10223,7 +10254,7 @@ class LanceTable(Table):
     def _capture_snapshot_selectors(
         self, pinned_version: Optional[int] = None
     ) -> tuple[Optional[str], Optional[int], Optional[tuple]]:
-        """Capture outgoing selectors and branch identity atomically.
+        """Capture outgoing selectors and snapshot identity atomically.
 
         Returns ``(branch, version, guard)`` from one native
         dataset-state sample, so a concurrent checkout cannot tear
@@ -10232,9 +10263,9 @@ class LanceTable(Table):
         guard must be validated with `_validate_snapshot_branch_guard`
         after the namespace response returns, rejecting a replacement
         that lands mid-request before rows or a count are exposed.
-        The guard is None for live reads and for main. When native
+        The guard is None for live reads. When native
         bindings are absent (Enterprise), the Python pin mirror
-        supplies the selectors and no local branch identity exists to
+        supplies the selectors and no local snapshot identity exists to
         guard.
         """
         capture = getattr(self._table, "_capture_snapshot_selectors", None)
@@ -10285,7 +10316,7 @@ class LanceTable(Table):
         return branch, version, None, _bounded_count_column(self.schema)
 
     def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
-        """Reject a branch replacement that landed during a request."""
+        """Reject a branch or table replacement that landed during a request."""
         if guard is None:
             return
         validate = getattr(self._table, "_validate_snapshot_branch_guard", None)
@@ -10320,7 +10351,7 @@ class LanceTable(Table):
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        # Selectors and branch identity come from one atomic capture:
+        # Selectors and snapshot identity come from one atomic capture:
         # a forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation,
         # and sampling the two separately would let a concurrent
@@ -11964,7 +11995,7 @@ class AsyncTable:
     async def _capture_snapshot_selectors(
         self, pinned_version: Optional[int] = None
     ) -> tuple[Optional[str], Optional[int], Optional[tuple]]:
-        """Capture outgoing selectors and branch identity atomically.
+        """Capture outgoing selectors and snapshot identity atomically.
 
         Returns ``(branch, version, guard)`` from one native
         dataset-state sample, so a concurrent checkout cannot tear
@@ -11973,9 +12004,9 @@ class AsyncTable:
         guard must be validated with `_validate_snapshot_branch_guard`
         after the namespace response returns, rejecting a replacement
         that lands mid-request before rows or a count are exposed.
-        The guard is None for live reads and for main. When native
+        The guard is None for live reads. When native
         bindings are absent (Enterprise), the Python pin mirror
-        supplies the selectors and no local branch identity exists to
+        supplies the selectors and no local snapshot identity exists to
         guard.
         """
         capture = getattr(self._inner, "_capture_snapshot_selectors", None)
@@ -12032,7 +12063,7 @@ class AsyncTable:
         return branch, version, None, _bounded_count_column(await self.schema())
 
     async def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
-        """Reject a branch replacement that landed during a request."""
+        """Reject a branch or table replacement that landed during a request."""
         if guard is None:
             return
         validate = getattr(self._inner, "_validate_snapshot_branch_guard", None)
@@ -13822,7 +13853,7 @@ class AsyncTable:
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        # Selectors and branch identity come from one atomic capture:
+        # Selectors and snapshot identity come from one atomic capture:
         # a forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation,
         # and sampling the two separately would let a concurrent
@@ -15361,13 +15392,18 @@ class AsyncTable:
         self,
         column: str,
         requests: Sequence[Sequence[int]],
+        *,
+        version: Optional[int] = None,
+        snapshot_identity: Optional[str] = None,
     ) -> pa.LargeBinaryArray:
         """Materialize row-specific byte ranges.
 
         See [Table.fetch_blob_ranges][lancedb.table.Table.fetch_blob_ranges].
         """
         normalized = _normalize_blob_range_requests(requests)
-        return await self._inner.fetch_blob_ranges(column, normalized)
+        return await self._inner.fetch_blob_ranges(
+            column, normalized, version=version, snapshot_identity=snapshot_identity
+        )
 
     async def fetch_blob_files(
         self,

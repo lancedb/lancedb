@@ -312,6 +312,7 @@ export {
   PaginationError,
   RetryError,
   SchemaError,
+  SnapshotVerificationError,
   SqlError,
   TableAlreadyExistsError,
   TableCorruptedError,

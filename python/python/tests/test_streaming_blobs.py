@@ -13,7 +13,11 @@ from contextlib import closing, contextmanager
 import lancedb
 import pyarrow as pa
 import pytest
-from lancedb.exceptions import BlobSourceChangedError, BlobSourceNotFoundError
+from lancedb.exceptions import (
+    BlobSourceChangedError,
+    BlobSourceNotFoundError,
+    SnapshotVerificationError,
+)
 from lancedb.permutation import permutation_builder
 from utils import TableServer, mock_remote_table
 
@@ -565,21 +569,43 @@ def test_changed_file_stops_with_shared_rows(table, mode):
 
 
 @pytest.mark.parametrize("mode", ALL_MODES)
-def test_changed_file_in_fetch_stops_without_refetching(table, monkeypatch, mode):
+def test_recreated_table_found_by_the_transform_always_stops(table, mode):
+    """A transform can fetch bytes itself, for example with ``fetch_blobs``."""
+
+    def transform(batch):
+        if 13 in batch["id"].to_pylist():
+            raise SnapshotVerificationError("recreated")
+        return batch.to_pylist()
+
+    ds = bad_dataset(table, transform=transform, **mode)
+    with pytest.raises(SnapshotVerificationError, match="recreated"):
+        list(ds)
+    assert ds.rows_skipped == ds.rows_filled == 0
+
+
+always_stops = pytest.mark.parametrize(
+    "error", [BlobSourceChangedError, SnapshotVerificationError]
+)
+
+
+@always_stops
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_batch_fetch_stops_without_refetching(table, monkeypatch, mode, error):
     calls = []
 
-    def changed(self, column, requests):
+    def fetch(self, column, requests):
         calls.append(len(requests))
-        raise BlobSourceChangedError(CHANGED)
+        raise error(CHANGED)
 
-    monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", changed)
+    monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch)
     ds = bad_dataset(table, io_queue_depth=1, **mode)
-    with pytest.raises(BlobSourceChangedError, match="13.mp4"):
+    with pytest.raises(error, match="13.mp4"):
         list(ds)
     assert calls == [4]
 
 
-def test_changed_file_found_row_by_row_stops(table, monkeypatch):
+@always_stops
+def test_row_by_row_fetch_stops(table, monkeypatch, error):
     calls = []
 
     def fetch(self, column, requests):
@@ -587,25 +613,26 @@ def test_changed_file_found_row_by_row_stops(table, monkeypatch):
         # The batch and its first row fail for another reason.
         if len(requests) > 1 or len(calls) == 2:
             raise ValueError("bad range")
-        raise BlobSourceChangedError(CHANGED)
+        raise error(CHANGED)
 
     monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch)
     ds = bad_dataset(table, io_queue_depth=1, on_transform_error="skip")
-    with pytest.raises(BlobSourceChangedError):
+    with pytest.raises(error):
         list(ds)
     assert calls == [4, 1, 1]
 
 
+@always_stops
 @pytest.mark.parametrize("shared_rows", [False, True])
 @pytest.mark.parametrize("retry", [False, True], ids=["batch", "retry"])
-def test_changed_file_in_window_fetch_stops(table, monkeypatch, shared_rows, retry):
+def test_window_fetch_stops(table, monkeypatch, shared_rows, retry, error):
     calls = []
 
     def fetch(self, column, requests):
         calls.append(len(requests))
         if retry and len(requests) > 1:
             raise ValueError("bad range")
-        raise BlobSourceChangedError(CHANGED)
+        raise error(CHANGED)
 
     monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch)
     plan = (
@@ -624,16 +651,19 @@ def test_changed_file_in_window_fetch_stops(table, monkeypatch, shared_rows, ret
         io_queue_depth=1,
         on_transform_error=always_continue,
     )
-    with pytest.raises(BlobSourceChangedError, match="13.mp4"):
+    with pytest.raises(error, match="13.mp4"):
         list(ds)
     assert calls == ([3, 1] if retry else [1])
     assert ds.rows_skipped == ds.rows_filled == 0
 
 
-def test_changed_file_stops_if_another_column_failed_first(table, monkeypatch):
+@always_stops
+def test_row_by_row_fetch_stops_after_another_column_failed(table, monkeypatch, error):
+    """Every row already failed in the first column when the second one stops."""
+
     def fetch(self, column, requests):
         if column == "image" and len(requests) == 1:
-            raise BlobSourceChangedError(CHANGED)
+            raise error(CHANGED)
         raise ValueError("bad range")
 
     monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch)
@@ -644,7 +674,7 @@ def test_changed_file_stops_if_another_column_failed_first(table, monkeypatch):
         blob_columns={"video": ("start", "size"), "image": ("start", "size")},
         on_transform_error="skip",
     )
-    with pytest.raises(BlobSourceChangedError):
+    with pytest.raises(error):
         list(ds)
 
 
@@ -1504,6 +1534,17 @@ class BlobServer(TableServer):
         super().__init__(table)
         self.structs = structs
         self.blob_requests = []
+        # If set, blobs come from this table, as if the server's table was dropped
+        # and created again after the rows were read.
+        self.replacement = None
+        self.reports_blob_snapshot = True
+
+    def _blobs_at(self, version):
+        table = self.table if self.replacement is None else self.replacement
+        table = table._pin_current_snapshot()
+        if version is not None:
+            table.checkout(version)
+        return table
 
     def _describe(self, request):
         table = self._at(self._read_body(request).get("version"))
@@ -1552,7 +1593,7 @@ class BlobServer(TableServer):
             return super().__call__(request)
         body = self._read_body(request)
         self.blob_requests.append((route, body))
-        table = self._at(body.get("version"))
+        table = self._blobs_at(body.get("version"))
         column = body["column"]
         try:
             if route == "fetch_blobs":
@@ -1571,7 +1612,9 @@ class BlobServer(TableServer):
         request.send_response(200)
         request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
         request.send_header("x-lancedb-version", str(table.version))
-        request.send_header("x-lancedb-query-snapshot", "v1:" + "a" * 64)
+        if self.reports_blob_snapshot:
+            for header in self._snapshot_headers(table).items():
+                request.send_header(*header)
         request.end_headers()
         with pa.ipc.new_stream(request.wfile, result.schema) as writer:
             writer.write_table(result)
@@ -1650,6 +1693,109 @@ def test_remote_table_failed_range(tmp_path, mode):
         else:
             assert good_rows(ds) == EXPECTED_GOOD
             assert ds.rows_skipped == len(BAD_ROWS)
+
+
+@pytest.mark.parametrize("blob_columns", [["image"], RANGE])
+@pytest.mark.parametrize("block_size", [None, 4])
+@pytest.mark.parametrize("mode", ["raise", "skip", "warn"])
+def test_blobs_of_a_recreated_table_fail_in_every_mode(
+    tmp_path, blob_columns, block_size, mode
+):
+    table, replacement = (make_table(tmp_path / name) for name in ("old", "new"))
+    assert replacement.version == table.version
+    with remote(table) as (server, remote_table):
+        ds = StreamingDataset(
+            remote_table,
+            num_splits=1,
+            block_size=block_size,
+            read_batch_size=4,
+            blob_columns=blob_columns,
+            on_transform_error=mode,
+        )
+        server.replacement = replacement
+        with pytest.raises(SnapshotVerificationError):
+            next(iter(ds))
+        assert ds.rows_skipped == 0
+
+
+@pytest.mark.parametrize("blob_columns", [["image"], RANGE])
+@pytest.mark.parametrize("windows", [{"length": 2}, {"offsets": {"video": [-1, 0]}}])
+@pytest.mark.parametrize("shared_rows", [False, True])
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_window_blobs_of_a_recreated_table_fail_in_every_mode(
+    tmp_path, blob_columns, windows, shared_rows, mode
+):
+    """The table is replaced while its windows are being read."""
+    table, replacement = (make_table(tmp_path / name) for name in ("old", "new"))
+    assert replacement.version == table.version
+    with remote(table) as (server, remote_table):
+        plan = (
+            permutation_builder(remote_table)
+            .windows(**windows)
+            .split_sequential(fixed=1)
+            .execute()
+        )
+        ds = StreamingDataset(
+            remote_table,
+            permutation_table=plan,
+            shared_rows=shared_rows,
+            read_batch_size=2,
+            io_queue_depth=1,
+            blob_columns=blob_columns,
+            **mode,
+        )
+        rows = iter(ds)
+        next(rows)
+        server.replacement = replacement
+        with pytest.raises(SnapshotVerificationError):
+            list(rows)
+        assert ds.rows_skipped == ds.rows_filled == 0
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_blobs_from_an_unidentified_snapshot(table, block_size):
+    with remote(table) as (server, remote_table):
+        default, strict = (
+            StreamingDataset(
+                remote_table,
+                num_splits=1,
+                block_size=block_size,
+                read_batch_size=4,
+                blob_columns=["image"],
+                on_transform_error="skip",
+                strict_snapshot=strict,
+            )
+            for strict in (False, True)
+        )
+        server.reports_blob_snapshot = False
+        got = {row["id"]: row["image"] for row in default}
+        assert got == {i: image(i) for i in range(NUM_ROWS)}
+        with pytest.raises(SnapshotVerificationError):
+            next(iter(strict))
+
+
+@pytest.mark.parametrize("shared_rows", [False, True])
+def test_window_blobs_from_an_unidentified_snapshot(table, shared_rows):
+    with remote(table) as (server, remote_table):
+        plan = permutation_builder(remote_table).windows(2).execute()
+        default, strict = (
+            StreamingDataset(
+                remote_table,
+                permutation_table=plan,
+                num_splits=1,
+                shared_rows=shared_rows,
+                blob_columns=["image"],
+                on_transform_error="skip",
+                strict_snapshot=strict,
+            )
+            for strict in (False, True)
+        )
+        server.reports_blob_snapshot = False
+        assert [i for row in default for i in row["image"]] == [
+            image(i) for i in range(NUM_ROWS)
+        ]
+        with pytest.raises(SnapshotVerificationError):
+            next(iter(strict))
 
 
 def test_remote_table_rejects_stop_on_missing_file_with_blob_columns(table):

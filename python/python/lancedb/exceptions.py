@@ -134,6 +134,32 @@ class UnsupportedMetadata(NotImplementedError):
     """This execution cannot produce the requested metadata."""
 
 
+class SnapshotVerificationError(NotImplementedError):
+    """A read could not be confirmed to come from the snapshot it was planned for.
+
+    Either the table or branch was dropped and created again, possibly at the same
+    version number, or it is now stored at a different location, or the snapshot
+    that the read reached could not be compared, for example because the server did
+    not report it. None of the rows or bytes that the read reached are returned.
+    Plan the read again, for example by building a new permutation from the current
+    table.
+
+    If a namespace runs the queries (``QueryTable`` pushdown), this is also raised
+    if the version disappears or changes after the namespace has answered. If the
+    version was already cleaned up before the request, the namespace usually fails
+    first, and its own not-found error is raised instead. If a branch was deleted
+    and recreated, the read raises a plain ``RuntimeError``. In every case the read
+    is refused and no rows are returned.
+
+    Building a permutation through a server also raises this if the server counts
+    another number of rows than it then returns, as can happen with a filter that
+    uses ``now()`` or ``random()``. Use a filter that always selects the same rows.
+
+    This is a ``NotImplementedError`` because blob reads raised that before this
+    type existed.
+    """
+
+
 class MetadataPending(RuntimeError):
     """The consumer has not observed successful end of stream."""
 

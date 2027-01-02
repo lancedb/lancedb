@@ -14,6 +14,7 @@ import lancedb._lancedb as native
 import pyarrow as pa
 import pytest
 
+from lancedb.exceptions import SnapshotVerificationError
 from lancedb.remote.errors import HttpError, TableNotFoundError
 from test_remote_db import mock_lancedb_connection
 
@@ -348,13 +349,7 @@ async def test_range_sdk_original_identity_survives_every_partition(
     with mock_lancedb_connection(handler) as db:
         table = api(db, use_async)
         requests = [(10, 0, 64 * MIB + 1)] if huge else [(10, 0, 1)] * 1025
-        error = (
-            ValueError
-            if fault == "recreated"
-            else TableNotFoundError
-            if fault == "gone"
-            else NotImplementedError
-        )
+        error = TableNotFoundError if fault == "gone" else SnapshotVerificationError
         with pytest.raises(
             error, match="snapshot identity" if fault != "gone" else None
         ):

@@ -17,7 +17,7 @@ use crate::runtime::{
 use crate::{
     arrow::RecordBatchStream,
     connection::Connection,
-    error::{PythonErrorExt, blob_read_error, blob_source_not_found},
+    error::{PythonErrorExt, blob_read_error, blob_source_not_found, snapshot_verification_error},
     expr::PyExpr,
     index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
@@ -40,8 +40,8 @@ use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
     Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
-    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
-    TakeRangesRequest, Transaction as LanceDbTransaction,
+    SnapshotId, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
+    TableDelta as LanceDbTableDelta, TakeRangesRequest, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -1314,6 +1314,12 @@ impl PyBlobFile {
 
 fn blob_file_error(operation: &str, error: lance_core::Error) -> pyo3::PyErr {
     let message = format!("blob {operation} failed: {error}");
+    if let Some(lancedb::Error::SnapshotVerification { .. }) = error
+        .external_source()
+        .and_then(|source| source.downcast_ref())
+    {
+        return snapshot_verification_error(message);
+    }
     match error {
         lance_core::Error::InvalidInput { .. } => PyValueError::new_err(message),
         error if error.is_not_found() => blob_source_not_found(message),
@@ -1578,6 +1584,24 @@ impl Table {
         self.inner
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err(format!("Table {} is closed", self.name)))
+    }
+}
+
+/// The table as the query that reported `version` and `identity` read it.
+async fn on_query_snapshot(
+    table: LanceDbTable,
+    version: Option<u64>,
+    identity: Option<String>,
+) -> PyResult<LanceDbTable> {
+    match (version, identity) {
+        (None, None) => Ok(table),
+        (Some(version), Some(identity)) => table
+            .query_snapshot_with_identity(version, &identity)
+            .await
+            .infer_error(),
+        _ => Err(PyValueError::new_err(
+            "deferred blob reads require both query version and snapshot identity",
+        )),
     }
 }
 
@@ -2281,6 +2305,39 @@ impl Table {
         })
     }
 
+    /// Pin the selected version and find out which commit made it.
+    ///
+    /// Returns the version and, if the table can identify its commits, the
+    /// arguments that `_require_snapshot` takes after the version. If `strict`,
+    /// a table that cannot is an error.
+    pub fn _identify_snapshot(self_: PyRef<'_, Self>, strict: bool) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let (snapshot, id) = inner.identified_snapshot(strict).await.infer_error()?;
+            let version = snapshot.version().await.infer_error()?;
+            Ok((version, id.map(|id| (id.identity, id.commit))))
+        })
+    }
+
+    /// Return an independent handle whose reads fail unless they reach the commit
+    /// that `_identify_snapshot` found. A server that does not say which one it
+    /// read, or a commit found by the other kind of access, is an error only if
+    /// `strict`.
+    pub fn _require_snapshot(
+        self_: PyRef<'_, Self>,
+        version: u64,
+        identity: String,
+        commit: Option<String>,
+        strict: bool,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let id = SnapshotId { identity, commit };
+            let snapshot = inner.require_snapshot(version, &id, strict).await;
+            Ok(Self::new(snapshot.infer_error()?))
+        })
+    }
+
     /// Check mutability against the authoritative native handle state.
     pub fn _ensure_mutable(&self) -> PyResult<()> {
         let inner = self.inner_ref()?;
@@ -2377,8 +2434,8 @@ impl Table {
     /// Capture the outgoing namespace selectors and their branch
     /// identity from one native dataset-state sample, as
     /// `(branch, version, guard)`, where `guard` is
-    /// `(branch, identifier_json)` for a pinned branch snapshot and
-    /// `None` for main and live reads. Returns `None` for tables
+    /// `(branch, identifier_json)` for a pinned snapshot and
+    /// `None` for live reads. Returns `None` for tables
     /// without a local dataset (Enterprise), where the Python pin
     /// mirror remains the selector source.
     ///
@@ -2479,11 +2536,11 @@ impl Table {
         })
     }
 
-    /// Validate a branch identity captured by
+    /// Validate a snapshot identity captured by
     /// `_capture_snapshot_selectors` against fresh storage state.
-    /// Errors when the branch was deleted and recreated (or deleted)
-    /// after capture, so a namespace response produced by a
-    /// replacement branch is rejected instead of exposed.
+    /// Errors when the branch or table was deleted and recreated (or
+    /// deleted) after capture, so a namespace response produced by a
+    /// replacement is rejected instead of exposed.
     #[pyo3(signature = (branch, identifier_json))]
     pub fn _validate_snapshot_branch_guard(
         self_: PyRef<'_, Self>,
@@ -2698,18 +2755,7 @@ impl Table {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
-            let inner = match (version, snapshot_identity) {
-                (None, None) => inner,
-                (Some(version), Some(identity)) => inner
-                    .query_snapshot_with_identity(version, &identity)
-                    .await
-                    .infer_error()?,
-                _ => {
-                    return Err(PyValueError::new_err(
-                        "deferred blob reads require both query version and snapshot identity",
-                    ));
-                }
-            };
+            let inner = on_query_snapshot(inner, version, snapshot_identity).await?;
             let blobs: LargeBinaryArray = inner
                 .fetch_blobs(column.as_str(), &row_ids)
                 .await
@@ -2719,11 +2765,13 @@ impl Table {
     }
 
     /// Read row-specific blob-local byte ranges in one planned operation.
-    #[pyo3(signature = (column, requests))]
+    #[pyo3(signature = (column, requests, *, version=None, snapshot_identity=None))]
     pub fn fetch_blob_ranges(
         self_: PyRef<'_, Self>,
         column: String,
         requests: Vec<Vec<i128>>,
+        version: Option<u64>,
+        snapshot_identity: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let requests = requests
@@ -2747,6 +2795,7 @@ impl Table {
             })
             .collect::<PyResult<Vec<_>>>()?;
         future_into_py(self_.py(), async move {
+            let inner = on_query_snapshot(inner, version, snapshot_identity).await?;
             let blobs: LargeBinaryArray = inner
                 .fetch_blob_ranges(column, requests)
                 .await
@@ -2767,18 +2816,7 @@ impl Table {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
-            let inner = match (version, snapshot_identity) {
-                (None, None) => inner,
-                (Some(version), Some(identity)) => inner
-                    .query_snapshot_with_identity(version, &identity)
-                    .await
-                    .infer_error()?,
-                _ => {
-                    return Err(PyValueError::new_err(
-                        "deferred blob reads require both query version and snapshot identity",
-                    ));
-                }
-            };
+            let inner = on_query_snapshot(inner, version, snapshot_identity).await?;
             let handles = inner
                 .fetch_blob_files(column.as_str(), &row_ids)
                 .await

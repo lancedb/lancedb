@@ -57,16 +57,23 @@ from .permutation import (
     Transforms,
     WindowBatch,
     permutation_builder,
+    _ensure_tables_open,
     _extract_plan_base_pin,
+    _extract_plan_base_snapshot,
     _is_persisted_plan,
     _is_window_plan,
     _rebase_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from ._table_snapshot import _identify_snapshot, _require_snapshot
 from .arrow import AsyncRecordBatchReader
 from .background_loop import LOOP
-from .exceptions import BlobSourceChangedError, BlobSourceNotFoundError
+from .exceptions import (
+    BlobSourceChangedError,
+    BlobSourceNotFoundError,
+    SnapshotVerificationError,
+)
 from .query import _U32_MAX
 from .schema import row_addressable_blob_paths, schema_has_blob_field
 from .table import LanceTable, Table
@@ -2233,7 +2240,9 @@ class StreamingDataset(IterableDataset):
         fails every row it touches, so ``"skip"`` drops them; pass a callable to
         re-raise such errors. With windows, the policy applies to each window
         that needs the failed bytes, and ``repair`` receives a one-window batch.
-        To stop when a blob's file was deleted, see ``stop_on_missing_file``.
+        To stop when a blob's file was deleted, see ``stop_on_missing_file``. A
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        is raised in every mode.
 
         For large blobs, lower ``read_batch_size`` to fetch fewer blobs at a
         time. Lower ``io_queue_depth`` to buffer fewer batches before the
@@ -2468,9 +2477,12 @@ class StreamingDataset(IterableDataset):
         A [BlobSourceChangedError][lancedb.exceptions.BlobSourceChangedError]
         always propagates and aborts iteration, in every mode and without calling
         the callable or ``repair``. It means that a file changed after the table
-        was built, so all rows that use the file are out of date.
+        was built, so all rows that use the file are out of date. A
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        does the same, because no later row could be trusted to come from the
+        table that the dataset was planned for.
 
-        That needs a check in ``transform`` that raises it, and the check runs
+        A changed file needs a check in ``transform`` that raises the error, and it runs
         only on bytes that could be read.  If a file was overwritten by a shorter
         one, a ``blob_columns`` range can end past the end of the file.  The
         fetch then fails with an ordinary error before ``transform`` runs, so
@@ -2583,6 +2595,22 @@ class StreamingDataset(IterableDataset):
         loads them in the worker, for example from the environment, instead of
         capturing them.  ``None`` (the default) pickles the table's own reopen
         state instead.
+    strict_snapshot:
+        Whether every read has to confirm that it reached the snapshot of the
+        table that the dataset was planned for.  Reads always use one version
+        of the table, and raise
+        [SnapshotVerificationError][lancedb.exceptions.SnapshotVerificationError]
+        if the table is found to have been dropped and created again, or to be
+        stored at a different location.  With ``False`` (the default), a server
+        that does not report which snapshot it read, for example during a rolling
+        upgrade, is trusted to have read that version.  With ``True``, that is an
+        error too, and so is a table or ``permutation_table`` that does not
+        identify its snapshot, such as a table in memory or a permutation built
+        by an earlier release, or a plan made from a table opened directly and
+        read through a server, or the other way round.  Workers use the same
+        setting.  Neither setting notices when a namespace that runs the queries
+        points the table name at different storage while the old files are kept.
+        After such a change, reopen the table and rebuild the dataset.
     worker_info_override:
         If set, used in place of ``torch.utils.data.get_worker_info()`` to
         determine the DataLoader worker assignment.  Intended for unit tests
@@ -2653,6 +2681,7 @@ class StreamingDataset(IterableDataset):
         stop_on_missing_file: bool = False,
         transform_queue_depth: Optional[int] = cast(Any, _UNSET),
         connection_factory: Optional[Callable[[str], Any]] = None,
+        strict_snapshot: bool = False,
         worker_info_override=None,
         policy_fingerprint: Optional[str] = None,
         metrics_history_size: int = DEFAULT_METRICS_HISTORY_SIZE,
@@ -2970,6 +2999,7 @@ class StreamingDataset(IterableDataset):
         self._block_size = block_size
         self._filter = filter
         self._use_scalar_index = use_scalar_index
+        self._strict_snapshot = strict_snapshot
         self._transform = transform
         self._pass_sample_info = pass_sample_info
         self._shared_rows = bool(shared_rows)
@@ -3125,7 +3155,12 @@ class StreamingDataset(IterableDataset):
                     "table.checkpoint_rte() and table.disable_rte() "
                     "first, or construct StreamingDataset without block_size"
                 )
-            self._pinned_version = table.version
+            _ensure_tables_open(table)
+            # A table created again under the same name reuses version numbers, so
+            # also record the commit, and have every reader check it.
+            self._pinned_version, self._pinned_snapshot = _identify_snapshot(
+                table, strict=strict_snapshot
+            )
             # Captured once, now, rather than recomputed on every
             # _open_pinned_table() call: for a memory table, the "pickle
             # state" below IS the row data (to_arrow()), not just reopen
@@ -3428,7 +3463,8 @@ class StreamingDataset(IterableDataset):
 
     def _always_stops(self, exc: Exception) -> bool:
         """Whether ``exc`` aborts iteration whatever ``on_transform_error`` says."""
-        if isinstance(exc, BlobSourceChangedError):
+        # A changed file or a recreated table is no fault of the row that met it.
+        if isinstance(exc, (BlobSourceChangedError, SnapshotVerificationError)):
             return True
         return self._stop_on_missing_file and isinstance(
             exc, (BlobSourceNotFoundError, FileNotFoundError)
@@ -3542,7 +3578,7 @@ class StreamingDataset(IterableDataset):
 
     def _build_plan(self, table, split_strategy=None):
         """Build the 1-phase permutation table over ``table``'s current version."""
-        builder = permutation_builder(table)
+        builder = permutation_builder(table).strict_snapshot(self._strict_snapshot)
         if self._filter is not None:
             builder = builder.filter(self._filter)
         if self._use_scalar_index is not None:
@@ -3570,6 +3606,13 @@ class StreamingDataset(IterableDataset):
             .shuffle(seed=perm_seed + _SIGMA_PRIME, clump_size=self._shuffle_clump_size)
             .execute()
         )
+
+    def _require_planned_snapshot(self, table, version: Optional[int]) -> None:
+        """Have reads of ``table``, checked out to ``version``, fail if they reach
+        another commit than the current plan was built from."""
+        snapshot = _extract_plan_base_snapshot(self._perm_table)
+        if version is not None and snapshot is not None:
+            _require_snapshot(table, version, snapshot, strict=self._strict_snapshot)
 
     def _start_epoch(self, epoch: int) -> None:
         """Read from the start of ``epoch``, as a new dataset over the same rows would.
@@ -3601,6 +3644,8 @@ class StreamingDataset(IterableDataset):
                     self._table_branch,
                     strict=base_version is not None,
                 )
+                # Otherwise the new plan could describe another table's rows.
+                self._require_planned_snapshot(snapshot, base_version)
                 self._perm_table = self._build_plan(snapshot)
             if self._estimates_blocks:
                 self._blocks_per_epoch = self._estimate_blocks_per_epoch()
@@ -3699,21 +3744,30 @@ class StreamingDataset(IterableDataset):
                 pinned = handle._private_copy()
             else:
                 pinned = deepcopy(handle)
-            pinned.checkout(self._pinned_version)
-            return pinned
+            return self._checkout_pin(pinned)
 
         if self._pinned_table_state is None:
             # Only a RemoteTable skips capturing _pinned_table_state (see
             # __init__) -- anything else reaching here is a construction
             # bug, not a runtime condition callers can hit.
-            pinned = deepcopy(self._table)
-            pinned.checkout(self._pinned_version)
-            return pinned
+            return self._checkout_pin(deepcopy(self._table))
 
         pinned = _table_from_pickle_state(self._pinned_table_state)
-        if self._pinned_table_state["kind"] != "memory":
-            pinned.checkout(self._pinned_version)
-        return pinned
+        if self._pinned_table_state["kind"] == "memory":
+            return pinned
+        return self._checkout_pin(pinned)
+
+    def _checkout_pin(self, table):
+        """Check ``table`` out to the pinned version, and have its reads fail if
+        that version is now from another table."""
+        table.checkout(self._pinned_version)
+        # Absent from datasets pickled before the commit was recorded.
+        snapshot = getattr(self, "_pinned_snapshot", None)
+        if snapshot is not None:
+            _require_snapshot(
+                table, self._pinned_version, snapshot, strict=self._strict_snapshot
+            )
+        return table
 
     # The pinned table of a DataLoader worker process.
     _worker_pinned_table: Any = None
@@ -3753,6 +3807,15 @@ class StreamingDataset(IterableDataset):
                     self._pinned_lance_ds_cache = pinned_table.to_lance()
                 except (NotImplementedError, ImportError):
                     self._pinned_lance_ds_cache = None
+                else:
+                    # This opened the table again, by version number only.
+                    if getattr(self, "_pinned_snapshot", None) is not None:
+                        _, snapshot = _identify_snapshot(pinned_table)
+                        identity = getattr(
+                            self._pinned_lance_ds_cache, "snapshot_identity", None
+                        )
+                        if snapshot is None or identity != snapshot[0]:
+                            self._pinned_lance_ds_cache = None
         return self._pinned_lance_ds_cache
 
     def _scan_live_offsets(self, pinned_table) -> np.ndarray:
@@ -4037,7 +4100,10 @@ class StreamingDataset(IterableDataset):
         else:
             for split in range(self._num_splits):
                 permutation = Permutation.from_tables(
-                    self._table, self._perm_table, split=split
+                    self._table,
+                    self._perm_table,
+                    split=split,
+                    strict_snapshot=self._strict_snapshot,
                 )
                 permutation = permutation.select_columns(self._columns)
                 permutation = permutation.with_transform(Transforms.arrow2arrow)
@@ -4163,7 +4229,10 @@ class StreamingDataset(IterableDataset):
             initial_positions: list[int] = []
             for split_idx in my_splits:
                 perm = Permutation.from_tables(
-                    self._table, self._perm_table, split=split_idx
+                    self._table,
+                    self._perm_table,
+                    split=split_idx,
+                    strict_snapshot=self._strict_snapshot,
                 )
                 if self._read_columns is not None:
                     perm = perm.select_columns(self._read_columns)
@@ -4193,6 +4262,7 @@ class StreamingDataset(IterableDataset):
                 blob_table = _checkout_private_snapshot(
                     self._table, base_version, base_branch, strict=True
                 )
+                self._require_planned_snapshot(blob_table, base_version)
         else:
             # 2-phase: each split owns an equal, contiguous run of rows from
             # the epoch's shuffled block order (see _split_blocks); the
@@ -5228,6 +5298,7 @@ class StreamingDataset(IterableDataset):
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
         self._use_scalar_index = getattr(self, "_use_scalar_index", None)
+        self._strict_snapshot = getattr(self, "_strict_snapshot", False)
         self._blob_columns = getattr(self, "_blob_columns", {})
         self._read_columns = getattr(self, "_read_columns", self._columns)
         self._pass_sample_info = getattr(self, "_pass_sample_info", False)
@@ -5484,7 +5555,9 @@ class StreamingDataset(IterableDataset):
             return _resolve_output_schema(
                 provenance_table, self._columns, base_only=base_only
             )
-        windows = Permutation.from_tables(self._table, self._perm_table)
+        windows = Permutation.from_tables(
+            self._table, self._perm_table, strict_snapshot=self._strict_snapshot
+        )
         if self._columns is not None:
             windows = windows.select_columns(self._columns)
         return windows.schema

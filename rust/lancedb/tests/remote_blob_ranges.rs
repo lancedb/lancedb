@@ -572,17 +572,12 @@ async fn public_ranges_require_original_identity_on_every_partition() {
                 .fetch_blob_ranges("image", requests)
                 .await
                 .unwrap_err();
-            if case < 3 {
+            if case <= 3 {
                 assert!(
-                    matches!(error, lancedb::Error::NotSupported { .. }),
+                    matches!(error, lancedb::Error::SnapshotVerification { .. }),
                     "{error}"
                 );
                 assert!(error.to_string().contains("snapshot identity"), "{error}");
-            } else if case == 3 {
-                assert!(
-                    matches!(error, lancedb::Error::InvalidInput { .. }),
-                    "{error}"
-                );
             } else {
                 assert!(
                     matches!(error, lancedb::Error::TableNotFound { .. }),

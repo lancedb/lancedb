@@ -295,7 +295,7 @@ ds = StreamingDataset(
 ```
 </CodeGroup>
 
-A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them. To stop training when a file changed or was deleted, see [Stop when a source file changed](#changed-files).
+A null blob, or a row with a null offset or length, gives null. If some bytes can't be fetched, such as a range past the end of its blob, [`on_transform_error`](#transforming) applies to those rows as if the transform had failed on them. To stop training when a file changed or was deleted, see [Stop when a source file changed](#changed-files). A `SnapshotVerificationError`, for example because the table was [recreated](/training/permutation#version-pinning), always stops training.
 
 With a [window plan](/training/permutation#windows), each blob column follows its own span or uses the anchor row. Overlapping windows share the fetch for each distinct row within a read batch. At the ends of a run, the first or last row stands in for each missing row, as for other columns, and `pad.time.<column>` marks those places. If a blob fetch fails, the error policy applies to every window that needs those bytes.
 

@@ -44,6 +44,7 @@ use super::schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
+use super::snapshot::SnapshotId;
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::Tags;
@@ -777,6 +778,48 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     /// existing handles already provide the desired behavior return `None`.
     async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
         Ok(None)
+    }
+    /// The version this handle is checked out to, or `None` if it follows the
+    /// latest version, so its reads are not tied to one snapshot.
+    #[doc(hidden)]
+    async fn checked_out_version(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    /// Like [`Self::snapshot_at_current_version`], but every read of the returned
+    /// handle fails if it reaches another table, such as one created under the
+    /// same name after this one was dropped. If `strict`, a read also fails if
+    /// the server does not say which snapshot it read.
+    ///
+    /// Pin before counting rows or planning any read, because positions planned
+    /// against one table mean nothing in its replacement. If
+    /// [`Self::snapshot_id`] of the returned handle is `None`, the table cannot
+    /// identify its commits and the handle is pinned by version number only.
+    #[doc(hidden)]
+    async fn identified_snapshot(&self, _strict: bool) -> Result<Option<Arc<dyn BaseTable>>> {
+        self.snapshot_at_current_version().await
+    }
+    /// The commit this pinned handle reads, if its reads are tied to one.
+    #[doc(hidden)]
+    async fn snapshot_id(&self) -> Result<Option<SnapshotId>> {
+        Ok(None)
+    }
+    /// Tie this handle, which is pinned to `version`, to the commit recorded by
+    /// an earlier [`Self::identified_snapshot`], maybe in another process.
+    ///
+    /// Fails now or on the first read if the version is from another commit, or,
+    /// if `strict`, if that cannot be verified: the server does not say which
+    /// commit it read, or `id` was found by the other kind of access (directly, or
+    /// through a server). If not `strict`, those are pinned by version only.
+    #[doc(hidden)]
+    async fn require_snapshot(
+        &self,
+        _version: u64,
+        _id: &SnapshotId,
+        _strict: bool,
+    ) -> Result<Arc<dyn BaseTable>> {
+        Err(Error::NotSupported {
+            message: "this table type cannot verify which snapshot it reads".into(),
+        })
     }
     /// Whether repeated identical scans return rows in the same order.
     ///

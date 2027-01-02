@@ -1568,6 +1568,8 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.exceptions.SnapshotMismatchError
 
+::: lancedb.exceptions.SnapshotVerificationError
+
 ::: lancedb.exceptions.QueryMismatchError
 
 ::: lancedb.exceptions.PaginationUnsupportedError

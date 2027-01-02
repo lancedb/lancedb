@@ -21,8 +21,9 @@ use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
 };
+use crate::table::snapshot::unidentified_error;
 use crate::table::take_ranges::collect_batch;
-use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, TakeRangesRequest};
+use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt, SnapshotId, TakeRangesRequest};
 use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
@@ -84,12 +85,23 @@ impl PermutationReader {
         permutation_table: Option<Arc<dyn BaseTable>>,
         split: u64,
     ) -> Result<Self> {
+        Self::open(base_table, permutation_table, split, false).await
+    }
+
+    async fn open(
+        base_table: Arc<dyn BaseTable>,
+        permutation_table: Option<Arc<dyn BaseTable>>,
+        split: u64,
+        strict: bool,
+    ) -> Result<Self> {
         let windows = match &permutation_table {
             Some(plan) => Windows::from_plan(plan.schema().await?.as_ref())?,
             None => None,
         };
         let (base_table, base_only) = match &permutation_table {
-            Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
+            Some(permutation_table) => {
+                Self::pin_base_table(base_table, permutation_table, strict).await?
+            }
             None => (base_table.checkout_current().await?, false),
         };
         let mut slf = Self {
@@ -116,12 +128,20 @@ impl PermutationReader {
 
     /// Pins the base table to the version the permutation was built against.
     /// Permutations written before that was recorded carry no key and stay unpinned.
+    ///
+    /// If the permutation also records the commit, reads fail instead of
+    /// returning rows of a table or branch that was created again since. If
+    /// `strict`, they also fail if that cannot be verified.
     async fn pin_base_table(
         base_table: Arc<dyn BaseTable>,
         permutation_table: &Arc<dyn BaseTable>,
+        strict: bool,
     ) -> Result<(Arc<dyn BaseTable>, bool)> {
         let schema = permutation_table.schema().await?;
         let Some(raw) = schema.metadata.get(BASE_VERSION_CONFIG_KEY) else {
+            if strict {
+                return Err(unidentified_error(base_table.name()));
+            }
             return Ok((base_table, false));
         };
         let version = raw.parse::<u64>().map_err(|e| Error::InvalidInput {
@@ -137,6 +157,14 @@ impl PermutationReader {
             .get(BASE_BRANCH_CONFIG_KEY)
             .map(String::as_str)
             .unwrap_or(MAIN_BRANCH);
+        let recorded = SnapshotId::from_metadata(&schema.metadata)?;
+        if strict && recorded.is_none() {
+            return Err(unidentified_error(base_table.name()));
+        }
+        let require = async |snapshot: Arc<dyn BaseTable>| match &recorded {
+            Some(id) => snapshot.require_snapshot(version, id, strict).await,
+            None => Ok(snapshot),
+        };
         if let Some(native) = base_table.as_native()
             && native.dataset.time_travel_version() == Some(version)
             && native.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
@@ -147,13 +175,13 @@ impl PermutationReader {
             if snapshot.version().await? == version
                 && snapshot.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
             {
-                return Ok((snapshot, true));
+                return Ok((require(snapshot).await?, true));
             }
         }
         let snapshot = base_table
             .checkout_branch_version(branch, Some(version))
             .await?;
-        Ok((snapshot, true))
+        Ok((require(snapshot).await?, true))
     }
 
     pub async fn try_from_tables(
@@ -164,10 +192,74 @@ impl PermutationReader {
         Self::inner_new(base_table, Some(permutation_table), split).await
     }
 
+    /// Like [`Self::try_from_tables`], but every read has to confirm that it
+    /// reached the snapshot the permutation was built for.
+    ///
+    /// Both fail with [`Error::SnapshotVerification`] if the base table turns out
+    /// to have been dropped and created again, or to be stored at a different
+    /// location. This one also fails if a server does not say which snapshot it
+    /// read, or if the permutation does not record one or was built through the
+    /// other kind of access (directly, or through a server), instead of relying on the
+    /// version number.
+    pub async fn try_from_tables_strict(
+        base_table: Arc<dyn BaseTable>,
+        permutation_table: Arc<dyn BaseTable>,
+        split: u64,
+    ) -> Result<Self> {
+        Self::open(base_table, Some(permutation_table), split, true).await
+    }
+
     /// A reader over the base table in storage order, with no permutation.
     /// Construction pins the selected version before counting its rows.
+    ///
+    /// Reads fail with [`Error::SnapshotVerification`] once they reach a table
+    /// that replaced it. If a namespace runs the queries and a branch was deleted
+    /// and recreated, they fail with [`Error::Lance`] instead.
     pub async fn identity(base_table: Arc<dyn BaseTable>) -> Result<Self> {
+        // A pinned native handle keeps the manifest it opened, and checks the
+        // answers of a namespace that runs its queries. Other tables have to ask
+        // the server which snapshot it read.
+        let base_table = match base_table.as_native() {
+            Some(_) => base_table,
+            None => base_table
+                .identified_snapshot(false)
+                .await?
+                .unwrap_or(base_table),
+        };
         Self::inner_new(base_table, None, 0).await
+    }
+
+    /// Like [`Self::identity`], for the snapshot that [`Self::identity_snapshot`]
+    /// returned earlier, maybe in another process.
+    #[doc(hidden)]
+    pub async fn identity_at(
+        base_table: Arc<dyn BaseTable>,
+        version: u64,
+        branch: Option<&str>,
+        id: &SnapshotId,
+    ) -> Result<Self> {
+        let base_table = base_table
+            .checkout_branch_version(branch.unwrap_or(MAIN_BRANCH), Some(version))
+            .await?
+            .require_snapshot(version, id, false)
+            .await?;
+        Self::inner_new(base_table, None, 0).await
+    }
+
+    /// The version, branch and commit that this reader's offsets count rows of.
+    ///
+    /// `None` for a permutation, which records them itself, and if nothing
+    /// identifies the commit.
+    #[doc(hidden)]
+    pub async fn identity_snapshot(&self) -> Result<Option<(u64, Option<String>, SnapshotId)>> {
+        if self.permutation_table.is_some() {
+            return Ok(None);
+        }
+        let Some(version) = self.base_table.checked_out_version().await? else {
+            return Ok(None);
+        };
+        let id = self.base_table.snapshot_id().await?;
+        Ok(id.map(|id| (version, self.base_table.current_branch(), id)))
     }
 
     /// Validates the limit and offset and returns the number of rows that will be read
@@ -2581,6 +2673,261 @@ mod tests {
             recorded_queries.lock().unwrap().is_empty(),
             "base_only=true permutation reader should stay on the direct gather fast path"
         );
+    }
+
+    /// Runs pushed-down reads, and can replace the table right before one.
+    struct ReplacingNamespace {
+        inner: Arc<dyn lance_namespace::LanceNamespace>,
+        db: crate::Connection,
+        requests: AtomicUsize,
+        /// The number of requests to answer before the table is replaced.
+        replace_after: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for ReplacingNamespace {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReplacingNamespace")
+        }
+    }
+
+    fn ids(ids: Vec<i32>) -> RecordBatch {
+        RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(arrow_array::Int32Array::from(ids)) as Arc<dyn Array>,
+        )])
+        .unwrap()
+    }
+
+    impl ReplacingNamespace {
+        async fn replace(&self) {
+            self.db.drop_table("reused", &[]).await.unwrap();
+            let table = self.db.create_table("reused", ids(vec![90, 99]));
+            assert_eq!(table.execute().await.unwrap().version().await.unwrap(), 1);
+        }
+
+        async fn before_answer(&self) {
+            let answered = self.requests.fetch_add(1, Ordering::SeqCst);
+            if answered == self.replace_after.load(Ordering::SeqCst) {
+                self.replace().await;
+            }
+        }
+
+        /// How many requests the reads in `read` sent.
+        async fn count_requests<T>(&self, read: impl Future<Output = T>) -> (T, usize) {
+            let before = self.requests.load(Ordering::SeqCst);
+            let result = read.await;
+            (result, self.requests.load(Ordering::SeqCst) - before)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance_namespace::LanceNamespace for ReplacingNamespace {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn count_table_rows(
+            &self,
+            request: lance_namespace::models::CountTableRowsRequest,
+        ) -> lance_core::Result<i64> {
+            self.before_answer().await;
+            self.inner.count_table_rows(request).await
+        }
+
+        async fn query_table(
+            &self,
+            request: lance_namespace::models::QueryTableRequest,
+        ) -> lance_core::Result<bytes::Bytes> {
+            self.before_answer().await;
+            self.inner.query_table(request).await
+        }
+    }
+
+    /// A table with ids 10 and 20 whose handle is checked out to version 1 of
+    /// main and sends its queries to the namespace.
+    async fn pushed_down_table(
+        dir: &tempfile::TempDir,
+    ) -> (Arc<ReplacingNamespace>, Arc<dyn BaseTable>) {
+        let root = dir.path().to_str().unwrap();
+        let db = crate::connect_namespace(
+            "dir",
+            HashMap::from([("root".to_string(), root.to_string())]),
+        );
+        let namespace = Arc::new(ReplacingNamespace {
+            inner: Arc::new(
+                lance_namespace_impls::DirectoryNamespaceBuilder::new(root)
+                    .build()
+                    .await
+                    .unwrap(),
+            ),
+            db: db.execute().await.unwrap(),
+            requests: AtomicUsize::new(0),
+            replace_after: AtomicUsize::new(usize::MAX),
+        });
+        let table = namespace.db.create_table("reused", ids(vec![10, 20]));
+        let table = table.execute().await.unwrap();
+        let mut native = table.as_native().unwrap().clone();
+        native.checkout(1).await.unwrap();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(crate::connection::NamespaceClientPushdownOperation::QueryTable);
+        (namespace, Arc::new(native))
+    }
+
+    async fn read_ids(reader: &PermutationReader) -> Result<Vec<i32>> {
+        let batches = reader
+            .read(Select::columns(&["id"]), QueryExecutionOptions::default())
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(batches
+            .iter()
+            .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values().to_vec())
+            .collect())
+    }
+
+    fn assert_replaced<T: std::fmt::Debug>(result: Result<T>) {
+        assert!(
+            matches!(result, Err(Error::SnapshotVerification { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A plan from before plans recorded the version of their base table.
+    async fn plan_without_version() -> Table {
+        let column = |ids: Vec<u64>| Arc::new(UInt64Array::from(ids)) as Arc<dyn Array>;
+        let plan = RecordBatch::try_from_iter([
+            (SRC_ROW_ID_COL, column(vec![0, 1])),
+            (SPLIT_ID_COLUMN, column(vec![0, 0])),
+        ]);
+        virtual_table("plan", &plan.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn pushed_down_identity_reads_of_a_replaced_table_fail() {
+        // Replaced before the reader counts the table.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        namespace.replace().await;
+        assert_replaced(PermutationReader::identity(table).await);
+
+        // Replaced between the count and the first read.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let (reader, requests) = namespace
+            .count_requests(PermutationReader::identity(table))
+            .await;
+        let reader = reader.unwrap();
+        assert!(requests > 0, "the count goes through the namespace");
+        let (rows, requests) = namespace.count_requests(read_ids(&reader)).await;
+        assert_eq!(rows.unwrap(), [10, 20]);
+        assert_eq!(requests, 2, "one for the row ids and one for the rows");
+        namespace.replace().await;
+        assert_replaced(read_ids(&reader).await);
+        // These never go through the namespace, and the old files are gone.
+        let select = || Select::columns(&["id"]);
+        let (range, requests) = namespace
+            .count_requests(reader.take_range(0, 2, select()))
+            .await;
+        assert!(range.is_err(), "{range:?}");
+        assert_eq!(requests, 0);
+        let (offsets, requests) = namespace
+            .count_requests(reader.take_offsets(&[0, 1], select()))
+            .await;
+        assert!(offsets.is_err(), "{offsets:?}");
+        assert_eq!(requests, 0);
+
+        // Replaced while the namespace runs one of two counts, the row id scan
+        // or the read of the rows.
+        for (answered, checked_out) in (0..4).flat_map(|n| [(n, true), (n, false)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let (namespace, table) = pushed_down_table(&dir).await;
+            if !checked_out {
+                // The reader pins the version itself.
+                table.checkout_latest().await.unwrap();
+            }
+            namespace.replace_after.store(answered, Ordering::SeqCst);
+            let rows = async { read_ids(&PermutationReader::identity(table).await?).await };
+            assert_replaced(rows.await);
+            assert_eq!(namespace.requests.load(Ordering::SeqCst), answered + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn pushed_down_identity_reads_of_a_replaced_branch_fail() {
+        async fn add_branch(main: &Arc<dyn BaseTable>, id: i32) {
+            let branch = main.create_branch("exp", 1u64.into()).await.unwrap();
+            let branch = Table::from(branch);
+            branch.add(ids(vec![id])).execute().await.unwrap();
+            assert_eq!(branch.version().await.unwrap(), 2);
+        }
+        fn assert_branch_replaced<T: std::fmt::Debug>(result: Result<T>) {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Lance { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("deleted and recreated"),
+                "{error}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let main = namespace.db.open_table("reused").execute().await.unwrap();
+        let main = main.base_table();
+        add_branch(main, 30).await;
+        let pinned = table.checkout_branch_version("exp", Some(2)).await.unwrap();
+        let reader = PermutationReader::identity(pinned.clone()).await.unwrap();
+        let (rows, requests) = namespace.count_requests(read_ids(&reader)).await;
+        assert_eq!(rows.unwrap(), [10, 20, 30]);
+        assert!(requests > 0, "the rows come from the namespace");
+
+        main.delete_branch("exp").await.unwrap();
+        add_branch(main, 99).await;
+        assert_branch_replaced(read_ids(&reader).await);
+        assert_branch_replaced(PermutationReader::identity(pinned).await);
+    }
+
+    #[tokio::test]
+    async fn pushed_down_reads_of_a_plan_and_a_replaced_table_fail() {
+        // The rows of a plan without a version come from the namespace.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let plan = plan_without_version().await;
+        let reader = PermutationReader::try_from_tables(table, plan.base_table().clone(), 0)
+            .await
+            .unwrap();
+        let (rows, requests) = namespace.count_requests(read_ids(&reader)).await;
+        assert_eq!(rows.unwrap(), [10, 20]);
+        assert_eq!(requests, 1);
+        namespace.replace().await;
+        assert_replaced(read_ids(&reader).await);
+
+        // Those of other plans are read directly, and their files are gone.
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let plan = PermutationBuilder::new(Table::from(table.clone())).build();
+        let plan = plan.await.unwrap();
+        let reader = PermutationReader::try_from_tables(table, plan.base_table().clone(), 0)
+            .await
+            .unwrap();
+        namespace.replace().await;
+        let rows = read_ids(&reader).await;
+        assert!(rows.is_err(), "{rows:?}");
+        assert_eq!(namespace.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// Requiring a snapshot leaves the namespace in charge of who may read it.
+    #[tokio::test]
+    async fn required_snapshots_are_still_read_through_the_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (namespace, table) = pushed_down_table(&dir).await;
+        let id = table.snapshot_id().await.unwrap().unwrap();
+        let required = table.require_snapshot(1, &id, true).await.unwrap();
+        let (rows, requests) = namespace.count_requests(required.count_rows(None)).await;
+        assert_eq!((rows.unwrap(), requests), (2, 1));
+        namespace.replace().await;
+        assert_replaced(required.count_rows(None).await);
     }
 
     #[tokio::test]

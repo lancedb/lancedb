@@ -6347,7 +6347,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         capture the handle's snapshot at its own moment, and a commit
         or a checkout between the FTS and vector reads could mix
         generations or branches in one result. The pin therefore
-        captures one snapshot (branch, version, and branch guard)
+        captures one snapshot (branch, version, and snapshot guard)
         before either leg executes and carries it on both requests,
         so the legs share that snapshot even if the handle is
         checked out between them; commits after the pin do not

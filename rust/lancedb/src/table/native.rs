@@ -67,6 +67,7 @@ use super::schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
+use super::snapshot::{SnapshotId, replaced_error};
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::{NativeTags, Tags};
@@ -1575,6 +1576,40 @@ impl BaseTable for NativeTable {
             .pushdown_operations
             .remove(&NamespaceClientPushdownOperation::QueryTable);
         Ok(Some(Arc::new(table)))
+    }
+
+    async fn snapshot_id(&self) -> Result<Option<SnapshotId>> {
+        let dataset = self.dataset.get().await?;
+        // Each process rebuilds an in-memory table for itself, so its commits
+        // cannot be recognized anywhere else.
+        if dataset.uri().starts_with("memory:") || dataset.uri().starts_with("shared-memory:") {
+            return Ok(None);
+        }
+        Ok(SnapshotId::for_dataset(&dataset))
+    }
+
+    async fn require_snapshot(
+        &self,
+        version: u64,
+        id: &SnapshotId,
+        strict: bool,
+    ) -> Result<Arc<dyn BaseTable>> {
+        // A pinned handle keeps the manifest it opened, and data files are never
+        // rewritten in place, so checking the manifest once covers every read.
+        let dataset = self.dataset.get().await?;
+        let replaced = id.is_comparable(true, &self.name, strict)?
+            && SnapshotId::for_dataset(&dataset).is_none_or(|actual| actual.commit != id.commit);
+        if dataset.version().version != version || replaced {
+            let branch = self.current_branch();
+            return Err(replaced_error(&self.name, branch.as_deref(), version));
+        }
+        // Queries sent to a namespace, which looks the table up again by name,
+        // check the snapshot after each response.
+        Ok(Arc::new(self.clone()))
+    }
+
+    async fn checked_out_version(&self) -> Result<Option<u64>> {
+        Ok(self.dataset.time_travel_version())
     }
 
     async fn checkout(&self, version: u64) -> Result<()> {

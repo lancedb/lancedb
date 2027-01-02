@@ -314,7 +314,7 @@ where
     Ok(batches)
 }
 
-async fn take_offsets(
+pub async fn take_offsets(
     table: &dyn BaseTable,
     offsets: Vec<u64>,
     select: Select,

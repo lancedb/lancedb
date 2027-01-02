@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import {
   type BlobDescriptor,
   type Connection,
+  SnapshotVerificationError,
   type Table,
   connect,
 } from "../lancedb";
@@ -62,6 +63,7 @@ async function withOpenServer(
       blobLocationsCalls: number;
       objectRanges: string[];
       proxyCalls: number;
+      recreated: boolean;
       lastLocationBody: Record<string, unknown> | undefined;
     },
     payload: Buffer,
@@ -74,6 +76,7 @@ async function withOpenServer(
     blobLocationsCalls: 0,
     objectRanges: [] as string[],
     proxyCalls: 0,
+    recreated: false,
     lastLocationBody: undefined as Record<string, unknown> | undefined,
   };
   const payload = Buffer.alloc(Number(size), 0x61);
@@ -147,6 +150,10 @@ async function withOpenServer(
     }
     if (url.startsWith("/v1/table/test/blob/image/0/bytes")) {
       state.proxyCalls++;
+      if (state.recreated) {
+        res.writeHead(400).end("query snapshot identity mismatch");
+        return;
+      }
       const range = req.headers.range ?? "";
       const match = /^bytes=(\d+)-(\d+)$/.exec(range);
       if (match === null) {
@@ -243,6 +250,18 @@ describe("openBlobFile", () => {
       expect(state.blobLocationsCalls).toBe(0);
       expect(state.objectRanges).toEqual([]);
       expect(state.proxyCalls).toBe(1);
+      await handle.close();
+    }, BigInt(MIB));
+  });
+
+  it("rejects a read after the table was recreated", async () => {
+    await withOpenServer(async (_db, table, state) => {
+      const handle = (await table.openBlobFile(descriptor(BigInt(MIB))))!;
+      expect(await handle.readRange(0n, 4n)).toEqual(Buffer.alloc(4, 0x61));
+      state.recreated = true;
+      await expect(handle.readRange(0n, 4n)).rejects.toThrow(
+        SnapshotVerificationError,
+      );
       await handle.close();
     }, BigInt(MIB));
   });

@@ -12,6 +12,10 @@ The operation is not implemented for this table or build.
 
 - [`LanceError`](LanceError.md)
 
+## Extended by
+
+- [`SnapshotVerificationError`](SnapshotVerificationError.md)
+
 ## Constructors
 
 ### new NotSupportedError()
@@ -387,7 +391,7 @@ readonly optional tableName: string;
 ### code
 
 ```ts
-readonly static code: "NotSupported" = "NotSupported";
+readonly static code: string = "NotSupported";
 ```
 
 #### Overrides

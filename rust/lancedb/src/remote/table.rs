@@ -57,7 +57,8 @@ use crate::table::merge::MergeFilter;
 use crate::table::primary_key;
 use crate::table::query::create_multi_vector_plan;
 use crate::table::rte_stats::GetRTEStatsResponse;
-use crate::table::take_ranges::{TakeRangesRequest, take_ranges_by_offset};
+use crate::table::snapshot::{SnapshotId, count_mismatch_error, replaced_error, unverified_error};
+use crate::table::take_ranges::{TakeRangesRequest, take_offsets, take_ranges_by_offset};
 use crate::table::write_progress::FinishOnDrop;
 use crate::table::{
     AlterColumnsResult, FieldMetadataUpdate, FunctionColumnStatus, MetadataUpdate,
@@ -81,6 +82,8 @@ use crate::{
 };
 #[cfg(test)]
 use arrow_array::RecordBatchReader;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{LargeBinaryArray, RecordBatch};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, SchemaRef};
@@ -96,6 +99,7 @@ use lance::arrow::json::{JsonDataType, JsonSchema};
 use lance::dataset::refs::TagContents;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::{ColumnAlteration, NewColumnTransform, Version, WriteParams};
+use lance_core::ROW_OFFSET;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_datafusion::exec::{OneShotExec, execute_plan};
 use reqwest::{RequestBuilder, Response};
@@ -162,7 +166,32 @@ fn check_query_snapshot_response(
             .and_then(|value| value.to_str().ok())
             != Some(expected)
     {
-        return Err(Error::NotSupported { message: "Blob response did not verify the query snapshot identity; upgrade every serving node".into() });
+        return Err(Error::SnapshotVerification {
+            message: "Blob response did not verify the query snapshot identity: the table was \
+                      dropped and created again, is now stored at a different location, or a \
+                      serving node needs an upgrade"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Fail if the response reports another snapshot than the planned one. Unlike
+/// [`check_query_snapshot_response`], this accepts a response that reports none.
+fn check_planned_snapshot_response(
+    planned: Option<&str>,
+    response: &reqwest::Response,
+) -> Result<()> {
+    if let (Some(planned), (_, Some(actual))) =
+        (planned, query_response_snapshot(response.headers()))
+        && planned != actual
+    {
+        return Err(Error::SnapshotVerification {
+            message: "Blob response is from another snapshot than the one this read was planned \
+                      for: the table was dropped and created again, or is now stored at a \
+                      different location"
+                .into(),
+        });
     }
     Ok(())
 }
@@ -830,7 +859,11 @@ pub struct RemoteTable<S: HttpSend = Sender> {
     /// Stamped onto every branch-accepting request so reads and writes resolve
     /// on the branch's own version chain rather than main's.
     branch: Option<String>,
+    /// Every response must report this snapshot identity.
     expected_query_snapshot: Option<String>,
+    /// No response may report another snapshot identity than this one. Responses
+    /// that report none are accepted, and are pinned by version only.
+    planned_query_snapshot: Option<String>,
 }
 
 /// Makes the handle read the schema again once a request that can change it ends.
@@ -1202,6 +1235,7 @@ impl<S: HttpSend> RemoteTable<S> {
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch: None,
             expected_query_snapshot: None,
+            planned_query_snapshot: None,
         }
     }
 
@@ -1274,7 +1308,175 @@ impl<S: HttpSend> RemoteTable<S> {
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch,
             expected_query_snapshot: None,
+            planned_query_snapshot: None,
         }
+    }
+
+    /// The identity that responses are compared with, if any.
+    fn snapshot_identity(&self) -> Option<&String> {
+        self.expected_query_snapshot
+            .as_ref()
+            .or(self.planned_query_snapshot.as_ref())
+    }
+
+    /// Compare responses with `identity`, and require one if `strict`. Without an
+    /// `identity`, accept any response.
+    fn with_snapshot_identity(mut self, identity: Option<String>, strict: bool) -> Self {
+        (self.expected_query_snapshot, self.planned_query_snapshot) = if strict {
+            (identity, None)
+        } else {
+            (None, identity)
+        };
+        self
+    }
+
+    /// An independent handle pinned to `version` on the same branch, seeded with
+    /// what is already known about it. It expects the same snapshot identity.
+    async fn pinned_copy(
+        &self,
+        version: u64,
+        schema: Option<SchemaRef>,
+        location: Option<String>,
+    ) -> Self {
+        let mut snapshot = self.with_branch(self.branch.clone());
+        *snapshot.version.write().await = Some(version);
+        *snapshot.location.write().await = location;
+        snapshot.reset_freshness(None, true);
+        if let Some(schema) = schema {
+            snapshot.schema_cache.seed(schema);
+        }
+        snapshot.expected_query_snapshot = self.expected_query_snapshot.clone();
+        snapshot.planned_query_snapshot = self.planned_query_snapshot.clone();
+        snapshot
+    }
+
+    /// A copy of a handle that expects a snapshot identity, expecting the same one.
+    ///
+    /// `None` for other handles. Sends no request, because asking the server again
+    /// could only describe a replacement table.
+    async fn identified_copy(&self) -> Option<Arc<dyn BaseTable>> {
+        self.snapshot_identity()?;
+        let read_snapshot = self.snapshot_read_state().await;
+        let version = read_snapshot.version?;
+        let schema = self.cached_schema_read_snapshot(read_snapshot);
+        let location = self.location.read().await.clone();
+        let copy = self.pinned_copy(version, schema, location).await;
+        Some(Arc::new(copy))
+    }
+
+    async fn copy_at_current_version(&self) -> Result<Self> {
+        // A checked-out handle already names its snapshot. Otherwise resolve
+        // latest exactly once before creating the independent pinned handle.
+        let read_snapshot = self.snapshot_read_state().await;
+        let (version, schema, location) = match read_snapshot.version {
+            Some(version) => (
+                version,
+                self.cached_schema_read_snapshot(read_snapshot),
+                self.location.read().await.clone(),
+            ),
+            None => {
+                let description = self.describe_read_snapshot(read_snapshot).await?;
+                let schema = schema_from_description(description.schema).ok();
+                (description.version, schema, description.location)
+            }
+        };
+        Ok(self.pinned_copy(version, schema, location).await)
+    }
+
+    /// Read one row, and return the version and the snapshot identity that the
+    /// response reports.
+    async fn query_reported_snapshot(&self) -> Result<(Option<u64>, Option<String>)> {
+        let query = AnyQuery::Query(QueryRequest {
+            select: Select::columns(&[ROW_OFFSET]),
+            // Not 0, which Lance reads as no limit.
+            limit: Some(1),
+            use_rte: Some(false),
+            ..Default::default()
+        });
+        let rows: SendableRecordBatchStream = self
+            .query(&query, QueryExecutionOptions::default())
+            .await?
+            .into();
+        let schema = rows.schema();
+        rows.try_for_each(|_| std::future::ready(Ok(()))).await?;
+        let metadata = schema.metadata();
+        let version = metadata.get("lancedb:query_version");
+        Ok((
+            version.and_then(|version| version.parse().ok()),
+            metadata.get("lancedb:query_snapshot").cloned(),
+        ))
+    }
+
+    /// Fail unless the response read the snapshot this handle expects.
+    ///
+    /// Handles that expect none accept any response. A response that does not say
+    /// which snapshot it read is an error only if the handle requires that.
+    async fn check_expected_snapshot(&self, headers: &HeaderMap) -> Result<()> {
+        let Some(expected) = self.snapshot_identity() else {
+            return Ok(());
+        };
+        let pinned = *self.version.read().await;
+        let version = pinned.unwrap_or_default();
+        match query_response_snapshot(headers) {
+            // The identity covers the version, which blob responses do not repeat.
+            (actual, Some(identity))
+                if identity == expected && actual.is_none_or(|actual| pinned == Some(actual)) =>
+            {
+                Ok(())
+            }
+            (_, Some(_)) => Err(replaced_error(&self.name, self.branch.as_deref(), version)),
+            (_, None) if self.expected_query_snapshot.is_none() => Ok(()),
+            (_, None) => Err(unverified_error(&self.name, version)),
+        }
+    }
+
+    /// Count rows of the expected snapshot.
+    ///
+    /// A count response does not say which snapshot it counted. Query responses
+    /// do, so confirm the count with one.
+    async fn count_identified_rows(
+        &self,
+        filter: Option<Filter>,
+        use_rte: Option<bool>,
+    ) -> Result<usize> {
+        let is_filtered = filter.is_some();
+        let count = self.count_rows_unchecked(filter, use_rte).await?;
+        if is_filtered {
+            // A replaced table does not come back, so if it is still there now, it
+            // is the one that was counted.
+            self.query_reported_snapshot().await?;
+            return Ok(count);
+        }
+
+        // Offsets number the rows without gaps, so the count is right if the last
+        // row exists and the one after it does not.
+        let end = count as u64;
+        let last = end.checked_sub(1);
+        let found = take_offsets(
+            self,
+            last.into_iter().chain([end]).collect(),
+            Select::columns(&[ROW_OFFSET]),
+            use_rte,
+        )
+        .await?;
+        let found = found.column(0).as_primitive::<UInt64Type>().values();
+        if found.iter().copied().ne(last) {
+            let version = self.version.read().await.unwrap_or_default();
+            let bound = if found.contains(&end) {
+                "more"
+            } else {
+                "fewer"
+            };
+            return Err(count_mismatch_error(
+                &self.name,
+                self.branch.as_deref(),
+                version,
+                end,
+                format_args!("{bound} than {end}"),
+                false,
+            ));
+        }
+        Ok(count)
     }
 
     /// Stamp the branch onto a request as a `?branch=` query param (used for
@@ -1818,6 +2020,7 @@ impl<S: HttpSend> RemoteTable<S> {
         request_id: &str,
         response: reqwest::Response,
     ) -> Result<SendableRecordBatchStream> {
+        self.check_expected_snapshot(response.headers()).await?;
         // The header has to be read before the body, which consumes the response.
         let content_type = response
             .headers()
@@ -1871,6 +2074,17 @@ impl<S: HttpSend> RemoteTable<S> {
     }
 
     pub(crate) async fn count_rows_with_rte(
+        &self,
+        filter: Option<Filter>,
+        use_rte: Option<bool>,
+    ) -> Result<usize> {
+        if self.snapshot_identity().is_some() {
+            return self.count_identified_rows(filter, use_rte).await;
+        }
+        self.count_rows_unchecked(filter, use_rte).await
+    }
+
+    async fn count_rows_unchecked(
         &self,
         filter: Option<Filter>,
         use_rte: Option<bool>,
@@ -3162,6 +3376,7 @@ mod test_utils {
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
                 expected_query_snapshot: None,
+                planned_query_snapshot: None,
             }
         }
 
@@ -3193,6 +3408,7 @@ mod test_utils {
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
                 expected_query_snapshot: None,
+                planned_query_snapshot: None,
             }
         }
 
@@ -3233,6 +3449,7 @@ mod test_utils {
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
                 expected_query_snapshot: None,
+                planned_query_snapshot: None,
             }
         }
     }
@@ -4068,14 +4285,77 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 message: "invalid or unsupported query snapshot identity".into(),
             });
         }
-        let mut snapshot = self.with_branch(self.branch.clone());
-        *snapshot.version.write().await = Some(version);
-        snapshot.reset_freshness(None, true);
-        snapshot.expected_query_snapshot = Some(identity.to_owned());
+        let snapshot = self
+            .pinned_copy(version, None, None)
+            .await
+            .with_snapshot_identity(Some(identity.to_owned()), true);
+        Ok(Arc::new(snapshot))
+    }
+
+    async fn identified_snapshot(&self, strict: bool) -> Result<Option<Arc<dyn BaseTable>>> {
+        let snapshot = if let Some(identity) = self.snapshot_identity() {
+            let strict = strict || self.expected_query_snapshot.is_some();
+            self.copy_at_current_version()
+                .await?
+                .with_snapshot_identity(Some(identity.clone()), strict)
+        } else {
+            // A query response names a version and its identity together. Asking for
+            // them separately could pair one table's version with the identity of
+            // its replacement.
+            let requested = *self.version.read().await;
+            match self.query_reported_snapshot().await? {
+                (Some(version), Some(identity)) => {
+                    if let Some(requested) = requested.filter(|requested| *requested != version) {
+                        return Err(Error::SnapshotVerification {
+                            message: format!(
+                                "the server read version {version} of table '{}' instead of \
+                                 version {requested}",
+                                self.name
+                            ),
+                        });
+                    }
+                    self.pinned_copy(version, None, None)
+                        .await
+                        .with_snapshot_identity(Some(identity), strict)
+                }
+                _ => self.copy_at_current_version().await?,
+            }
+        };
+        Ok(Some(Arc::new(snapshot)))
+    }
+
+    async fn checked_out_version(&self) -> Result<Option<u64>> {
+        Ok(*self.version.read().await)
+    }
+
+    async fn snapshot_id(&self) -> Result<Option<SnapshotId>> {
+        let identity = self.snapshot_identity().cloned();
+        Ok(identity.map(|identity| SnapshotId {
+            identity,
+            commit: None,
+        }))
+    }
+
+    async fn require_snapshot(
+        &self,
+        version: u64,
+        id: &SnapshotId,
+        strict: bool,
+    ) -> Result<Arc<dyn BaseTable>> {
+        let identity = id
+            .is_comparable(false, &self.name, strict)?
+            .then(|| id.identity.clone());
+        let snapshot = self
+            .pinned_copy(version, None, None)
+            .await
+            .with_snapshot_identity(identity, strict);
         Ok(Arc::new(snapshot))
     }
 
     async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>> {
+        if let Some(copy) = self.identified_copy().await {
+            return Ok(copy);
+        }
         let description = self.describe().await?;
         let TableDescription {
             version,
@@ -4092,10 +4372,18 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         Ok(Arc::new(snapshot))
     }
     async fn version(&self) -> Result<u64> {
+        if self.snapshot_identity().is_some()
+            && let Some(version) = *self.version.read().await
+        {
+            return Ok(version);
+        }
         self.describe().await.map(|desc| desc.version)
     }
 
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
+        if let Some(copy) = self.identified_copy().await {
+            return Ok(copy);
+        }
         let description = self.describe().await?;
         let TableDescription {
             version,
@@ -4163,7 +4451,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
     async fn checkout_latest_if_latest(&self) -> Result<()> {
         let write_guard = self.version.write().await;
-        if write_guard.is_some() || self.expected_query_snapshot.is_some() {
+        if write_guard.is_some() || self.snapshot_identity().is_some() {
             return Ok(());
         }
         // Poll within the same timeline: in-flight writes must still advance
@@ -4173,30 +4461,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         Ok(())
     }
     async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
-        // A checked-out handle already names its snapshot. Otherwise resolve
-        // latest exactly once before creating the independent pinned handle.
-        let read_snapshot = self.snapshot_read_state().await;
-        let (version, schema, location) = match read_snapshot.version {
-            Some(version) => (
-                version,
-                self.cached_schema_read_snapshot(read_snapshot),
-                self.location.read().await.clone(),
-            ),
-            None => {
-                let description = self.describe_read_snapshot(read_snapshot).await?;
-                let schema = schema_from_description(description.schema).ok();
-                (description.version, schema, description.location)
-            }
-        };
-
-        let snapshot = self.with_branch(self.branch.clone());
-        *snapshot.version.write().await = Some(version);
-        *snapshot.location.write().await = location;
-        snapshot.reset_freshness(None, true);
-        if let Some(schema) = schema {
-            snapshot.schema_cache.seed(schema);
-        }
-        Ok(Some(Arc::new(snapshot)))
+        Ok(Some(Arc::new(self.copy_at_current_version().await?)))
     }
     async fn restore(&self) -> Result<()> {
         let read_snapshot = self.snapshot_read_state().await;

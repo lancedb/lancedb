@@ -309,7 +309,32 @@ export class NotAComputedColumnError extends LanceError {
 
 /** The operation is not implemented for this table or build. */
 export class NotSupportedError extends LanceError {
-  static override readonly code = "NotSupported";
+  static override readonly code: string = "NotSupported";
+}
+
+/**
+ * A read could not be confirmed to come from the snapshot it was planned for.
+ *
+ * Either the table or branch was dropped and created again, possibly at the same
+ * version number, or it is now stored at a different location, or the snapshot
+ * that the read reached could not be compared, for example because the server did
+ * not report it. None of the rows or bytes that the read reached are returned.
+ *
+ * If a namespace runs the queries, this is also thrown if the version disappears
+ * or changes after the namespace has answered. If the version was already cleaned
+ * up before the request, the namespace usually fails first, and its own not-found
+ * error is thrown instead. If a branch was deleted and recreated, the read throws
+ * another error. In every case the read is refused and no rows are returned.
+ *
+ * Building a permutation through a server also throws this if the server counts
+ * another number of rows than it then returns, as can happen with a filter that
+ * uses `now()` or `random()`. Use a filter that always selects the same rows.
+ *
+ * This is also a {@link NotSupportedError}, which blob reads threw before this
+ * type existed.
+ */
+export class SnapshotVerificationError extends NotSupportedError {
+  static override readonly code = "SnapshotVerification";
 }
 
 /** The requested final metadata is unavailable for this query. */
@@ -430,6 +455,7 @@ const ERROR_CLASSES = new Map<string, LanceErrorConstructor>([
   ["ColumnAlreadyExists", ColumnAlreadyExistsError],
   ["NotAComputedColumn", NotAComputedColumnError],
   ["NotSupported", NotSupportedError],
+  ["SnapshotVerification", SnapshotVerificationError],
   ["UnsupportedMetadata", UnsupportedMetadataError],
   ["Timeout", TimeoutError],
   ["Runtime", LanceRuntimeError],

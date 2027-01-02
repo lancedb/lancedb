@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import asyncio
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
 import contextlib
 import copy
 from dataclasses import replace
@@ -41,6 +46,7 @@ from lancedb.graph import (
     PropertyGraphDescription,
 )
 from lancedb.expr import col
+from lancedb.exceptions import SnapshotVerificationError
 from lancedb.functions import FunctionApplication, function
 from lancedb.query import (
     AsyncQuery,
@@ -7500,9 +7506,32 @@ def blob_remote_table(
     identity_header="v1:" + "a" * 64,
     descriptor_identity_header=_DEFAULT_DESCRIPTOR_IDENTITY,
     verify_identity=True,
+    blob_identity=None,
+    refuses_other_identity=False,
 ):
+    """``blob_identity`` returns the identity that the blob routes report, if any."""
     if state is None:
         state = {"version": 1}
+
+    def send_blob_identity(request, default):
+        identity = blob_identity() if blob_identity else default
+        if identity is not None:
+            request.send_header("x-lancedb-query-snapshot", identity)
+
+    def refuse_blob_read(request):
+        state["blob_reads"] = state.get("blob_reads", 0) + 1
+        if state["blob_reads"] == state.get("replace_at"):
+            state["identity"] = state["replacement"]
+        expected = request.headers.get("x-lancedb-query-snapshot")
+        if not refuses_other_identity or expected in (None, blob_identity()):
+            return False
+        request.send_response(400)
+        request.end_headers()
+        request.wfile.write(
+            b"Bad request: query snapshot identity mismatch: the source snapshot is "
+            b"gone or has been replaced"
+        )
+        return True
 
     def handler(request):
         if request.path == "/v1/table/test/describe/":
@@ -7532,6 +7561,8 @@ def blob_remote_table(
                 request.send_header("Content-Range", "bytes */0")
                 request.end_headers()
                 return
+            if refuse_blob_read(request):
+                return
             byte_range = request.headers["Range"].removeprefix("bytes=")
             start_text, end_text = byte_range.split("-", maxsplit=1)
             start = int(start_text)
@@ -7543,11 +7574,12 @@ def blob_remote_table(
             request.send_header(
                 "x-lancedb-version", str(BLOB_DESCRIBE_RESPONSE["version"])
             )
-            if verify_identity and request.headers.get("x-lancedb-query-snapshot"):
-                request.send_header(
-                    "x-lancedb-query-snapshot",
-                    request.headers["x-lancedb-query-snapshot"],
-                )
+            send_blob_identity(
+                request,
+                request.headers.get("x-lancedb-query-snapshot")
+                if verify_identity
+                else None,
+            )
             request.end_headers()
             request.wfile.write(chunk)
         elif request.path == "/v1/table/test/query/":
@@ -7652,6 +7684,8 @@ def blob_remote_table(
         ):
             size = int(request.headers["Content-Length"])
             body = json.loads(request.rfile.read(size))
+            if refuse_blob_read(request):
+                return
             payloads = {10: b"alpha", 20: None, 30: b"gamma", 40: b""}
             values = []
             for item in body["ranges"]:
@@ -7678,13 +7712,15 @@ def blob_remote_table(
             request.send_response(200)
             request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
             request.send_header("x-lancedb-version", "1")
-            request.send_header("x-lancedb-query-snapshot", "v1:" + "a" * 64)
+            send_blob_identity(request, "v1:" + "a" * 64)
             request.end_headers()
             with pa.ipc.new_stream(request.wfile, response_table.schema) as writer:
                 writer.write_table(response_table)
         elif request.path == "/v1/table/test/fetch_blobs/":
             content_len = int(request.headers.get("Content-Length", 0))
             body = json.loads(request.rfile.read(content_len))
+            if refuse_blob_read(request):
+                return
             assert body["column"] == "image"
             if requests is not None:
                 requests.append(("fetch_blobs", body))
@@ -7701,11 +7737,12 @@ def blob_remote_table(
             )
             request.send_response(200)
             request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
-            if verify_identity and request.headers.get("x-lancedb-query-snapshot"):
-                request.send_header(
-                    "x-lancedb-query-snapshot",
-                    request.headers["x-lancedb-query-snapshot"],
-                )
+            send_blob_identity(
+                request,
+                request.headers.get("x-lancedb-query-snapshot")
+                if verify_identity
+                else None,
+            )
             request.end_headers()
             with pa.ipc.new_stream(request.wfile, response_table.schema) as writer:
                 writer.write_table(response_table)
@@ -8029,6 +8066,160 @@ async def test_remote_fetch_blob_ranges(use_async, range_capability):
         if use_async:
             result = await result
         assert result.to_pylist() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("range_capability", [None, "1"])
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_remote_fetch_blob_ranges_of_a_query_snapshot(
+    use_async, range_capability, recreated
+):
+    """Row ids found in one table must not read a table created again since, which
+    the server serves at the same version."""
+    now = "v1:" + "a" * 64  # what the mock's blob routes report
+    with blob_remote_table(
+        server_version="1.13.0-beta.0",
+        range_capability=range_capability,
+        identity_header="v1:" + "b" * 64 if recreated else now,
+        descriptor_identity_header=now,
+    ) as remote_table:
+        hits = remote_table.search().with_row_id(True).select(["id", "image"])
+        metadata = hits.to_arrow().schema.metadata
+        snapshot = {
+            "version": int(metadata[b"lancedb:query_version"]),
+            "snapshot_identity": metadata[b"lancedb:query_snapshot"].decode(),
+        }
+        table = remote_table._table if use_async else remote_table
+
+        async def fetch(**kwargs):
+            result = table.fetch_blob_ranges("image", [(10, 1, 3)], **kwargs)
+            return (await result if use_async else result).to_pylist()
+
+        if recreated:
+            with pytest.raises(SnapshotVerificationError):
+                await fetch(**snapshot)
+        else:
+            assert await fetch(**snapshot) == [b"lph"]
+        # Without a snapshot, whichever table is there now is read.
+        assert await fetch() == [b"lph"]
+        for name, value in snapshot.items():
+            with pytest.raises(ValueError, match="require both"):
+                await fetch(**{name: value})
+
+
+def _query_snapshot(hits):
+    metadata = hits.schema.metadata
+    return {
+        "version": int(metadata[b"lancedb:query_version"]),
+        "snapshot_identity": metadata[b"lancedb:query_snapshot"].decode(),
+    }
+
+
+def _read_blob_files(table, hits):
+    return [file and file.read() for file in table.fetch_blob_files("image", hits)]
+
+
+def _read_blob_ranges(table, hits):
+    ranges = [(row_id, 0, 5) for row_id in hits["_rowid"].to_pylist()]
+    return table.fetch_blob_ranges("image", ranges, **_query_snapshot(hits))
+
+
+# Ways to read the bytes of rows that a query found.
+BLOB_READS = {
+    "fetch_blobs": lambda table, hits: table.fetch_blobs("image", hits),
+    "fetch_blob_ranges": _read_blob_ranges,
+    "fetch_blob_files": _read_blob_files,
+}
+
+
+def _read_blobs_in_worker(table, hits, read):
+    return list(BLOB_READS[read](table, hits))
+
+
+@contextlib.contextmanager
+def _replaceable_blob_table(refuses=True):
+    """A table and the state of its server.
+
+    Set ``identity`` in the state to act as if the table was dropped and created
+    again at the same version, or as a server that does not report it. The server
+    may refuse to read for another identity, or just report the one it read.
+
+    With ``replace_at``, the identity becomes ``replacement`` just before the server
+    answers that blob read.
+    """
+    state = {"version": 1, "identity": "v1:" + "a" * 64}
+    with blob_remote_table(
+        server_version="1.13.0-beta.0",
+        range_capability="1",
+        state=state,
+        identity_header=lambda body: state["identity"],
+        blob_identity=lambda: state["identity"],
+        refuses_other_identity=refuses,
+    ) as table:
+        yield table, state
+
+
+@pytest.mark.parametrize("read", BLOB_READS)
+@pytest.mark.parametrize("refuses", [False, True])
+@pytest.mark.parametrize("identity", ["v1:" + "b" * 64, None])
+def test_blob_read_after_the_table_is_recreated(read, refuses, identity):
+    """Between reading the metadata and fetching the bytes."""
+    with _replaceable_blob_table(refuses) as (table, state):
+        hits = table.search().with_row_id(True).select(["id", "image"]).to_arrow()
+        hits = hits.slice(0, 1)
+        BLOB_READS[read](table, hits)
+        state["identity"] = identity
+        with pytest.raises(SnapshotVerificationError):
+            BLOB_READS[read](table, hits)
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+@pytest.mark.parametrize("identity", ["v1:" + "b" * 64, None])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_table_recreated_between_parts_of_a_blob_range_read(refuses, identity, pinned):
+    """More ranges than fit in one request are read in parts."""
+    with _replaceable_blob_table(refuses) as (table, state):
+        hits = table.search().with_row_id(True).select(["id"]).to_arrow()
+        snapshot = _query_snapshot(hits) if pinned else {}
+        requests = [(10, 0, 5)] * 1500
+        blobs = table.fetch_blob_ranges("image", requests, **snapshot)
+        assert blobs.to_pylist() == [b"alpha"] * 1500
+        assert state["blob_reads"] == 2
+
+        state.update(blob_reads=0, replace_at=2, replacement=identity)
+        with pytest.raises(SnapshotVerificationError):
+            table.fetch_blob_ranges("image", requests, **snapshot)
+        assert state["blob_reads"] == 2
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+@pytest.mark.parametrize("identity", ["v1:" + "b" * 64, None])
+def test_table_recreated_between_reads_of_an_open_blob_file(refuses, identity):
+    with _replaceable_blob_table(refuses) as (table, state):
+        hits = table.search().with_row_id(True).select(["id", "image"]).to_arrow()
+        [file] = table.fetch_blob_files("image", hits.slice(0, 1), buffer_size=0)
+        assert file.read_range(0, 2) == b"al"
+        state["identity"] = identity
+        with pytest.raises(SnapshotVerificationError):
+            file.read_range(2, 3)
+
+
+@pytest.mark.parametrize("read", BLOB_READS)
+def test_blob_read_in_a_restarted_worker(read):
+    """A new process has only the row ids and the snapshot that it was given."""
+    with _replaceable_blob_table() as (table, state):
+        hits = table.search().with_row_id(True).select(["id", "image"]).to_arrow()
+        args = (table, hits.slice(0, 1), read)
+        expected = _read_blobs_in_worker(*args)
+        context = mp.get_context("spawn")
+        with ProcessPoolExecutor(1, mp_context=context) as worker:
+            assert worker.submit(_read_blobs_in_worker, *args).result() == expected
+        for identity in ("v1:" + "b" * 64, None):
+            state["identity"] = identity
+            with ProcessPoolExecutor(1, mp_context=context) as worker:
+                with pytest.raises(SnapshotVerificationError):
+                    worker.submit(_read_blobs_in_worker, *args).result()
 
 
 @pytest.mark.asyncio
