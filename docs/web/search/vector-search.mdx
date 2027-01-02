@@ -386,18 +386,22 @@ default scheduling.
 
 #### Check result quality {#measure-auto-probe-recall}
 
-Auto was tuned toward roughly **95% average recall** in benchmark tests. That
-is a starting point, not a guarantee for your data or every query. Returning
-`k` results also does not mean they are the true nearest `k` neighbors.
+Auto was tuned toward roughly **95% average recall** in benchmark tests, before
+the loss from quantization. That is a starting point, not a guarantee for your
+data or every query. Returning `k` results also does not mean they are the true
+nearest `k` neighbors.
 
 [Measure recall](/indexing/vector-index#measuring-vector-recall) on representative
 queries against an exact search with the same metric and filter. Test the settings
 you intend to use: an Auto search capped at 50 probes can search fewer partitions
 than fixed `nprobes(50)`, so the two can have different recall.
 
-If more probes stop improving quality, try increasing `refine_factor` or using
-a higher-precision index. More probes do not remove quantization error, and
-refinement can only rerank the candidates the search finds.
+On a quantized index, try `refine_factor` before more probes. With the default
+`IVF_PQ` index, quantization usually costs more recall than the partitions that
+Auto skips, and more probes do not remove quantization error. Start with
+`refine_factor(10)`, then measure recall and latency. Refinement can only rerank
+the candidates the search finds, so if recall stays low, search more partitions
+or use a higher-precision index such as `IVF_RQ`.
 
 <Note>
 The Python examples use APIs available in LanceDB 0.41.0. Remote queries need

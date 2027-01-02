@@ -37,8 +37,8 @@ LanceDB also supports several [quantization](/indexing/vector-index) methods, us
 
 | Quantization | Use Case | Description |
 | :----------- | :------- | :---------- |
-| `PQ` (Product Quantization) | Default choice for most vector search scenarios. Use when you need to balance index size and recall. | Divides vectors into subvectors and quantizes each subvector independently. Provides a good balance between compression ratio and search accuracy. |
-| `RQ` (RabitQ Quantization) | Use when you need maximum compression or have specific per-dimension requirements. | Per-dimension quantization using a RabitQ codebook. Provides fine-grained control over compression per dimension. For `IVF_RQ`, vector dimensions must be divisible by `8`. |
+| `PQ` (Product Quantization) | Use when you need the smallest index. With the default number of subvectors, set `refine_factor` on the search for high recall. | Divides vectors into subvectors and quantizes each subvector independently. More subvectors give higher recall and a larger index. |
+| `RQ` (RabitQ Quantization) | Use when you need high recall without reranking, or faster index builds. | Quantizes each dimension to `num_bits` bits. More bits give higher recall and a larger index. For `IVF_RQ`, vector dimensions must be divisible by `8`. |
 | `SQ` (Scalar Quantization) | Use when you need faster indexing or when vector dimensions have consistent value ranges. | Quantizes each dimension independently. Simpler than PQ but typically provides less compression. |
 | `None/Flat` | Use for binary vectors (with `hamming` distance) or when you need maximum recall and have sufficient storage. | No quantization; stores raw vectors. Provides the highest accuracy but requires more storage and memory. |
 
@@ -51,8 +51,8 @@ your latency target. Measure your workload before choosing an index. Pick the ty
 
 | Index | When to use |
 |-------|-------------|
-| `IVF_PQ` | General-purpose default, and what a deployment builds when it is set to index a column automatically. Higher accuracy than RQ at small dimensions (≤ 256). |
-| `IVF_RQ` | Maximum compression on high-dim vectors, faster builds than PQ. |
+| `IVF_PQ` | General-purpose default, and what a deployment builds when it is set to index a column automatically. Smallest index; set `refine_factor` on the search for high recall. |
+| `IVF_RQ` | High recall without reranking, from an index about one sixth the size of the vectors. Faster builds than PQ. |
 | `IVF_SQ` | Compress each vector component to one byte without storing an HNSW graph. |
 | `IVF_HNSW_SQ` | Best recall/latency for unfiltered search; higher latency variance under selective filters. |
 | `IVF_FLAT` | Required for binary vectors with `hamming`. |
