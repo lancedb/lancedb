@@ -502,26 +502,37 @@ async fn collect_id_rowid(table: &Table) -> Result<Vec<(i64, u64)>> {
         .collect())
 }
 
-fn assert_missing_blob_row_ids(err: &Error) {
+const MISSING_PHYSICAL_ROW_IDS: &str = "row ids but some do not exist in the table";
+
+fn assert_missing_blob_row_ids(err: &Error, expected: &str) {
     assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
     let message = err.to_string();
-    assert!(
-        message.contains("row ids but some do not exist in the table"),
-        "{message}"
-    );
+    assert!(message.contains(expected), "{message}");
     assert!(!message.contains("rowaddr"), "{message}");
     assert!(!message.contains("fragment"), "{message}");
 }
 
-async fn assert_fetch_apis_reject_missing_row_ids(table: &Table, row_ids: &[u64]) -> Result<()> {
-    let expected = format!("first missing row ids: [{}]", row_ids[0]);
+async fn assert_fetch_apis_reject_missing_row_addrs(
+    table: &Table,
+    row_addrs: &[u64],
+) -> Result<()> {
+    let expected = format!(
+        "{MISSING_PHYSICAL_ROW_IDS}; first missing row ids: [{}]",
+        row_addrs[0]
+    );
+    assert_fetch_apis_reject_missing_row_ids(table, row_addrs, &expected).await
+}
+
+async fn assert_fetch_apis_reject_missing_row_ids(
+    table: &Table,
+    row_ids: &[u64],
+    expected: &str,
+) -> Result<()> {
     let err = table.fetch_blobs("image", row_ids).await.unwrap_err();
-    assert_missing_blob_row_ids(&err);
-    assert!(err.to_string().contains(&expected), "{err}");
+    assert_missing_blob_row_ids(&err, expected);
 
     let err = table.fetch_blob_files("image", row_ids).await.unwrap_err();
-    assert_missing_blob_row_ids(&err);
-    assert!(err.to_string().contains(&expected), "{err}");
+    assert_missing_blob_row_ids(&err, expected);
 
     let err = table
         .fetch_blob_ranges(
@@ -533,8 +544,7 @@ async fn assert_fetch_apis_reject_missing_row_ids(table: &Table, row_ids: &[u64]
         )
         .await
         .unwrap_err();
-    assert_missing_blob_row_ids(&err);
-    assert!(err.to_string().contains(&expected), "{err}");
+    assert_missing_blob_row_ids(&err, expected);
     Ok(())
 }
 
@@ -805,7 +815,7 @@ async fn fetch_blob_ranges_validates_requests() -> Result<()> {
         .fetch_blob_ranges("image", [BlobRangeRequest::new(u64::MAX, 0, 1)])
         .await
         .unwrap_err();
-    assert_missing_blob_row_ids(&err);
+    assert_missing_blob_row_ids(&err, MISSING_PHYSICAL_ROW_IDS);
     Ok(())
 }
 
@@ -838,7 +848,7 @@ async fn fetch_blobs_out_of_range_id_errors_without_panic() -> Result<()> {
     let table = create_inline_blob_table(&db, "t", &[1], &[Some(b"x".as_slice())]).await?;
 
     let err = table.fetch_blobs("image", &[u64::MAX]).await.unwrap_err();
-    assert_missing_blob_row_ids(&err);
+    assert_missing_blob_row_ids(&err, MISSING_PHYSICAL_ROW_IDS);
     Ok(())
 }
 
@@ -850,8 +860,8 @@ async fn fetch_blob_apis_reject_row_past_fragment_end() -> Result<()> {
         create_inline_blob_table(&db, "t", &[1, 2, 3], &[Some(b"a"), Some(b"b"), Some(b"c")])
             .await?;
 
-    assert_fetch_apis_reject_missing_row_ids(&table, &[3]).await?;
-    assert_fetch_apis_reject_missing_row_ids(&table, &[3, 0]).await
+    assert_fetch_apis_reject_missing_row_addrs(&table, &[3]).await?;
+    assert_fetch_apis_reject_missing_row_addrs(&table, &[3, 0]).await
 }
 
 #[tokio::test]
@@ -861,7 +871,7 @@ async fn fetch_blobs_identifies_multiple_missing_ids_without_partial_results() -
     let table = create_inline_blob_table(&db, "t", &[1, 2], &[Some(b"a"), Some(b"b")]).await?;
 
     let err = table.fetch_blobs("image", &[0, 2, 3]).await.unwrap_err();
-    assert_missing_blob_row_ids(&err);
+    assert_missing_blob_row_ids(&err, MISSING_PHYSICAL_ROW_IDS);
     assert!(err.to_string().contains("first missing row ids: [2, 3]"));
     Ok(())
 }
@@ -876,7 +886,7 @@ async fn fetch_blob_files_rejects_missing_fragment_row_addr() -> Result<()> {
         .fetch_blob_files("image", &[1u64 << 32])
         .await
         .unwrap_err();
-    assert_missing_blob_row_ids(&err);
+    assert_missing_blob_row_ids(&err, MISSING_PHYSICAL_ROW_IDS);
     Ok(())
 }
 
@@ -888,7 +898,7 @@ async fn fetch_blob_apis_reject_mixed_valid_and_missing_row_ids() -> Result<()> 
     let row_id = collect_row_ids(&table).await?[0];
     let missing_row_addr = 1u64 << 32;
     let row_ids = [missing_row_addr, row_id];
-    assert_fetch_apis_reject_missing_row_ids(&table, &row_ids).await
+    assert_fetch_apis_reject_missing_row_addrs(&table, &row_ids).await
 }
 
 #[tokio::test]
@@ -904,7 +914,7 @@ async fn fetch_blob_apis_reject_deleted_row_ids() -> Result<()> {
 
     table.delete("id = 2").await?;
 
-    assert_fetch_apis_reject_missing_row_ids(&table, &[deleted_row_addr, live_row_addr]).await
+    assert_fetch_apis_reject_missing_row_addrs(&table, &[deleted_row_addr, live_row_addr]).await
 }
 
 #[tokio::test]
@@ -921,7 +931,11 @@ async fn fetch_blob_apis_reject_deleted_stable_row_ids() -> Result<()> {
 
     table.delete("id = 2").await?;
 
-    assert_fetch_apis_reject_missing_row_ids(&table, &[deleted_row_id, live_row_id]).await
+    let expected = format!(
+        "1 of 2 requested row IDs are deleted or unknown; first missing: [{deleted_row_id}]"
+    );
+    assert_fetch_apis_reject_missing_row_ids(&table, &[deleted_row_id, live_row_id], &expected)
+        .await
 }
 
 #[tokio::test]
