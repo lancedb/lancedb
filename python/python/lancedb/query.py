@@ -3642,8 +3642,7 @@ class LanceQueryBuilder(ABC):
                 raise ValueError("Limit is required for ANN/KNN queries")
             else:
                 self._limit = None
-                if limit is not None:
-                    self._explicit_limit = True
+                self._explicit_limit = limit is not None
         else:
             self._limit = limit
             self._explicit_limit = True
@@ -3679,8 +3678,7 @@ class LanceQueryBuilder(ABC):
             offset = _normalize_sync_query_window(offset, "offset")
         if offset is None or offset <= 0:
             self._offset = 0
-            if offset is not None:
-                self._explicit_offset = True
+            self._explicit_offset = offset is not None
         else:
             self._offset = offset
             self._explicit_offset = True
