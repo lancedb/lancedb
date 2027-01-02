@@ -1816,6 +1816,61 @@ def test_decimal_annotation_and_explicit_schema_serialization():
             return amount
 
 
+def test_annotated_lists_take_their_item_type_from_arrow():
+    @function
+    def describe(
+        prices: Annotated[list[Decimal], pa.list_(pa.decimal128(10, 2))],
+        waits: Annotated[Optional[list[timedelta]], pa.list_(pa.duration("s"))],
+        counts: Annotated[list[Optional[int]], pa.list_(pa.int64())],
+        groups: Annotated[
+            list[list[dict]], pa.list_(pa.list_(pa.struct([("n", "i8")])))
+        ],
+        ids: Annotated[list, pa.list_(pa.int16())],
+    ) -> Annotated[list[dict], pa.list_(pa.struct([("text", pa.string())]))]:
+        values = [sum(prices), waits, counts, groups[0][0]["n"], ids]
+        return [{"text": str(value)} for value in values]
+
+    inputs = describe.registration_request.signature.inputs
+    assert [parameter.nullable for parameter in inputs] == [
+        parameter.name == "waits" for parameter in inputs
+    ]
+    schema = pa.schema(
+        [
+            pa.field("prices", pa.list_(pa.decimal128(10, 2)), nullable=False),
+            pa.field("waits", pa.list_(pa.duration("s"))),
+            pa.field("counts", pa.list_(pa.int64()), nullable=False),
+            pa.field(
+                "groups", pa.list_(pa.list_(pa.struct([("n", "i8")]))), nullable=False
+            ),
+            pa.field("ids", pa.list_(pa.int16()), nullable=False),
+        ]
+    )
+    assert [parameter.arrow_type for parameter in inputs] == [
+        _canonical_arrow_type(field.type) for field in schema
+    ]
+    row = {
+        "prices": [Decimal("1.50"), Decimal("2.25")],
+        "waits": None,
+        "counts": [1, None],
+        "groups": [[{"n": 5}]],
+        "ids": [7],
+    }
+    result = describe.dry_run(pa.RecordBatch.from_pylist([row], schema=schema))
+    assert [item["text"] for item in result.values.to_pylist()[0]] == [
+        "3.75",
+        "None",
+        "[1, None]",
+        "5",
+        "[7]",
+    ]
+
+    with pytest.raises(TypeError, match="unsupported Function annotation"):
+
+        @function
+        def unknown(values: Annotated[list[object], pa.list_(pa.int64())]) -> int:
+            return len(values)
+
+
 def test_nullable_scalar_output_annotation_and_explicit_schema():
     input_schema = pa.schema([pa.field("value", pa.int64(), nullable=False)])
 
