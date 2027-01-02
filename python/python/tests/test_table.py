@@ -2035,6 +2035,87 @@ def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection)
             mem_db.create_table(f"created_{i}", iter([[row], [second]]), schema=schema)
 
 
+def test_iterator_add_rejects_later_struct_children(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "meta",
+                pa.struct(
+                    [pa.field("source", pa.string()), pa.field("page", pa.int64())]
+                ),
+            ),
+        ]
+    )
+    table = mem_db.create_table("t", schema=schema)
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        table.add(
+            iter(
+                [
+                    [{"id": 1, "meta": {"source": "a"}}],
+                    [{"id": 2, "meta": {"source": "b", "page": 7}}],
+                ]
+            )
+        )
+    assert table.count_rows() == 0
+
+
+@pytest.mark.asyncio
+async def test_iterator_add_rejects_later_struct_children_async(
+    mem_db_async: AsyncConnection,
+):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "meta",
+                pa.struct(
+                    [pa.field("source", pa.string()), pa.field("page", pa.int64())]
+                ),
+            ),
+        ]
+    )
+    table = await mem_db_async.create_table("t_async", schema=schema)
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        await table.add(
+            iter(
+                [
+                    [{"id": 1, "meta": {"source": "a"}}],
+                    [{"id": 2, "meta": {"source": "b", "page": 7}}],
+                ]
+            )
+        )
+    assert await table.count_rows() == 0
+
+
+def test_iterator_add_allows_later_null_only_struct_child(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "meta",
+                pa.struct(
+                    [pa.field("source", pa.string()), pa.field("page", pa.int64())]
+                ),
+            ),
+        ]
+    )
+    table = mem_db.create_table("t_null", schema=schema)
+    table.add(
+        iter(
+            [
+                [{"id": 1, "meta": {"source": "a"}}],
+                [{"id": 2, "meta": {"source": "b", "page": None}}],
+            ]
+        )
+    )
+    assert table.count_rows() == 2
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "meta": {"source": "a", "page": None}},
+        {"id": 2, "meta": {"source": "b", "page": None}},
+    ]
+
+
 @pytest.mark.parametrize("operation", ["add", "create"])
 def test_iterator_rejects_child_growth_under_another_list_kind(
     mem_db: DBConnection, operation
