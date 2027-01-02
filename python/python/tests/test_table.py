@@ -1636,6 +1636,137 @@ def test_rows_keep_nanoseconds(mem_db: DBConnection, operation, kind):
 
 
 @pytest.mark.parametrize("operation", ["add", "bad_vectors", "create", "merge"])
+@pytest.mark.parametrize("kind", ["timestamp", "date", "map", "struct", "list"])
+def test_rows_write_pandas_nat_as_null(mem_db: DBConnection, operation, kind):
+    pd = pytest.importorskip("pandas")
+    precise = pd.Timestamp("2024-01-02T03:04:05.123456789")
+    day = date(2024, 1, 2)
+    ns = pa.timestamp("ns")
+    data_type, value, missing = {
+        "timestamp": (ns, precise, pd.NaT),
+        "date": (pa.date32(), day, pd.NaT),
+        "map": (pa.map_(pa.string(), ns), [("k", precise)], [("k", pd.NaT)]),
+        "struct": (pa.struct([("x", ns)]), {"x": precise}, {"x": pd.NaT}),
+        "list": (pa.list_(ns), [precise], [pd.NaT, precise]),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    rows = [{"id": 1, "value": value}, {"id": 2, "value": missing}]
+    table = _write_rows(mem_db, operation, schema, rows)
+    result = table.to_arrow().sort_by("id")["value"]
+    if kind == "timestamp":
+        result = result.cast(pa.int64())
+        assert result.to_pylist() == [precise.value, None]
+    elif kind == "date":
+        assert result.to_pylist() == [day, None]
+    elif kind == "map":
+        assert result.to_pylist() == [[("k", precise)], [("k", None)]]
+    elif kind == "struct":
+        assert result.to_pylist() == [{"x": precise}, {"x": None}]
+    else:
+        assert result.to_pylist() == [[precise], [None, precise]]
+
+
+@pytest.mark.parametrize("operation", ["overwrite", "iterator"])
+def test_rows_write_pandas_nat_as_null_on_overwrite_and_iterator(
+    mem_db: DBConnection, operation
+):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [("id", pa.int64()), ("day", pa.date32()), ("at", pa.timestamp("us"))]
+    )
+    stamp = datetime(2024, 1, 2, 3, 4, 5)
+    rows = [
+        {"id": 1, "day": date(2024, 1, 2), "at": stamp},
+        {"id": 2, "day": pd.NaT, "at": pd.NaT},
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "day": date(2024, 1, 2), "at": stamp},
+        {"id": 2, "day": None, "at": None},
+    ]
+
+
+def test_rows_write_pandas_na_as_null(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("n", pa.int64()),
+            ("s", pa.string()),
+            ("u", pa.uint64()),
+            ("m", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    rows = [
+        {"id": 1, "n": pd.NA, "s": pd.NA, "u": 2**64 - 1, "m": [("a", pd.NA)]},
+        {"id": 2, "n": 5, "s": "x", "u": pd.NA, "m": pd.NA},
+    ]
+    table = mem_db.create_table("t", schema=schema)
+    table.add(rows)
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "n": None, "s": None, "u": 2**64 - 1, "m": [("a", None)]},
+        {"id": 2, "n": 5, "s": "x", "u": None, "m": None},
+    ]
+
+
+def test_rows_with_pandas_nulls_are_not_modified(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("at", pa.timestamp("us")),
+            ("m", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    rows = [{"id": 1, "at": pd.NaT, "m": [("a", pd.NA)]}]
+    mem_db.create_table("t", rows, schema=schema)
+    assert rows[0]["at"] is pd.NaT
+    assert rows[0]["m"] == [("a", pd.NA)]
+    assert isinstance(rows[0]["m"][0], tuple)
+
+
+def test_rows_from_dataframe_records_write_nat_as_null(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame(
+        {"id": [1, 2], "t": pd.to_datetime(["2024-01-02T03:04:05", None])}
+    )
+    table = mem_db.create_table("t", frame.to_dict("records"))
+    assert table.to_arrow().sort_by("id")["t"].to_pylist() == [
+        datetime(2024, 1, 2, 3, 4, 5),
+        None,
+    ]
+
+
+def test_models_write_pandas_nat_as_null(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+
+    class Row(LanceModel):
+        id: int
+        at: Optional[datetime] = None
+
+    table = mem_db.create_table("t", schema=Row)
+    table.add([Row(id=1, at=pd.NaT), Row(id=2, at=datetime(2024, 1, 2))])
+    assert table.to_arrow().sort_by("id")["at"].to_pylist() == [
+        None,
+        datetime(2024, 1, 2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_rows_write_pandas_nat_as_null(mem_db_async: AsyncConnection):
+    pd = pytest.importorskip("pandas")
+    precise = pd.Timestamp("2024-01-02T03:04:05.123456789")
+    schema = pa.schema([("id", pa.int64()), ("at", pa.timestamp("ns"))])
+    rows = [{"id": 1, "at": precise}, {"id": 2, "at": pd.NaT}]
+    created = await mem_db_async.create_table("created", rows, schema=schema)
+    added = await mem_db_async.create_table("added", schema=schema)
+    await added.add(rows)
+    for table in (created, added):
+        result = (await table.to_arrow()).sort_by("id")["at"].cast(pa.int64())
+        assert result.to_pylist() == [precise.value, None]
+
+
+@pytest.mark.parametrize("operation", ["add", "bad_vectors", "create", "merge"])
 def test_models_keep_nanoseconds(mem_db: DBConnection, operation):
     pd = pytest.importorskip("pandas")
 

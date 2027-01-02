@@ -991,6 +991,17 @@ _ARROW_READY_TYPES = frozenset(
 )
 
 
+def _is_pandas_nat_or_na(value: Any) -> bool:
+    """Whether ``value`` is pandas' ``NaT`` or ``NA``.
+
+    Nothing is imported: these objects can only exist once pandas is loaded.
+    """
+    pd = sys.modules.get("pandas")
+    if pd is None:
+        return False
+    return value is getattr(pd, "NaT", None) or value is getattr(pd, "NA", None)
+
+
 def _is_arrow_ready(values: Any) -> bool:
     """Whether _model_value_to_arrow_compatible would leave all values unchanged.
 
@@ -1020,6 +1031,9 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
     # which is what the Arrow type of the field is derived from.
     if isinstance(value, Enum):
         value = value.value
+    # Arrow cannot convert pandas' NaT and NA; they mean "missing".
+    if _is_pandas_nat_or_na(value):
+        return None
     if isinstance(value, time):
         if value.tzinfo is not None:
             raise ValueError(
