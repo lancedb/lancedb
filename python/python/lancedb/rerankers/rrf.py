@@ -4,6 +4,7 @@
 
 from typing import Union, List, TYPE_CHECKING
 import math
+import numpy as np
 import pyarrow as pa
 
 from collections import defaultdict
@@ -60,7 +61,8 @@ class RRFReranker(Reranker):
         if not math.isfinite(K) or not K > 0:
             raise ValueError("K must be finite and greater than 0")
         super().__init__(return_score)
-        self.K = K
+        # NumPy 2 can keep rank + K in K's narrow integer dtype and wrap.
+        self.K = int(K) if isinstance(K, np.integer) else K
 
     def __str__(self):
         return f"RRFReranker(K={self.K})"
