@@ -391,9 +391,27 @@ function descriptorBigInt(value: bigint | number, field: string): bigint {
   return BigInt(value);
 }
 
+function descriptorString(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`blob descriptor ${field} must be a string`);
+  }
+  return value;
+}
+
+function descriptorBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new TypeError(`blob descriptor ${field} must be a boolean`);
+  }
+  return value;
+}
+
 /** @ignore */
 export function toNativeBlobDescriptor(descriptor: BlobDescriptor) {
-  if (descriptor == null || typeof descriptor !== "object") {
+  if (
+    descriptor == null ||
+    typeof descriptor !== "object" ||
+    Array.isArray(descriptor)
+  ) {
     throw new TypeError("blob descriptor must be an object");
   }
   const kind = descriptor.kind;
@@ -403,7 +421,7 @@ export function toNativeBlobDescriptor(descriptor: BlobDescriptor) {
   const blobUri = descriptor.blob_uri;
   const source = descriptor.source;
   const sourceFields =
-    source != null && typeof source === "object"
+    source != null && typeof source === "object" && !Array.isArray(source)
       ? {
           uri: source.uri,
           version: source.version,
@@ -419,6 +437,7 @@ export function toNativeBlobDescriptor(descriptor: BlobDescriptor) {
   const validatedPosition = descriptorBigInt(position, "position");
   const validatedSize = descriptorBigInt(size, "size");
   const validatedBlobId = descriptorUint(blobId, "blob_id", UINT32_MAX);
+  const validatedBlobUri = descriptorString(blobUri, "blob_uri");
   if (sourceFields === null) {
     throw new TypeError("blob descriptor source must be an object");
   }
@@ -428,21 +447,27 @@ export function toNativeBlobDescriptor(descriptor: BlobDescriptor) {
     position: validatedPosition,
     size: validatedSize,
     blobId: validatedBlobId,
-    blobUri,
+    blobUri: validatedBlobUri,
     source: {
-      uri: sourceFields.uri,
+      uri: descriptorString(sourceFields.uri, "source.uri"),
       version: descriptorBigInt(sourceFields.version, "source.version"),
       committedAtMicros: descriptorBigInt(
         sourceFields.committedAtMicros,
         "source.committed_at_micros",
       ),
-      branch: sourceFields.branch ?? undefined,
-      column: sourceFields.column,
+      branch:
+        sourceFields.branch == null
+          ? undefined
+          : descriptorString(sourceFields.branch, "source.branch"),
+      column: descriptorString(sourceFields.column, "source.column"),
       rowReference: descriptorBigInt(
         sourceFields.rowReference,
         "source.row_reference",
       ),
-      rowIsAddress: sourceFields.rowIsAddress,
+      rowIsAddress: descriptorBoolean(
+        sourceFields.rowIsAddress,
+        "source.row_is_address",
+      ),
     },
   };
 }
