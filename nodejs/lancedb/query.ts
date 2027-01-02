@@ -1856,8 +1856,10 @@ export class StandardQueryBase<
    * ```
    */
   ignoredScalarIndices(names: string[]): this {
+    // A deferred query may execute after the caller reuses this array.
+    const ignored = [...names];
     this.doCall((inner: NativeQueryType) =>
-      inner.ignoredScalarIndices([...names]),
+      inner.ignoredScalarIndices(ignored),
     );
     return this;
   }
