@@ -887,3 +887,42 @@ def test_rate_limiter_rejects_numpy_bool_arguments():
         limiter.period = value
         with pytest.raises(ValueError, match="bool"):
             limiter(lambda: None)()
+
+
+@pytest.mark.parametrize("tries", [0, -1, False, True, 1.5, float("nan"), float("inf")])
+def test_retry_rejects_invalid_tries(tries):
+    from lancedb.embeddings.utils import FunctionWrapper, retry
+
+    with pytest.raises(ValueError, match="tries must be a positive integer"):
+        retry(tries=tries)
+    with pytest.raises(ValueError, match="tries must be a positive integer"):
+        FunctionWrapper(list).retry(tries=tries)
+
+
+@pytest.mark.parametrize("param", ["delay", "max_delay", "backoff", "jitter"])
+@pytest.mark.parametrize("value", [-1, -0.1, False, True, float("nan"), float("inf"), float("-inf")])
+def test_retry_rejects_invalid_timing_params(param, value):
+    from lancedb.embeddings.utils import FunctionWrapper, retry
+
+    with pytest.raises(ValueError, match=f"{param} must be a non-negative finite number"):
+        retry(**{param: value})
+    with pytest.raises(ValueError, match=f"{param} must be a non-negative finite number"):
+        FunctionWrapper(list).retry(**{param: value})
+
+
+def test_retry_caps_backoff_without_overflow(monkeypatch):
+    from lancedb.embeddings.utils import retry
+
+    sleeps = []
+    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleeps.append)
+
+    @retry(tries=400, delay=1.0, backoff=10.0, max_delay=30.0, jitter=0.0)
+    def always_fail():
+        raise RuntimeError("upstream 503")
+
+    with pytest.raises(RuntimeError, match="upstream 503"):
+        always_fail()
+    assert len(sleeps) == 399
+    assert sleeps[0] == 1.0
+    assert sleeps[1] == 10.0
+    assert sleeps[-1] == 30.0
