@@ -69,6 +69,9 @@ In Python, pass a list, a [columnar mapping](#from-a-columnar-dict), or another
 batch-like object; a single-row `dict` (with scalar or list values) or single
 `LanceModel` is rejected.
 
+For a Python list of dictionaries, columns are inferred from the top-level keys
+present in any row. A row that omits one of those keys has a null in that column.
+
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {CreateTableFromDicts}

@@ -153,10 +153,19 @@ def _arrow_from_list(data: list) -> pa.Table:
     if isinstance(data[0], pa.RecordBatch):
         return pa.Table.from_batches(data)
 
-    table = pa.Table.from_pylist(data)
+    table = _infer_row_table(data)
     # The inferred types tell which columns may hold NumPy times.
     rows = _rows_without_unit_multipliers(data, table.schema)
-    return table if rows is data else pa.Table.from_pylist(rows)
+    return table if rows is data else _infer_row_table(rows)
+
+
+def _infer_row_table(data: list) -> pa.Table:
+    # Arrow takes column names from the first row, so include later rows' keys.
+    if data and isinstance(data[0], dict):
+        fields = dict.fromkeys(key for row in data for key in row)
+        if len(fields) != len(data[0]):
+            data = [{**fields, **data[0]}, *data[1:]]
+    return pa.Table.from_pylist(data)
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:
