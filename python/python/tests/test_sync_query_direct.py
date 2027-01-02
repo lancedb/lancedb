@@ -102,7 +102,7 @@ def test_direct_sync_queries_do_not_use_background_loop(tmp_path, monkeypatch):
     assert empty.num_rows == 0
     assert empty.schema == expected_empty_schema
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="Query timeout"):
         table.search([1.0, 0.0, 0.0, 0.0]).to_arrow(timeout=timedelta(0))
 
 
@@ -176,7 +176,7 @@ def test_direct_sync_to_pandas_skips_output_schema_and_background_loop(
     assert len(empty_df) == 0
     assert list(empty_df.columns) == expected_columns
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="Query timeout"):
         table.search([1.0, 0.0, 0.0, 0.0]).to_pandas(timeout=timedelta(0))
 
     with pytest.raises(ValueError, match="blob_mode must be one of"):

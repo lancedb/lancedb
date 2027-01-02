@@ -1459,7 +1459,7 @@ mod tests {
             .unwrap();
         assert_eq!(polled.load(Ordering::SeqCst), 0);
         let err = stream.try_collect::<Vec<_>>().await.unwrap_err();
-        assert!(err.to_string().contains("Query timeout"));
+        assert!(matches!(err, Error::Timeout { .. }), "got {err:?}");
         assert_eq!(polled.load(Ordering::SeqCst), 1);
     }
 

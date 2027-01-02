@@ -4031,16 +4031,16 @@ def test_query_timeout(tmp_path):
     table = db.create_table("test", data)
     table.create_fts_index("text")
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         table.search().where("text = 'a'").to_list(timeout=timedelta(0))
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         table.search([0.0, 0.0]).to_arrow(timeout=timedelta(0))
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         table.search("a", query_type="fts").to_pandas(timeout=timedelta(0))
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         table.search(query_type="hybrid").vector([0.0, 0.0]).text("a").to_arrow(
             timeout=timedelta(0)
         )
@@ -4401,18 +4401,18 @@ async def test_query_timeout_async(tmp_path):
     table = await db.create_table("test", data)
     await table.create_index("text", config=FTS())
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         await table.query().where("text != 'a'").to_list(timeout=timedelta(0))
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         await table.vector_search([0.0, 0.0]).to_arrow(timeout=timedelta(0))
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         await (await table.search("a", query_type="fts")).to_pandas(
             timeout=timedelta(0)
         )
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="^Timeout error: Query timeout after 0 ms$"):
         await (
             table.query()
             .nearest_to_text("a")

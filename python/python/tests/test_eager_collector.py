@@ -66,7 +66,7 @@ async def test_execute_to_reader_propagates_timeout(tmp_path):
     db = await lancedb.connect_async(tmp_path)
     table = await db.create_table("test", data=[{"id": 1}, {"id": 2}])
 
-    with pytest.raises(Exception, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="Query timeout"):
         await table._inner.query().execute_to_reader(None, timedelta(0))
 
 

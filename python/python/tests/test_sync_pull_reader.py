@@ -146,7 +146,7 @@ def test_timeout_starts_on_first_read_and_spans_reads(tmp_path):
 
     # The deadline spans reads, so a pause between batches expires it.
     time.sleep(0.25)
-    with pytest.raises(RuntimeError, match="Query timeout"):
+    with pytest.raises(TimeoutError, match="Query timeout"):
         reader.read_next_batch()
 
 

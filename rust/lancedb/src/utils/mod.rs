@@ -726,7 +726,11 @@ impl TimeoutStream {
     }
 
     fn timeout_error(timeout: &std::time::Duration) -> DataFusionError {
-        DataFusionError::Execution(format!("Query timeout after {} ms", timeout.as_millis()))
+        // Converting this back to our error type unwraps `External`, so callers
+        // see `Error::Timeout`.
+        DataFusionError::External(Box::new(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        }))
     }
 }
 
@@ -1391,13 +1395,10 @@ mod tests {
         sleep(timeout_duration).await;
 
         // Poll the stream again and ensure it returns a timeout error
-        let second_result = timeout_stream.next().await.unwrap();
-        assert!(second_result.is_err());
+        let error = Error::from(timeout_stream.next().await.unwrap().unwrap_err());
         assert!(
-            second_result
-                .unwrap_err()
-                .to_string()
-                .contains("Query timeout")
+            matches!(&error, Error::Timeout { message } if message == "Query timeout after 10 ms"),
+            "got {error:?}"
         );
         assert!(timeout_stream.next().await.is_none());
         assert!(timeout_stream.next().await.is_none());
@@ -1417,9 +1418,11 @@ mod tests {
         let mut timeout_stream = TimeoutStream::new(sendable_stream, timeout_duration);
 
         // First poll should immediately return a timeout error
-        let result = timeout_stream.next().await.unwrap();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Query timeout"));
+        let error = Error::from(timeout_stream.next().await.unwrap().unwrap_err());
+        assert!(
+            matches!(&error, Error::Timeout { message } if message == "Query timeout after 0 ms"),
+            "got {error:?}"
+        );
         assert!(timeout_stream.next().await.is_none());
         assert!(timeout_stream.next().await.is_none());
     }
