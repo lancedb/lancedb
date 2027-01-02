@@ -195,6 +195,39 @@ def test_linear_combination_single_sided_dedups_and_replaces_opposite_score(
 
 
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_linear_combination_keeps_column_order_when_one_side_is_empty(return_score):
+    # A merge of both sides puts the vector columns first, then the FTS-only
+    # ones; results with only one side keep that order, so the schema does not
+    # depend on which side had hits.
+    vector_results = pa.table(
+        {
+            "payload": ["a", "b"],
+            "_distance": pa.array([0.0, 0.25], pa.float32()),
+            "_rowid": pa.array([0, 1], pa.uint64()),
+        }
+    )
+    fts_results = pa.table(
+        {
+            "payload": ["b", "c"],
+            "_doc_index": pa.array([[0], [1]], pa.list_(pa.uint32())),
+            "_score": pa.array([1.0, 0.25], pa.float32()),
+            "_rowid": pa.array([1, 2], pa.uint64()),
+        }
+    )
+    reranker = LinearCombinationReranker(return_score=return_score)
+
+    both = reranker.rerank_hybrid("query", vector_results, fts_results)
+    names = ["payload", "_distance", "_rowid", "_doc_index", "_score"]
+    if return_score == "relevance":
+        names = ["payload", "_rowid", "_doc_index"]
+    assert both.column_names == [*names, "_relevance_score"]
+    vector_only = reranker.rerank_hybrid("query", vector_results, fts_results[:0])
+    assert vector_only.schema.equals(both.schema)
+    fts_only = reranker.rerank_hybrid("query", vector_results[:0], fts_results)
+    assert fts_only.schema.equals(both.schema)
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
 def test_linear_combination_single_sided_rejects_null_rowid(return_score):
     reranker = LinearCombinationReranker(return_score=return_score)
     empty_vec = pa.table(

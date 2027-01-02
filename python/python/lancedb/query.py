@@ -6046,6 +6046,12 @@ def _empty_hybrid_results(
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
+    index = combined_schema.get_field_index("_doc_index")
+    if index >= 0 and "_doc_index" not in vector_results.column_names:
+        # Non-empty results have it nullable: hits that only the vector search
+        # finds have no matching element.
+        field = combined_schema.field(index).with_nullable(True)
+        combined_schema = combined_schema.set(index, field)
     empty = _empty_table_for_schema(combined_schema)
     empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:
@@ -6209,6 +6215,25 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def to_query_object(self) -> Query:
         raise NotImplementedError("to_query_object not yet supported on a hybrid query")
 
+    def output_schema(self) -> pa.Schema:
+        """
+        Return the output schema for the query
+
+        This does not execute the query on an Embedded table; on LanceDB Enterprise,
+        each of the two searches sends its query to find its schema. Their
+        schemas go through the same fusion and row id handling that `to_arrow`
+        applies to their results. Columns that a custom reranker adds in
+        `rerank_hybrid` are not included.
+        """
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "output_schema() does not support cursor pagination"
+            )
+        table, _ = self._collect_hybrid_arrow(
+            timeout=None, blob_mode="lazy", schema_only=True
+        )
+        return table.schema
+
     def to_arrow(
         self,
         *,
@@ -6237,9 +6262,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta],
         blob_mode: BlobMode,
         schema: Optional[pa.Schema] = None,
+        schema_only: bool = False,
     ) -> tuple[pa.Table, Optional[pa.Schema]]:
         builder, results, blob_sources, schema = self._execute_hybrid_page(
-            timeout=timeout, blob_mode=blob_mode, schema=schema
+            timeout=timeout, blob_mode=blob_mode, schema=schema, schema_only=schema_only
         )
         table = builder._finish_hybrid_results(
             results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
@@ -6314,6 +6340,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode,
         schema: Optional[pa.Schema] = None,
         for_batches: bool = False,
+        schema_only: bool = False,
     ) -> tuple[LanceHybridQueryBuilder, pa.Table, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
         exec_cache: dict[str, Any] = {}
@@ -6331,7 +6358,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 )
                 try:
                     results = pinned._run_hybrid(
-                        timeout=timeout, schema=pinned_schema, late_materialize=True
+                        timeout=timeout,
+                        schema=pinned_schema,
+                        late_materialize=True,
+                        schema_only=schema_only,
                     )
                 except Exception as error:
                     if not _wal_hybrid._is_wal_row_id_refusal(error):
@@ -6345,7 +6375,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             else:
                 builder = self
                 sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
-            results = builder._rank_hybrid(timeout=timeout, schema=schema)
+            results = builder._rank_hybrid(
+                timeout=timeout, schema=schema, schema_only=schema_only
+            )
             return builder, results, sources, schema
         finally:
             self._hybrid_exec_cache = prev_cache
@@ -6355,12 +6387,19 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 builder._hybrid_exec_cache = None
 
     def _rank_hybrid(
-        self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
+        self,
+        *,
+        timeout: Optional[timedelta],
+        schema: Optional[pa.Schema],
+        schema_only: bool = False,
     ) -> pa.Table:
         # WAL-PK-FUSION: without the fallback, call _run_hybrid directly.
         return _wal_hybrid.with_pk_fallback(
             lambda force_pk_fusion: self._run_hybrid(
-                timeout=timeout, schema=schema, force_pk_fusion=force_pk_fusion
+                timeout=timeout,
+                schema=schema,
+                schema_only=schema_only,
+                force_pk_fusion=force_pk_fusion,
             ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
@@ -6456,6 +6495,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         schema: Optional[pa.Schema],
         late_materialize: bool = False,
+        schema_only: bool = False,
         force_pk_fusion: bool = False,
     ) -> pa.Table:
         late_materialize, batched_vector_query = self._prepare_hybrid_legs(
@@ -6470,7 +6510,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             fts_query.with_row_id(True)
             vector_query.with_row_id(True)
         start = monotonic() if late_materialize and timeout is not None else None
-        if (
+        if schema_only:
+            # Fuse empty legs that carry the planned leg schemas.
+            fts_results = _empty_table_for_schema(fts_query.output_schema())
+            vector_results = _empty_table_for_schema(vector_query.output_schema())
+        elif (
             isinstance(self._where, str)
             and _uses_sql_subquery_filter(self._where)
             and not _is_remote_query_table(self._table)
@@ -10312,7 +10356,11 @@ async def _execute_hybrid_leg_arrow(
     leg: AsyncQueryBase,
     timeout: Optional[timedelta],
     schema: Optional[pa.Schema],
+    *,
+    schema_only: bool = False,
 ) -> pa.Table:
+    if schema_only:
+        return _empty_table_for_schema(await leg.output_schema())
     if leg._uses_builtin_to_arrow():
         return await leg._to_arrow_prepared(timeout=timeout, schema=schema)
     return await leg.to_arrow(timeout=timeout)
@@ -10420,10 +10468,14 @@ async def _execute_hybrid_legs(
     vector: AsyncVectorQuery,
     timeout: Optional[timedelta],
     schema: Optional[pa.Schema],
+    *,
+    schema_only: bool = False,
 ) -> tuple[pa.Table, pa.Table]:
-    fts_task = asyncio.create_task(_execute_hybrid_leg_arrow(fts, timeout, schema))
+    fts_task = asyncio.create_task(
+        _execute_hybrid_leg_arrow(fts, timeout, schema, schema_only=schema_only)
+    )
     vector_task = asyncio.create_task(
-        _execute_hybrid_leg_arrow(vector, timeout, schema)
+        _execute_hybrid_leg_arrow(vector, timeout, schema, schema_only=schema_only)
     )
     try:
         fts_results, vector_results = await asyncio.gather(fts_task, vector_task)
@@ -10576,6 +10628,24 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 "k must be positive: a hybrid query needs limit(1) or more"
             )
 
+    async def output_schema(self) -> pa.Schema:
+        """
+        Return the output schema for the query
+
+        This does not execute the query on an Embedded table; on LanceDB Enterprise,
+        each of the two searches sends its query to find its schema. Their
+        schemas go through the same fusion and row id handling that `to_arrow`
+        applies to their results. Columns that a custom reranker adds in
+        `rerank_hybrid` are not included.
+        """
+        if self._has_pagination():
+            raise PaginationUnsupportedError(
+                "output_schema() does not support cursor pagination"
+            )
+        reader = await self._execute_batches(schema_only=True)
+        table = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+        return self._finalize_blob_query_table(table).schema
+
     async def _blob_output_schema(self) -> pa.Schema:
         # Schema discovery calls output_schema() on the vector leg, which
         # on a remote table sends the query itself, so an explicit zero
@@ -10707,6 +10777,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
         prepare_blob_row_id: bool = True,
+        schema_only: bool = False,
     ) -> AsyncRecordBatchReader:
         del prepare_blob_row_id
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
@@ -10716,6 +10787,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 timeout=timeout,
                 blob_sources=blob_sources,
                 schema=schema,
+                schema_only=schema_only,
                 force_pk_fusion=force_pk_fusion,
             ),
             self._table,
@@ -10730,6 +10802,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        schema_only: bool = False,
         force_pk_fusion: bool = False,
     ) -> AsyncRecordBatchReader:
         (
@@ -10772,7 +10845,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         fts_query._blob_row_id_prepared = True
         vec_query._blob_row_id_prepared = True
 
-        if fts_query._inner._has_sql_subquery_filter():
+        if not schema_only and fts_query._inner._has_sql_subquery_filter():
             fts_results, vector_results = await _execute_hybrid_subquery_legs(
                 fts_query, vec_query, timeout, schema=schema
             )
@@ -10788,7 +10861,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 fts_query._inner, vec_query._inner
             )
             fts_results, vector_results = await _execute_hybrid_legs(
-                fts_query, vec_query, timeout, schema
+                fts_query, vec_query, timeout, schema, schema_only=schema_only
             )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
