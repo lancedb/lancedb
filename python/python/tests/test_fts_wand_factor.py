@@ -794,6 +794,20 @@ def test_fulltext_search_query_validate_assignment():
         q.wand_factor = -1.0
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_wand_factor_rejects_bool(value):
+    """bool wand_factor values must be rejected (True == 1.0 in Python)."""
+    from lancedb.query import _validate_wand_factor
+
+    with pytest.raises(ValueError, match="bool"):
+        _validate_wand_factor(value)
+    with pytest.raises(ValueError, match="bool"):
+        FullTextSearchQuery(query="test", wand_factor=value)
+    q = FullTextSearchQuery(query="test")
+    with pytest.raises(ValueError, match="bool"):
+        q.wand_factor = value
+
+
 def test_fts_count_rows_preserves_wand_factor_sync(fts_table):
     """An FTS query configured with wand_factor(1.0) must retain that value
 
