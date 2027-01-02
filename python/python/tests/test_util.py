@@ -996,6 +996,56 @@ def test_value_to_sql_list_of_non_literals(tmp_path):
     assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
 
 
+ODD = 2**53 + 1  # Not a float: next to one, SQL rounds it to 2**53.
+
+
+@pytest.mark.parametrize(
+    "item_type, value, expected",
+    [
+        (pa.decimal128(38, 2), [Decimal("1.25"), 2, None], ["1.25", "2.00", None]),
+        (pa.decimal128(9, 7), [2.0, 1e-7, Decimal("1.25")], ["2", "1E-7", "1.25"]),
+        (pa.decimal128(38, 2), [ODD, 1.5], [ODD, "1.5"]),
+        (pa.decimal128(9, 0), [pa.scalar(1), np.float32(3), Decimal("2")], [1, 3, 2]),
+        (pa.float64(), [Decimal("1.5"), 2, math.inf, -0.0], [1.5, 2.0, math.inf, -0.0]),
+        (pa.float64(), [ODD, math.nan, -math.inf], [2.0**53, math.nan, -math.inf]),
+        (pa.int64(), [ODD, -0.0, 2.0, None], [ODD, 0, 2, None]),
+        (pa.uint64(), [2**64 - 1, 0.0], [2**64 - 1, 0]),
+        (pa.list_(pa.int64()), [[ODD, 1], None, [2.0]], [[ODD, 1], None, [2]]),
+        (pa.list_(pa.int64()), [np.array([ODD]), np.array([2.0])], [[ODD], [2]]),
+        (
+            pa.struct([("price", pa.decimal128(38, 2)), ("n", pa.int64())]),
+            [{"price": Decimal("1.25"), "n": 1}, {"price": 2, "n": 3}],
+            [{"price": Decimal("1.25"), "n": 1}, {"price": Decimal("2.00"), "n": 3}],
+        ),
+    ],
+)
+def test_update_list_with_mixed_numbers(tmp_path, item_type, value, expected):
+    schema = pa.schema([("item", pa.list_(item_type))])
+    table = lancedb.connect(tmp_path).create_table("t", [{"item": None}], schema=schema)
+    table.update(values={"item": value})
+    updated = table.to_arrow()["item"][0].as_py()
+    if pa.types.is_decimal(item_type):
+        expected = [None if v is None else Decimal(v) for v in expected]
+        assert updated == expected
+    else:
+        # As text, NaN equals NaN and -0.0 differs from 0.0.
+        assert str(updated) == str(expected)
+
+
+def test_value_to_sql_keeps_number_literals():
+    big, moment = 2**60, np.datetime64("2024-01-01T10:00", "ns")
+    # One SQL type holds each of these lists.
+    assert value_to_sql([1, 2.5, 2**53]) == "[1, 2.5, 9007199254740992]"
+    assert value_to_sql([big, 1, True]) == f"[{big}, 1, TRUE]"
+    assert value_to_sql([[big], [1]]) == f"make_array([{big}], [1])"
+    # The fields of a struct have their own types.
+    assert value_to_sql([{"a": big, "b": 1.5, "c": Decimal("2")}]) == (
+        f"make_array(named_struct('a', {big}, 'b', 1.5, 'c', '2'))"
+    )
+    # A NumPy time is not a number.
+    assert value_to_sql([moment, 1.5]) == f"[{value_to_sql(moment)}, 1.5]"
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_update_list_with_mixed_time_precision(nested):
     encoded = pc.run_end_encode(pa.array([3_723_456_789_001], pa.time64("ns")))[0]
