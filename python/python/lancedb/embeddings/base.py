@@ -652,6 +652,110 @@ class EmbeddingFunction(BaseModel, ABC):
                     names.append(descriptor.attrname or attr)
         return tuple(names)
 
+    def _saves_settings(self) -> bool:
+        """Whether changed settings belong in the metadata of new tables."""
+        return hasattr(self, "_original_args") and not isinstance(
+            self, UntrustedEmbeddingFunction
+        )
+
+    def _runtime_values(self, update: dict) -> dict:
+        """Resolve `$var:` references. Metadata keeps the references."""
+        fields = type(self).model_fields
+        sensitive = set(self.sensitive_keys())
+        known = {
+            k: v
+            for k, v in update.items()
+            if k in fields
+            and not (
+                k in sensitive and isinstance(v, str) and not v.startswith("$var:")
+            )
+        }
+        return {**update, **type(self)._resolve_variables(known)}
+
+    def _updated_args(self, update: dict) -> Optional[dict]:
+        """The args for table metadata after ``update``, None if they stay the same."""
+        sensitive = set(self.sensitive_keys())
+        changed = {}
+        removed = set()
+        for k, v in update.items():
+            if k not in type(self).model_fields:
+                continue
+            if k in sensitive:
+                # Keep pure `$var:name` references so rotating a credential
+                # variable updates table metadata without persisting raw
+                # secrets or `:default` fallbacks.
+                if (
+                    isinstance(v, str)
+                    and v.startswith("$var:")
+                    and v[5:]
+                    and ":" not in v[5:]
+                ):
+                    changed[k] = v
+                continue
+            sanitized = _strip_hardcoded_credentials(k, v)
+            if sanitized is _STRIPPED:
+                removed.add(k)
+            else:
+                changed[k] = sanitized
+        if not changed and not removed:
+            return None
+
+        from pydantic import AliasChoices
+
+        args = copy.deepcopy(self._original_args)
+
+        def _resolve_meta_key(field_name: str) -> tuple[str, tuple[str, ...]]:
+            info = type(self).model_fields[field_name]
+            alias = info.validation_alias
+            if isinstance(alias, AliasChoices):
+                str_choices = tuple(c for c in alias.choices if isinstance(c, str))
+                existing = next((c for c in str_choices if c in args), None)
+                chosen = existing or (
+                    str_choices[0] if str_choices else info.alias or field_name
+                )
+                return chosen, (field_name, *str_choices)
+            chosen = alias if isinstance(alias, str) else info.alias or field_name
+            return chosen, (field_name, chosen)
+
+        for k in removed:
+            _, keys_to_drop = _resolve_meta_key(k)
+            for drop_key in keys_to_drop:
+                args.pop(drop_key, None)
+        for k, v in changed.items():
+            meta_key, all_keys = _resolve_meta_key(k)
+            for old_key in all_keys:
+                if old_key != meta_key:
+                    args.pop(old_key, None)
+            args[meta_key] = copy.deepcopy(v)
+        return args
+
+    def _drop_cached(self) -> None:
+        """Drop the clients and models that were made with the old settings, so that
+        the function creates embeddings with those that it saves."""
+        for cls in type(self).__mro__:
+            if "__setattr__" in vars(cls):
+                break  # this class knows which settings its own ones depend on
+            for name, member in vars(cls).items():
+                if isinstance(member, cached_property):
+                    self.__dict__.pop(member.attrname or name, None)
+
+    def __setattr__(self, name, value):
+        if name not in type(self).model_fields:
+            super().__setattr__(name, value)
+            return
+        saved = self._saves_settings()
+        runtime_value = self._runtime_values({name: value})[name] if saved else value
+        super().__setattr__(name, runtime_value)
+        if name not in _EXECUTION_CONFIG_FIELDS:
+            self._drop_cached()
+        args = self._updated_args({name: value}) if saved else None
+        if args is not None:
+            self._original_args = args
+
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
+
     def model_copy(self, *, update=None, deep=False):
         if update:
             for field_name in _EXECUTION_CONFIG_FIELDS:
@@ -659,25 +763,8 @@ class EmbeddingFunction(BaseModel, ABC):
                     update[field_name], (bool, np.bool_)
                 ):
                     raise ValueError(f"{field_name} must be an integer, not bool")
-        trusted_update = (
-            update
-            and hasattr(self, "_original_args")
-            and not isinstance(self, UntrustedEmbeddingFunction)
-        )
-        runtime_update = update
-        if trusted_update:
-            # The live copy needs real values, while metadata keeps `$var:` refs.
-            fields = type(self).model_fields
-            sensitive = set(self.sensitive_keys())
-            known = {
-                k: v
-                for k, v in update.items()
-                if k in fields
-                and not (
-                    k in sensitive and isinstance(v, str) and not v.startswith("$var:")
-                )
-            }
-            runtime_update = {**update, **type(self)._resolve_variables(known)}
+        trusted_update = update and self._saves_settings()
+        runtime_update = self._runtime_values(update) if trusted_update else update
         source = self
         # Strip already-populated @cached_property entries (such as HTTP
         # sessions or API clients holding thread locks) before deep-copying or
@@ -696,61 +783,8 @@ class EmbeddingFunction(BaseModel, ABC):
         if not hasattr(self, "_original_args"):
             return copied
         if trusted_update:
-            sensitive = set(self.sensitive_keys())
-            changed = {}
-            removed = set()
-            for k, v in update.items():
-                if k not in type(self).model_fields:
-                    continue
-                if k in sensitive:
-                    # Keep pure `$var:name` references so rotating a credential
-                    # variable updates table metadata without persisting raw
-                    # secrets or `:default` fallbacks.
-                    if (
-                        isinstance(v, str)
-                        and v.startswith("$var:")
-                        and v[5:]
-                        and ":" not in v[5:]
-                    ):
-                        changed[k] = v
-                    continue
-                sanitized = _strip_hardcoded_credentials(k, v)
-                if sanitized is _STRIPPED:
-                    removed.add(k)
-                else:
-                    changed[k] = sanitized
-            if changed or removed:
-                from pydantic import AliasChoices
-
-                args = copy.deepcopy(self._original_args)
-
-                def _resolve_meta_key(field_name: str) -> tuple[str, tuple[str, ...]]:
-                    info = type(self).model_fields[field_name]
-                    alias = info.validation_alias
-                    if isinstance(alias, AliasChoices):
-                        str_choices = tuple(
-                            c for c in alias.choices if isinstance(c, str)
-                        )
-                        existing = next((c for c in str_choices if c in args), None)
-                        chosen = existing or (
-                            str_choices[0] if str_choices else info.alias or field_name
-                        )
-                        return chosen, (field_name, *str_choices)
-                    chosen = (
-                        alias if isinstance(alias, str) else info.alias or field_name
-                    )
-                    return chosen, (field_name, chosen)
-
-                for k in removed:
-                    _, keys_to_drop = _resolve_meta_key(k)
-                    for drop_key in keys_to_drop:
-                        args.pop(drop_key, None)
-                for k, v in changed.items():
-                    meta_key, all_keys = _resolve_meta_key(k)
-                    for old_key in all_keys:
-                        if old_key != meta_key:
-                            args.pop(old_key, None)
-                    args[meta_key] = copy.deepcopy(v)
+            args = self._updated_args(update)
+            if args is not None:
                 copied._original_args = args
 
                 from .registry import EmbeddingFunctionRegistry
