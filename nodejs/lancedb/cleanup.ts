@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-/** Per-run retention; omission inherits selected table/branch then deployment policy. */
+import { isPlainRecord } from "./schema";
+
+/**
+ * Retention for one cleanup run. If omitted, the selected table or branch
+ * policy applies, falling back to the deployment policy.
+ *
+ * Pass a plain object to `cleanupAsync` and `explainCleanup`. If your settings
+ * come from a class instance, pass `{ minAgeSeconds: config.minAgeSeconds }`.
+ */
 export interface CleanupOptions {
   /** Minimum old-version age in seconds. Zero is explicit, not omitted. */
   minAgeSeconds?: number;
@@ -62,10 +70,7 @@ export function decodeCleanupPlan(value: unknown): CleanupPlan {
 
 /** @internal */
 export function validateCleanupOptions(options?: CleanupOptions): void {
-  if (
-    options !== undefined &&
-    (typeof options !== "object" || options === null || Array.isArray(options))
-  ) {
+  if (options !== undefined && !isPlainRecord(options)) {
     throw new Error("cleanup options must be an object");
   }
   for (const key of Object.keys(options ?? {})) {
@@ -73,7 +78,10 @@ export function validateCleanupOptions(options?: CleanupOptions): void {
       throw new Error(`Unknown cleanup option: ${key}`);
   }
   const age = options?.minAgeSeconds;
-  if (age !== undefined && (!Number.isSafeInteger(age) || age < 0)) {
+  if (
+    age !== undefined &&
+    (typeof age !== "number" || !Number.isSafeInteger(age) || age < 0)
+  ) {
     throw new Error("minAgeSeconds must be a nonnegative safe integer");
   }
 }

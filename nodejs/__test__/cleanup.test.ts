@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { runInNewContext } from "node:vm";
 import {
   type CleanupOptions,
   decodeCleanupPlan,
@@ -8,7 +9,34 @@ import {
   validateCleanupOptions,
 } from "../lancedb/cleanup";
 
-test.each([null, [], 1, true, "options"])(
+test("cleanup accepts omitted, plain, and cross-realm options objects", () => {
+  expect(() => validateCleanupOptions()).not.toThrow();
+  expect(() => validateCleanupOptions(undefined)).not.toThrow();
+  expect(() => validateCleanupOptions(Object.create(null))).not.toThrow();
+  expect(() =>
+    validateCleanupOptions(
+      runInNewContext("({ minAgeSeconds: 60 })") as CleanupOptions,
+    ),
+  ).not.toThrow();
+});
+
+test.each([
+  null,
+  [],
+  1,
+  true,
+  "options",
+  new Date(),
+  new Map(),
+  new Set(),
+  /pattern/,
+  new Error("err"),
+  Promise.resolve(),
+  new Uint8Array(4),
+  Object("abc"),
+  Object(1),
+  Object.create({ force: true }),
+])(
   "cleanup rejects malformed options instead of inheriting retention (%p)",
   (options) => {
     expect(() =>
