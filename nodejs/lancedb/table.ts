@@ -243,8 +243,9 @@ import {
   instanceOfFullTextQuery,
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
+import { fieldAtPath, parseFieldPath } from "./schema";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, containsExtendedDate, toSQL } from "./util";
+import { IntoSql, needsDestinationType, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -721,6 +722,9 @@ export abstract class Table {
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
    * maps is rejected.
    *
+   * Assigning an object replaces the entire struct. Omitted fields become
+   * null, and unknown fields cause the update to fail, even inside lists.
+   *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -728,6 +732,9 @@ export abstract class Table {
    * @example
    * ```ts
    * table.update({where:"x = 2", values:{"vector": [10, 10]}})
+   *
+   * // If address has city and street fields, this sets street to null.
+   * await table.update({ where: "id = 1", values: { address: { city: "Paris" } } });
    * ```
    */
   abstract update(
@@ -2405,13 +2412,18 @@ export class LocalTable extends Table {
         const entries = isMapObject(optsOrUpdates.values)
           ? Array.from(optsOrUpdates.values.entries())
           : Object.entries(optsOrUpdates.values);
-        const schema = entries.some(([, value]) => containsExtendedDate(value))
+        const schema = entries.some(([, value]) => needsDestinationType(value))
           ? await this.schema()
           : undefined;
         columns = entries.map(([name, value]) => {
+          // A path that does not resolve is rejected by the native update.
+          const path =
+            schema !== undefined && needsDestinationType(value)
+              ? parseFieldPath(name)
+              : undefined;
           const type =
-            schema !== undefined && containsExtendedDate(value)
-              ? schema.fields.find((field) => field.name === name)?.type
+            schema !== undefined && path !== undefined
+              ? fieldAtPath(schema, path)?.type
               : undefined;
           return [name, toSQL(value, type)];
         });

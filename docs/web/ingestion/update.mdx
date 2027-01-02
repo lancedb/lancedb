@@ -85,8 +85,12 @@ tables. Otherwise, the call raises `ValueError` before writing any rows. Use
 [`merge_insert`](/ingestion/merge-insert) with the new source values to generate
 embeddings automatically.
 
-Nested-field updates are not supported by these operations. For schema changes,
-see [schema evolution](/management/table#schema). Treat derived values separately:
+On LanceDB Embedded tables, `update` can also change one field inside a struct
+column and keep the others. Use the dotted path as the column name, such as
+`address.city`, and put backticks around a name that contains a dot, such as
+`` address.`postal.code` ``.
+
+For schema changes, see [schema evolution](/management/table#schema). Treat derived values separately:
 changing an input field is not a guarantee that every stored feature has been
 recomputed. See [Refresh a computed column](/feature-engineering/refresh-column).
 
