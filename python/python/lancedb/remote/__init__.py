@@ -51,9 +51,9 @@ class TimeoutConfig:
     Attributes
     ----------
     timeout: Optional[timedelta]
-        The overall timeout for the entire request. This includes connection,
-        send, and read time. If the entire request doesn't complete within
-        this time, it will fail. Default is None (no overall timeout).
+        The timeout for one HTTP attempt, including connection, send, and
+        read time. Each retry gets a fresh timeout, subject to
+        `overall_timeout`. Default is None (no per-attempt timeout).
         This can also be set via the environment variable
         `LANCE_CLIENT_TIMEOUT`, as an integer number of seconds.
     connect_timeout: Optional[timedelta]
@@ -73,12 +73,19 @@ class TimeoutConfig:
         A configured value applies to both pools. The
         `LANCE_CLIENT_CONNECTION_TIMEOUT` environment variable accepts a value
         in whole seconds.
+    overall_timeout: Optional[timedelta]
+        The total time allowed for a retryable Enterprise HTTP request, including
+        all attempts, backoff delays, and reading the response. Each page of a
+        table listing, for example, gets its own time limit. By default there
+        is no overall timeout. You can also set `LANCE_CLIENT_OVERALL_TIMEOUT`
+        in whole seconds.
     """
 
     timeout: Optional[timedelta] = None
     connect_timeout: Optional[timedelta] = None
     read_timeout: Optional[timedelta] = None
     pool_idle_timeout: Optional[timedelta] = None
+    overall_timeout: Optional[timedelta] = None
 
     @staticmethod
     def __to_timedelta(value) -> Optional[timedelta]:
@@ -113,6 +120,7 @@ class TimeoutConfig:
         self.connect_timeout = self.__to_timedelta(self.connect_timeout)
         self.read_timeout = self.__to_timedelta(self.read_timeout)
         self.pool_idle_timeout = self.__to_timedelta(self.pool_idle_timeout)
+        self.overall_timeout = self.__to_timedelta(self.overall_timeout)
 
 
 @dataclass
