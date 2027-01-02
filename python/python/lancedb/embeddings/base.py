@@ -894,10 +894,16 @@ class ImageEmbeddingFunction(EmbeddingFunction):
 
     @staticmethod
     def _normalize_features(vector: np.ndarray) -> np.ndarray:
+        # abs of the minimum signed integer overflows in its original dtype.
+        if vector.dtype.kind == "i":
+            vector = vector.astype(np.float64)
         # Scale before squaring to avoid overflow and underflow in the norm.
         with np.errstate(divide="ignore", invalid="ignore"):
             scaled = vector / np.max(np.abs(vector), axis=-1, keepdims=True)
-            return scaled / np.linalg.norm(scaled, axis=-1, keepdims=True)
+            # Accumulate half-precision norms in float32, keeping the output dtype.
+            values = scaled.astype(np.float32) if scaled.dtype == np.float16 else scaled
+            norm = np.linalg.norm(values, axis=-1, keepdims=True)
+            return (values / norm).astype(scaled.dtype, copy=False)
 
     def _embed_images_in_batches(
         self,
