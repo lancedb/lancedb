@@ -2818,6 +2818,57 @@ async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
         await async_table.query().to_pydantic(Row)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("hybrid", [False, True])
+async def test_to_pydantic_generated_doc_index(
+    mem_db, mem_db_async, asynchronous, hybrid
+):
+    from lancedb.query import DocumentGranularity, MatchQuery
+
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        docs: list[str]
+        vector: list[float]
+
+    class Match(Item):
+        position: list[int] = Field(validation_alias="_doc_index")
+
+    db = mem_db_async if asynchronous else mem_db
+    row = {"docs": ["beta", "alpha"], "vector": [1.0, 0.0]}
+    table = await _maybe_await(db.create_table("documents", [row]))
+    granularity = DocumentGranularity.LIST_ELEMENT
+    await _maybe_await(
+        table.create_index("docs", config=FTS(document_granularity=granularity))
+    )
+    text = MatchQuery("alpha", "docs")
+    if not hybrid:
+        query = await _maybe_await(table.search(text))
+    elif asynchronous:
+        query = table.vector_search(row["vector"]).nearest_to_text(text)
+    else:
+        query = table.search(query_type="hybrid").vector(row["vector"]).text(text)
+    assert await _maybe_await(query.to_pydantic(Item)) == [Item(**row)]
+    [match] = await _maybe_await(query.to_pydantic(Match))
+    assert match.position == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_to_pydantic_stored_doc_index(mem_db, mem_db_async, asynchronous):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        id: int
+
+    db = mem_db_async if asynchronous else mem_db
+    stored = await _maybe_await(
+        db.create_table("stored", [{"id": 1, "_doc_index": [7]}])
+    )
+    scan = stored.query() if asynchronous else stored.search()
+    with pytest.raises(pydantic.ValidationError, match="_doc_index"):
+        await _maybe_await(scan.to_pydantic(Item))
+
+
 async def _maybe_await(value):
     return await value if inspect.isawaitable(value) else value
 
