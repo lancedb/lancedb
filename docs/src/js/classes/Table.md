@@ -518,7 +518,9 @@ Authorization failures never fall back: they propagate.
 
 #### Parameters
 
-* **filter?**: `string`
+* **filter?**: `string` \| [`Expr`](Expr.md)
+    Count only the rows that satisfy this filter: an SQL
+    string, or an expression built with [col](../functions/col.md)
 
 #### Returns
 
@@ -669,7 +671,8 @@ Delete the rows that satisfy the predicate.
 
 #### Parameters
 
-* **predicate**: `string`
+* **predicate**: `string` \| [`Expr`](Expr.md)
+    An SQL string, or an expression built with [col](../functions/col.md)
 
 #### Returns
 
@@ -677,6 +680,12 @@ Delete the rows that satisfy the predicate.
 
 A promise that resolves to an object
 containing the new version number of the table
+
+#### Example
+
+```ts
+await table.delete(col("createdAt").lt(new Date("2026-01-09")));
+```
 
 ***
 
