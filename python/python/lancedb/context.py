@@ -24,6 +24,31 @@ _MAX_CONTEXT_ROWS = 4096
 _MAX_DIVERSE_CANDIDATES = 4096
 
 
+def _reject_batched_query_vector(
+    query: LanceQueryBuilder, schema: pa.Schema, message: str
+) -> None:
+    from .query import (
+        LanceHybridQueryBuilder,
+        LanceVectorQueryBuilder,
+        _is_multivector_column,
+        _multivector_batch_dim,
+        _query_vector_to_arrow,
+    )
+
+    if isinstance(query, LanceVectorQueryBuilder):
+        vector = _query_vector_to_arrow(query._query, reject_empty=True)
+    elif isinstance(query, LanceHybridQueryBuilder):
+        vector, _ = query._validate_query(query._query, query._vector, query._text)
+    else:
+        return
+    dimension = _multivector_batch_dim(vector)
+    # Several query vectors search a multivector column as one query.
+    if dimension is not None and not _is_multivector_column(
+        schema, query._vector_column, dimension
+    ):
+        raise NotImplementedError(message)
+
+
 def search_with_document_cap(
     query: LanceQueryBuilder,
     *,
@@ -68,8 +93,6 @@ def search_with_document_cap(
         LanceFtsQueryBuilder,
         LanceHybridQueryBuilder,
         LanceVectorQueryBuilder,
-        _multivector_batch_dim,
-        _query_vector_to_arrow,
     )
     from .table import LanceTable
 
@@ -107,14 +130,9 @@ def search_with_document_cap(
         raise ValueError(
             "include the unmodified document column in the query projection"
         )
-    if isinstance(query, LanceVectorQueryBuilder):
-        vector = _query_vector_to_arrow(query._query, reject_empty=True)
-        if _multivector_batch_dim(vector) is not None:
-            raise NotImplementedError("document cap search requires one query vector")
-    elif isinstance(query, LanceHybridQueryBuilder):
-        vector, _ = query._validate_query(query._query, query._vector, query._text)
-        if _multivector_batch_dim(vector) is not None:
-            raise NotImplementedError("document cap search requires one query vector")
+    _reject_batched_query_vector(
+        query, query._table.schema, "document cap search requires one query vector"
+    )
 
     candidate_query = copy(query).limit(candidate_limit)
     if isinstance(candidate_query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder)):
@@ -200,8 +218,6 @@ def search_with_context(
         LanceHybridQueryBuilder,
         LanceVectorQueryBuilder,
         _filter_to_sql,
-        _multivector_batch_dim,
-        _query_vector_to_arrow,
         _uses_sql_subquery_filter,
     )
     from .table import LanceTable
@@ -249,19 +265,14 @@ def search_with_context(
     predicate = _filter_to_sql(query._where)
     if predicate is not None and _uses_sql_subquery_filter(predicate):
         raise NotImplementedError("context search does not support subquery filters")
-    if isinstance(query, LanceVectorQueryBuilder):
-        vector = _query_vector_to_arrow(query._query, reject_empty=True)
-        if _multivector_batch_dim(vector) is not None:
-            raise NotImplementedError("context search requires one query vector")
-    elif isinstance(query, LanceHybridQueryBuilder):
-        vector, _ = query._validate_query(query._query, query._vector, query._text)
-        if _multivector_batch_dim(vector) is not None:
-            raise NotImplementedError("context search requires one query vector")
 
     pinned = table._pin_current_snapshot()
     if query._use_rte is None and pinned._table._inner._has_rte_spec_sync():
         raise NotImplementedError("context search requires a base table snapshot")
     schema = pinned.schema
+    _reject_batched_query_vector(
+        query, schema, "context search requires one query vector"
+    )
     columns = [document_column, position_column, text_column]
     if len(set(columns)) != 3 or any(name not in schema.names for name in columns):
         raise ValueError("specify three distinct existing top-level columns")

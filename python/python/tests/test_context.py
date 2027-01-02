@@ -846,3 +846,40 @@ def test_search_with_document_cap_integer_document_ids(tmp_path):
             max_per_document=1,
             candidate_limit=4,
         )
+
+
+@pytest.mark.parametrize("kind", ["vector", "hybrid"])
+def test_context_and_document_cap_support_multivector_columns(tmp_path, kind):
+    import lancedb
+    import pyarrow as pa
+    from lancedb.context import search_with_document_cap
+
+    vectors = [[[0.0, 0.0], [1.0, 0.0]], [[0.1, 0.0], [1.0, 0.0]], [[5.0, 5.0]]]
+    table = lancedb.connect(tmp_path).create_table(
+        "chunks",
+        pa.table(
+            {
+                "doc_id": ["a", "a", "b"],
+                "position": [0, 1, 0],
+                "text": ["alpha zero", "alpha one", "beta zero"],
+                "vector": pa.array(vectors, pa.list_(pa.list_(pa.float32(), 2))),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    if kind == "vector":
+        query = table.search(vectors[0])
+    else:
+        query = table.search(query_type="hybrid").vector(vectors[0]).text("alpha beta")
+    query = query.select(["doc_id", "position"]).limit(2)
+
+    result = _search_context(query)
+    assert result.drop_columns(["context_chunks"]) == query.to_arrow()
+    assert result["context_chunks"][0].as_py() == [
+        {"position": 0, "text": "alpha zero"},
+        {"position": 1, "text": "alpha one"},
+    ]
+    capped = search_with_document_cap(
+        query, document_column="doc_id", max_per_document=1, candidate_limit=3
+    )
+    assert capped["doc_id"].to_pylist() == ["a", "b"]
