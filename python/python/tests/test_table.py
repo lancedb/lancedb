@@ -7385,6 +7385,85 @@ def test_update_expr_filter_literals(mem_db: DBConnection):
     assert table.to_arrow()["result"].to_pylist() == values
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_update_expr_values(tmp_path, use_async):
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "userName": pa.string(),
+            "price": pa.decimal128(10, 2),
+            "seen": pa.timestamp("us"),
+            "small": pa.bool_(),
+        }
+    )
+    start = datetime(2024, 1, 1)
+    unchanged = {"id": 3, "userName": "bob", "price": Decimal("3.00"), "seen": start}
+    data = pa.Table.from_pylist(
+        [
+            {"id": 1, "userName": "ada", "price": Decimal("1.10"), "seen": start},
+            {"id": 2, "userName": "it's"},
+            unchanged,
+        ],
+        schema=schema,
+    )
+    values = {
+        "id": col("id") * 10,
+        "userName": col("userName").upper(),
+        "price": col("price") + Decimal("0.05"),
+        "seen": col("seen") + timedelta(hours=1),
+        "small": col("id") < 2,
+    }
+    where = col("id") < 3
+    if use_async:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("update_expr", data)
+        result = await table.update(values, where=where)
+        rows = (await table.to_arrow()).sort_by("id").to_pylist()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("update_expr", data)
+        result = table.update(where=where, values=values)
+        rows = table.to_arrow().sort_by("id").to_pylist()
+
+    assert result.rows_updated == 2
+    # Every value is computed from the row before the update.
+    assert rows == [
+        {**unchanged, "small": None},
+        {
+            "id": 10,
+            "userName": "ADA",
+            "price": Decimal("1.15"),
+            "seen": datetime(2024, 1, 1, 1),
+            "small": True,
+        },
+        {"id": 20, "userName": "IT'S", "price": None, "seen": None, "small": False},
+    ]
+
+
+def test_update_expr_values_with_plain_values_and_json(mem_db: DBConnection):
+    table = mem_db.create_table(
+        "update_expr_mixed",
+        pa.table({"id": [1], "name": ["a"], "meta": pa.array(['{"a":1}'], pa.json_())}),
+    )
+    table.update(values={"id": col("id") + 1, "name": "col", "meta": lit('{"b":2}')})
+    assert table.to_arrow().to_pylist() == [{"id": 2, "name": "col", "meta": '{"b":2}'}]
+
+
+def test_update_expr_value_requires_vector_for_embedding_source(tmp_path):
+    db = lancedb.connect(tmp_path)
+    func = MockTextEmbeddingFunction.create()
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = db.create_table("update_expr_embedding", schema=Document)
+    table.add([{"text": "hello"}])
+    with pytest.raises(ValueError, match="requires updating vector column"):
+        table.update(values={"text": col("text").upper()})
+
+
 def test_update_expr_filter_preserves_typed_semantics(mem_db: DBConnection):
     low = Decimal("1.234567890123456789")
     high = Decimal("1.234567890123456790")

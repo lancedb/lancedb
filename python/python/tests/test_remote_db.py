@@ -4925,6 +4925,33 @@ async def test_remote_count_rows_expr_filter(use_async):
     ]
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_remote_update_expr_values(use_async):
+    updates = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            send_json(request, {"version": 1, "schema": {"fields": []}})
+        else:
+            assert request.path == "/v1/table/test/update/"
+            body = request.rfile.read(int(request.headers["Content-Length"]))
+            updates.append(json.loads(body)["updates"])
+            send_json(request, {"rows_updated": 1, "version": 2})
+
+    values = {"visits": col("visits") + 1, "name": col("userName").lower(), "x": "y"}
+    if use_async:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            await table.update(values)
+    else:
+        with mock_lancedb_connection(handler) as db:
+            db.open_table("test").update(values=values)
+    assert [dict(update) for update in updates] == [
+        {"visits": "(visits + 1)", "name": "lower(`userName`)", "x": "'y'"}
+    ]
+
+
 @contextlib.contextmanager
 def query_test_table(query_handler, **options):
     with mock_lancedb_connection(query_test_handler(query_handler, **options)) as db:

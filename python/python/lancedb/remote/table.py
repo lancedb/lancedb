@@ -1029,7 +1029,9 @@ class RemoteTable(Table):
             error.
         values: dict, optional
             The values to update. The keys are the column names and the values
-            are the values to set.
+            are the values to set. A value can also be an
+            [Expr][lancedb.expr.Expr] that is computed for each row, such as
+            ``{"x": col("x") + 1}``.
         values_sql: dict, optional
             The values to update, expressed as SQL expression strings. These can
             reference existing columns. For example, {"x": "x + 1"} will increment

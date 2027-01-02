@@ -6595,7 +6595,9 @@ class Table(ABC):
             error.
         values: dict, optional
             The values to update. The keys are the column names and the values
-            are the values to set.
+            are the values to set. A value can also be an
+            [Expr][lancedb.expr.Expr] that is computed for each row, such as
+            ``{"x": col("x") + 1}``.
         values_sql: dict, optional
             The values to update, expressed as SQL expression strings. These can
             reference existing columns. For example, {"x": "x + 1"} will increment
@@ -10161,7 +10163,9 @@ class LanceTable(Table):
             error.
         values: dict, optional
             The values to update. The keys are the column names and the values
-            are the values to set.
+            are the values to set. A value can also be an
+            [Expr][lancedb.expr.Expr] that is computed for each row, such as
+            ``{"x": col("x") + 1}``.
         values_sql: dict, optional
             The values to update, expressed as SQL expression strings. These can
             reference existing columns. For example, {"x": "x + 1"} will increment
@@ -14044,8 +14048,10 @@ class AsyncTable:
         ----------
         updates: dict, optional
             The updates to apply.  The keys should be the name of the column to
-            update.  The values should be the new values to assign.  This is
-            required unless updates_sql is supplied.
+            update.  The values should be the new values to assign.  A value can
+            also be an [Expr][lancedb.expr.Expr] that is computed for each row,
+            such as ``{"x": col("x") + 1}``.  This is required unless updates_sql
+            is supplied.
         where: str or [Expr][lancedb.expr.Expr], optional
             The filter condition. Can be a SQL string or a type-safe
             [Expr][lancedb.expr.Expr] built with [col][lancedb.expr.col] and
@@ -14093,6 +14099,9 @@ class AsyncTable:
             json_plans = _json_serialization_plans(schema)
             updates_sql = {}
             for name, value in updates.items():
+                if isinstance(value, Expr):
+                    updates_sql[name] = value.to_sql()
+                    continue
                 if json_plans:
                     # Write dicts and lists as JSON text, as add() does.
                     path = _parse_field_path(name)
