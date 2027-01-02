@@ -73,10 +73,11 @@ class Listing(Iterator[T], Generic[T]):
     Use ``list(connection.list_views())`` to collect all results.
 
     Indexes and slices refer to the remaining items and do not consume them.
-    A bounded forward slice, such as ``listing[:5]``, fetches only enough pages
-    to reach its stop. ``len(listing)``, negative indexes, and open-ended or
-    reverse slices fetch and cache all remaining results. Iteration then drains
-    that cache. These operations may perform requests and raise request errors.
+    A bounded forward slice, such as ``listing[:5:2]``, fetches only enough
+    pages to reach its last selected item. ``len(listing)``, negative indexes,
+    and open-ended or reverse slices fetch and cache all remaining results.
+    Iteration then drains that cache. These operations may perform requests
+    and raise request errors.
     """
 
     def __init__(self, inner: AsyncListing[T]):
@@ -128,8 +129,11 @@ class Listing(Iterator[T], Generic[T]):
             if start >= 0 and stop is not None and stop >= 0 and step > 0:
                 if start >= stop:
                     return []
-                self._fill(stop)
-                start, stop, step = key.indices(len(self._buffer))
+                # A step can leave a gap between the last requested item
+                # and stop. A later page may fail even when this slice is cached.
+                last = range(start, stop, step)[-1]
+                self._fill(last + 1)
+                start, stop, step = slice(start, stop, step).indices(len(self._buffer))
                 return list(
                     islice(self._buffer, start, stop, min(step, len(self._buffer) + 1))
                 )

@@ -447,6 +447,46 @@ async def test_listing_slice_and_index_fetch_only_needed_pages(listing_server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [100, 2**100])
+async def test_listing_stepped_slice_skips_unneeded_failing_page(listing_server, stop):
+    endpoint, requests, responses = listing_server
+    responses.extend([(200, response_page("jobs", ["a", "b"], "retry")), (401, {})])
+    db = await connection(endpoint, False)
+    items = db.list_jobs(page_limit=2)
+
+    assert [job.job_id for job in items[:stop:stop]] == ["a"]
+    assert len(requests) == 1
+    assert items.page_token() == "retry"
+    assert items.num_page_results() == 2
+    assert next(items).job_id == "a"
+    assert next(items).job_id == "b"
+    with pytest.raises(HttpError):
+        next(items)
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_listing_stepped_slice_after_next(listing_server):
+    endpoint, requests, responses = listing_server
+    responses.extend(
+        (200, response_page("jobs", names, token))
+        for names, token in [
+            (["a", "b", "c"], "second"),
+            (["d", "e", "f"], "last"),
+            (["g", "h"], None),
+        ]
+    )
+    db = await connection(endpoint, False)
+    items = db.list_jobs(page_limit=3)
+    assert next(items).job_id == "a"
+    assert [job.job_id for job in items[1:7:3]] == ["c", "f"]
+    assert len(requests) == 2
+    assert items.page_token() == "last"
+    assert [job.job_id for job in items] == list("bcdefgh")
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
 async def test_listing_length_and_slices_preserve_remaining_items(listing_server):
     endpoint, requests, responses = listing_server
     responses.extend(
