@@ -7,7 +7,7 @@ from functools import singledispatch
 import sys
 import threading
 from typing import Callable, Iterable, Iterator, Optional, Union
-from lancedb.arrow import to_arrow
+from lancedb.arrow import _infer_table, to_arrow
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
@@ -832,7 +832,7 @@ def _register_optional_converters():
 
             @to_arrow.register(pd.DataFrame)
             def _arrow_from_pandas(data: pd.DataFrame) -> pa.Table:
-                table = pa.Table.from_pandas(data, preserve_index=False)
+                table = _infer_table(data)
                 return table.replace_schema_metadata(None)
 
             @to_scannable.register(pd.DataFrame)

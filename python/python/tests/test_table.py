@@ -1311,6 +1311,68 @@ def test_rows_keep_uint64_above_int64_max(
     assert result["hash"].to_pylist() == [small, big, None]
 
 
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("as_frame", [False, True])
+@pytest.mark.parametrize("float_type", [np.float32, np.float64])
+def test_mixed_uint64_and_float_vectors(mem_db, operation, as_frame, float_type):
+    vector = pa.list_(pa.from_numpy_dtype(float_type), 2)
+    schema = pa.schema(
+        [("id", pa.int64()), ("vector", vector), ("multi", pa.list_(vector))]
+    )
+    big = np.array([2**64 - 1, 1], dtype=np.uint64)
+    floats = np.array([-0.5, 1.0], dtype=float_type)
+    # Exercise both inference orders, including a list of vectors in one cell.
+    rows = [
+        {"id": 1, "vector": big, "multi": [floats, big]},
+        {"id": 2, "vector": floats, "multi": [big]},
+    ]
+    if as_frame:
+        rows = pytest.importorskip("pandas").DataFrame(rows, index=[7, 9])
+
+    result = _write_rows(mem_db, operation, schema, rows).to_arrow().sort_by("id")
+    expected = [float(2**64 - 1), 1.0]
+    assert result["vector"].to_pylist() == [expected, [-0.5, 1.0]]
+    assert result["multi"].to_pylist() == [[[-0.5, 1.0], expected], [expected]]
+    first = rows.iloc[0] if as_frame else rows[0]
+    assert first["vector"] is big
+    assert first["multi"][1] is big
+    assert big.tolist() == [2**64 - 1, 1]
+
+
+def test_mixed_uint64_and_float_vectors_inferred(mem_db):
+    big = np.array([2**64 - 1, 1], dtype=np.uint64)
+    rows = [
+        {"values": None, "ids": big},
+        {"values": big, "ids": big},
+        {"values": [0.5, 1.0], "ids": big},
+    ]
+    result = mem_db.create_table("t", rows).to_arrow()
+    assert result["values"].to_pylist() == [None, [float(2**64 - 1), 1.0], [0.5, 1.0]]
+    assert result["ids"].type == pa.list_(pa.uint64())
+    assert result["ids"].to_pylist() == [big.tolist()] * 3
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_mixed_uint64_and_float_vectors_with_map(mem_db, as_frame):
+    # A map takes a separate conversion path. Keep genuine negatives and nulls.
+    schema = pa.schema(
+        [
+            ("vector", pa.list_(pa.float64(), 2)),
+            ("tags", pa.map_(pa.string(), pa.int64())),
+        ]
+    )
+    rows = [
+        {"vector": np.array([-1.0, -2.0]), "tags": {"a": 1}},
+        {"vector": None, "tags": None},
+        {"vector": np.array([2**64 - 2, 0], dtype=np.uint64), "tags": {"b": 2}},
+    ]
+    if as_frame:
+        rows = pytest.importorskip("pandas").DataFrame(rows)
+    result = _write_rows(mem_db, "add", schema, rows).to_arrow()
+    assert result["vector"].to_pylist() == [[-1.0, -2.0], None, [float(2**64 - 2), 0.0]]
+    assert result["tags"].to_pylist() == [[("a", 1)], None, [("b", 2)]]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "operation",
