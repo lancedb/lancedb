@@ -886,6 +886,7 @@ The Python SDK's source packager captures only these literal values:
 | --- | --- |
 | `None`, exact `bool`, `int`, `str`, `bytes`, finite `float` | Inlined as a snapshot at registration. |
 | Tuples containing only those values, including nested tuples | Recursively inlined. |
+| Patterns compiled with `re.compile` | Compiled again from their text and flags. |
 | Imported modules, importable functions/classes | Reconstructed as imports; declare their packages in `pip` or `conda`, or ship local source with `code`. |
 | Arrow types/schemas, lists, dictionaries, sets, NumPy arrays, non-finite floats, other objects | Not captured as literals. Construct them inside the Function or class. |
 

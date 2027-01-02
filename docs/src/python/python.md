@@ -715,17 +715,17 @@ def probe_library(name: str) -> str:
 
 Captured globals are copied into the Function's source. They can be `None`,
 booleans, integers, strings, bytes, and finite floats; tuples, lists, dicts,
-sets, and frozensets of supported values; PyArrow data types, fields, and
-schemas; and NumPy arrays and scalars of bool, integer, `float16`, `float32`,
-and `float64` dtypes. The copy is taken when the decorator runs and rebuilt in
-each worker process, so later changes on either side are not shared. NumPy
-values need `numpy` in the remote environment; declare it with `pip=` or
-`conda=`. Each value is limited to 1 MiB of source and 32 levels of nesting;
-load larger data inside the Function, for example from a table or a package
-resource shipped with `code=`. Construct other objects inside the Function or
-helper module instead. Values used only in the decorator's `input_schema` or
-`output_schema` are not captured globals and can be defined outside the
-Function.
+sets, and frozensets of supported values; patterns compiled with `re.compile`;
+PyArrow data types, fields, and schemas; and NumPy arrays and scalars of bool,
+integer, `float16`, `float32`, and `float64` dtypes. The copy is taken when the
+decorator runs and rebuilt in each worker process, so later changes on either
+side are not shared. NumPy values need `numpy` in the remote environment;
+declare it with `pip=` or `conda=`. Each value is limited to 1 MiB of source
+and 32 levels of nesting; load larger data inside the Function, for example
+from a table or a package resource shipped with `code=`. Construct other
+objects inside the Function or helper module instead. Values used only in the
+decorator's `input_schema` or `output_schema` are not captured globals and can
+be defined outside the Function.
 
 ```python
 import pyarrow as pa
