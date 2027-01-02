@@ -674,6 +674,13 @@ where
 
 impl IndexDomain {
     pub(crate) fn from_segments(segments: &[lance_table::format::IndexMetadata]) -> Option<Self> {
+        // `results_are_row_addrs` is also false when Lance does not recognize the index type.
+        if segments
+            .iter()
+            .any(|segment| !segment.results_are_row_addrs() && !segment.can_follow_stable_row_ids())
+        {
+            return None;
+        }
         Self::from_segment_flags(
             segments
                 .iter()
@@ -817,6 +824,32 @@ mod tests {
             Some(Mixed)
         );
         assert_eq!(IndexDomain::from_segment_flags([false, true]), Some(Mixed));
+    }
+
+    #[test]
+    fn index_domain_of_unrecognized_plugin_is_unavailable() {
+        // An index written by a plugin or a newer Lance that this build does not know.
+        let segment = lance_table::format::IndexMetadata {
+            uuid: uuid::Uuid::nil(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "new_idx".into(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: Some(Arc::new(
+                prost::Message::decode(&b"\x0a\x0f/new.NewDetails"[..]).unwrap(),
+            )),
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        assert!(!segment.can_follow_stable_row_ids());
+        assert_eq!(IndexDomain::from_segments(&[segment]), None);
     }
 
     #[test]
