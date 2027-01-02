@@ -66,7 +66,7 @@ Use scalar indexes with:
 
 ### 1\. Build the Index
 
-You can create multiple scalar indexes within a table. By default, the index will be `BTREE`, but you can always configure another type like `BITMAP`
+You can create multiple scalar indexes within a table. Pass the configuration for the index type you want, such as `BTree()` or `Bitmap()`:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -75,7 +75,7 @@ You can create multiple scalar indexes within a table. By default, the index wil
 </CodeGroup>
 
 <Note title="LanceDB Enterprise">
-If you are using LanceDB Enterprise, the `create_scalar_index` API returns immediately, but the building of the scalar index is asynchronous. To wait until all data is fully indexed, you can specify the `wait_timeout` parameter on `create_scalar_index()` or call `wait_for_index()` on the table.
+If you are using LanceDB Enterprise, the `create_index` API returns immediately, but the building of the scalar index is asynchronous. To wait until all data is fully indexed, you can specify the `wait_timeout` parameter on `create_index()` or call `wait_for_index()` on the table.
 </Note>
 
 ### 2\. Check Index Status

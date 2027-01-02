@@ -850,6 +850,7 @@ def test_reranking_answerdotai_usage() -> None:
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import AnswerdotaiRerankers
 
@@ -872,7 +873,7 @@ def test_reranking_answerdotai_usage() -> None:
     result = tbl.search("hello").rerank(reranker=reranker).to_list()
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
@@ -893,6 +894,7 @@ def test_reranking_colbert_usage() -> None:
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import ColbertReranker
 
@@ -915,7 +917,7 @@ def test_reranking_colbert_usage() -> None:
     result = tbl.search("hello").rerank(reranker=reranker).to_list()
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
@@ -936,6 +938,7 @@ def test_reranking_cross_encoder_usage() -> None:
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import CrossEncoderReranker
 
@@ -958,7 +961,7 @@ def test_reranking_cross_encoder_usage() -> None:
     result = tbl.search("hello").rerank(reranker=reranker).to_list()
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
@@ -979,6 +982,7 @@ def test_reranking_linear_combination_usage() -> None:
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import LinearCombinationReranker
 
@@ -998,7 +1002,7 @@ def test_reranking_linear_combination_usage() -> None:
     reranker = LinearCombinationReranker()
 
     # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
     result = (
         tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
     )
@@ -1014,6 +1018,7 @@ def test_reranking_rrf_usage() -> None:
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import RRFReranker
 
@@ -1033,7 +1038,7 @@ def test_reranking_rrf_usage() -> None:
     reranker = RRFReranker()
 
     # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
     result = (
         tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
     )
@@ -1049,6 +1054,7 @@ def test_reranking_mrr_usage() -> None:
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import MRRReranker
 
@@ -1068,7 +1074,7 @@ def test_reranking_mrr_usage() -> None:
     reranker = MRRReranker(weight_vector=0.7, weight_fts=0.3)
 
     # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
     result = (
         tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
     )

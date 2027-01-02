@@ -185,7 +185,7 @@ def test_fts_fuzzy_query():
         ),
         mode="overwrite",
     )
-    table.create_fts_index("text", replace=True)
+    table.create_index("text", config=FTS(), replace=True)
 
     results = table.search(MatchQuery("foo", "text", fuzziness=1)).to_pandas()
     assert len(results) == 4
@@ -223,7 +223,7 @@ def test_fts_boost_query():
         ),
         mode="overwrite",
     )
-    table.create_fts_index("desc", replace=True)
+    table.create_index("desc", config=FTS(), replace=True)
 
     results = table.search(
         BoostQuery(
@@ -245,6 +245,7 @@ def test_fts_boost_query():
 def test_fts_native():
     # --8<-- [start:basic_fts]
     import lancedb
+    from lancedb.index import FTS
 
     uri = "data/sample-lancedb"
     db = lancedb.connect(uri)
@@ -258,20 +259,27 @@ def test_fts_native():
         mode="overwrite",
     )
 
-    table.create_fts_index("text")
+    table.create_index("text", config=FTS())
     table.search("puppy").limit(10).select(["text"]).to_list()
     # [{'text': 'Frodo was a happy puppy', '_score': 0.6931471824645996}]
     # ...
     # --8<-- [end:basic_fts]
     # --8<-- [start:fts_config_stem]
-    table.create_fts_index("text", tokenizer_name="en_stem", replace=True)
+    table.create_index(
+        "text",
+        config=FTS(
+            language="English",
+            stem=True,
+            remove_stop_words=False,
+            ascii_folding=False,
+        ),
+        replace=True,
+    )
     # --8<-- [end:fts_config_stem]
     # --8<-- [start:fts_config_folding]
-    table.create_fts_index(
+    table.create_index(
         "text",
-        language="French",
-        stem=True,
-        ascii_folding=True,
+        config=FTS(language="French", stem=True, ascii_folding=True),
         replace=True,
     )
     # --8<-- [end:fts_config_folding]
@@ -282,7 +290,7 @@ def test_fts_native():
     table.search("puppy").limit(10).where("text='foo'", prefilter=False).to_list()
     # --8<-- [end:fts_postfiltering]
     # --8<-- [start:fts_with_position]
-    table.create_fts_index("text", with_position=True, replace=True)
+    table.create_index("text", config=FTS(with_position=True), replace=True)
     # --8<-- [end:fts_with_position]
     # --8<-- [start:fts_incremental_index]
     table.add([{"vector": [3.1, 4.1], "text": "Frodo was a happy puppy"}])
@@ -660,6 +668,7 @@ def test_hybrid_search():
     # --8<-- [end:class-Documents]
     # --8<-- [start:basic_hybrid_search]
     import lancedb
+    from lancedb.index import FTS
 
     data = [
         {"text": "rebel spaceships striking from a hidden base"},
@@ -673,7 +682,7 @@ def test_hybrid_search():
     # ingest docs with auto-vectorization
     table.add(data)
     # Create a fts index before the hybrid search
-    table.create_fts_index("text")
+    table.create_index("text", config=FTS())
     # hybrid search with default re-ranker
     table.search("flower moon", query_type="hybrid").to_pandas()
     # --8<-- [end:basic_hybrid_search]

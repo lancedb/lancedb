@@ -125,6 +125,7 @@ def reranking_cohere_usage():
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import CohereReranker
 
@@ -148,7 +149,7 @@ def reranking_cohere_usage():
     print(vector_results)
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     fts_results = (
@@ -172,6 +173,7 @@ def reranking_jina_usage():
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import JinaReranker
 
@@ -196,7 +198,7 @@ def reranking_jina_usage():
     print(vector_results)
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     fts_results = (
@@ -219,6 +221,7 @@ def reranking_watsonx_usage():
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import WatsonxReranker
 
@@ -247,7 +250,7 @@ def reranking_watsonx_usage():
     print(vector_results)
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     fts_results = (
@@ -270,6 +273,7 @@ def reranking_openai_usage():
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import OpenaiReranker
 
@@ -293,7 +297,7 @@ def reranking_openai_usage():
     print(vector_results)
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     fts_results = (
@@ -316,6 +320,7 @@ def reranking_voyageai_usage():
 
     import lancedb
     from lancedb.embeddings import get_registry
+    from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
     from lancedb.rerankers import VoyageAIReranker
 
@@ -339,7 +344,7 @@ def reranking_voyageai_usage():
     print(vector_results)
 
     # Build the full-text index before either FTS or hybrid search.
-    tbl.create_fts_index("text", replace=True)
+    tbl.create_index("text", config=FTS(), replace=True)
 
     # Run FTS search with a reranker
     fts_results = (

@@ -13,14 +13,14 @@ LanceDB provides performant full-text search based on BM25, allowing you to inco
 examples on how to create and configure FTS indexes in LanceDB Embedded and LanceDB Enterprise, using the synchronous and asynchronous APIs.
 
 <Note>
-In LanceDB Enterprise, `create_fts_index` API returns immediately, but index building happens asynchronously.
+In LanceDB Enterprise, the `create_index` API returns immediately, but index building happens asynchronously.
 </Note>
 
 ## Creating FTS Indexes {#creating-fts-indexes}
 
 ### Synchronous API {#synchronous-api}
 
-Use `create_fts_index` with synchronous LanceDB connections:
+Use `create_index` with the `FTS` configuration:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -40,17 +40,13 @@ Check FTS index status using the API:
 
 ### Asynchronous API {#asynchronous-api}
 
-When using async connections (`connect_async`), use `create_index` with the `FTS` configuration:
+With async connections (`connect_async`), await the same call:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {FtsIndexAsync}
     </CodeBlock>
 </CodeGroup>
-
-<Note>
-The `create_fts_index` method is not available on `AsyncTable`. Use `create_index` with `FTS` config instead.
-</Note>
 
 The current FTS implementation is Lance-native. Legacy Tantivy-only options, including
 `use_tantivy`, are no longer accepted by the index creation APIs.
@@ -175,8 +171,10 @@ You can build an FTS index on a string field inside a struct by passing its full
 
 <CodeGroup>
 ```python Python icon="python"
+from lancedb.index import FTS
+
 # Schema: pa.struct([pa.field("text", pa.string())]) stored under the `nested` column.
-table.create_fts_index("nested.text")
+table.create_index("nested.text", config=FTS())
 
 results = (
     table.search("puppy", query_type="fts", fts_columns="nested.text")
