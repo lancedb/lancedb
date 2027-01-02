@@ -8,9 +8,10 @@ from collections.abc import Sequence
 from functools import cached_property
 from numbers import Real
 from typing import Any, List, Literal, Optional, Union
+from urllib.parse import urlsplit
 
 import numpy as np
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
@@ -161,6 +162,41 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         if isinstance(value, bool):
             raise ValueError("output_dimensions must be an integer, not bool")
         return value
+
+    @field_validator(
+        "name",
+        "compartment_id",
+        "region",
+        "auth_profile",
+        "auth_file_location",
+        "source_input_type",
+        "query_input_type",
+    )
+    @classmethod
+    def _reject_blank_strings(
+        cls, value: Optional[str], info: ValidationInfo
+    ) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(f"{info.field_name} must be a non-empty string")
+        return stripped
+
+    @field_validator("service_endpoint")
+    @classmethod
+    def _validate_service_endpoint(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("service_endpoint must be a non-empty URL")
+        if stripped.startswith("$var:"):
+            return stripped
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("service_endpoint must be an http:// or https:// URL")
+        return stripped
 
     @staticmethod
     def model_names() -> List[str]:
