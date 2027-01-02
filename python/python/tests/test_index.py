@@ -179,6 +179,50 @@ async def test_create_scalar_index(some_table: AsyncTable):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stable, expected", [("false", "row_id"), ("true", "row_address")]
+)
+async def test_index_domain(db_async, stable, expected):
+    table = await db_async.create_table(
+        "domains",
+        pa.table({"id": [1, 2]}),
+        storage_options={"new_table_enable_stable_row_ids": stable},
+    )
+    await table.create_index("id", config=BTree())
+    (index,) = await table.list_indices()
+    assert index.index_domain == expected
+    assert index["index_domain"] == expected
+    assert "index_domain=" in repr(index)
+    stats = await table.index_stats(index.name)
+    assert stats.index_domain == expected
+    assert stats["index_domain"] == expected
+
+
+def test_index_domain_is_per_index(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "domains",
+        pa.table(
+            {"id": range(NROWS), "vector": sample_fixed_size_list_array(NROWS, DIM)}
+        ),
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    table.create_index("id", config=BTree())
+    table.create_index("vector", config=IvfFlat(num_partitions=2))
+
+    indices = {index.name: index for index in table.list_indices()}
+    for name, domain in [("id_idx", "row_address"), ("vector_idx", "row_id")]:
+        assert indices[name].index_domain == domain
+        assert table.index_stats(name).index_domain == domain
+
+
+def test_index_domain_defaults_to_none():
+    stats = IndexStatistics(1, 0, "BTREE")
+    assert stats.index_domain is None
+    assert stats["index_domain"] is None
+
+
+@pytest.mark.asyncio
 async def test_index_config_repr(db_async):
     # Use >= 1000 rows so the thousands separator in the repr is exercised.
     nrows = 1500

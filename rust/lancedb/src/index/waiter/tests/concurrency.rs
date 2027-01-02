@@ -31,6 +31,7 @@ fn index_config(name: &str) -> IndexConfig {
         size_bytes: None,
         num_segments: None,
         index_version: None,
+        index_domain: None,
         index_details: None,
     }
 }
@@ -41,6 +42,7 @@ fn stats_with_unindexed(num_unindexed_rows: usize) -> IndexStatistics {
         num_unindexed_rows,
         index_type: IndexType::BTree,
         distance_type: None,
+        index_domain: None,
         num_indices: None,
     }
 }

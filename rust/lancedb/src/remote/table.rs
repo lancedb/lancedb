@@ -3740,6 +3740,11 @@ struct IndexListEntry {
     size_bytes: Option<u64>,
     num_segments: Option<u32>,
     index_version: Option<i32>,
+    #[serde(
+        default,
+        deserialize_with = "crate::index::deserialize_opt_index_domain"
+    )]
+    index_domain: Option<crate::index::IndexDomain>,
     index_details: Option<String>,
     type_url: Option<String>,
 }
@@ -3876,6 +3881,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                         size_bytes: entry.size_bytes,
                         num_segments: entry.num_segments,
                         index_version: entry.index_version,
+                        index_domain: entry.index_domain,
                         index_details: entry.index_details,
                     }))
                 } else {
@@ -3896,6 +3902,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                             size_bytes: None,
                             num_segments: None,
                             index_version: None,
+                            index_domain: stats.index_domain,
                             index_details: None,
                         })),
                         Ok(None) => Ok(None), // Index deleted since we listed it.
@@ -6830,7 +6837,7 @@ mod tests {
     use crate::utils::background_cache::clock;
     use crate::{
         DistanceType, Error, Table,
-        index::{Index, IndexStatistics, IndexType, vector::IvfPqIndexBuilder},
+        index::{Index, IndexDomain, IndexStatistics, IndexType, vector::IvfPqIndexBuilder},
         query::{
             AnalyzePlanDistributedMetrics, ColumnOrdering, ExecutableQuery, QueryBase,
             QueryExecutionOptions,
@@ -13741,6 +13748,7 @@ mod tests {
                         "num_indexed_rows": 100000,
                         "num_unindexed_rows": 0,
                         "index_type": "IVF_PQ",
+                        "index_domain": "row_id",
                         "distance_type": "l2"
                     })
                 }
@@ -13773,6 +13781,7 @@ mod tests {
                 size_bytes: None,
                 num_segments: None,
                 index_version: None,
+                index_domain: Some(IndexDomain::RowId),
                 index_details: None,
             },
             IndexConfig {
@@ -13787,6 +13796,7 @@ mod tests {
                 size_bytes: None,
                 num_segments: None,
                 index_version: None,
+                index_domain: None,
                 index_details: None,
             },
         ];
@@ -14245,6 +14255,7 @@ mod tests {
             size_bytes: None,
             num_segments: None,
             index_version: None,
+            index_domain: None,
             index_details: None,
         })
         .collect();
@@ -14285,6 +14296,7 @@ mod tests {
                                 "size_bytes": 204800,
                                 "num_segments": 2,
                                 "index_version": 1,
+                                "index_domain": "mixed",
                                 "index_details": "{\"num_partitions\":16}",
                                 "created_at": "2026-06-18T21:37:36.637Z",
                                 "type_url": "type.googleapis.com/lance.index.vector.IvfPq",
@@ -14299,6 +14311,7 @@ mod tests {
                                 "num_unindexed_rows": 0,
                                 "size_bytes": 8192,
                                 "num_segments": 1,
+                                "index_domain": "future_domain",
                             },
                         ]
                     });
@@ -14328,6 +14341,7 @@ mod tests {
         assert_eq!(vec_idx.size_bytes, Some(204800));
         assert_eq!(vec_idx.num_segments, Some(2));
         assert_eq!(vec_idx.index_version, Some(1));
+        assert_eq!(vec_idx.index_domain, Some(IndexDomain::Mixed));
         assert_eq!(
             vec_idx.index_details,
             Some("{\"num_partitions\":16}".to_string())
@@ -14343,6 +14357,7 @@ mod tests {
 
         let text_idx = &indices[1];
         assert_eq!(text_idx.name, "text_idx");
+        assert_eq!(text_idx.index_domain, None);
         assert_eq!(text_idx.index_type, IndexType::FTS);
         assert_eq!(text_idx.columns, vec!["text".to_string()]);
         assert_eq!(
@@ -14907,6 +14922,7 @@ mod tests {
               "num_indexed_rows": 100000,
               "num_unindexed_rows": 0,
               "index_type": "IVF_PQ",
+              "index_domain": "future_domain",
               "distance_type": "l2"
             });
             let response_body = serde_json::to_string(&response_body).unwrap();
@@ -14922,6 +14938,7 @@ mod tests {
             num_unindexed_rows: 0,
             index_type: IndexType::IvfPq,
             distance_type: Some(DistanceType::L2),
+            index_domain: None,
             num_indices: None,
         };
         assert_eq!(indices, expected);

@@ -570,6 +570,8 @@ pub struct IndexConfig {
     pub num_segments: Option<u32>,
     /// The on-disk index format version.
     pub index_version: Option<i32>,
+    /// The result domain across all segments: row_id, row_address, or mixed.
+    pub index_domain: Option<String>,
     /// Index-type-specific details parsed as a Python object (dict, list, etc.).
     ///
     /// Falls back to a raw string if JSON parsing fails. `None` when unavailable.
@@ -616,6 +618,9 @@ impl IndexConfig {
         if let Some(v) = self.index_version {
             fields.push(format!("index_version={}", v));
         }
+        if let Some(v) = &self.index_domain {
+            fields.push(format!("index_domain={v:?}"));
+        }
         if let Some(v) = &self.index_details {
             let details = v
                 .bind(py)
@@ -642,6 +647,7 @@ impl IndexConfig {
             "size_bytes" => Ok(self.size_bytes.into_pyobject(py)?.into_any()),
             "num_segments" => Ok(self.num_segments.into_pyobject(py)?.into_any()),
             "index_version" => Ok(self.index_version.into_pyobject(py)?.into_any()),
+            "index_domain" => Ok(self.index_domain.clone().into_pyobject(py)?.into_any()),
             "index_details" => Ok(self
                 .index_details
                 .as_ref()
@@ -698,6 +704,7 @@ impl IndexConfig {
             size_bytes: value.size_bytes,
             num_segments: value.num_segments,
             index_version: value.index_version,
+            index_domain: value.index_domain.map(|domain| domain.to_string()),
             index_details: value.index_details.map(|s| parse_index_details(py, s)),
         }
     }

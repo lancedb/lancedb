@@ -286,6 +286,7 @@ mod tests {
                 size_bytes: None,
                 num_segments: None,
                 index_version: None,
+                index_domain: None,
                 index_details: None,
             }];
             Self {
@@ -438,6 +439,7 @@ mod tests {
                 num_unindexed_rows,
                 index_type: IndexType::BTree,
                 distance_type: None,
+                index_domain: None,
                 num_indices: None,
             }))
         }
