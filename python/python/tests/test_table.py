@@ -7250,6 +7250,124 @@ async def test_update_embedding_source_with_multiple_vectors(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("use_sql", [False, True])
+@pytest.mark.parametrize("source_target", ["info.title", "`info`.`title`"])
+async def test_update_embedding_source_field_requires_vector(
+    tmp_path, async_api, use_sql, source_target
+):
+    column_definitions = [
+        {"kind": "Physical"},
+        {
+            "kind": {
+                "Embedding": {
+                    "source_column": "info",
+                    "dest_column": "vector",
+                    "embedding_name": "native",
+                }
+            }
+        },
+    ]
+    schema = pa.schema(
+        [
+            pa.field("info", pa.struct([pa.field("title", pa.string())])),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={
+            b"lancedb::column_definitions": json.dumps(column_definitions).encode()
+        },
+    )
+    data = pa.Table.from_pylist(
+        [{"info": {"title": "a cat"}, "vector": [1.0, 0.0]}], schema=schema
+    )
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", data)
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data)
+
+    async def update(values):
+        if use_sql:
+            values = {k: table_module.value_to_sql(v) for k, v in values.items()}
+        if async_api:
+            kwargs = {"updates_sql": values} if use_sql else {"updates": values}
+            return await table.update(**kwargs)
+        return table.update(**{"values_sql" if use_sql else "values": values})
+
+    with pytest.raises(
+        ValueError, match="source column 'info'.*vector column 'vector'"
+    ):
+        await update({source_target: "a dog"})
+
+    actual = await table.to_arrow() if async_api else table.to_arrow()
+    assert actual.to_pylist() == data.to_pylist()
+
+    await update({source_target: "a dog", "vector": [0.0, 1.0]})
+
+    actual = await table.to_arrow() if async_api else table.to_arrow()
+    assert actual.to_pylist() == [{"info": {"title": "a dog"}, "vector": [0.0, 1.0]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("use_sql", [False, True])
+async def test_update_embedding_source_requires_whole_vector(
+    tmp_path, async_api, use_sql
+):
+    column_definitions = [
+        {"kind": "Physical"},
+        {
+            "kind": {
+                "Embedding": {
+                    "source_column": "text",
+                    "dest_column": "embedding",
+                    "embedding_name": "native",
+                }
+            }
+        },
+    ]
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field(
+                "embedding",
+                pa.struct(
+                    [
+                        pa.field("dense", pa.list_(pa.float32(), 2)),
+                        pa.field("model", pa.string()),
+                    ]
+                ),
+            ),
+        ],
+        metadata={
+            b"lancedb::column_definitions": json.dumps(column_definitions).encode()
+        },
+    )
+    data = pa.Table.from_pylist(
+        [{"text": "a cat", "embedding": {"dense": [1.0, 0.0], "model": "v1"}}],
+        schema=schema,
+    )
+    values = {"text": "a dog", "embedding.model": "v2"}
+    if use_sql:
+        values = {k: table_module.value_to_sql(v) for k, v in values.items()}
+
+    with pytest.raises(ValueError, match="vector column 'embedding'"):
+        if async_api:
+            db = await lancedb.connect_async(tmp_path)
+            table = await db.create_table("docs", data)
+            kwargs = {"updates_sql": values} if use_sql else {"updates": values}
+            await table.update(**kwargs)
+        else:
+            db = lancedb.connect(tmp_path)
+            table = db.create_table("docs", data)
+            table.update(**{"values_sql" if use_sql else "values": values})
+
+    actual = await table.to_arrow() if async_api else table.to_arrow()
+    assert actual.to_pylist() == data.to_pylist()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
 @pytest.mark.parametrize("source_target", ["text", "`text`"])
 async def test_update_embedding_source_requires_native_vector_metadata(
     tmp_path, async_api, source_target
