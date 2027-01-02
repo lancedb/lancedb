@@ -295,6 +295,28 @@ fn show_profile(name: Option<String>) -> Result<()> {
 
 fn create_profile(name: &str, profile: Profile) -> Result<()> {
     let mut config = Config::load_default()?;
+    create_profile_in(&mut config, name, profile)?;
+    config.save_default()?;
+
+    println!("Created profile '{}'", name);
+    Ok(())
+}
+
+fn validate_new_profile_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(anyhow!("Profile name cannot be empty"));
+    }
+    if name == "local" {
+        return Err(anyhow!(
+            "Cannot create profile 'local': it is a built-in profile. Use 'lancedb profile edit local' to modify it."
+        ));
+    }
+    Ok(())
+}
+
+fn create_profile_in(config: &mut Config, name: &str, profile: Profile) -> Result<()> {
+    validate_new_profile_name(name)?;
+    profile.validate_authentication()?;
 
     if config.profiles.contains_key(name) {
         return Err(anyhow!(
@@ -305,13 +327,11 @@ fn create_profile(name: &str, profile: Profile) -> Result<()> {
     }
 
     config.set_profile(name, profile);
-    config.save_default()?;
-
-    println!("Created profile '{}'", name);
     Ok(())
 }
 
 fn create_profile_interactive(name: &str) -> Result<()> {
+    validate_new_profile_name(name)?;
     let mut config = Config::load_default()?;
 
     if config.profiles.contains_key(name) {
@@ -514,5 +534,40 @@ fn prompt_secret(field: &str) -> Result<Option<String>> {
         Ok(None)
     } else {
         Ok(Some(value.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_profile_rejects_blank_and_builtin_local_names() {
+        let mut config = Config::default();
+
+        for bad in ["", "   ", "local"] {
+            let err = create_profile_in(&mut config, bad, Profile::default()).unwrap_err();
+            assert!(!config.profiles.contains_key(bad), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn create_profile_rejects_conflicting_authentication_methods() {
+        let mut config = Config::default();
+        let fields = ProfileFields {
+            sql_server_url: Some("grpcs://sql.example.com".into()),
+            http_server_url: None,
+            api_key: Some("secret-key".into()),
+            oidc_access_token_file: Some("/tmp/token".into()),
+            database: None,
+            azure_storage_account_name: None,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+            connect_timeout: None,
+        };
+        let err = create_profile_in(&mut config, "prod", Profile::from(&fields)).unwrap_err();
+        assert!(err.to_string().contains("api_key"), "{err}");
+        assert!(!config.profiles.contains_key("prod"));
     }
 }
