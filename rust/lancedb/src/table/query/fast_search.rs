@@ -150,6 +150,27 @@ async fn check_index_metrics(
     Err(Error::InvalidInput { message })
 }
 
+/// The metric of the first vector index on a column, which a search without a metric uses.
+pub(super) async fn index_metric(dataset: &Dataset, column: &str) -> Result<Option<DistanceType>> {
+    let column_id = dataset.schema().field_id(column)?;
+    let indices = dataset.load_indices().await?;
+    let Some(index) = indices
+        .iter()
+        .find(|index| index.fields.first() == Some(&column_id) && may_be_vector_index(index))
+    else {
+        return Ok(None);
+    };
+    if let Some(metric) = metric_from_index_metadata(index) {
+        return Ok(Some(metric));
+    }
+    // Older indexes only have the metric in their files. An exact scan doesn't need
+    // the index, so it still works if they can't be read.
+    let opened = dataset
+        .open_vector_index(column, &index.uuid, &NoOpMetricsCollector)
+        .await;
+    Ok(opened.ok().map(|index| index.metric_type().into()))
+}
+
 const LEGACY_VECTOR_DETAILS: &str = "lance.table.VectorIndexDetails";
 
 fn has_metric_details(name: &str) -> bool {
