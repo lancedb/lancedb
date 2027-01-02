@@ -4138,6 +4138,7 @@ def test_remote_create_index_new_api(caplog, rq_kwargs):
             assert received_requests[3]["num_bits"] == rq_kwargs["num_bits"]
         assert received_requests[4]["replace"] is False
         assert received_requests[5]["replace"] is False
+        assert "num_bits" not in received_requests[5]
         assert "replace is not supported" not in caplog.text
         assert caplog.messages == [
             "GPU accelerator is not supported in LanceDB Enterprise "
