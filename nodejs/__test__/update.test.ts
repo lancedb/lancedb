@@ -374,7 +374,9 @@ describe("Embedded update with Arrow values", () => {
     const item = new Field("item", edge, true);
     const lists: DataType[] = [new List(item), new FixedSizeList(1, item)];
     if ("LargeList" in arrow) {
-      lists.push(new latestArrow.LargeList(item));
+      lists.push(
+        new latestArrow.LargeList(item as never) as unknown as DataType,
+      );
     }
 
     it.each(lists)("checks struct keys before updating %s", async (type) => {
