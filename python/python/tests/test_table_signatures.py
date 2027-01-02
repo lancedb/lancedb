@@ -206,6 +206,7 @@ def test_remote_optimize_options():
         delete_unverified=True,
         retrain=True,
         compaction_options=compaction_options,
+        index_options=None,
     )
 
 
@@ -234,6 +235,7 @@ def test_sync_table_optimize_returns_stats():
         delete_unverified=False,
         retrain=False,
         compaction_options=opts,
+        index_options=None,
     )
     assert stats is remote_stats
 

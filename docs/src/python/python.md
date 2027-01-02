@@ -462,6 +462,8 @@ code that used the former LanceDB Enterprise-only argument order.
 
 ::: lancedb.table.CompactionOptions
 
+::: lancedb.table.OptimizeIndicesOptions
+
 ::: lancedb.table.FragmentStatistics
 
 ::: lancedb.table.FragmentSummaryStats

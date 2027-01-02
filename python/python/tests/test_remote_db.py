@@ -9747,6 +9747,38 @@ def test_remote_optimize_rejects_explicit_pruning_before_submitting():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_remote_optimize_rejects_index_options_before_submitting(asynchronous):
+    flight = pytest.importorskip("pyarrow.flight")
+
+    class SubmissionServer(flight.FlightServerBase):
+        def __init__(self):
+            super().__init__("grpc://127.0.0.1:0")
+            self.tickets = []
+
+        def do_get(self, context, ticket):
+            self.tickets.append(ticket.ticket)
+            return flight.RecordBatchStream(
+                pa.table({"ok": pa.array([], type=pa.bool_())})
+            )
+
+    server = SubmissionServer()
+    with _mock_remote_sql_connection(server) as kwargs:
+        with pytest.raises(
+            NotImplementedError, match="only supported on LanceDB Embedded"
+        ):
+            if asynchronous:
+                db = await lancedb.connect_async(**kwargs)
+                table = await db.create_table("test", [{"id": 1}])
+                await table.optimize(index_options={})
+            else:
+                table = lancedb.connect(**kwargs).create_table("test", [{"id": 1}])
+                table.optimize(index_options={})
+
+    assert server.tickets == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("framing", ["file", "stream"])
 async def test_remote_blob_bytes_rejects_legacy_watermark(use_async, framing):

@@ -40,13 +40,14 @@ use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, CountRowsOptions, DeltaRef,
     DeltaScanOptions, Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig, FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform,
-    Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
-    TableDelta as LanceDbTableDelta, TakeRangesRequest, Transaction as LanceDbTransaction,
+    OptimizeOptions, Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite,
+    Table as LanceDbTable, TableDelta as LanceDbTableDelta, TakeRangesRequest,
+    Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyErr, PyRef, PyResult, Python,
-    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError},
     pyclass, pyfunction, pymethods,
     types::{
         IntoPyDict, PyAnyMethods, PyBool, PyBytes, PyDict, PyDictMethods, PyList, PyListMethods,
@@ -524,6 +525,96 @@ fn parse_compaction_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<Com
     }
 
     Ok(parsed)
+}
+
+#[derive(Default)]
+struct IndexOptimizeArgs {
+    num_indices_to_merge: Option<usize>,
+    enable_partition_rebalancing: bool,
+    index_names: Option<Vec<String>>,
+    retrain: bool,
+    max_rows_per_task: Option<u64>,
+    max_rows_per_segment: Option<u64>,
+    max_rows_to_consolidate: Option<u64>,
+}
+
+impl IndexOptimizeArgs {
+    fn into_options(self) -> OptimizeOptions {
+        let mut options = OptimizeOptions::default();
+        options.num_indices_to_merge = self.num_indices_to_merge;
+        options.enable_partition_rebalancing = self.enable_partition_rebalancing;
+        options.index_names = self.index_names;
+        options.retrain = self.retrain;
+        options.max_rows_per_task = self.max_rows_per_task;
+        options.max_rows_per_segment = self.max_rows_per_segment;
+        options.max_rows_to_consolidate = self.max_rows_to_consolidate;
+        options
+    }
+
+    /// Validate before the full cycle can commit compaction or prune versions.
+    fn parse(options: &Bound<'_, PyDict>) -> PyResult<OptimizeOptions> {
+        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+        let mut args = Self::default();
+        for (key, value) in options.iter() {
+            let key: String = key.extract()?;
+            match key.as_str() {
+                "num_indices_to_merge" => {
+                    args.num_indices_to_merge =
+                        index_limit(&value, &key, 0, u32::MAX.into())?.map(|n| n as usize);
+                }
+                "index_names" => args.index_names = value.extract()?,
+                "enable_partition_rebalancing" => {
+                    args.enable_partition_rebalancing = value.extract()?;
+                }
+                "retrain" => args.retrain = value.extract()?,
+                "max_rows_per_task" => {
+                    args.max_rows_per_task = index_limit(&value, &key, 1, MAX_SAFE_INTEGER)?;
+                }
+                "max_rows_per_segment" => {
+                    args.max_rows_per_segment = index_limit(&value, &key, 1, MAX_SAFE_INTEGER)?;
+                }
+                "max_rows_to_consolidate" => {
+                    args.max_rows_to_consolidate = index_limit(&value, &key, 1, MAX_SAFE_INTEGER)?;
+                }
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "Unsupported index option: {key}"
+                    )));
+                }
+            }
+        }
+        if args.enable_partition_rebalancing
+            && (args.max_rows_per_task.is_some() || args.max_rows_per_segment.is_some())
+        {
+            return Err(PyValueError::new_err(
+                "enable_partition_rebalancing cannot be combined with max_rows_per_task or max_rows_per_segment",
+            ));
+        }
+        if args.max_rows_to_consolidate.is_some()
+            && (args.retrain
+                || args.enable_partition_rebalancing
+                || args.num_indices_to_merge.is_some()
+                || args.max_rows_per_segment.is_some())
+        {
+            return Err(PyValueError::new_err(
+                "max_rows_to_consolidate cannot be combined with retrain, enable_partition_rebalancing, num_indices_to_merge or max_rows_per_segment",
+            ));
+        }
+        Ok(args.into_options())
+    }
+}
+
+fn index_limit(value: &Bound<'_, PyAny>, name: &str, min: u64, max: u64) -> PyResult<Option<u64>> {
+    let range_error =
+        || PyValueError::new_err(format!("{name} must be an integer between {min} and {max}"));
+    if value.is_instance_of::<PyBool>() {
+        return Err(range_error());
+    }
+    match value.extract::<Option<u64>>() {
+        Ok(Some(value)) if !(min..=max).contains(&value) => Err(range_error()),
+        Err(err) if err.is_instance_of::<PyOverflowError>(value.py()) => Err(range_error()),
+        result => result,
+    }
 }
 
 /// Statistics about a compaction operation.
@@ -2903,13 +2994,14 @@ impl Table {
         })
     }
 
-    /// Optimize the on-disk data by compacting and pruning old data, for better performance.
-    #[pyo3(signature = (cleanup_since_ms=None, delete_unverified=None, compaction_options=None))]
+    /// Compact data files and, on LanceDB Embedded, prune versions and update indexes.
+    #[pyo3(signature = (cleanup_since_ms=None, delete_unverified=None, compaction_options=None, index_options=None))]
     pub fn optimize<'py>(
         self_: PyRef<'py, Self>,
         cleanup_since_ms: Option<u64>,
         delete_unverified: Option<bool>,
         compaction_options: Option<&Bound<'py, PyDict>>,
+        index_options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let target_specified = compaction_options
@@ -2917,6 +3009,7 @@ impl Table {
             .transpose()?
             .unwrap_or(false);
         let compaction_options = parse_compaction_options(compaction_options)?;
+        let index_options = index_options.map(IndexOptimizeArgs::parse).transpose()?;
         let older_than = match cleanup_since_ms {
             Some(ms) => {
                 let ms = i64::try_from(ms).map_err(|_| {
@@ -2937,7 +3030,13 @@ impl Table {
         future_into_py(self_.py(), async move {
             let stats = if inner.as_native().is_some() {
                 inner
-                    .optimize_full(compaction_options, older_than, None, delete_unverified)
+                    .optimize_full_with_index_options(
+                        compaction_options,
+                        older_than,
+                        None,
+                        delete_unverified,
+                        index_options,
+                    )
                     .await
             } else {
                 let mut overrides =
@@ -2947,7 +3046,13 @@ impl Table {
                     overrides.target_rows_per_fragment = None;
                 }
                 inner
-                    .optimize_full_with_overrides(overrides, older_than, None, delete_unverified)
+                    .optimize_with_options(
+                        overrides,
+                        older_than,
+                        None,
+                        delete_unverified,
+                        index_options,
+                    )
                     .await
             }
             .infer_error()?;
@@ -2991,14 +3096,16 @@ impl Table {
         max_rows_to_consolidate: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
-        let mut options = lancedb::table::OptimizeOptions::default();
-        options.num_indices_to_merge = num_indices_to_merge;
-        options.enable_partition_rebalancing = enable_partition_rebalancing;
-        options.index_names = index_names;
-        options.retrain = retrain;
-        options.max_rows_per_task = max_rows_per_task;
-        options.max_rows_per_segment = max_rows_per_segment;
-        options.max_rows_to_consolidate = max_rows_to_consolidate;
+        let options = IndexOptimizeArgs {
+            num_indices_to_merge,
+            enable_partition_rebalancing,
+            index_names,
+            retrain,
+            max_rows_per_task,
+            max_rows_per_segment,
+            max_rows_to_consolidate,
+        }
+        .into_options();
         future_into_py(self_.py(), async move {
             inner.optimize_indices(options).await.infer_error()
         })
