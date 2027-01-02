@@ -946,6 +946,7 @@ class AsyncJob(Generic[T]):
     ) -> AsyncIterator["pa.Table"]:
         """Walk retained history in pages, following opaque server continuations."""
         token = None
+        seen_tokens: set[str] = set()
         while True:
             page = await self.events(limit=limit, filter=filter, page_token=token)
             yield page
@@ -955,8 +956,9 @@ class AsyncJob(Generic[T]):
             if next_token is None:
                 return
             next_token = next_token.decode()
-            if next_token == token:
+            if next_token in seen_tokens:
                 raise RuntimeError("job history repeated its page token")
+            seen_tokens.add(next_token)
             token = next_token
 
     def __repr__(self) -> str:

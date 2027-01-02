@@ -10,6 +10,7 @@ pub use profile::{
     FunctionProfileWaitOptions,
 };
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -723,17 +724,21 @@ where
     /// `limit` is the size of each page; it is not a total history limit.
     pub async fn history(&self, mut request: JobEventsRequest) -> Result<Vec<RecordBatch>> {
         let mut batches = Vec::new();
+        let mut seen_tokens = HashSet::new();
         loop {
-            let page = self.events(request.clone()).await?;
-            let next = job_event_page_token(&page).map(str::to_string);
-            let done = next.is_none();
-            if next.is_some() && next == request.page_token {
+            if request
+                .page_token
+                .as_ref()
+                .is_some_and(|token| !seen_tokens.insert(token.clone()))
+            {
                 return Err(Error::Runtime {
                     message: "job history repeated its page token".to_string(),
                 });
             }
+            let page = self.events(request.clone()).await?;
+            request.page_token = job_event_page_token(&page).map(str::to_owned);
             batches.extend(page);
-            if done {
+            if request.page_token.is_none() {
                 for batch in &mut batches {
                     batch
                         .schema_metadata_mut()
@@ -741,7 +746,6 @@ where
                 }
                 return Ok(batches);
             }
-            request.page_token = next;
         }
     }
 
@@ -1417,7 +1421,10 @@ mod tests {
         ));
     }
 
-    struct HistoryPages(Arc<Mutex<Vec<Option<String>>>>);
+    struct HistoryPages {
+        requests: Arc<Mutex<Vec<Option<String>>>>,
+        tokens: &'static [&'static str],
+    }
 
     #[async_trait]
     impl JobHandle for HistoryPages {
@@ -1431,17 +1438,19 @@ mod tests {
             Ok(())
         }
         async fn events(&self, request: JobEventsRequest) -> Result<Vec<RecordBatch>> {
-            self.0.lock().unwrap().push(request.page_token.clone());
-            let metadata = if request.page_token.is_none() {
-                [(
-                    JOB_EVENT_PAGE_TOKEN_METADATA_KEY.to_string(),
-                    "next".to_string(),
-                )]
+            let mut requests = self.requests.lock().unwrap();
+            let metadata = self
+                .tokens
+                .get(requests.len())
+                .map(|token| {
+                    (
+                        JOB_EVENT_PAGE_TOKEN_METADATA_KEY.to_string(),
+                        token.to_string(),
+                    )
+                })
                 .into_iter()
-                .collect()
-            } else {
-                Default::default()
-            };
+                .collect();
+            requests.push(request.page_token);
             Ok(vec![RecordBatch::new_empty(Arc::new(
                 arrow_schema::Schema::new_with_metadata(
                     Vec::<arrow_schema::Field>::new(),
@@ -1454,7 +1463,10 @@ mod tests {
     #[tokio::test]
     async fn collected_history_follows_empty_pages_and_clears_continuations() {
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let job = Job::new(Box::new(HistoryPages(requests.clone())));
+        let job = Job::new(Box::new(HistoryPages {
+            requests: requests.clone(),
+            tokens: &["next"],
+        }));
         let history = job.history(JobEventsRequest::default()).await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(
@@ -1467,6 +1479,26 @@ mod tests {
                 .metadata()
                 .contains_key(JOB_EVENT_PAGE_TOKEN_METADATA_KEY)
         }));
+    }
+
+    #[tokio::test]
+    async fn history_rejects_cycles_including_the_initial_page_token() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let job = Job::new(Box::new(HistoryPages {
+            requests: requests.clone(),
+            tokens: &["b", "a"],
+        }));
+        let error = job
+            .history(JobEventsRequest::default().page_token("a"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Runtime { message } if message == "job history repeated its page token")
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![Some("a".to_string()), Some("b".to_string())]
+        );
     }
 
     #[test]
