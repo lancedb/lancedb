@@ -7,6 +7,7 @@ import {
   Binary,
   Bool,
   type DataType,
+  Decimal,
   Field,
   FixedSizeBinary,
   FixedSizeList,
@@ -21,7 +22,11 @@ import {
   TimestampMicrosecond,
   Uint64,
   Utf8,
+  vectorFromArray,
 } from "../lancedb/arrow";
+
+const exactNumbers = (_: string, value: unknown) =>
+  typeof value === "bigint" ? `${value}n` : Object.is(value, -0) ? "-0" : value;
 
 describe("Embedded update with Arrow values", () => {
   let tmpDir: tmp.DirResult;
@@ -155,17 +160,15 @@ describe("Embedded update with Arrow values", () => {
         }),
       ).rejects.toThrow("must contain only finite numbers");
     }
-    const values = { big: 3, vector: [9_007_199_254_740_993n, min] };
-    await expect(
-      // @ts-expect-error Bigint is only supported as a direct column value.
-      table.update({ where, values }),
-    ).rejects.toThrow("Unsupported value type: bigint");
-    await expect(
-      table.update({
-        where,
-        values: { big: 3, vector: [Float32Array.of(1, 2)] },
-      }),
-    ).rejects.toThrow("Unsupported value type: object");
+    for (const [vector, error] of [
+      [[1n << 64n, 0n], "must fit in a 64-bit integer"],
+      [[Float32Array.of(1, NaN)], "must contain only finite numbers"],
+      [[Int16Array.of(1, 2)], "Unsupported value type: object"],
+    ] as [IntoSql, string][]) {
+      await expect(
+        table.update({ where, values: { big: 3, vector } }),
+      ).rejects.toThrow(error);
+    }
 
     expect(await table.version()).toBe(version);
     const [target] = await table.query().where(where).toArray();
@@ -247,6 +250,96 @@ describe("Embedded update with Arrow values", () => {
       }
       expect(target.f32.get(1)).toBe(-0);
       expect(target.i64.get(2)).toBe((1n << 63n) - 1n);
+    });
+
+    const int64s = list(new Int64());
+    const vectors = list(fixed(new Float32()));
+    // Next to a float, these would be rounded to a double.
+    const odd = (1n << 53n) + 1n;
+    const max = (1n << 64n) - 1n;
+    it.each<[string, DataType, IntoSql]>([
+      ["bigints and -0", int64s, [odd, -0, null]],
+      ["uint64s and -0", list(new Uint64()), [max, -0]],
+      ["bigints and a large number", int64s, [odd, 2 ** 62]],
+      ["decimals", list(new Decimal(1, 20)), [odd, 1.5, -0]],
+      ["small decimals", list(new Decimal(9, 30)), [odd, 1e-7, -1.25e-7]],
+      ["doubles", list(new Float64()), [odd, 1.5, -0, 1e-7, -1.25e-7, 5e-324]],
+      ["Float32Arrays and bigints", list(int64s), [Float32Array.of(1), [odd]]],
+      [
+        "Arrow vectors",
+        list(int64s),
+        [vectorFromArray([odd], new Int64()), [-0], null],
+      ],
+      [
+        "Arrow vectors of floats",
+        list(list(new Uint64())),
+        [[max, 1], vectorFromArray([2, -0], new Float64())],
+      ],
+      ["bigints", int64s, [-(1n << 63n), null, (1n << 63n) - 1n]],
+      ["bigints and numbers", int64s, [1, (1n << 53n) + 1n]],
+      ["uint64s", list(new Uint64()), [0n, (1n << 64n) - 1n]],
+      ["nested bigints", list(int64s), [[1n], [], null, [2n, 3n]]],
+      ["Float32Arrays", vectors, [Float32Array.of(0.1, -0), null, [1e20, 2]]],
+    ])("updates a list of %s", async (_, type, value) => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([new Field("id", new Int32()), item(type)]);
+      const lists = await db.createTable(
+        "elements",
+        [{ id: 1 }, { id: 2, item: value }],
+        { schema },
+      );
+
+      await lists.update({ where: "id = 1", values: { item: value } });
+
+      const [updated, added] = await lists.query().toArray();
+      expect([updated.id, added.id].sort()).toEqual([1, 2]);
+      expect(JSON.stringify(updated.item, exactNumbers)).toBe(
+        JSON.stringify(added.item, exactNumbers),
+      );
+    });
+
+    it("rejects a fraction next to a bigint in an integer list", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([item(int64s)]);
+      const lists = await db.createTable("fraction", [{ item: [1n] }], {
+        schema,
+      });
+      const version = await lists.version();
+
+      for (const value of [1.5, Number.NaN]) {
+        await expect(
+          lists.update({ values: { item: [odd, value] } }),
+        ).rejects.toThrow("Int64");
+      }
+      expect(await lists.version()).toBe(version);
+    });
+
+    it("appends to the elements of a row that a query returned", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("tags", int64s),
+        new Field("vectors", vectors),
+      ]);
+      const lists = await db.createTable(
+        "appended",
+        [{ tags: [1n], vectors: [[0.5, 1]] }],
+        { schema },
+      );
+      const [row] = await lists.query().toArray();
+
+      await lists.update({
+        values: {
+          tags: [...row.tags, 2n],
+          vectors: [...row.vectors, Float32Array.of(2, 3)],
+        },
+      });
+
+      const [target] = await lists.query().toArray();
+      expect([...target.tags]).toEqual([1n, 2n]);
+      expect([...target.vectors].map((vector) => [...vector])).toEqual([
+        [0.5, 1],
+        [2, 3],
+      ]);
     });
 
     it("updates flat and nested binary list columns mixing bytes and null", async () => {
