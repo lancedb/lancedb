@@ -3902,6 +3902,10 @@ export class Branches {
   /**
    * Create a branch from a tag and return a handle scoped to it.
    *
+   * On an Embedded table, this rejects if the RTE holds rows that have not been
+   * merged into the base table: the branch would lack them. To branch anyway,
+   * use a tag of a version from before RTE was enabled.
+   *
    * @param name Name of the new branch.
    * @param options Named source. `fromTag` keeps the tag's branch and version.
    * @example
@@ -3913,6 +3917,10 @@ export class Branches {
   async create(name: string, options: CreateBranchOptions): Promise<Table>;
   /**
    * Create a branch and return a handle scoped to it.
+   *
+   * On an Embedded table, this rejects if the RTE holds rows that have not been
+   * merged into the base table: the branch would lack them. To branch anyway,
+   * pass a `fromVersion` from before RTE was enabled.
    *
    * @param name Name of the new branch.
    * @param fromRef Source branch to fork from. Defaults to `main`.

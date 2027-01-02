@@ -213,6 +213,9 @@ impl Table {
     }
 
     /// Create a new branch from `from` (a version, tag, or branch)
+    ///
+    /// On an Embedded table with RTE enabled, this fails if the RTE holds rows
+    /// that have not been merged into the base table: the branch would lack them.
     pub async fn create_branch(
         &self,
         name: &str,

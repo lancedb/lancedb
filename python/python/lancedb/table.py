@@ -16096,6 +16096,13 @@ class Branches:
         from_tag: str, optional
             Source tag to fork from. Cannot be combined with ``from_ref`` or
             ``from_version``.
+
+        Raises
+        ------
+        ValueError
+            On an Embedded table, if the RTE holds rows that have not been merged
+            into the base table: the branch would lack them. To branch anyway,
+            pass a ``from_version`` from before RTE was enabled.
         """
         _validate_branch_source(from_ref, from_version, from_tag)
         async_table = LOOP.run(
@@ -16600,6 +16607,13 @@ class AsyncBranches:
         from_tag: str, optional
             Source tag to fork from. Cannot be combined with ``from_ref`` or
             ``from_version``.
+
+        Raises
+        ------
+        ValueError
+            On an Embedded table, if the RTE holds rows that have not been merged
+            into the base table: the branch would lack them. To branch anyway,
+            pass a ``from_version`` from before RTE was enabled.
         """
         _validate_branch_source(from_ref, from_version, from_tag)
         # "main" and None are two spellings of the root branch in lance; normalize

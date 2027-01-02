@@ -3524,6 +3524,34 @@ mod lsm_tests {
         );
     }
 
+    /// A branch starts with an empty MemWAL, so `create_branch` must not leave out
+    /// rows that only the MemWAL holds.
+    #[tokio::test]
+    async fn lsm_create_branch_is_refused_while_rows_are_unmerged() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        let before_rte = table.version().await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        table
+            .create_branch("empty_rte", ("main", None))
+            .await
+            .unwrap();
+        lsm_upsert(&table, vec![4, 5]).await;
+
+        for flushed in [false, true] {
+            if flushed {
+                table.close_rte_writers().await.unwrap();
+            }
+            let err = table.create_branch("exp", ("main", None)).await.err();
+            let err = err.expect("the branch would lack 4 and 5").to_string();
+            assert!(err.contains("a new branch would lack them"), "{err}");
+            assert!(!table.list_branches().await.unwrap().contains_key("exp"));
+        }
+
+        let branch = table.create_branch("exp", before_rte).await.unwrap();
+        assert_eq!(branch.count_rows(None).await.unwrap(), 3);
+    }
+
     /// Rows another process's writer has acknowledged but not flushed are in
     /// its WAL only, and still refuse `disable_rte`.
     #[tokio::test]

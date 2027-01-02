@@ -21,7 +21,7 @@ use lance_io::storage::{
     PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, StorageBackend,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 use uuid::Uuid;
 
 use crate::table::RTEWriteSpec;
@@ -83,6 +83,7 @@ pub(super) struct ManifestIoTracker {
     pause_wal_reads: Mutex<HashMap<Uuid, VecDeque<PauseHandle>>>,
     pause_wal_puts: Mutex<HashMap<Uuid, VecDeque<PauseHandle>>>,
     fail_writes: AtomicBool,
+    shard_listing_barrier: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl ManifestIoTracker {
@@ -106,6 +107,7 @@ impl ManifestIoTracker {
             pause_wal_reads: Mutex::new(HashMap::new()),
             pause_wal_puts: Mutex::new(HashMap::new()),
             fail_writes: AtomicBool::new(false),
+            shard_listing_barrier: Mutex::new(None),
         })
     }
 
@@ -230,6 +232,12 @@ impl ManifestIoTracker {
 
     pub(super) fn fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Hold the next listing of the shards: it waits on `barrier` once when it
+    /// starts and once before it returns.
+    pub(super) fn hold_shard_listing(&self, barrier: Arc<Barrier>) {
+        *self.shard_listing_barrier.lock().unwrap() = Some(barrier);
     }
 
     fn record_manifest_head(&self, shard_id: Uuid) {
@@ -599,6 +607,13 @@ impl StorageBackend for ManifestIoStore {
         if let Some(shard_id) = prefix.and_then(|p| manifest_shard_id(p, &self.tracker.mem_wal_dir))
         {
             self.tracker.record_manifest_body_read(shard_id);
+        }
+        if prefix.and_then(|p| p.filename()) == Some(self.tracker.mem_wal_dir.as_str()) {
+            let barrier = self.tracker.shard_listing_barrier.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
         }
         self.inner.list_with_delimiter(prefix).await
     }

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::dataset::refs::Ref;
 use lance_index::mem_wal::{CompactedSsTable, mem_wal_dir_name};
+use tokio::sync::Barrier;
 
 use super::ensure_mem_wal_merged;
 use crate::error::Error;
+use crate::table::RTEWriteSpec;
 use crate::table::lsm_manifest_io_test_utils::{
     ManifestIoTracker, open_table_with_tracker, seed_bucketed_rte_table,
 };
@@ -120,4 +125,40 @@ async fn ensure_mem_wal_merged_first_occurrence_concurrency_and_error_order() {
         !err_msg.contains(&s1.to_string()),
         "expected deterministic first-shard error for {s0}, not {s1}: {err_msg}"
     );
+}
+
+/// The version that was checked is branched, even if the tag moves meanwhile.
+#[tokio::test]
+async fn create_branch_uses_the_checked_version_of_a_moved_tag() {
+    let (_dir, db, _, _) = seed_bucketed_rte_table(1).await;
+    let main = db.open_table("items").execute().await.unwrap();
+    let rte_version = main.version().await.unwrap();
+    let empty = main.create_branch("empty", rte_version - 1).await.unwrap();
+    empty.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+    let empty_version = empty.version().await.unwrap();
+    let mut tags = empty.tags().await.unwrap();
+    tags.create("moving", empty_version).await.unwrap();
+
+    let dataset = empty.as_native().unwrap().dataset.get().await.unwrap();
+    let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
+    let tracker = ManifestIoTracker::new(mem_wal_dir_name(&details.dir_id), Duration::ZERO);
+    let table = open_table_with_tracker(&db, tracker.clone(), None).await;
+    let barrier = Arc::new(Barrier::new(2));
+    tracker.hold_shard_listing(barrier.clone());
+
+    let move_tag = async {
+        barrier.wait().await;
+        let mut tags = main.tags().await.unwrap();
+        tags.update("moving", rte_version).await.unwrap();
+        barrier.wait().await;
+    };
+    let (branch, _) = tokio::join!(
+        table.create_branch("exp", Ref::Tag("moving".into())),
+        move_tag
+    );
+    branch.unwrap();
+
+    let branches = table.list_branches().await.unwrap();
+    assert_eq!(branches["exp"].parent_branch.as_deref(), Some("empty"));
+    assert_eq!(branches["exp"].parent_version, empty_version);
 }
