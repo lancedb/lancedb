@@ -21,6 +21,7 @@ from .utils import (
     _arrow_binary_valid_indices,
     _is_arrow_binary_type,
     _is_float32_coordinate,
+    _strip_api_key,
     _take_arrow_binary_slice,
     api_key_not_found_help,
     retry_with_exponential_backoff,
@@ -856,6 +857,6 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             if os.environ.get("VOYAGE_API_KEY") is None:
                 api_key_not_found_help("voyage")
             VoyageAIEmbeddingFunction.client = voyageai.Client(
-                os.environ["VOYAGE_API_KEY"]
+                _strip_api_key(os.environ["VOYAGE_API_KEY"])
             )
         return VoyageAIEmbeddingFunction.client

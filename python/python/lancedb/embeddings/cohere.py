@@ -21,6 +21,7 @@ from .utils import (
     TEXT,
     _get_http_status,
     _is_float32_coordinate,
+    _strip_api_key,
     api_key_not_found_help,
     retry_with_exponential_backoff,
 )
@@ -475,7 +476,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         # default, including redirects that can resend the document or query.
         return cohere.ClientV2(
             base_url=self.base_url,
-            api_key=self.api_key,
+            api_key=_strip_api_key(self.api_key),
             timeout=timeout,
             httpx_client=httpx.Client(follow_redirects=False, timeout=timeout),
         )
@@ -485,4 +486,6 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         if CohereEmbeddingFunction.client is None:
             if os.environ.get("COHERE_API_KEY") is None:
                 api_key_not_found_help("cohere")
-            CohereEmbeddingFunction.client = cohere.Client(os.environ["COHERE_API_KEY"])
+            CohereEmbeddingFunction.client = cohere.Client(
+                _strip_api_key(os.environ["COHERE_API_KEY"])
+            )

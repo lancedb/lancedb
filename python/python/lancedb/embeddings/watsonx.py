@@ -317,7 +317,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 "pass it as `api_key` argument to WatsonxEmbeddings."
             )
         credentials = ibm_watsonx_ai.Credentials(
-            api_key=api_key,
+            api_key=api_key.strip(),
             url=self.url or DEFAULT_WATSONX_URL,
         )
 

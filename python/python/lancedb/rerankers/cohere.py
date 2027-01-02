@@ -76,7 +76,7 @@ class CohereReranker(Reranker):
             )
         api_key = next(
             (
-                k
+                k.strip()
                 for k in (self.api_key, os.environ.get("COHERE_API_KEY"))
                 if isinstance(k, str) and k.strip()
             ),
