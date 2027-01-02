@@ -260,6 +260,11 @@ class RemoteTable(Table):
         """The branch this table handle is scoped to, or ``None`` for ``main``."""
         return self._table.current_branch()
 
+    def _pin_current_snapshot(self) -> "RemoteTable":
+        """Return an independent handle pinned to this table's current snapshot."""
+        pinned = LOOP.run(self._table._checkout_current())
+        return self._wrap_branch_handle(pinned, pinned._checkout_version)
+
     def _wrap_branch_handle(
         self, async_table: AsyncTable, version: Optional[int] = None
     ) -> "RemoteTable":
@@ -1165,8 +1170,20 @@ class RemoteTable(Table):
             )
         )
 
-    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
-        return LOOP.run(self._table.count_rows(filter))
+    def count_rows(
+        self,
+        filter: Optional[Union[str, Expr]] = None,
+        *,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+    ) -> int:
+        return LOOP.run(
+            self._table.count_rows(
+                filter,
+                use_scalar_index=use_scalar_index,
+                ignored_scalar_indices=ignored_scalar_indices,
+            )
+        )
 
     def add_columns(
         self,

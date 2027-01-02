@@ -255,6 +255,18 @@ impl PermutationBuilder {
         self.modify(|builder| builder.with_filter(filter))
     }
 
+    /// Control whether the filter may be evaluated with scalar indexes
+    #[napi]
+    pub fn use_scalar_index(&self, enabled: bool) -> napi::Result<Self> {
+        self.modify(|builder| builder.with_use_scalar_index(enabled))
+    }
+
+    /// Evaluate the filter without the named scalar indexes
+    #[napi]
+    pub fn ignored_scalar_indices(&self, names: Vec<String>) -> napi::Result<Self> {
+        self.modify(|builder| builder.with_ignored_scalar_indices(names))
+    }
+
     /// Execute the permutation builder and create the table
     #[napi]
     pub async fn execute(&self) -> napi::Result<Table> {

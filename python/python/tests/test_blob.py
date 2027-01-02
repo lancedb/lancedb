@@ -96,27 +96,28 @@ def _row_ids_by_id(table):
     return dict(zip(hits["id"].to_pylist(), hits["_rowid"].to_pylist()))
 
 
-def _assert_missing_blob_row_ids(exc_info):
+_MISSING_PHYSICAL_ROW_IDS = "row ids but some do not exist in the table"
+
+
+def _assert_missing_blob_row_ids(exc_info, expected=_MISSING_PHYSICAL_ROW_IDS):
     message = str(exc_info.value)
-    assert "row ids but some do not exist in the table" in message
+    assert expected in message
     assert "rowaddr" not in message
     assert "fragment" not in message
 
 
-def _assert_fetch_apis_reject_missing_row_ids(table, row_ids):
-    expected = f"first missing row ids: [{row_ids[0]}]"
+def _assert_fetch_apis_reject_missing_row_ids(table, row_ids, *, expected=None):
+    if expected is None:
+        expected = f"{_MISSING_PHYSICAL_ROW_IDS}; first missing row ids: [{row_ids[0]}]"
     with pytest.raises(ValueError) as exc_info:
         table.fetch_blobs("image", row_ids)
-    _assert_missing_blob_row_ids(exc_info)
-    assert expected in str(exc_info.value)
+    _assert_missing_blob_row_ids(exc_info, expected)
     with pytest.raises(ValueError) as exc_info:
         table.fetch_blob_files("image", row_ids)
-    _assert_missing_blob_row_ids(exc_info)
-    assert expected in str(exc_info.value)
+    _assert_missing_blob_row_ids(exc_info, expected)
     with pytest.raises(ValueError) as exc_info:
         table.fetch_blob_ranges("image", [(row_id, 0, 1) for row_id in row_ids])
-    _assert_missing_blob_row_ids(exc_info)
-    assert expected in str(exc_info.value)
+    _assert_missing_blob_row_ids(exc_info, expected)
 
 
 def test_blob_factory_declares_v2_field():
@@ -2391,7 +2392,14 @@ def test_fetch_blob_apis_reject_deleted_stable_row_ids(tmp_path):
     by_id = _row_ids_by_id(table)
     table.delete("id = 2")
 
-    _assert_fetch_apis_reject_missing_row_ids(table, [by_id[2], by_id[1]])
+    _assert_fetch_apis_reject_missing_row_ids(
+        table,
+        [by_id[2], by_id[1]],
+        expected=(
+            "1 of 2 requested row IDs are deleted or unknown; "
+            f"first missing: [{by_id[2]}]"
+        ),
+    )
 
 
 def test_fetch_blob_ranges_empty_requests_returns_empty_array():

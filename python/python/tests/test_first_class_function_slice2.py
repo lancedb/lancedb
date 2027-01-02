@@ -334,6 +334,34 @@ def test_function_execution_controls_apply_to_vectorized_functions():
     assert request["row_timeout_seconds"] == 1.25
 
 
+@pytest.mark.parametrize("seconds", [1, 1200])
+def test_inline_init_timeout_only_changes_the_registration_control(seconds):
+    target = normalize_score.__wrapped__
+    default = function()(target).registration_request
+    request = function(inline_init_timeout_seconds=seconds)(target).registration_request
+    expected = json.loads(default.to_canonical_json())
+    assert "inline_init_timeout_seconds" not in expected
+    assert json.loads(request.to_canonical_json()) == {
+        **expected,
+        "inline_init_timeout_seconds": seconds,
+    }
+    assert request.runtime.digest == default.runtime.digest
+    assert request.with_refresh_lock(True).inline_init_timeout_seconds == seconds
+
+
+@pytest.mark.parametrize("value", [0, 1201, True, 1.0, "10"])
+def test_inline_init_timeout_requires_a_bounded_integer(value):
+    with pytest.raises(ValueError, match="inline_init_timeout_seconds"):
+        function(inline_init_timeout_seconds=value)(normalize_score.__wrapped__)
+
+    version = json.loads(
+        (FIXTURES / "remote_function_version.canonical.json").read_text()
+    )
+    version["inline_init_timeout_seconds"] = value
+    with pytest.raises(ValueError, match="inline_init_timeout_seconds"):
+        FunctionVersion.from_json(json.dumps(version))
+
+
 def test_function_retry_policy_is_part_of_registration():
     policy = lancedb.FunctionRetryPolicy(transient=True, max_attempts=4)
     definition = function(retry_policy=policy)(normalize_score.__wrapped__)
@@ -2935,6 +2963,7 @@ def _assert_execution_control_encoding(version):
     encoded = json.loads(version.to_canonical_json())
     assert type(encoded["batch_size"]) is int
     assert type(encoded["row_timeout_seconds"]) is float
+    assert type(encoded["inline_init_timeout_seconds"]) is int
     assert type(encoded["result_stability"]) is str
     return encoded
 
@@ -2948,6 +2977,7 @@ async def test_async_catalog_path_preserves_execution_controls():
         runtime_digest=normalize_score.registration_request.runtime.digest,
         batch_size=12,
         row_timeout_seconds=8.0,
+        inline_init_timeout_seconds=90,
         result_stability="input_and_context",
     )
     catalog = _RawFunctionCatalog(definition, encode=True)
@@ -2976,6 +3006,7 @@ def test_sync_catalog_path_preserves_execution_controls():
         runtime_digest=normalize_score.registration_request.runtime.digest,
         batch_size=12,
         row_timeout_seconds=8.0,
+        inline_init_timeout_seconds=90,
         result_stability="input_and_context",
     )
     connection = object.__new__(RemoteDBConnection)

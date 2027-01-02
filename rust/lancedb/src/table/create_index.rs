@@ -618,6 +618,7 @@ mod tests {
     use crate::table::optimize::{CompactionOptions, OptimizeAction};
     use lance_index::scalar::FullTextSearchQuery;
     use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+    use lance_index::vector::v3::shuffler::ShufflePartitionWindowPlan;
 
     struct OrderPreservingShuffler;
 
@@ -645,7 +646,7 @@ mod tests {
         ) -> lance_core::Result<
             Option<Box<dyn lance_io::stream::RecordBatchStream + Unpin + 'static>>,
         > {
-            if partition_id != 0 || self.batches.is_empty() {
+            if self.partition_size(partition_id)? == 0 {
                 return Ok(None);
             }
             let schema = self.batches[0].schema();
@@ -653,6 +654,35 @@ mod tests {
             Ok(Some(Box::new(
                 lance_io::stream::RecordBatchStreamAdapter::new(schema, stream),
             )))
+        }
+
+        fn plan_partition_window(
+            &self,
+            start_partition_id: usize,
+            max_decoded_bytes: usize,
+        ) -> lance_core::Result<ShufflePartitionWindowPlan> {
+            if max_decoded_bytes == 0 {
+                return Err(lance_core::Error::invalid_input(
+                    "max_decoded_bytes must be greater than 0",
+                ));
+            }
+            let end_partition_id = start_partition_id.checked_add(1).ok_or_else(|| {
+                lance_core::Error::invalid_input(format!(
+                    "start_partition_id={start_partition_id} cannot be advanced"
+                ))
+            })?;
+            let estimated_decoded_bytes = if self.partition_size(start_partition_id)? == 0 {
+                0
+            } else {
+                self.batches
+                    .iter()
+                    .map(RecordBatch::get_array_memory_size)
+                    .sum()
+            };
+            Ok(ShufflePartitionWindowPlan {
+                partition_range: start_partition_id..end_partition_id,
+                estimated_decoded_bytes,
+            })
         }
 
         fn partition_size(&self, partition_id: usize) -> lance_core::Result<usize> {

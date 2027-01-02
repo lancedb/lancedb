@@ -128,6 +128,7 @@
 - [CompactionStats](interfaces/CompactionStats.md)
 - [ConnectNamespaceOptions](interfaces/ConnectNamespaceOptions.md)
 - [ConnectionOptions](interfaces/ConnectionOptions.md)
+- [CountRowsOptions](interfaces/CountRowsOptions.md)
 - [CreateBranchOptions](interfaces/CreateBranchOptions.md)
 - [CreateNamespaceOptions](interfaces/CreateNamespaceOptions.md)
 - [CreateNamespaceResponse](interfaces/CreateNamespaceResponse.md)

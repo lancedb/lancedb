@@ -17,11 +17,10 @@ use crate::{
         sort::{sort_by_column_chunked, sort_by_split_id},
         split::{SplitStrategy, Splitter},
         util::{TemporaryDirectory, rename_column},
-        window::{
-            FixedWindows, ScanOptions, WINDOW_LENGTH_CONFIG_KEY, WINDOW_START_COL, WindowSpec,
-        },
+        window::{FixedWindows, ScanOptions, WindowSpec},
     },
     query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
+    table::CountRowsOptions,
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -91,6 +90,8 @@ pub struct PermutationConfig {
     filter: Option<String>,
     /// Whether the filtered scan may use scalar indexes; `None` keeps the default
     use_scalar_index: Option<bool>,
+    /// Scalar indexes the filtered scan and count are evaluated without
+    ignored_scalar_indices: Vec<String>,
     /// Directory to use for temporary files
     temp_dir: TemporaryDirectory,
     /// Destination
@@ -131,7 +132,7 @@ pub enum ShuffleStrategy {
 /// The permutation table is not a materialized copy of the underlying data and can be very lightweight.
 /// It is not a view of the underlying data and is not a copy of the data.  It is a separate table that
 /// stores just row id and split id, or, for [windows](PermutationBuilder::with_windows), each
-/// window's start and split id.
+/// window's position and split id.
 pub struct PermutationBuilder {
     config: PermutationConfig,
     base_table: Table,
@@ -183,7 +184,8 @@ impl PermutationBuilder {
     /// part of a time series or a robot episode. Splitting and shuffling then
     /// apply to whole windows. A [`PermutationReader`](super::reader::PermutationReader)
     /// returns one row per window, whose columns are fixed-size lists of the
-    /// window's values.
+    /// window's values. With [`WindowSpec::offsets`], each column can have a window
+    /// of its own.
     ///
     /// Overlapping windows share rows, so a random split can put the same row in
     /// two splits. To keep a run of rows in one split, use
@@ -224,6 +226,22 @@ impl PermutationBuilder {
     /// [`QueryBase::use_scalar_index`] for the limits of this option.
     pub fn with_use_scalar_index(mut self, enabled: bool) -> Self {
         self.config.use_scalar_index = Some(enabled);
+        self
+    }
+
+    /// Evaluates the filter without the named scalar indexes, both in the scan
+    /// that loads row ids and in the row count, replacing any names given
+    /// before.
+    ///
+    /// Other scalar indexes are still used. The permutation contains the same
+    /// rows either way. See [`QueryBase::ignored_scalar_indices`] for the
+    /// limits of this option.
+    pub fn with_ignored_scalar_indices<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.config.ignored_scalar_indices = names.into_iter().map(Into::into).collect();
         self
     }
 
@@ -302,7 +320,9 @@ impl PermutationBuilder {
         let reads_only_row_ids = self.config.filter.is_none()
             && !matches!(
                 self.config.split_strategy,
-                SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. }
+                SplitStrategy::Hash { .. }
+                    | SplitStrategy::Calculated { .. }
+                    | SplitStrategy::Weighted { .. }
             );
         if reads_only_row_ids {
             options.max_batch_length = ROW_ID_SCAN_BATCH_ROWS;
@@ -355,6 +375,7 @@ impl PermutationBuilder {
         let scan = ScanOptions {
             filter: self.config.filter.clone(),
             use_scalar_index: self.config.use_scalar_index,
+            ignored_scalar_indices: self.config.ignored_scalar_indices.clone(),
             temp_dir: self.config.temp_dir.clone(),
             memory_limit,
         };
@@ -373,14 +394,17 @@ impl PermutationBuilder {
         let num_rows = match &windows {
             Some(windows) => windows.num_windows,
             None => {
+                let mut options = CountRowsOptions::new()
+                    .ignored_scalar_indices(self.config.ignored_scalar_indices.clone());
+                options.use_scalar_index = self.config.use_scalar_index;
                 self.base_table
-                    .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
+                    .count_base_rows(self.config.filter.clone(), options)
                     .await? as u64
             }
         };
 
         self.config.split_strategy.validate(num_rows)?;
-        // Bootstrap's output row count (num_samples) differs from its input row count
+        // A sampling strategy's output row count (num_samples) differs from its input row count
         // (num_rows); every other strategy's output matches its input. The shuffler
         // must be told the former, not assume it always equals the latter.
         // Plan the output row count before scanning so invalid or unrepresentable
@@ -443,19 +467,17 @@ impl PermutationBuilder {
             shuffled
         };
 
-        let entry_column = match &windows {
-            Some(_) => WINDOW_START_COL,
-            None => SRC_ROW_ID_COL,
+        let entries = match &windows {
+            Some(windows) => windows.entries(sorted)?,
+            None => rename_column(sorted, ROW_ID, SRC_ROW_ID_COL)?,
         };
-        let entries = rename_column(sorted, ROW_ID, entry_column)?;
 
         let mut metadata = HashMap::from([(
             BASE_VERSION_CONFIG_KEY.to_string(),
             base_version.to_string(),
         )]);
         if let Some(windows) = &windows {
-            let length = windows.length.to_string();
-            metadata.insert(WINDOW_LENGTH_CONFIG_KEY.to_string(), length);
+            metadata.extend([windows.config()?]);
         }
         // Version numbers are per-branch, so the branch is part of the coordinate.
         if let Some(branch) = &base_branch {
@@ -579,12 +601,20 @@ mod tests {
         let calculated = SplitStrategy::Calculated {
             calculation: "id % 2".to_string(),
         };
+        let weighted = SplitStrategy::Weighted {
+            weight: "id".to_string(),
+            num_samples: 5,
+            replacement: true,
+            sizes: SplitSizes::Fixed(1),
+            seed: None,
+        };
         let short = QueryExecutionOptions::default().max_batch_length;
         for (strategy, filter, expected) in [
             (SplitStrategy::NoSplit, None, ROW_ID_SCAN_BATCH_ROWS),
             (SplitStrategy::NoSplit, Some("id > 3"), short),
             (hash, None, short),
             (calculated, None, short),
+            (weighted, None, short),
         ] {
             let mut builder =
                 PermutationBuilder::new(table.clone()).with_split_strategy(strategy.clone(), None);
@@ -711,14 +741,16 @@ mod tests {
             .await
             .unwrap();
 
-        let row_ids = |use_scalar_index: Option<bool>| {
-            let table = table.clone();
-            async move {
-                let mut builder =
-                    PermutationBuilder::new(table).with_filter("col_a >= 250".to_string());
-                if let Some(enabled) = use_scalar_index {
-                    builder = builder.with_use_scalar_index(enabled);
-                }
+        let builder = |use_scalar_index: Option<bool>| {
+            let mut builder =
+                PermutationBuilder::new(table.clone()).with_filter("col_a >= 250".to_string());
+            if let Some(enabled) = use_scalar_index {
+                builder = builder.with_use_scalar_index(enabled);
+            }
+            builder
+        };
+        let row_ids = |builder: PermutationBuilder| async move {
+            {
                 let permutation = builder.build().await.unwrap();
                 let mut ids = permutation
                     .query()
@@ -743,10 +775,22 @@ mod tests {
             }
         };
 
-        let indexed = row_ids(None).await;
+        let indexed = row_ids(builder(None)).await;
         assert_eq!(indexed.len(), 750);
-        assert_eq!(row_ids(Some(false)).await, indexed);
-        assert_eq!(row_ids(Some(true)).await, indexed);
+        assert_eq!(row_ids(builder(Some(false))).await, indexed);
+        assert_eq!(row_ids(builder(Some(true))).await, indexed);
+        let ignored = builder(None).with_ignored_scalar_indices(["col_a_idx"]);
+        assert_eq!(row_ids(ignored).await, indexed);
+
+        // An unknown index name fails the build.
+        let unknown = builder(None).with_ignored_scalar_indices(["missing_idx"]);
+        let Err(err) = unknown.build().await else {
+            panic!("an unknown index name must fail the build");
+        };
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("missing_idx")),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
@@ -772,8 +816,10 @@ mod tests {
             let session = session.clone();
             async move {
                 let before = session.index_cache_stats().await;
+                let mut options = CountRowsOptions::new();
+                options.use_scalar_index = use_scalar_index;
                 let rows = table
-                    .count_base_rows(Some("col_a >= 250".to_string()), use_scalar_index)
+                    .count_base_rows(Some("col_a >= 250".to_string()), options)
                     .await
                     .unwrap();
                 let after = session.index_cache_stats().await;
@@ -795,34 +841,58 @@ mod tests {
 
     #[cfg(feature = "remote")]
     #[tokio::test]
-    async fn test_remote_permutation_builder_forwards_use_scalar_index() {
-        // Enterprise tables reject use_scalar_index(false) before sending the
-        // query, so the error proves the builder's filtered scan carries it.
-        let table = Table::new_with_handler("remote_base", |request| match request.url().path() {
-            "/v1/table/remote_base/describe/" => http::Response::builder()
-                .status(200)
-                .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
-                .unwrap(),
-            "/v1/table/remote_base/count_rows/" => http::Response::builder()
-                .status(200)
-                .body(b"1".to_vec())
-                .unwrap(),
-            path => panic!("the filtered scan must not be sent: {path}"),
+    async fn test_remote_permutation_builder_forwards_scalar_index_controls() {
+        // The count and the filtered scan both send the controls, so the
+        // server plans the filter the same way for each.
+        let bodies = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("remote_base", move |request| {
+            let path = request.url().path().to_string();
+            if let Some(body) = request.body().and_then(|body| body.as_bytes()) {
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                recorded.lock().unwrap().insert(path.clone(), body);
+            }
+            match path.as_str() {
+                "/v1/table/remote_base/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
+                    .unwrap(),
+                "/v1/table/remote_base/count_rows/" => http::Response::builder()
+                    .status(200)
+                    .body(b"1".to_vec())
+                    .unwrap(),
+                // Stop the build once the scan is sent; its body is what matters.
+                "/v1/table/remote_base/query/" => http::Response::builder()
+                    .status(400)
+                    .body(b"stop after the scan request".to_vec())
+                    .unwrap(),
+                path => panic!("unexpected request: {path}"),
+            }
         });
 
-        let Err(err) = PermutationBuilder::new(table)
+        PermutationBuilder::new(table)
             .with_filter("value > 0".to_string())
             .with_use_scalar_index(false)
+            .with_ignored_scalar_indices(["value_idx"])
             .build()
             .await
-        else {
-            panic!("the builder's scan must carry use_scalar_index(false)");
-        };
-        assert!(
-            matches!(&err, Error::NotSupported { message }
-                if message.contains("use_scalar_index(false)")),
-            "unexpected error: {err}"
-        );
+            .expect_err("the stubbed scan fails the build");
+
+        let bodies = bodies.lock().unwrap();
+        for path in [
+            "/v1/table/remote_base/count_rows/",
+            "/v1/table/remote_base/query/",
+        ] {
+            let body = bodies
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} was not sent"));
+            assert_eq!(body["use_scalar_index"], false, "{path}: {body}");
+            assert_eq!(
+                body["ignored_scalar_indices"],
+                serde_json::json!(["value_idx"]),
+                "{path}: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1083,6 +1153,166 @@ mod tests {
         assert_eq!(permutation.count_rows(None).await.unwrap(), 1);
         assert_eq!(table.version().await.unwrap(), 6);
         assert_eq!(*planning_versions.lock().unwrap(), vec![7, 7, 6, 6]);
+    }
+
+    /// The `(row_id, split_id)` pairs of a permutation, in stored order.
+    async fn stored_entries(permutation: &Table) -> Vec<(u64, u64)> {
+        use arrow::{array::AsArray, datatypes::UInt64Type};
+
+        let batches = permutation.query().execute().await.unwrap();
+        let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let [rows, splits] = [SRC_ROW_ID_COL, SPLIT_ID_COLUMN]
+                    .map(|name| batch[name].as_primitive::<UInt64Type>().values());
+                rows.iter().copied().zip(splits.iter().copied())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_weighted_permutation_reads_every_occurrence() {
+        use crate::dataloader::permutation::reader::PermutationReader;
+        use arrow::array::AsArray;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = connect(temp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(5), BatchCount::from(4));
+        let base = db.create_table("base", data).execute().await.unwrap();
+
+        // Rows 0 to 9 pass the filter and only 8 and 9 have a weight above 0.
+        let build = |name: &str| {
+            PermutationBuilder::new(base.clone())
+                .with_filter("id < 10".to_string())
+                .with_split_strategy(
+                    SplitStrategy::Weighted {
+                        weight: "CASE WHEN id > 7 THEN id - 7 ELSE 0 END".to_string(),
+                        num_samples: 60,
+                        replacement: true,
+                        sizes: SplitSizes::Fixed(2),
+                        seed: Some(7),
+                    },
+                    None,
+                )
+                .with_shuffle_strategy(ShuffleStrategy::Random {
+                    seed: Some(7),
+                    clump_size: None,
+                })
+                .persist(db.database().clone(), name.to_string())
+                .build()
+        };
+        let plan = build("plan").await.unwrap();
+        let entries = stored_entries(&plan).await;
+        assert_eq!(
+            entries,
+            stored_entries(&build("again").await.unwrap()).await
+        );
+
+        // The stored plan keeps the repeats, and reading it returns each one in its place.
+        let reopened = db.open_table("plan").execute().await.unwrap();
+        assert_eq!(entries, stored_entries(&reopened).await);
+        for split in [0, 1] {
+            let expected = entries
+                .iter()
+                .filter(|(_, s)| *s == split)
+                .map(|(row, _)| *row as i32)
+                .collect::<Vec<_>>();
+            assert_eq!(expected.len(), 30);
+            assert!(expected.iter().all(|id| [8, 9].contains(id)));
+
+            let reader = PermutationReader::try_from_tables(
+                base.base_table().clone(),
+                reopened.base_table().clone(),
+                split,
+            )
+            .await
+            .unwrap();
+            let offsets = (0..30).collect::<Vec<_>>();
+            let batch = reader.take_offsets(&offsets, Select::All).await.unwrap();
+            assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &expected);
+        }
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_weighted_permutation_ignores_scan_order() {
+        use crate::dataloader::permutation::split::SAMPLE_WEIGHT_COLUMN;
+        use arrow_array::{ArrayRef, Float32Array, UInt64Array};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The server returns rows in a different order for every scan.
+        let reversed = Arc::new(AtomicBool::new(false));
+        let table = Table::new_with_handler("remote_base", move |request| {
+            let path = request.url().path();
+            let response = http::Response::builder().status(200);
+            match path {
+                "/v1/table/remote_base/describe/" => response
+                    .body(br#"{"version":7,"schema":{"fields":[]}}"#.to_vec())
+                    .unwrap(),
+                "/v1/table/remote_base/count_rows/" => response.body(b"20".to_vec()).unwrap(),
+                "/v1/table/remote_base/query/" => {
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(body["version"], 7);
+                    let columns = body["columns"].to_string();
+                    assert!(columns.contains("importance * 2"), "{columns}");
+
+                    let mut rows = (0..20u64).collect::<Vec<_>>();
+                    if reversed.fetch_xor(true, Ordering::SeqCst) {
+                        rows.reverse();
+                    }
+                    let weights = rows.iter().map(|row| (row % 4) as f32);
+                    let batch = RecordBatch::try_from_iter([
+                        (
+                            SAMPLE_WEIGHT_COLUMN,
+                            Arc::new(Float32Array::from_iter_values(weights)) as ArrayRef,
+                        ),
+                        (ROW_ID, Arc::new(UInt64Array::from(rows)) as ArrayRef),
+                    ])
+                    .unwrap();
+                    let mut bytes = Vec::new();
+                    {
+                        let mut writer =
+                            arrow_ipc::writer::FileWriter::try_new(&mut bytes, &batch.schema())
+                                .unwrap();
+                        writer.write(&batch).unwrap();
+                        writer.finish().unwrap();
+                    }
+                    response
+                        .header("content-type", "application/vnd.apache.arrow.file")
+                        .body(bytes)
+                        .unwrap()
+                }
+                _ => panic!("unexpected request: {path}"),
+            }
+        });
+
+        for (replacement, num_samples) in [(true, 100), (false, 10)] {
+            let build = || {
+                PermutationBuilder::new(table.clone())
+                    .with_split_strategy(
+                        SplitStrategy::Weighted {
+                            weight: "importance * 2".to_string(),
+                            num_samples,
+                            replacement,
+                            sizes: SplitSizes::Fixed(1),
+                            seed: Some(1),
+                        },
+                        None,
+                    )
+                    .build()
+            };
+            let entries = stored_entries(&build().await.unwrap()).await;
+            assert_eq!(entries.len(), num_samples as usize);
+            assert!(entries.iter().all(|(row, _)| row % 4 != 0));
+            assert_eq!(entries, stored_entries(&build().await.unwrap()).await);
+        }
     }
 
     #[tokio::test]

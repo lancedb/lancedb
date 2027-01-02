@@ -358,6 +358,11 @@ impl Query {
     }
 
     #[napi]
+    pub fn ignored_scalar_indices(&mut self, names: Vec<String>) {
+        self.inner = self.inner.clone().ignored_scalar_indices(names);
+    }
+
+    #[napi]
     pub fn scan_in_order(&mut self, ordered: bool) {
         self.inner = self.inner.clone().scan_in_order(ordered);
     }
@@ -698,6 +703,11 @@ impl VectorQuery {
     #[napi]
     pub fn use_scalar_index(&mut self, enabled: bool) {
         self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
+    pub fn ignored_scalar_indices(&mut self, names: Vec<String>) {
+        self.inner = self.inner.clone().ignored_scalar_indices(names);
     }
 
     #[napi]

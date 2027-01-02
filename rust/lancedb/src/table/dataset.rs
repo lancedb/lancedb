@@ -412,6 +412,43 @@ impl DatasetConsistencyWrapper {
         }
     }
 
+    /// Force a storage-backed refresh to the latest version while verifying
+    /// that the handle remains mutable and tracks `expected_branch` (when set).
+    ///
+    /// Unlike [`writable_dataset_on_branch`](Self::writable_dataset_on_branch),
+    /// this bypasses [`ConsistencyMode::Lazy`] and [`ConsistencyMode::Eventual`]
+    /// caches so conflict-retry loops never spin on a stale snapshot.
+    pub(crate) async fn refresh_writable_dataset(
+        &self,
+        expected_branch: Option<Option<&str>>,
+    ) -> Result<Arc<Dataset>> {
+        match expected_branch {
+            Some(branch) => self.ensure_mutable_on_branch(branch)?,
+            None => self.ensure_mutable()?,
+        }
+        let refreshed = refresh_latest(self.state.clone()).await?;
+        if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
+            bg_cache.invalidate();
+        }
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if let Some(branch) = expected_branch
+            && state.tracking_branch.as_deref() != branch
+        {
+            return Err(branch_switched_error(
+                branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        if refreshed.manifest().branch == state.tracking_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
+    }
+
     /// The branch of the visible snapshot, or `None` for `main`.
     pub fn current_branch(&self) -> Option<String> {
         self.state

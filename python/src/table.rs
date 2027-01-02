@@ -17,7 +17,7 @@ use crate::runtime::{
 use crate::{
     arrow::RecordBatchStream,
     connection::Connection,
-    error::PythonErrorExt,
+    error::{PythonErrorExt, blob_read_error, blob_source_not_found},
     expr::PyExpr,
     index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
@@ -35,12 +35,14 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::query::Select;
+use lancedb::table::merge::MergeInsertWriteMode;
 use lancedb::table::{
-    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
-    Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
-    FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, OptimizeOptions, Ref,
-    RefreshColumnOptions, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
-    TableDelta as LanceDbTableDelta, TakeRangesRequest, Transaction as LanceDbTransaction,
+    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, CountRowsOptions, DeltaRef,
+    DeltaScanOptions, Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    FunctionRefreshPlanningConfig, FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform,
+    OptimizeOptions, Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite,
+    Table as LanceDbTable, TableDelta as LanceDbTableDelta, TakeRangesRequest,
+    Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -1405,6 +1407,7 @@ fn blob_file_error(operation: &str, error: lance_core::Error) -> pyo3::PyErr {
     let message = format!("blob {operation} failed: {error}");
     match error {
         lance_core::Error::InvalidInput { .. } => PyValueError::new_err(message),
+        error if error.is_not_found() => blob_source_not_found(message),
         _ => PyRuntimeError::new_err(message),
     }
 }
@@ -1931,14 +1934,22 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (filter=None))]
+    #[pyo3(signature = (filter=None, *, use_scalar_index=None, ignored_scalar_indices=None))]
     pub fn count_rows(
         self_: PyRef<'_, Self>,
         filter: Option<String>,
+        use_scalar_index: Option<bool>,
+        ignored_scalar_indices: Option<Vec<String>>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
+        let mut options = CountRowsOptions::new()
+            .ignored_scalar_indices(ignored_scalar_indices.unwrap_or_default());
+        options.use_scalar_index = use_scalar_index;
         future_into_py(self_.py(), async move {
-            inner.count_rows(filter).await.infer_error()
+            inner
+                .count_rows_with_options(filter, options)
+                .await
+                .infer_error()
         })
     }
 
@@ -2801,7 +2812,7 @@ impl Table {
             let blobs: LargeBinaryArray = inner
                 .fetch_blobs(column.as_str(), &row_ids)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             Python::attach(|py| blobs.to_data().to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -2838,7 +2849,7 @@ impl Table {
             let blobs: LargeBinaryArray = inner
                 .fetch_blob_ranges(column, requests)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             Python::attach(|py| blobs.to_data().to_pyarrow(py).map(|obj| obj.unbind()))
         })
     }
@@ -2870,7 +2881,7 @@ impl Table {
             let handles = inner
                 .fetch_blob_files(column.as_str(), &row_ids)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
@@ -2898,7 +2909,7 @@ impl Table {
             let handles = inner
                 .take_blob_files(column, &offsets)
                 .await
-                .infer_error()?;
+                .map_err(blob_read_error)?;
             PyBlobFile::from_handles(handles, buffer_size).await
         })
     }
@@ -2913,7 +2924,10 @@ impl Table {
             .map_err(|error| PyValueError::new_err(format!("invalid blob descriptor: {error}")))?;
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
-            let file = inner.open_blob_file(&descriptor).await.infer_error()?;
+            let file = inner
+                .open_blob_file(&descriptor)
+                .await
+                .map_err(blob_read_error)?;
             if let Some(size) = buffer_size {
                 file.set_buffer_size(size)
                     .await
@@ -3130,6 +3144,9 @@ impl Table {
         }
         if let Some(use_index) = parameters.use_index {
             builder.use_index(use_index);
+        }
+        if let Some(mode) = parameters.write_mode {
+            builder.write_mode(mode.parse::<MergeInsertWriteMode>().infer_error()?);
         }
         if let Some(use_rte) = parameters.use_rte {
             builder.use_rte(use_rte);
@@ -4204,6 +4221,8 @@ pub struct MergeInsertParams {
     when_not_matched_by_source_condition_expr: Option<PyExpr>,
     timeout: Option<std::time::Duration>,
     use_index: Option<bool>,
+    #[pyo3(default)]
+    write_mode: Option<String>,
     use_rte: Option<bool>,
     validate_single_shard: Option<bool>,
     #[pyo3(default)]

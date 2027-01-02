@@ -45,6 +45,7 @@ use crate::table::AddColumnsResult;
 use crate::table::AddResult;
 use crate::table::BranchDiff;
 use crate::table::CherryPickResult;
+use crate::table::CountRowsOptions;
 use crate::table::DeleteResult;
 use crate::table::DropColumnsResult;
 use crate::table::MergeResult;
@@ -75,7 +76,8 @@ use crate::{
     query::{AnalyzePlanDistributedMetrics, QueryExecutionOptions},
     table::{
         AddDataBuilder, AddDataMode, BaseTable, OptimizeAction, OptimizeStats, StagedWriteId,
-        TableDefinition, UpdateBuilder, merge::MergeInsertBuilder,
+        TableDefinition, UpdateBuilder,
+        merge::{MergeInsertBuilder, MergeInsertWriteMode},
     },
 };
 #[cfg(test)]
@@ -190,6 +192,25 @@ const INDEX_TYPE_KEY: &str = "index_type";
 const SCHEMA_CACHE_TTL: Duration = Duration::from_secs(30);
 const SCHEMA_CACHE_REFRESH_WINDOW: Duration = Duration::from_secs(5);
 const SCHEMA_SELECTOR_CHANGED: &str = "table selector changed while fetching schema";
+
+/// Add the scalar index controls to a `/query`, `/explain_plan`,
+/// `/analyze_plan` or `/count_rows` request body. `use_scalar_index` is sent
+/// only when `false` and `ignored_scalar_indices` only when it names an
+/// index, so a request that sets neither matches what servers without the
+/// controls expect. Those servers ignore the fields and use every eligible
+/// scalar index, with the same results.
+fn apply_scalar_index_controls(
+    body: &mut serde_json::Value,
+    use_scalar_index: Option<bool>,
+    ignored_scalar_indices: &[String],
+) {
+    if use_scalar_index == Some(false) {
+        body["use_scalar_index"] = serde_json::Value::Bool(false);
+    }
+    if !ignored_scalar_indices.is_empty() {
+        body["ignored_scalar_indices"] = serde_json::json!(ignored_scalar_indices);
+    }
+}
 
 fn fts_query_requires_document_granularity_support(query: &FtsQuery) -> bool {
     match query {
@@ -1539,6 +1560,10 @@ impl<S: HttpSend> RemoteTable<S> {
             .headers()
             .get("x-lancedb-batch-function-refresh")
             .is_some_and(|value| value == "1");
+        let merge_write_mode = response
+            .headers()
+            .get("x-lancedb-merge-write-mode")
+            .is_some_and(|value| value == "1");
 
         match response.text().await {
             Ok(body) => {
@@ -1553,6 +1578,7 @@ impl<S: HttpSend> RemoteTable<S> {
                 }
                 description.batch_function_declaration = batch_function_declaration;
                 description.batch_function_refresh = batch_function_refresh;
+                description.merge_write_mode = merge_write_mode;
                 Ok(description)
             }
             Err(err) => {
@@ -1868,6 +1894,7 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         filter: Option<Filter>,
         use_rte: Option<bool>,
+        options: &CountRowsOptions,
     ) -> Result<usize> {
         let mut request = self
             .client
@@ -1888,6 +1915,11 @@ impl<S: HttpSend> RemoteTable<S> {
         if let Some(use_rte) = use_rte {
             body["use_rte"] = use_rte.into();
         }
+        apply_scalar_index_controls(
+            &mut body,
+            options.use_scalar_index,
+            &options.ignored_scalar_indices,
+        );
         request = request.json(&body);
 
         let (request_id, response) = match self
@@ -1928,15 +1960,12 @@ impl<S: HttpSend> RemoteTable<S> {
                     .to_string(),
             });
         }
-        if params.use_scalar_index == Some(false) {
-            return Err(Error::NotSupported {
-                message: "use_scalar_index(false) is not supported for LanceDB Enterprise \
-                          tables yet; remove it to let the server choose how to \
-                          evaluate the filter"
-                    .to_string(),
-            });
-        }
         body["prefilter"] = params.prefilter.into();
+        apply_scalar_index_controls(
+            body,
+            params.use_scalar_index,
+            &params.ignored_scalar_indices,
+        );
         if !params.ordered_results {
             body["ordered"] = serde_json::Value::Bool(false);
         }
@@ -2945,6 +2974,8 @@ struct TableDescription {
     batch_function_declaration: bool,
     #[serde(skip)]
     batch_function_refresh: bool,
+    #[serde(skip)]
+    merge_write_mode: bool,
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
@@ -4599,7 +4630,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
-        self.count_rows_with_rte(filter, None).await
+        self.count_rows_with_rte(filter, None, &CountRowsOptions::default())
+            .await
+    }
+
+    async fn count_rows_with_options(
+        &self,
+        filter: Option<Filter>,
+        options: CountRowsOptions,
+    ) -> Result<usize> {
+        self.count_rows_with_rte(filter, None, &options).await
     }
 
     async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
@@ -5338,6 +5378,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let timeout = params.timeout;
         let client = self.client.with_retries(params.retries);
         let query = MergeInsertRequest::try_from(params)?;
+        if query.write_mode.unwrap_or_default() != MergeInsertWriteMode::Auto
+            && !self.describe().await?.merge_write_mode
+        {
+            return Err(Error::NotSupported {
+                message:
+                    "This LanceDB Enterprise server does not support explicit merge write modes"
+                        .into(),
+            });
+        }
 
         // Drive merge_insert through the same RemoteWriteExec streaming path as
         // add(). This routes the request body through the error side-channel so
@@ -6678,6 +6727,8 @@ pub struct MergeInsertRequest {
     // it ignores the field and routes as it would by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     use_rte: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_mode: Option<MergeInsertWriteMode>,
 }
 
 impl MergeInsertRequest {
@@ -6736,6 +6787,7 @@ impl TryFrom<MergeInsertBuilder> for MergeInsertRequest {
             // Only serialize use_index when it's false for backwards compatibility
             use_index: value.use_index,
             use_rte: value.use_rte,
+            write_mode: value.write_mode,
         })
     }
 }
@@ -8106,10 +8158,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(true)]
-    #[case(false)]
+    #[case::old_server(true, None)]
+    #[case::default(false, None)]
+    #[case::auto(false, Some("auto"))]
+    #[case::rewrite_rows(false, Some("rewrite_rows"))]
+    #[case::rewrite_columns(false, Some("rewrite_columns"))]
     #[tokio::test]
-    async fn test_merge_insert(#[case] old_server: bool) {
+    async fn test_merge_insert(#[case] old_server: bool, #[case] write_mode: Option<&'static str>) {
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
@@ -8124,6 +8179,10 @@ mod tests {
             if request.url().path().ends_with("/describe/") {
                 return http::Response::builder()
                     .status(200)
+                    .header(
+                        "x-lancedb-merge-write-mode",
+                        if old_server { "0" } else { "1" },
+                    )
                     .body(r#"{"version": 1, "schema": {"fields": []}}"#)
                     .unwrap();
             }
@@ -8138,6 +8197,10 @@ mod tests {
                 assert_eq!(params["when_matched_update_all_filt"], "target.`A` > 0");
                 assert!(!params.contains_key("when_not_matched_by_source_delete_filt"));
                 assert!(!params.contains_key("use_index"));
+                assert_eq!(
+                    params.get("write_mode").map(|mode| mode.as_ref()),
+                    write_mode
+                );
 
                 if old_server {
                     http::Response::builder().status(200).body("{}").unwrap()
@@ -8154,6 +8217,9 @@ mod tests {
 
         let mut merge = table.merge_insert(&["some_col"]);
         merge.when_matched_update_all(Some(r#"target."A" > 0"#.into()));
+        if let Some(mode) = write_mode {
+            merge.write_mode(mode.parse().unwrap());
+        }
         let result = table
             .base_table()
             .merge_insert(merge, Box::new(RecordBatchReaderScannable::new(data)))
@@ -8166,6 +8232,24 @@ mod tests {
             assert_eq!(result.num_inserted_rows, 3);
             assert_eq!(result.num_updated_rows, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn merge_write_mode_is_refused_before_sending_data_to_old_server() {
+        let table = Table::new_with_handler("my_table", |request| {
+            assert!(request.url().path().ends_with("/describe/"));
+            http::Response::builder()
+                .status(200)
+                .body(r#"{"version": 1, "schema": {"fields": []}}"#)
+                .unwrap()
+        });
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .write_mode(MergeInsertWriteMode::RewriteColumns);
+        let batch = record_batch!(("id", Int32, [1]), ("value", Int32, [2])).unwrap();
+        let error = merge.execute(vec![batch]).await.unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
     }
 
     #[rstest]
@@ -8767,37 +8851,174 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_query_use_scalar_index_false_is_not_supported() {
-        let table = Table::new_with_handler::<&str>("my_table", |_| {
-            panic!("use_scalar_index(false) must fail before sending a request")
-        });
+    /// Request bodies a mock table received, with their paths, in order.
+    type RecordedBodies = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 
-        for err in [
-            table
-                .query()
-                .only_if("id > 1")
-                .use_scalar_index(false)
-                .execute()
-                .await
-                .err(),
-            table
-                .query()
-                .nearest_to(&[1.0_f32, 2.0])
-                .unwrap()
-                .use_scalar_index(false)
-                .execute()
-                .await
-                .err(),
-        ] {
-            let err = err.expect("Enterprise tables cannot honor use_scalar_index(false)");
-            assert!(
-                matches!(&err, Error::NotSupported { message }
-                    if message.contains("use_scalar_index(false)")
-                        && message.contains("Enterprise")),
-                "unexpected error: {err}"
+    /// A table whose handler records each request body by path. Queries get
+    /// `query_status` with `query_body`; counts return 42 and plans "plan".
+    fn table_recording_bodies(
+        query_status: u16,
+        query_body: &'static str,
+    ) -> (Table, RecordedBodies) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            let body = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            recorded.lock().unwrap().push((path.clone(), body));
+            match path.as_str() {
+                "/v1/table/my_table/count_rows/" => {
+                    http::Response::builder().status(200).body("42").unwrap()
+                }
+                "/v1/table/my_table/explain_plan/" | "/v1/table/my_table/analyze_plan/" => {
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#""plan""#)
+                        .unwrap()
+                }
+                _ => http::Response::builder()
+                    .status(query_status)
+                    .body(query_body)
+                    .unwrap(),
+            }
+        });
+        (table, bodies)
+    }
+
+    #[tokio::test]
+    async fn test_query_sends_scalar_index_controls() {
+        // The queries fail at the stubbed server; only their bodies matter.
+        let (table, bodies) = table_recording_bodies(400, "stop");
+        let _ = table
+            .query()
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx", "label_idx"])
+            .execute()
+            .await;
+        let _ = table
+            .query()
+            .nearest_to(&[1.0_f32, 2.0])
+            .unwrap()
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx"])
+            .execute()
+            .await;
+        let _ = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("hello".into()))
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx"])
+            .execute()
+            .await;
+        table
+            .query()
+            .only_if("id > 1")
+            .use_scalar_index(false)
+            .ignored_scalar_indices(["id_idx"])
+            .explain_plan(false)
+            .await
+            .unwrap();
+        let count = table
+            .count_rows_with_options(
+                Some("id > 1".to_string()),
+                CountRowsOptions::new()
+                    .use_scalar_index(false)
+                    .ignored_scalar_indices(["id_idx"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 42);
+
+        let bodies = bodies.lock().unwrap();
+        let paths: Vec<&str> = bodies.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/table/my_table/query/",
+                "/v1/table/my_table/query/",
+                "/v1/table/my_table/query/",
+                "/v1/table/my_table/explain_plan/",
+                "/v1/table/my_table/count_rows/",
+            ]
+        );
+        let (_, first) = &bodies[0];
+        assert_eq!(first["use_scalar_index"], false, "{first}");
+        assert_eq!(
+            first["ignored_scalar_indices"],
+            serde_json::json!(["id_idx", "label_idx"]),
+            "{first}"
+        );
+        for (path, body) in &bodies[1..] {
+            // explain_plan wraps the query body as `{"verbose", "query"}`.
+            let body = if path.ends_with("/explain_plan/") {
+                &body["query"]
+            } else {
+                body
+            };
+            assert_eq!(body["use_scalar_index"], false, "{path}: {body}");
+            assert_eq!(
+                body["ignored_scalar_indices"],
+                serde_json::json!(["id_idx"]),
+                "{path}: {body}"
             );
         }
+        let (_, count_body) = &bodies[4];
+        assert_eq!(count_body["predicate"], "id > 1", "{count_body}");
+    }
+
+    #[tokio::test]
+    async fn test_query_omits_default_scalar_index_controls() {
+        // Servers without the controls receive the same body as before:
+        // use_scalar_index is sent only when false, and an empty list of
+        // ignored indexes is not sent.
+        let (table, bodies) = table_recording_bodies(400, "stop");
+        let _ = table.query().only_if("id > 1").execute().await;
+        let _ = table
+            .query()
+            .only_if("id > 1")
+            .use_scalar_index(true)
+            .ignored_scalar_indices(Vec::<String>::new())
+            .execute()
+            .await;
+        table
+            .count_rows_with_options(
+                Some("id > 1".to_string()),
+                CountRowsOptions::new().use_scalar_index(true),
+            )
+            .await
+            .unwrap();
+        table.count_rows(Some("id > 1".to_string())).await.unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        for (path, body) in bodies.iter() {
+            assert!(body.get("use_scalar_index").is_none(), "{path}: {body}");
+            assert!(
+                body.get("ignored_scalar_indices").is_none(),
+                "{path}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_query_reports_unknown_ignored_scalar_index() {
+        // The server rejects a name that is not an index of the table; the
+        // client reports its message rather than dropping the option.
+        let message = "ignored_scalar_indices names indexes this table does not have: \
+                       [missing_idx]; its indexes are [id_idx]";
+        let (table, _) = table_recording_bodies(400, message);
+        let err = table
+            .query()
+            .only_if("id > 1")
+            .ignored_scalar_indices(["missing_idx"])
+            .execute()
+            .await
+            .err()
+            .expect("the server rejects an unknown index name");
+        assert!(err.to_string().contains(message), "unexpected error: {err}");
     }
 
     #[tokio::test]
