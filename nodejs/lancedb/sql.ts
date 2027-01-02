@@ -92,15 +92,13 @@ export async function toParameterBuffer(
           }
           type = new Int64();
         } else if (types.isDate(value) && Number.isFinite(value.getTime())) {
-          const timestamp = makeSignedTimestampVector(
-            [new Date(value.getTime())],
-            new TimestampMillisecond(),
-          );
-          if (timestamp !== undefined) {
-            return [name, timestamp];
-          }
-          type = new TimestampMillisecond();
-          value = new Date(value.getTime());
+          return [
+            name,
+            makeSignedTimestampVector(
+              [new Date(value.getTime())],
+              new TimestampMillisecond(),
+            ),
+          ];
         } else if (types.isUint8Array(value)) {
           type = new Binary();
           const view: unknown = value;
