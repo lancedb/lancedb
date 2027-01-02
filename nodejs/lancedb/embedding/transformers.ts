@@ -43,6 +43,10 @@ export type XenovaTransformerOptions = {
   };
 };
 
+const TRANSFORMERS_OPTION_NAMES: ReadonlySet<string> = new Set<
+  keyof XenovaTransformerOptions
+>(["model", "tokenizer", "ndims", "tokenizerOptions"]);
+
 export class TransformersEmbeddingFunction extends EmbeddingFunction<
   string,
   Partial<XenovaTransformerOptions>
@@ -73,6 +77,17 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     },
   ) {
     super();
+    // Options can come from another SDK's table metadata. Ignoring an option
+    // like Python's `name` could silently embed with a different model.
+    const unknownOptions = Object.keys(optionsRaw).filter(
+      (key) => !TRANSFORMERS_OPTION_NAMES.has(key),
+    );
+    if (unknownOptions.length > 0) {
+      throw new Error(
+        `Unsupported Transformers options: ${unknownOptions.join(", ")}. ` +
+          "Use Node.js Transformers options when restoring an embedding function.",
+      );
+    }
     const options = this.resolveVariables(optionsRaw);
 
     const modelName = options?.model ?? DEFAULT_MODEL;

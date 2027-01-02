@@ -22,6 +22,11 @@ export type OpenAIOptions = {
   model: EmbeddingCreateParams["model"];
 };
 
+const OPENAI_OPTION_NAMES: ReadonlySet<string> = new Set<keyof OpenAIOptions>([
+  "apiKey",
+  "model",
+]);
+
 export class OpenAIEmbeddingFunction extends EmbeddingFunction<
   string,
   Partial<OpenAIOptions>
@@ -35,6 +40,17 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
     },
   ) {
     super();
+    // Options can come from another SDK's table metadata. Ignoring an option
+    // like Python's `name` could silently embed with a different model.
+    const unknownOptions = Object.keys(optionsRaw).filter(
+      (key) => !OPENAI_OPTION_NAMES.has(key),
+    );
+    if (unknownOptions.length > 0) {
+      throw new Error(
+        `Unsupported OpenAI options: ${unknownOptions.join(", ")}. ` +
+          "Use Node.js OpenAI options when restoring an embedding function.",
+      );
+    }
     const options = this.resolveVariables(optionsRaw);
 
     const openAIKey = options?.apiKey ?? process.env.OPENAI_API_KEY;
