@@ -405,9 +405,10 @@ impl Table {
     /// [`crate::query::QueryBase::ignored_scalar_indices`] do for a query. The
     /// count is the same either way. A name in
     /// [`CountRowsOptions::ignored_scalar_indices`] that is not an index of the
-    /// table is an error. An Embedded count with options runs locally rather
-    /// than on a namespace server, and the RTE count of an Embedded RTE table
-    /// ignores the options, as an RTE query does.
+    /// table is an error. An Embedded count with `use_scalar_index(false)` or
+    /// a non-empty [`CountRowsOptions::ignored_scalar_indices`] runs locally
+    /// rather than on a namespace server, and the RTE count of an Embedded RTE
+    /// table ignores the options, as an RTE query does.
     ///
     /// Enterprise tables send the options with the request. A LanceDB
     /// Enterprise server that does not support them ignores them, uses every

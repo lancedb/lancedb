@@ -420,7 +420,8 @@ def _count_query(
     The count itself runs through the scalar count operation (see
     ``_count_via_namespace``); this query only decides whether the
     filter may execute server-side. The namespace count cannot carry the
-    scalar index options, so a count that sets them runs locally.
+    scalar index options, so a count with ``use_scalar_index=False`` or
+    ``ignored_scalar_indices`` runs locally.
     """
     return Query(
         filter=filter_sql,

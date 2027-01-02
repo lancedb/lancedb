@@ -9034,6 +9034,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_count_rows_with_options_uses_namespace_count_unless_skipping_indexes() {
+        use crate::table::CountRowsOptions;
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            counts: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for CountingNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn count_table_rows(&self, request: CountTableRowsRequest) -> lance::Result<i64> {
+                self.counts.fetch_add(1, Ordering::SeqCst);
+                self.inner.count_table_rows(request).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from((0..16).collect::<Vec<_>>()))],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+        tbl.create_index(&["id"], crate::index::Index::BTree(Default::default()))
+            .name("id_idx".to_string())
+            .execute()
+            .await
+            .unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let counting = Arc::new(CountingNamespace {
+            inner: dir_ns,
+            counts: AtomicUsize::new(0),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(counting.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let push_tbl = crate::Table::from(Arc::new(native) as Arc<dyn crate::table::BaseTable>);
+
+        for (options, server_counts) in [
+            (CountRowsOptions::new(), 1),
+            (CountRowsOptions::new().use_scalar_index(true), 1),
+            (CountRowsOptions::new().use_scalar_index(false), 0),
+            (
+                CountRowsOptions::new().ignored_scalar_indices(["id_idx"]),
+                0,
+            ),
+        ] {
+            counting.counts.store(0, Ordering::SeqCst);
+            let count = push_tbl
+                .count_rows_with_options(Some("id >= 8".to_string()), options.clone())
+                .await
+                .unwrap();
+            assert_eq!(count, 8, "{options:?}");
+            assert_eq!(
+                counting.counts.load(Ordering::SeqCst),
+                server_counts,
+                "{options:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_count_rows_falls_back_to_cheapest_column_without_scalar_count() {
         use arrow_array::{BinaryArray, Int32Array};
         use arrow_schema::{DataType, Field, Schema};

@@ -518,7 +518,8 @@ Authorization failures never fall back: they propagate.
 
 `options` control whether the filter uses scalar indexes, as
 `Query.useScalarIndex` and `Query.ignoredScalarIndices` do for a query. A count
-with options runs locally rather than on a namespace server. Enterprise
+with `useScalarIndex: false` or a non-empty `ignoredScalarIndices` runs
+locally rather than on a namespace server. Enterprise
 tables send them with the request; a LanceDB Enterprise server that does
 not support them ignores them and uses every eligible scalar index.
 

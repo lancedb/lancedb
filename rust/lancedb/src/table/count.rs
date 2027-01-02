@@ -46,8 +46,9 @@ impl CountRowsOptions {
         self
     }
 
-    /// Whether these options leave the filter to the default plan.
+    /// Whether these options leave the filter to the default plan, which
+    /// `use_scalar_index(true)` does too.
     pub(crate) fn is_default(&self) -> bool {
-        self.use_scalar_index.is_none() && self.ignored_scalar_indices.is_empty()
+        self.use_scalar_index != Some(false) && self.ignored_scalar_indices.is_empty()
     }
 }
