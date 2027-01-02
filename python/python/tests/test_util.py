@@ -10,6 +10,7 @@ import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
 from textwrap import dedent
+from types import MappingProxyType
 from typing import List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
@@ -2036,6 +2037,54 @@ def test_iterator_struct_child_nullability(mem_db, nullable):
 def test_into_pyarrow_reader_rejects_text(data):
     with pytest.raises(TypeError, match="Unknown data type"):
         _into_pyarrow_reader(data)
+
+
+@pytest.mark.parametrize(
+    "rows, index, type_name",
+    [
+        ([{"id": 1}, [2]], 1, "list"),
+        ([{"id": 1}, (2,)], 1, "tuple"),
+        ([{"id": 1}, None], 1, "NoneType"),
+        ([[1], [2]], 0, "list"),
+        ([(1,), (2,)], 0, "tuple"),
+    ],
+)
+def test_into_pyarrow_reader_rejects_non_dict_rows(rows, index, type_name):
+    message = f"Row {index} is of type {type_name}, not a dictionary"
+    with pytest.raises(TypeError, match=message):
+        _into_pyarrow_reader(rows)
+
+
+def test_into_pyarrow_reader_keeps_dict_like_rows():
+    rows = [{"id": 1}, MappingProxyType({"id": 2})]
+
+    assert _into_pyarrow_reader(rows).read_all().to_pylist() == [{"id": 1}, {"id": 2}]
+
+
+def test_rejects_non_dict_rows_after_dict(mem_db):
+    from lancedb.pydantic import LanceModel
+
+    class Note(LanceModel):
+        id: int
+        text: str
+
+    rows = [{"id": 1, "text": "first"}, Note(id=2, text="second")]
+    message = "Row 1 is of type Note, not a dictionary"
+
+    with pytest.raises(TypeError, match=message):
+        mem_db.create_table("mixed", rows)
+
+    # The model used to be written as a row of nulls.
+    table = mem_db.create_table("notes", [{"id": 0, "text": "zero"}])
+    with pytest.raises(TypeError, match=message):
+        table.add(rows)
+    assert table.to_arrow().to_pylist() == [{"id": 0, "text": "zero"}]
+
+    # Rows for a table with a map column are converted on a separate path.
+    schema = pa.schema({"id": pa.int64(), "tags": pa.map_(pa.string(), pa.string())})
+    tagged = mem_db.create_table("tagged", schema=schema)
+    with pytest.raises(TypeError, match="Row 1 is of type list, not a dictionary"):
+        tagged.add([{"id": 1, "tags": {"a": "b"}}, [2]])
 
 
 def test_infer_target_schema():

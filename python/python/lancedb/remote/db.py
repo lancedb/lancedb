@@ -732,7 +732,7 @@ class RemoteDBConnection(DBConnection):
         Examples
         --------
 
-        Can create with list of tuples or dictionaries:
+        Can create with a list of dictionaries:
 
         >>> import lancedb
         >>> db = lancedb.connect("db://...", api_key="...", # doctest: +SKIP

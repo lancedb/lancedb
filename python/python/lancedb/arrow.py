@@ -139,6 +139,25 @@ def _arrow_from_table(data: pa.Table) -> pa.Table:
     return data
 
 
+def _check_rows_are_dict_like(rows: list) -> None:
+    """Reject rows that Arrow cannot read as dictionaries.
+
+    ``pa.Table.from_pylist`` takes the column names from the first row and looks
+    each one up in the other rows with ``name in row``. A row that is not
+    dict-like, such as a LanceModel, a list or a tuple, has none of them, so it
+    would be written as a row of nulls.
+    """
+    for index, row in enumerate(rows):
+        if isinstance(row, dict):
+            continue
+        if isinstance(row, LanceModel) or not hasattr(row, "keys"):
+            raise TypeError(
+                f"Row {index} is of type {type(row).__name__}, not a dictionary. "
+                "Use a list that contains only dictionaries or only LanceModel "
+                "objects."
+            )
+
+
 @to_arrow.register(list)
 def _arrow_from_list(data: list) -> pa.Table:
     if not data:
@@ -153,6 +172,7 @@ def _arrow_from_list(data: list) -> pa.Table:
     if isinstance(data[0], pa.RecordBatch):
         return pa.Table.from_batches(data)
 
+    _check_rows_are_dict_like(data)
     table = pa.Table.from_pylist(data)
     # The inferred types tell which columns may hold NumPy times.
     rows = _rows_without_unit_multipliers(data, table.schema)

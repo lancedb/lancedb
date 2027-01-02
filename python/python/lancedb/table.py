@@ -85,6 +85,7 @@ from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
+    _check_rows_are_dict_like,
     _empty_table_for_schema,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
@@ -1736,6 +1737,8 @@ def _rows_to_arrow(
     Returns None when no column needs it, so the caller can infer every type.
     """
     is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    if is_rows:
+        _check_rows_are_dict_like(data)
     is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
     is_columnar = isinstance(data, Mapping)
     # An overwrite keeps the inferred types. So does a batch of an iterator: the
@@ -1909,6 +1912,7 @@ def _into_pyarrow_reader(
         elif isinstance(data[0], pa.RecordBatch):
             return _table_from_batches(data, schema).to_reader()
         else:
+            _check_rows_are_dict_like(data)
             return _rows_to_reader(
                 data,
                 schema,
@@ -5631,7 +5635,12 @@ class Table(ABC):
         data: DATA
             The data to insert into the table. Acceptable types are:
 
-            - list-of-dict
+            - list-of-dict. Every row must be a dictionary or another mapping, or
+              every row must be a [LanceModel][lancedb.pydantic.LanceModel].
+              A list, a tuple, `None`, or a LanceModel after a dictionary raises
+              a `TypeError` that gives the row's position and type. Convert such
+              rows first, for example with `row.model_dump()`. Convert a
+              `sqlite3.Row` with `dict(row)`.
 
             - pandas.DataFrame
 
@@ -13196,7 +13205,12 @@ class AsyncTable:
         data: DATA
             The data to insert into the table. Acceptable types are:
 
-            - list-of-dict
+            - list-of-dict. Every row must be a dictionary or another mapping, or
+              every row must be a [LanceModel][lancedb.pydantic.LanceModel].
+              A list, a tuple, `None`, or a LanceModel after a dictionary raises
+              a `TypeError` that gives the row's position and type. Convert such
+              rows first, for example with `row.model_dump()`. Convert a
+              `sqlite3.Row` with `dict(row)`.
 
             - pandas.DataFrame
 
