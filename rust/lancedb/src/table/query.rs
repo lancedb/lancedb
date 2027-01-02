@@ -863,6 +863,7 @@ async fn create_plan_canonical(
                 message: "SQL subquery filters require a base table scan. Use use_rte(false) to search the base table.".into(),
             });
         }
+        validate_ignored_scalar_indices(&ds_ref, &base.ignored_scalar_indices).await?;
         let lsm_query = match query {
             AnyQuery::VectorQuery(vq) => vq.clone(),
             AnyQuery::Query(q) => VectorQueryRequest::from_plain_query(q.clone()),
@@ -6966,6 +6967,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(collect_i32(&batches), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn test_ignored_scalar_indices_unknown_name_rejected_on_rte() {
+        use crate::connect;
+        use crate::table::RTEWriteSpec;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![0, 1]))]).unwrap();
+        let table = conn
+            .create_table("ignored_index_rte", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+            .name("id_idx".to_string())
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let err = table
+            .query()
+            .only_if("id >= 1")
+            .ignored_scalar_indices(["typo_idx"])
+            .execute()
+            .await
+            .err()
+            .expect("an unknown index name is an error on an RTE query");
+        assert!(
+            matches!(&err, Error::InvalidInput { message }
+                if message.contains("[typo_idx]") && message.contains("id_idx")),
+            "unexpected error: {err}"
+        );
+
+        let batches = table
+            .query()
+            .only_if("id >= 1")
+            .ignored_scalar_indices(["id_idx"])
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![1]);
     }
 
     #[tokio::test]
