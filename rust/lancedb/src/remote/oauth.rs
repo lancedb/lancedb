@@ -313,15 +313,16 @@ pub struct OAuthConfig {
     /// For Azure: `https://login.microsoftonline.com/{tenant_id}/v2.0`
     pub issuer_url: String,
 
-    /// Application / Client ID.
+    /// Application client ID. OIDC flows require a nonblank value.
     pub client_id: String,
 
     /// Client secret (required for `ClientCredentials`, optional for others).
     pub client_secret: Option<String>,
 
-    /// OAuth scopes to request.
-    /// For Azure managed identity, exactly one scope or resource is required.
-    /// For example: `["api://{app_id}/.default"]`
+    /// One or more OAuth scopes. Each entry must contain a non-whitespace character.
+    /// Azure managed identity requires exactly one scope or resource, such as
+    /// `api://{app_id}/.default`. Removing the optional `/.default` suffix must
+    /// leave a nonblank resource.
     pub scopes: Vec<String>,
 
     /// Resource indicator sent to the authorization and token endpoints (RFC 8707).
@@ -808,6 +809,11 @@ impl OidcClient {
         audience: Option<String>,
     ) -> Result<Self> {
         Self::validate_issuer_transport(&issuer_url)?;
+        if client_id.trim().is_empty() {
+            return Err(Error::InvalidInput {
+                message: "OAuth client_id must not be empty".to_string(),
+            });
+        }
 
         // Cargo embeds the package version at compile time; no runtime variable is needed.
         let http_client = Client::builder()
@@ -1618,7 +1624,17 @@ impl AzureImdsSource {
             });
         };
 
-        Ok(scope.strip_suffix("/.default").unwrap_or(scope).to_string())
+        let resource = scope.trim();
+        let resource = resource
+            .strip_suffix("/.default")
+            .unwrap_or(resource)
+            .trim();
+        if resource.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "AzureManagedIdentity scope/resource must not be empty".to_string(),
+            });
+        }
+        Ok(resource.to_string())
     }
 }
 
@@ -1674,6 +1690,11 @@ pub(crate) fn build_token_source(config: &OAuthConfig) -> Result<Box<dyn TokenSo
     if config.scopes.is_empty() {
         return Err(Error::InvalidInput {
             message: "At least one OAuth scope is required".to_string(),
+        });
+    }
+    if config.scopes.iter().any(|scope| scope.trim().is_empty()) {
+        return Err(Error::InvalidInput {
+            message: "OAuth scopes must not contain empty values".to_string(),
         });
     }
     let client_auth_method =
@@ -3201,6 +3222,50 @@ mod tests {
         let mut config = test_config(OAuthFlow::AzureManagedIdentity { client_id: None }, None);
         config.scopes = vec![];
         assert!(OAuthHeaderProvider::new(config).is_err());
+
+        for bad_scopes in [
+            vec!["".to_string()],
+            vec!["   ".to_string()],
+            vec!["openid".to_string(), "".to_string()],
+        ] {
+            let mut config = test_config(OAuthFlow::DeviceCode(Default::default()), None);
+            config.scopes = bad_scopes;
+            let err = OAuthHeaderProvider::new(config).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("OAuth scopes must not contain empty values"),
+                "{err}"
+            );
+        }
+
+        let mut azure = test_config(OAuthFlow::AzureManagedIdentity { client_id: None }, None);
+        azure.scopes = vec!["/.default".to_string()];
+        let err = OAuthHeaderProvider::new(azure).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("AzureManagedIdentity scope/resource must not be empty"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_blank_client_id_rejected_for_oidc_flows() {
+        for (flow, secret) in [
+            (OAuthFlow::ClientCredentials, Some("secret")),
+            (OAuthFlow::AuthorizationCode(Default::default()), None),
+            (OAuthFlow::DeviceCode(Default::default()), None),
+        ] {
+            for bad_id in ["", "   "] {
+                let mut config = test_config(flow.clone(), secret.map(str::to_string));
+                config.client_id = bad_id.to_string();
+                let err = OAuthHeaderProvider::new(config).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("OAuth client_id must not be empty"),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
