@@ -290,6 +290,47 @@ def test_reject_legacy_tantivy_index(table):
         table.create_fts_index("text")
 
 
+@pytest.mark.parametrize("table_name", ["defaults", "custom"])
+def test_rebuild_pre_0_38_stemmed_fts_index(tmp_path, table_name):
+    # Keep a released-version fixture: rebuilding it with today's tokenizer
+    # would hide the stemmer mismatch this documented recovery addresses.
+    fixture = Path(__file__).parent / "fixtures" / "fts_0_37_1.zip"
+    with zipfile.ZipFile(fixture) as archive:
+        archive.extractall(tmp_path)
+    db = ldb.connect(tmp_path)
+    table = db.open_table(table_name)
+    old_index = table.list_indices()[0]
+    assert table.count_rows() == 4
+    assert len(table.search("school", query_type="fts").to_list()) == 1
+
+    if table_name == "defaults":
+        table.create_index("text", config=FTS(), replace=True)
+    else:
+        table.create_index(
+            "text",
+            config=FTS(with_position=True, remove_stop_words=False),
+            name="text_fts",
+            replace=True,
+        )
+
+    # Reopen so the assertions cover the persisted replacement, too.
+    table = ldb.connect(tmp_path).open_table(table_name)
+    indices = table.list_indices()
+    assert len(indices) == 1
+    index = indices[0]
+    assert index.name == old_index.name
+    assert index.index_uuid != old_index.index_uuid
+    assert index.index_details["with_position"] == (table_name == "custom")
+    assert index.index_details["remove_stop_words"] == (table_name == "defaults")
+    for word in ["university", "international", "organic", "school"]:
+        results = table.search(word, query_type="fts").to_list()
+        assert len(results) == 1, word
+        assert word in results[0]["text"].lower()
+
+    if table_name == "custom":
+        assert len(table.search(PhraseQuery("the school", "text")).to_list()) == 1
+
+
 @pytest.mark.parametrize("with_position", [True, False])
 def test_create_inverted_index(table, with_position):
     with pytest.warns(DeprecationWarning, match="create_fts_index"):
