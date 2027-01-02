@@ -189,6 +189,7 @@ from .util import (
     fs_from_uri,
     get_uri_scheme,
     infer_vector_column_name,
+    is_vector_column,
     join_uri,
     value_to_sql,
 )
@@ -2803,7 +2804,12 @@ def _sanitize_data(
         vector_columns = (
             inherited_embeddings.names if inherited_embeddings is not None else ()
         )
-        inferred_schema, reader = _infer_target_schema(reader, vector_columns)
+        inferred_schema, reader = _infer_target_schema(
+            reader,
+            vector_columns,
+            # An overwrite keeps a LargeList multivector the table already has.
+            existing_schema=overwrite_schema,
+        )
         if inherited_embeddings is not None and not inferred_schema.equals(
             reader.schema
         ):
@@ -11710,9 +11716,49 @@ def _name_suggests_vector_column(field_name: str) -> bool:
     return "vector" in name_lower or "embedding" in name_lower
 
 
+def _normalize_large_list_multivector(
+    field: pa.Field, existing: Optional[pa.Field] = None
+) -> pa.Field:
+    """Turn a LargeList of vectors, at any struct depth, into a List of them.
+
+    A LargeList that ``existing`` (the field of the table being overwritten)
+    already stores at the same path is kept.
+    """
+    field_type = field.type
+    existing_type = existing.type if existing is not None else None
+    if pa.types.is_struct(field_type):
+        existing_children = (
+            {child.name: child for child in existing_type}
+            if existing_type is not None and pa.types.is_struct(existing_type)
+            else {}
+        )
+        original = list(field_type)
+        children = [
+            _normalize_large_list_multivector(child, existing_children.get(child.name))
+            for child in original
+        ]
+        if all(new is old for new, old in zip(children, original)):
+            return field
+        return field.with_type(pa.struct(children))
+    if _is_large_list_multivector(field_type) and not (
+        existing_type is not None and _is_large_list_multivector(existing_type)
+    ):
+        return field.with_type(pa.list_(field_type.value_field))
+    return field
+
+
+def _is_large_list_multivector(data_type: pa.DataType) -> bool:
+    if not pa.types.is_large_list(data_type):
+        return False
+    value_type = _unwrap_rank1_tensor_type(data_type.value_type)
+    return pa.types.is_fixed_size_list(value_type) and is_vector_column(value_type)
+
+
 def _infer_target_schema(
     reader: pa.RecordBatchReader,
     embedding_columns: Sequence[str] = (),
+    *,
+    existing_schema: Optional[pa.Schema] = None,
 ) -> Tuple[pa.Schema, pa.RecordBatchReader]:
     schema = reader.schema
     peeked = None
@@ -11730,7 +11776,8 @@ def _infer_target_schema(
                 # at the first surviving batch rather than inferring from no rows.
                 peeked = next((batch for batch in reader if batch.num_rows), None)
                 if peeked is None:
-                    return schema, pa.RecordBatchReader.from_batches(schema, [])
+                    reader = pa.RecordBatchReader.from_batches(schema, [])
+                    break
                 reader = pa.RecordBatchReader.from_batches(
                     schema, chain([peeked], reader)
                 )
@@ -11801,6 +11848,22 @@ def _infer_target_schema(
             )
 
             schema = schema.set(i, new_field)
+
+    # Lance searches and indexes List<FixedSizeList> vectors but not LargeList
+    # ones, so store an inferred LargeList multivector as a List.
+    schema = pa.schema(
+        [
+            _normalize_large_list_multivector(
+                field,
+                existing_schema.field(field.name)
+                if existing_schema is not None
+                and existing_schema.get_field_index(field.name) >= 0
+                else None,
+            )
+            for field in schema
+        ],
+        metadata=schema.metadata,
+    )
 
     return schema, reader
 
