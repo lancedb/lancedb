@@ -293,9 +293,11 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             * voyage-code-2
 
     output_dimension : int, optional
-        The output dimension for models that support flexible dimensions.
-        Currently only voyage-multimodal-3.5 supports this feature.
-        Valid options: 256, 512, 1024 (default), 2048.
+        The output dimension: 256, 512, 1024 (default) or 2048. Supported by
+        voyage-4, voyage-4-lite, voyage-4-large, voyage-context-3, voyage-3.5,
+        voyage-3.5-lite, voyage-3-large, voyage-code-3 and voyage-multimodal-3.5.
+        The other models have a fixed dimension and raise a ValueError if this is
+        set to a different one.
 
     Examples
     --------
@@ -323,7 +325,17 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     name: str
     output_dimension: Optional[int] = None
     client: ClassVar = None
-    _FLEXIBLE_DIM_MODELS: ClassVar[list] = ["voyage-multimodal-3.5"]
+    _FLEXIBLE_DIM_MODELS: ClassVar[list] = [
+        "voyage-4",
+        "voyage-4-lite",
+        "voyage-4-large",
+        "voyage-context-3",
+        "voyage-3.5",
+        "voyage-3.5-lite",
+        "voyage-3-large",
+        "voyage-code-3",
+        "voyage-multimodal-3.5",
+    ]
     _VALID_DIMENSIONS: ClassVar[list] = [256, 512, 1024, 2048]
     text_embedding_models: list = [
         "voyage-4",
@@ -352,17 +364,22 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         return model_name in self.contextual_embedding_models or "context" in model_name
 
     def ndims(self):
-        # Handle flexible dimension models
-        if self.name in self._FLEXIBLE_DIM_MODELS:
-            if self.output_dimension is not None:
-                if self.output_dimension not in self._VALID_DIMENSIONS:
-                    raise ValueError(
-                        f"Invalid output_dimension {self.output_dimension} "
-                        f"for {self.name}. Valid options: {self._VALID_DIMENSIONS}"
-                    )
-                return self.output_dimension
-            return 1024  # default dimension
+        default = self._default_ndims()
+        if self.output_dimension is None:
+            return default
+        valid = (
+            self._VALID_DIMENSIONS
+            if self.name in self._FLEXIBLE_DIM_MODELS
+            else [default]
+        )
+        if self.output_dimension not in valid:
+            raise ValueError(
+                f"Invalid output_dimension {self.output_dimension} "
+                f"for {self.name}. Valid options: {valid}"
+            )
+        return self.output_dimension
 
+    def _default_ndims(self) -> int:
         if self.name == "voyage-3-lite":
             return 512
         elif self.name == "voyage-code-2":
@@ -377,6 +394,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             "voyage-3-large",
             "voyage-3",
             "voyage-multimodal-3",
+            "voyage-multimodal-3.5",
             "voyage-finance-2",
             "voyage-multilingual-2",
             "voyage-law-2",
@@ -386,11 +404,21 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         else:
             raise ValueError(f"Model {self.name} not supported")
 
-    def _get_multimodal_kwargs(self, **kwargs):
-        """Get kwargs for multimodal embed call, including output_dimension if set."""
-        if self.name in self._FLEXIBLE_DIM_MODELS and self.output_dimension is not None:
-            kwargs["output_dimension"] = self.output_dimension
+    def _get_embed_kwargs(self, **kwargs):
+        """Get kwargs for the embed call, including output_dimension if set."""
+        if self.output_dimension is not None:
+            # ndims() rejects a dimension that the model can't return.
+            dimension = self.ndims()
+            if self.name in self._FLEXIBLE_DIM_MODELS:
+                kwargs["output_dimension"] = dimension
         return kwargs
+
+    def compute_query_embeddings_with_retry(
+        self, *args, **kwargs
+    ) -> List[Union[np.array, None]]:
+        # Retrying can't fix an invalid output_dimension, so check it first.
+        self._get_embed_kwargs()
+        return super().compute_query_embeddings_with_retry(*args, **kwargs)
 
     def compute_query_embeddings(
         self, query: Union[str, "PIL.Image.Image"], *args, **kwargs
@@ -408,8 +436,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             List[np.array]: the list of embeddings
         """
         client = VoyageAIEmbeddingFunction._get_client()
+        kwargs = self._get_embed_kwargs(**kwargs)
         if self._is_multimodal_model(self.name):
-            kwargs = self._get_multimodal_kwargs(**kwargs)
             result = client.multimodal_embed(
                 inputs=[[query]], model=self.name, input_type="query", **kwargs
             )
@@ -535,7 +563,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     def _embed_multimodal_slices(
         self, client, count: int, get_item, get_slice, *, max_retries: int = 0, **kwargs
     ) -> list:
-        multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
+        kwargs = self._get_embed_kwargs(**kwargs)
         max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
         bounds = _build_multimodal_batch_bounds(
             (get_item(i) for i in range(count)),
@@ -557,7 +585,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 inputs=batch,
                 model=self.name,
                 input_type="document",
-                **multimodal_kwargs,
+                **kwargs,
             )
             self._validate_embeddings(batch, result.embeddings)
             return list(result.embeddings)
@@ -687,8 +715,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         -------
             callable: A function that takes a batch of texts and returns embeddings.
         """
+        kwargs = self._get_embed_kwargs(**kwargs)
         if self._is_multimodal_model(self.name):
-            multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
             request = client.multimodal_embed
             if max_retries > 0:
                 request = retry_with_exponential_backoff(
@@ -701,7 +729,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                     inputs=batch_inputs,
                     model=self.name,
                     input_type=input_type,
-                    **multimodal_kwargs,
+                    **kwargs,
                 )
                 return result.embeddings
 
