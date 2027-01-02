@@ -698,7 +698,7 @@ function parseQueryDeadline(timeoutMs?: number): number | undefined {
   if (timeoutMs === 0) {
     throw new LanceTimeoutError("Query timeout after 0 ms");
   }
-  return Date.now() + timeoutMs;
+  return performance.now() + timeoutMs;
 }
 
 function remainingQueryTimeoutMs(
@@ -708,11 +708,12 @@ function remainingQueryTimeoutMs(
   if (deadlineMs === undefined) {
     return undefined;
   }
-  const remainingMs = Math.max(0, Math.ceil(deadlineMs - Date.now()));
+  const remainingMs = Math.max(0, Math.ceil(deadlineMs - performance.now()));
   if (remainingMs === 0) {
     throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
   }
-  return remainingMs;
+  // Floating-point rounding can make the remaining budget exceed the input.
+  return Math.min(remainingMs, timeoutMs ?? remainingMs);
 }
 
 const MAX_NODE_TIMEOUT_MS = 0x7fffffff;
@@ -722,7 +723,7 @@ async function awaitWithDeadline<T>(
   deadlineMs: number,
   timeoutMs: number,
 ): Promise<T> {
-  const remainingMs = deadlineMs - Date.now();
+  const remainingMs = deadlineMs - performance.now();
   if (remainingMs <= 0) {
     void promise.catch(() => undefined);
     throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
@@ -737,7 +738,7 @@ async function awaitWithDeadline<T>(
           if (settled) {
             return;
           }
-          const left = deadlineMs - Date.now();
+          const left = deadlineMs - performance.now();
           if (left <= 0) {
             void promise.catch(() => undefined);
             reject(
@@ -745,7 +746,10 @@ async function awaitWithDeadline<T>(
             );
             return;
           }
-          timer = setTimeout(schedule, Math.min(left, MAX_NODE_TIMEOUT_MS));
+          timer = setTimeout(
+            schedule,
+            Math.min(Math.ceil(left), MAX_NODE_TIMEOUT_MS),
+          );
         };
         schedule();
       }),
@@ -2446,7 +2450,10 @@ function createEmbeddingCache() {
       if (cached.fulfilled || cached.startedCompute) {
         return cached.embedding;
       }
-      if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
+      if (
+        cached.deadlineMs === undefined ||
+        performance.now() < cached.deadlineMs
+      ) {
         if (deadlineMs === undefined) {
           cached.deadlineMs = undefined;
         } else if (cached.deadlineMs !== undefined) {
@@ -2469,7 +2476,10 @@ function createEmbeddingCache() {
       embedding: undefined as unknown as Promise<QueryEmbedding>,
     };
     const checkEntryDeadline = () => {
-      if (entry.deadlineMs !== undefined && Date.now() >= entry.deadlineMs) {
+      if (
+        entry.deadlineMs !== undefined &&
+        performance.now() >= entry.deadlineMs
+      ) {
         throw new LanceTimeoutError(
           "Query timeout exceeded during preparation",
         );
@@ -2498,7 +2508,7 @@ function createEmbeddingCache() {
 
 function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
   return () => {
-    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
       throw new LanceTimeoutError("Query timeout exceeded during preparation");
     }
   };
