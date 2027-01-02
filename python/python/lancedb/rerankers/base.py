@@ -143,6 +143,13 @@ class Reranker(ABC):
         return results.filter(docs.is_valid()) if docs.null_count else results
 
     @staticmethod
+    def _has_view_columns(table: pa.Table) -> bool:
+        return any(
+            pa.types.is_string_view(field.type) or pa.types.is_binary_view(field.type)
+            for field in table.schema
+        )
+
+    @staticmethod
     def _take_rows(table: pa.Table, indices) -> pa.Table:
         # Arrow 26 and 27 can silently convert float16 bit patterns to
         # numeric values when take() unifies different dictionaries.
@@ -157,6 +164,11 @@ class Reranker(ABC):
         try:
             return table.take(indices)
         except pa.ArrowNotImplementedError as error:
+            # Arrow lacks take kernels for string_view and binary_view, e.g.
+            # in tables exported by Polars. Slice only the selected rows to
+            # keep the view types and avoid copying the payload buffers.
+            if "array_take" in str(error) and Reranker._has_view_columns(table):
+                return Reranker._take_rows_by_batch(table, indices)
             # Arrow cannot unify dictionaries with nested value types.
             if not str(error).endswith("dictionaries is not implemented"):
                 raise
@@ -183,9 +195,13 @@ class Reranker(ABC):
             return bisect_right(boundaries, row) - 1
 
         ranked = []
+        slice_rows = Reranker._has_view_columns(table)
         for batch, rows in groupby(pa.array(indices).to_pylist(), key=batch_index):
             offset = boundaries[batch]
-            ranked.append(batches[batch].take([row - offset for row in rows]))
+            if slice_rows:
+                ranked.extend(batches[batch].slice(row - offset, 1) for row in rows)
+            else:
+                ranked.append(batches[batch].take([row - offset for row in rows]))
         return pa.Table.from_batches(ranked, schema=table.schema)
 
     def _handle_empty_results(self, results: pa.Table):
@@ -423,9 +439,10 @@ class Reranker(ABC):
             # still goes through it, so its dictionary is not carried along.
             return table
         mask[mask_indices] = True
-        deduped_table = table.filter(mask=mask)
-
-        return deduped_table
+        # Arrow's filter also uses array_take for view columns.
+        if self._has_view_columns(table):
+            return self._take_rows(table, np.flatnonzero(mask))
+        return table.filter(mask=mask)
 
     def _fuse_hybrid(
         self,
