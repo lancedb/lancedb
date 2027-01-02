@@ -20,6 +20,7 @@ import typing
 from array import array
 from collections.abc import Iterable
 from contextlib import nullcontext
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 
 import pyarrow as pa
@@ -1011,7 +1012,11 @@ def _numpy_values_to_array(values, field, path, *, owned=False):
 
 @functools.lru_cache(maxsize=128)
 def _contains_time_unit(data_type):
-    if pa.types.is_timestamp(data_type) or pa.types.is_duration(data_type):
+    if (
+        pa.types.is_timestamp(data_type)
+        or pa.types.is_date(data_type)
+        or pa.types.is_duration(data_type)
+    ):
         return True
     if pa.types.is_struct(data_type):
         return any(_contains_time_unit(child.type) for child in data_type)
@@ -1027,13 +1032,17 @@ def _contains_time_unit(data_type):
 
 
 def _with_declared_time_unit(value, data_type):
-    """Convert NumPy datetimes and timedeltas to the unit of the declared type.
+    """Convert NumPy datetimes and timedeltas to the unit of the declared type, and
+    pandas NaT to None.
 
     PyArrow rejects a NumPy scalar in another unit. For an array inside a list, it
-    copies the integers without looking at their unit."""
+    copies the integers without looking at their unit. It reads NaT as the first day
+    of the year 1 for dates, and rejects it for the other types."""
     np = sys.modules.get("numpy")
     if np is None or value is None or not _contains_time_unit(data_type):
         return value
+    if isinstance(value, datetime) and value != value:
+        return None  # only NaT is not equal to itself
     is_numpy = isinstance(value, (np.ndarray, np.generic))
     if is_numpy and value.dtype.kind in "mM":
         while hasattr(data_type, "value_type"):
