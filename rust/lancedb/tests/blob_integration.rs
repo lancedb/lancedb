@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::blob::blob_field as blob;
-use lance::dataset::WriteParams;
+use lance::dataset::{WriteMode, WriteParams};
 use lance::io::StorageParams;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
@@ -20,9 +20,12 @@ use lancedb::{
     Connection, Error, Result, Table,
     blob::BlobRangeRequest,
     connect, connect_namespace,
-    database::listing::{
-        ListingDatabaseOptions, NewTableConfig, OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
-        OPT_NEW_TABLE_STORAGE_VERSION,
+    database::{
+        CreateTableMode,
+        listing::{
+            ListingDatabaseOptions, NewTableConfig, OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
+            OPT_NEW_TABLE_STORAGE_VERSION,
+        },
     },
     index::Index,
     query::{ExecutableQuery, QueryBase},
@@ -361,6 +364,111 @@ async fn namespace_blob_create_uses_v2_2_and_default_row_ids() -> Result<()> {
 
     assert!(supports_blob_v2(storage_format_version(&table).await));
     assert!(!uses_stable_row_ids(&table).await);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn exist_ok_reopens_table_created_with_legacy_blob_schema(
+    #[values(false, true)] namespace: bool,
+    #[values("2.1", "2.2")] storage_version: &str,
+) -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let db = if namespace {
+        connect_namespace("dir", [("root".to_string(), root.to_string())].into())
+            .execute()
+            .await?
+    } else {
+        connect(root).execute().await?
+    };
+    let image = Field::new("image", DataType::LargeBinary, true);
+    let legacy = image
+        .clone()
+        .with_metadata([("lance-encoding:blob".to_string(), "true".to_string())].into());
+    let schema = |image: &Field| {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            image.clone(),
+            Field::new("info", DataType::Struct(vec![image.clone()].into()), true),
+        ]))
+    };
+
+    for _ in 0..2 {
+        let table = db
+            .create_empty_table("t", schema(&legacy))
+            .mode(CreateTableMode::exist_ok(|request| request))
+            .storage_option(OPT_NEW_TABLE_STORAGE_VERSION, storage_version)
+            .execute()
+            .await?;
+        assert_eq!(table.blob_columns().await?, vec!["image", "info.image"]);
+    }
+
+    let error = db
+        .create_empty_table("t", schema(&image))
+        .mode(CreateTableMode::exist_ok(|request| request))
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Schema { .. }), "{error}");
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn exist_ok_reopens_table_with_legacy_and_v2_blob_columns(
+    #[values(false, true)] nested: bool,
+) -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap()).execute().await?;
+    let legacy = |name: &&str| {
+        Field::new(*name, DataType::LargeBinary, true)
+            .with_metadata([("lance-encoding:blob".to_string(), "true".to_string())].into())
+    };
+    let schema = |names: &[&str]| {
+        let fields = names.iter().map(legacy).collect::<Fields>();
+        Arc::new(if nested {
+            Schema::new(vec![Field::new("info", DataType::Struct(fields), true)])
+        } else {
+            Schema::new(fields)
+        })
+    };
+    let table = db
+        .create_empty_table("t", schema(&["a", "b"]))
+        .storage_option(OPT_NEW_TABLE_STORAGE_VERSION, "2.1")
+        .execute()
+        .await?;
+    // Appending only `a` in format 2.2 stores it as blob v2 and leaves `b` as it is.
+    let input = schema(&["a"]);
+    let mut column: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values([b"x"]));
+    if let DataType::Struct(fields) = input.field(0).data_type() {
+        column = Arc::new(StructArray::new(fields.clone(), vec![column], None));
+    }
+    let batch = RecordBatch::try_new(input, vec![column]).unwrap();
+    table
+        .add(batch)
+        .write_options(WriteOptions {
+            lance_write_params: Some(WriteParams {
+                mode: WriteMode::Append,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        })
+        .execute()
+        .await?;
+    let stored = table.schema().await?;
+    let fields = match stored.field(0).data_type() {
+        DataType::Struct(fields) if nested => fields,
+        _ => stored.fields(),
+    };
+    assert_ne!(fields[0].data_type(), fields[1].data_type());
+
+    for schema in [schema(&["a", "b"]), stored] {
+        db.create_empty_table("t", schema)
+            .mode(CreateTableMode::exist_ok(|request| request))
+            .execute()
+            .await?;
+    }
     Ok(())
 }
 
