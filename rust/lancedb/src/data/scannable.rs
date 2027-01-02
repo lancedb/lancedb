@@ -533,6 +533,13 @@ impl IntoScannable for Box<dyn RecordBatchReader + Send> {
     }
 }
 
+#[cfg(feature = "polars")]
+impl IntoScannable for polars::frame::DataFrame {
+    fn into_scannable(self) -> Box<dyn Scannable> {
+        Box::new(self)
+    }
+}
+
 impl Scannable for SendableRecordBatchStream {
     fn schema(&self) -> SchemaRef {
         self.as_ref().schema()
@@ -1978,6 +1985,33 @@ mod tests {
 
             assert_eq!(result.height(), df.height() * 2);
             assert_eq!(result.fields(), df.fields());
+        }
+
+        #[tokio::test]
+        async fn test_merge_insert_dataframe() {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = crate::connect(tmp.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let table = db.create_table("t", make_df()).execute().await.unwrap();
+
+            let new_rows = polars::df!("id" => &[3i32, 4], "val" => &[30.0f64, 40.0]).unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            let stats = merge.execute(new_rows).await.unwrap();
+            assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 1));
+
+            assert_eq!(table.count_rows(None).await.unwrap(), 4);
+            let updated = table
+                .count_rows(Some(
+                    "(id = 3 AND val = 30) OR (id = 4 AND val = 40)".into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(updated, 2);
         }
 
         #[tokio::test]

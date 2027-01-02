@@ -561,6 +561,10 @@ impl MergeInsertBuilder {
 
     /// Executes the merge insert operation
     ///
+    /// `new_data` is any [`IntoScannable`] source, such as a [`RecordBatch`], a boxed
+    /// [`RecordBatchReader`](arrow_array::RecordBatchReader) or, with the `polars`
+    /// feature, a Polars `DataFrame`.
+    ///
     /// Returns version and statistics about the merge operation including the number of rows
     /// inserted, updated, and deleted.
     pub async fn execute(mut self, new_data: impl IntoScannable) -> Result<MergeResult> {
