@@ -2917,6 +2917,66 @@ def test_functions_import_the_methods_that_modules_expose(helper_package):
         function(module.roll_own)
 
 
+def test_functions_import_the_constants_that_modules_expose(
+    helper_package, monkeypatch
+):
+    """`re.IGNORECASE` and `os.environ` are objects, not classes or functions."""
+    helper_package(
+        "fx_library",
+        {
+            "__init__.py": """
+                from fx_library._levels import Level
+
+                LEVEL = Level()
+                """,
+            "_levels.py": "class Level:\n    size = 3\n",
+        },
+    )
+    module = helper_package(
+        "fx_module_constants",
+        {
+            "__init__.py": """
+                import re
+                from datetime import datetime, timezone
+                from os import environ
+                from re import IGNORECASE
+                from fx_library import LEVEL
+
+                UTC = timezone.utc
+                FLAGS = re.IGNORECASE | re.MULTILINE
+
+                def describe(value: int) -> str:
+                    year = datetime.fromtimestamp(value, UTC).year
+                    found = re.findall("a", "aA", IGNORECASE)
+                    return f"{year} {found} {'PATH' in environ}"
+
+                def size(value: int) -> int:
+                    return LEVEL.size * value
+
+                def flags(value: int) -> int:
+                    return int(FLAGS)
+                """
+        },
+    )
+    source = artifact(function(module.describe)).decode()
+    assert "from re import IGNORECASE as IGNORECASE" in source
+    assert "from os import environ as environ" in source
+    namespace = {}
+    exec(source, namespace)
+    assert namespace["describe"](0) == module.describe(0) == "1970 ['a', 'A'] True"
+
+    # A script can change the objects of a local module.
+    with pytest.raises(TypeError, match="of type Level in 'LEVEL'"):
+        function(module.size)
+    library = os.path.dirname(os.path.realpath(sys.modules["fx_library"].__file__))
+    monkeypatch.setattr("lancedb.functions._installed_roots", lambda: (library,))
+    source = artifact(function(module.size)).decode()
+    assert "from fx_library import LEVEL as LEVEL" in source
+
+    with pytest.raises(TypeError, match="of type RegexFlag in 'FLAGS'"):
+        function(module.flags)
+
+
 def test_main_functions_load_the_submodules_they_use(tmp_path):
     """`import shop.text.case` binds only `shop`, which doesn't load the rest."""
     package = tmp_path / "shop" / "text"
