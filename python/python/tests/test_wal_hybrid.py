@@ -462,6 +462,29 @@ def test_sync_native_wal_hybrid_plans_keep_rte_routing(tmp_path, use_rte, termin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_rte", [None, True, False])
+async def test_async_native_wal_hybrid_takes_only_from_the_base_table(
+    tmp_path, use_rte
+):
+    name = _native_rte_hybrid_table(tmp_path).name
+    table = await (await lancedb.connect_async(tmp_path)).open_table(name)
+    query = (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha", columns=["text"])
+        .select(["text"])
+        .limit(2)
+    )
+    if use_rte is not None:
+        query.use_rte(use_rte)
+
+    take_row_ids = type(table).take_row_ids
+    with mock.patch.object(type(table), "take_row_ids", autospec=True) as take:
+        take.side_effect = take_row_ids
+        assert (await query.to_arrow()).num_rows == 2
+    assert take.called == (use_rte is False)
+
+
+@pytest.mark.asyncio
 async def test_async_wal_hybrid_to_arrow_schema_count_learned_and_retry(
     tmp_path, monkeypatch
 ):

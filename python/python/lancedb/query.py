@@ -299,6 +299,30 @@ _GENERATED_COLUMNS = frozenset(
 )
 
 
+def _can_fetch_after_fusion(schema: pa.Schema, columns: Optional[List[str]]) -> bool:
+    """Whether the columns a hybrid query selects are distinct columns of the table.
+
+    Only those can be left out of both searches and fetched for the final page.
+    """
+    names = schema.names if columns is None else columns
+    selected = set(names)
+    return (
+        selected.isdisjoint(_GENERATED_COLUMNS)
+        and len(selected) == len(names)
+        and selected.issubset(schema.names)
+    )
+
+
+def _join_fetched_columns(ranked: pa.Table, fetched: pa.Table) -> pa.Table:
+    """Put the fetched columns of the ranked rows in front of their scores."""
+    if fetched["_rowid"].to_pylist() != ranked["_rowid"].to_pylist():
+        raise RuntimeError("Hybrid search could not fetch the ranked rows")
+    result = fetched.drop(["_rowid"])
+    for field, column in zip(ranked.schema, ranked.columns):
+        result = result.append_column(field, column)
+    return result
+
+
 def _is_plain_non_blob_projection(schema: pa.Schema, columns: object) -> bool:
     return (
         isinstance(columns, list)
@@ -6272,13 +6296,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             return None
 
         schema = pinned.schema
-        columns = schema.names if self._columns is None else self._columns
-        selected = set(columns)
-        if (
-            not selected.isdisjoint(_GENERATED_COLUMNS)
-            or len(selected) != len(columns)
-            or (self._columns is not None and not selected.issubset(schema.names))
-        ):
+        if not _can_fetch_after_fusion(schema, self._columns):
             return None
 
         vector_input = self._query if self._vector is None else self._vector
@@ -6534,15 +6552,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             take.use_rte(False)
         if row_ids:
             payload = take.to_arrow(timeout=timeout)
-            if payload["_rowid"].to_pylist() != row_ids:
-                raise RuntimeError("Hybrid search could not fetch the ranked rows")
         else:
             payload = _empty_table_for_schema(take.output_schema())
-
-        result = payload.drop(["_rowid"])
-        for field, column in zip(ranked.schema, ranked.columns):
-            result = result.append_column(field, column)
-        return result
+        return _join_fetched_columns(ranked, payload)
 
     def _finish_hybrid_results(
         self,
@@ -10584,6 +10596,49 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         vector_query = AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         return await vector_query.output_schema()
 
+    async def _late_materialization_snapshot(
+        self, schema: Optional[pa.Schema] = None
+    ) -> Optional[Tuple["AsyncHybridQuery", pa.Schema]]:
+        """Bind this query to a snapshot whose rows a take can fetch after fusion.
+
+        Returns None if the searches have to return the selected columns. The
+        conditions are those of
+        ``LanceHybridQueryBuilder._late_materialization_snapshot``, and no
+        selected column may hold blobs.
+        """
+        table = self._table
+        if table is None or not table._inner._is_native():
+            return None
+        columns = self._select_projection
+        use_rte = self._inner._use_rte()
+        if (
+            table._namespace_client is not None
+            or "QueryTable" in table._pushdown_operations
+            or type(self._reranker) is not RRFReranker
+            or isinstance(columns, dict)
+            or self._has_scan_memory_bounds()
+            or self._inner.to_vector_query()._multivector_meta() is not None
+            or use_rte is True
+            or _wal_hybrid.pk_fusion_learned(table, use_rte)
+        ):
+            return None
+
+        query = self
+        if not self._blob_query_snapshot_bound:
+            query = await self._with_query_snapshot()
+        snapshot = query._table
+        if use_rte is None and await snapshot._inner._has_rte_spec():
+            return None
+        if schema is None:
+            schema = await snapshot.schema()
+        if not _can_fetch_after_fusion(schema, columns):
+            return None
+        # The searches resolve the row IDs that a selected blob column needs.
+        selected = schema.names if columns is None else columns
+        if schema_has_blob_field(pa.schema([schema.field(name) for name in selected])):
+            return None
+        return query, schema
+
     async def _create_child_queries(
         self,
     ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int]:
@@ -10709,15 +10764,26 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         del prepare_blob_row_id
-        # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
-        return await _wal_hybrid.with_pk_fallback_async(
-            lambda force_pk_fusion: self._run_hybrid(
+
+        async def run(force_pk_fusion: bool) -> AsyncRecordBatchReader:
+            query, query_schema, late_materialize = self, schema, False
+            if not force_pk_fusion:
+                snapshot = await self._late_materialization_snapshot(schema)
+                if snapshot is not None:
+                    query, query_schema = snapshot
+                    late_materialize = True
+            return await query._run_hybrid(
                 max_batch_length=max_batch_length,
                 timeout=timeout,
                 blob_sources=blob_sources,
-                schema=schema,
+                schema=query_schema,
+                late_materialize=late_materialize,
                 force_pk_fusion=force_pk_fusion,
-            ),
+            )
+
+        # WAL-PK-FUSION: without the fallback, call `run` directly.
+        return await _wal_hybrid.with_pk_fallback_async(
+            run,
             self._table,
             fused=lambda: self._pk_fusion is not None,
             caller_requested_row_id=self._user_requested_row_id(),
@@ -10730,6 +10796,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        late_materialize: bool = False,
         force_pk_fusion: bool = False,
     ) -> AsyncRecordBatchReader:
         (
@@ -10749,6 +10816,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             raise ValueError(
                 "k must be positive: a hybrid query needs limit(1) or more"
             )
+        if late_materialize:
+            fts_query.select(["_score"])
+            vec_query.select(["_distance"])
+        start = monotonic()
 
         blob_auto_row_id = bool(blob_sources)
         blob_paths: tuple[str, ...] = ()
@@ -10820,6 +10891,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 else None
             ),
         )
+        if late_materialize:
+            if timeout is not None:
+                elapsed = timedelta(seconds=monotonic() - start)
+                timeout = max(timedelta(0), timeout - elapsed)
+            result = await self._materialize_hybrid_page(result, timeout)
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete this branch.
             result = self._pk_fusion.strip(result)
         elif (
@@ -10831,6 +10907,28 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         result = _merge_query_snapshot(result, fts_results, vector_results)
         return AsyncRecordBatchReader(result, max_batch_length=max_batch_length)
+
+    async def _materialize_hybrid_page(
+        self, ranked: pa.Table, timeout: Optional[timedelta]
+    ) -> pa.Table:
+        take = self._table.take_row_ids(ranked["_rowid"].to_pylist(), with_row_id=True)
+        if self._select_projection is not None:
+            take.select(self._select_projection)
+        if self._inner._use_rte() is False:
+            take.use_rte(False)
+        return _join_fetched_columns(ranked, await take.to_arrow(timeout=timeout))
+
+    async def _create_plan_queries(
+        self,
+    ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", bool]:
+        """The searches as they run, and whether a take follows them."""
+        snapshot = await self._late_materialization_snapshot()
+        query = self if snapshot is None else snapshot[0]
+        fts_query, vec_query, _, _ = await query._create_child_queries()
+        if snapshot is not None:
+            fts_query.select(["_score"])
+            vec_query.select(["_distance"])
+        return fts_query, vec_query, snapshot is not None
 
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
@@ -10850,18 +10948,17 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         ...     print(plan)
         >>> asyncio.run(doctest_example()) # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE
         RRFReranker(K=60)
-            ProjectionExec: expr=[vector@0 as vector, text@3 as text, _distance@2 as _distance, _rowid@1 as _rowid]
-            LanceRead: uri=..., projection=[text], source=stream(_rowid)
-              GlobalLimitExec: skip=0, fetch=50
-                FilterExec: _distance@2 IS NOT NULL
-                  SortExec: TopK(fetch=1), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]
-                    KNNVectorDistance: metric=l2
-                      LanceRead: uri=..., projection=[vector], num_fragments=..., ...
-            ProjectionExec: expr=[vector@3 as vector, text@4 as text, _score@2 as _score, _rowid@0 as _rowid]
+            ProjectionExec: expr=[_distance@2 as _distance, _rowid@1 as _rowid]
+            GlobalLimitExec: skip=0, fetch=50
+              FilterExec: _distance@2 IS NOT NULL
+                SortExec: TopK(fetch=1), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]
+                  KNNVectorDistance: metric=l2
+                    LanceRead: uri=..., projection=[vector], num_fragments=..., ...
+            ProjectionExec: expr=[_score@2 as _score, _rowid@0 as _rowid]
             AddRowIdExec
-              LanceRead: uri=..., projection=[vector, text], source=stream(_rowaddr)
-                GlobalLimitExec: skip=0, fetch=50
-                  MatchQuery: column=text, query=[hello]
+              GlobalLimitExec: skip=0, fetch=50
+                MatchQuery: column=text, query=[hello]
+          Final ordered take after RRF offset and limit
 
         Parameters
         ----------
@@ -10880,13 +10977,16 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # Plan explanation plans both legs (and sends Enterprise requests),
         # so an explicit zero limit has to be rejected before either runs.
         self._reject_explicit_zero_limit()
-        fts_query, vec_query, _, _ = await self._create_child_queries()
+        fts_query, vec_query, late_materialize = await self._create_plan_queries()
         vector_plan = await vec_query.explain_plan(verbose)
         fts_plan = await fts_query.explain_plan(verbose)
         # Indent sub-plans under the reranker
         indented_vector = "\n".join("  " + line for line in vector_plan.splitlines())
         indented_fts = "\n".join("  " + line for line in fts_plan.splitlines())
-        return f"{self._reranker}\n  {indented_vector}\n  {indented_fts}"
+        plan = f"{self._reranker}\n  {indented_vector}\n  {indented_fts}"
+        if late_materialize:
+            plan += "\n  Final ordered take after RRF offset and limit"
+        return plan
 
     async def analyze_plan(
         self, distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate"
@@ -10924,11 +11024,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # Plan analysis executes both legs, so an explicit zero limit has
         # to be rejected before either of them runs.
         self._reject_explicit_zero_limit()
-        fts_query, vec_query, _, _ = await self._create_child_queries()
+        fts_query, vec_query, late_materialize = await self._create_plan_queries()
         results = ["Vector Search Query:"]
         results.append(await vec_query.analyze_plan(distributed_metrics))
         results.append("FTS Search Query:")
         results.append(await fts_query.analyze_plan(distributed_metrics))
+        if late_materialize:
+            results.append("Final ordered take after RRF offset and limit (unprofiled)")
 
         return "\n".join(results)
 
