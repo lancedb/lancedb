@@ -469,6 +469,73 @@ def test_blob_v2_column_paths_include_list_children():
     ]
 
 
+def test_blob_column_paths_include_map_children():
+    from lancedb.schema import row_addressable_blob_paths
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("attachments", pa.map_(pa.utf8(), lancedb.blob("image"))),
+            pa.field(
+                "nested",
+                pa.map_(
+                    pa.utf8(),
+                    pa.field("info", pa.struct([lancedb.blob("photo")])),
+                ),
+            ),
+            pa.field(
+                "legacy",
+                pa.map_(
+                    pa.utf8(),
+                    pa.field(
+                        "payload",
+                        pa.large_binary(),
+                        metadata={"lance-encoding:blob": "true"},
+                    ),
+                ),
+            ),
+        ]
+    )
+
+    assert blob_v2_column_paths(schema) == [
+        "attachments.image",
+        "nested.info.photo",
+    ]
+    assert blob_column_paths(schema) == [
+        "attachments.image",
+        "nested.info.photo",
+        "legacy.payload",
+    ]
+    assert schema_module.schema_has_blob_field(schema)
+    # Map entries have no single blob per row, like list children.
+    assert row_addressable_blob_paths(schema) == []
+
+
+def test_restore_blob_extensions_inside_map():
+    metadata = {"ARROW:extension:name": "lance.blob.v2"}
+    schema = pa.schema(
+        [
+            pa.field(
+                "attachments",
+                pa.map_(
+                    pa.utf8(),
+                    pa.field(
+                        "image",
+                        schema_module._BLOB_V2_STORAGE_TYPE,
+                        metadata=metadata,
+                    ),
+                ),
+            )
+        ]
+    )
+
+    assert blob_v2_column_paths(schema) == ["attachments.image"]
+    restored = schema_module._restore_blob_extensions(schema)
+    item_type = restored.field("attachments").type.item_type
+    assert isinstance(item_type, pa.ExtensionType)
+    assert item_type.extension_name == "lance.blob.v2"
+
+
 def test_blob_v2_projection_sources_use_typed_column_name():
     schema = pa.schema([lancedb.blob("blob")])
 
