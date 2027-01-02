@@ -118,6 +118,9 @@ rules are as follows:
  - Record<String, any> => Struct
  - Array<any> => List
 
+The objects in a list do not all need the same fields.  The fields are taken
+from the lists of all records, and an object that leaves one out gets null.
+
 ## Parameters
 
 * **data**: `Record`&lt;`string`, `unknown`&gt;[]

@@ -100,14 +100,7 @@ class SchemaInferrer {
           this.plainMaps.rows.set(row, effectiveRecord);
         }
       } else {
-        for (const [path, value] of recordPathsAndValues(
-          record,
-          [],
-          this.providedSchema,
-          row,
-        )) {
-          this.observe(path, value, row);
-        }
+        this.observeRecord(record, [], row);
       }
       for (const { path, type, label } of this.structCollections) {
         assertKnownFields(valueAtPath(effectiveRecord, path), type, label, row);
@@ -117,6 +110,37 @@ class SchemaInferrer {
     return this.providedSchema === undefined
       ? new Schema(fieldsFromTree(this.fields))
       : new Schema(matchingFields(this.providedSchema.fields, this.fields));
+  }
+
+  private observeRecord(
+    record: Record<string, unknown>,
+    parent: string[],
+    row: number,
+  ): void {
+    for (const [path, value] of recordPathsAndValues(
+      record,
+      parent,
+      this.providedSchema,
+      row,
+    )) {
+      this.observe(path, value, row);
+    }
+  }
+
+  /** Observe one item of the list at `path` as if it were the value there. */
+  observeItem(path: string[], item: unknown, row: number): void {
+    if (isRecord(item)) {
+      // Counts as an object even if all its fields are undefined.
+      this.observe(path, {}, row);
+      this.observeRecord(item, path, row);
+    } else {
+      this.observe(path, item ?? null, row);
+    }
+  }
+
+  /** The type inferred for the field at `path`. */
+  typeAt(path: string[]): DataType {
+    return typeFromNode(this.fields.get(path)!, path);
   }
 
   private observeContainer(
@@ -253,7 +277,9 @@ class SchemaInferrer {
     }
 
     const evidence =
-      this.inferType(value, path) ?? DeferredTypeEvidence.from(value, row);
+      this.inferType(value, path) ??
+      DeferredTypeEvidence.from(value, row) ??
+      this.inferRecordList(value, path, row);
     if (evidence === undefined) {
       throw typeInferenceError(path, row);
     }
@@ -317,8 +343,20 @@ class SchemaInferrer {
     row: number,
     current: FieldNode,
   ): void {
+    if (
+      current instanceof RecordListEvidence &&
+      (value === null || Array.isArray(value))
+    ) {
+      current.add(value, row);
+      return;
+    }
+
     const newType = this.inferType(value, path);
     const deferred = DeferredTypeEvidence.from(value, row);
+    const recordList =
+      newType === undefined && deferred === undefined
+        ? this.inferRecordList(value, path, row)
+        : undefined;
 
     if (current instanceof FieldTree) {
       if (deferred?.canBecomeStruct()) {
@@ -328,13 +366,29 @@ class SchemaInferrer {
         path,
         row,
         "Struct",
-        describeEvidence(newType ?? deferred),
+        describeEvidence(newType ?? deferred ?? recordList),
       );
     }
 
     if (current instanceof DeferredTypeEvidence) {
-      this.resolveDeferredField(path, row, current, newType, deferred);
+      this.resolveDeferredField(
+        path,
+        row,
+        current,
+        newType,
+        deferred,
+        recordList,
+      );
       return;
+    }
+
+    if (current instanceof RecordListEvidence) {
+      throw schemaInferenceError(
+        path,
+        row,
+        describeEvidence(current),
+        describeEvidence(newType ?? deferred),
+      );
     }
 
     if (newType !== undefined) {
@@ -354,7 +408,7 @@ class SchemaInferrer {
         path,
         row,
         describeEvidence(current),
-        describeEvidence(deferred),
+        describeEvidence(deferred ?? recordList),
       );
     }
   }
@@ -365,6 +419,7 @@ class SchemaInferrer {
     current: DeferredTypeEvidence,
     newType: DataType | undefined,
     deferred: DeferredTypeEvidence | undefined,
+    recordList: RecordListEvidence | undefined,
   ): void {
     if (newType !== undefined) {
       if (!current.matches(newType)) {
@@ -384,12 +439,34 @@ class SchemaInferrer {
       return;
     }
 
+    if (recordList !== undefined && current.addTo(recordList)) {
+      this.fields.set(path, recordList);
+      return;
+    }
+
     throw schemaInferenceError(
       path,
       row,
       current.describe(),
-      describeEvidence(newType),
+      describeEvidence(recordList),
     );
+  }
+
+  /** Evidence for a list that holds objects, at any depth. */
+  private inferRecordList(
+    value: unknown,
+    path: string[],
+    row: number,
+  ): RecordListEvidence | undefined {
+    if (!holdsRecord(value)) {
+      return undefined;
+    }
+    const evidence = new RecordListEvidence(
+      path,
+      new SchemaInferrer(undefined, this.options),
+    );
+    evidence.add(value, row);
+    return evidence;
   }
 
   private inferType(value: unknown, path: string[]): DataType | undefined {
@@ -550,6 +627,17 @@ class DeferredTypeEvidence {
     return this;
   }
 
+  /** Adds the values to `list`, or returns false if one of them is no list. */
+  addTo(list: RecordListEvidence): boolean {
+    for (const value of this.values) {
+      if (!Array.isArray(value)) {
+        return false;
+      }
+      list.add(value, this.row);
+    }
+    return true;
+  }
+
   describe(): string {
     const value = this.values[0];
     if (value === undefined) {
@@ -563,7 +651,32 @@ class DeferredTypeEvidence {
   }
 }
 
-type FieldNode = DataType | DeferredTypeEvidence | FieldTree;
+/**
+ * A list of objects. The items can set different fields, so their type is
+ * inferred from the items of all rows together, as for the rows themselves.
+ */
+class RecordListEvidence {
+  constructor(
+    private readonly path: string[],
+    private readonly items: SchemaInferrer,
+  ) {}
+
+  add(value: unknown[] | null, row: number): void {
+    for (const item of value ?? []) {
+      this.items.observeItem(this.path, item, row);
+    }
+  }
+
+  toType(): DataType {
+    return new List(new Field("item", this.items.typeAt(this.path), true));
+  }
+}
+
+type FieldNode =
+  | DataType
+  | DeferredTypeEvidence
+  | RecordListEvidence
+  | FieldTree;
 type LeafNode = Exclude<FieldNode, FieldTree>;
 type FieldConflict = { path: string[]; value: FieldNode };
 
@@ -630,21 +743,19 @@ function isLeaf(value: FieldNode): value is LeafNode {
 function fieldsFromTree(tree: FieldTree, path: string[] = []): Field[] {
   const fields: Field[] = [];
   for (const [name, value] of tree.entries()) {
-    if (value instanceof FieldTree) {
-      fields.push(
-        new Field(
-          name,
-          new Struct(fieldsFromTree(value, [...path, name])),
-          true,
-        ),
-      );
-    } else if (value instanceof DeferredTypeEvidence) {
-      throw typeInferenceError([...path, name], value.firstRow());
-    } else {
-      fields.push(new Field(name, value, true));
-    }
+    fields.push(new Field(name, typeFromNode(value, [...path, name]), true));
   }
   return fields;
+}
+
+function typeFromNode(node: FieldNode, path: string[]): DataType {
+  if (node instanceof FieldTree) {
+    return new Struct(fieldsFromTree(node, path));
+  }
+  if (node instanceof DeferredTypeEvidence) {
+    throw typeInferenceError(path, node.firstRow());
+  }
+  return node instanceof RecordListEvidence ? node.toType() : node;
 }
 
 function matchingFields(fields: Field[], tree: FieldTree): Field[] {
@@ -787,6 +898,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** Whether a value is `{}`, a struct that sets none of its fields. */
 function isEmptyRecord(value: unknown): boolean {
   return isPlainRecord(value) && Object.keys(value).length === 0;
+}
+
+/** Whether a value is a list with an object that sets a field, at any depth. */
+function holdsRecord(value: unknown): value is unknown[] {
+  return (
+    Array.isArray(value) &&
+    value.some((item) => isRecord(item) || holdsRecord(item))
+  );
 }
 
 function isUnsupportedObject(value: unknown): boolean {
@@ -1385,10 +1504,13 @@ function inferredTypesEqual(current: DataType, candidate: DataType): boolean {
 }
 
 function describeEvidence(
-  evidence: DataType | DeferredTypeEvidence | undefined,
+  evidence: DataType | DeferredTypeEvidence | RecordListEvidence | undefined,
 ): string {
   if (evidence === undefined) {
     return "an unsupported value";
+  }
+  if (evidence instanceof RecordListEvidence) {
+    return "List<Struct>";
   }
   return evidence instanceof DeferredTypeEvidence
     ? evidence.describe()
