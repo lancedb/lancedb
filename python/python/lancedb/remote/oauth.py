@@ -45,6 +45,22 @@ class ClientAuthMethod(str, Enum):
     it. Requires ``client_secret``."""
 
 
+def _require_non_empty_str(value: object, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+
+
+def _validate_optional_int(
+    value: Optional[int], minimum: int, maximum: int, message: str
+) -> None:
+    if value is not None and (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not minimum <= value <= maximum
+    ):
+        raise ValueError(message)
+
+
 @dataclass
 class TokenCacheOptions:
     """Options for the persistent OAuth token cache.
@@ -65,6 +81,13 @@ class TokenCacheOptions:
         How long to wait for the cross-process refresh lock before failing
         (default: 30 seconds).
 
+    Raises
+    ------
+    ValueError
+        At construction, if a supplied ``cache_dir`` is not a nonblank string
+        or ``lock_timeout_secs`` is outside the integer range 0 to ``2**64 - 1``,
+        inclusive. Boolean values are invalid timeouts.
+
     Examples
     --------
     >>> opts = TokenCacheOptions(cache_dir="/tmp/my-app/oauth-cache")
@@ -76,6 +99,16 @@ class TokenCacheOptions:
 
     cache_dir: Optional[str] = None
     lock_timeout_secs: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.cache_dir is not None:
+            _require_non_empty_str(self.cache_dir, "cache_dir")
+        _validate_optional_int(
+            self.lock_timeout_secs,
+            0,
+            0xFFFF_FFFF_FFFF_FFFF,
+            "lock_timeout_secs must be a non-negative 64-bit integer",
+        )
 
 
 @dataclass
@@ -131,6 +164,15 @@ class OAuthConfig:
         Opt in to the persistent token cache so short-lived processes reuse
         one session. Only supported by AUTHORIZATION_CODE and DEVICE_CODE;
         azure managed identity is rejected. Default: None (memory only).
+
+    Raises
+    ------
+    ValueError
+        At construction, if ``issuer_url`` or ``client_id`` is not a nonblank
+        string, or ``scopes`` is not a nonempty list of nonblank strings.
+        When supplied, ``callback_port`` must be an integer from 1 to 65535
+        and ``refresh_buffer_secs`` an integer from 0 to ``2**64 - 1``, inclusive.
+        Both fields reject booleans.
 
     Examples
     --------
@@ -197,6 +239,30 @@ class OAuthConfig:
     token_cache: Optional[TokenCacheOptions] = None
     resource: Optional[str] = None
     audience: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.issuer_url, "issuer_url")
+        _require_non_empty_str(self.client_id, "client_id")
+        if (
+            not isinstance(self.scopes, list)
+            or not self.scopes
+            or any(
+                not isinstance(scope, str) or not scope.strip() for scope in self.scopes
+            )
+        ):
+            raise ValueError("scopes must be a non-empty list of non-empty strings")
+        _validate_optional_int(
+            self.callback_port,
+            1,
+            65535,
+            "callback_port must be an integer between 1 and 65535",
+        )
+        _validate_optional_int(
+            self.refresh_buffer_secs,
+            0,
+            0xFFFF_FFFF_FFFF_FFFF,
+            "refresh_buffer_secs must be a non-negative 64-bit integer",
+        )
 
 
 class OAuthSession:
