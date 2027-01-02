@@ -29,6 +29,19 @@ In specific use cases, you may need the flexibility to shuffle, split, and selec
 functionality `StreamingDataset` is built on. A `Permutation` defines a customizable row ordering, and supports
 map-style access through `__getitem__()` and batched access through `__getitems__()`.
 
+To shuffle a whole table, call `shuffle()` on a fresh permutation. Pass a seed
+to reproduce the order, or omit it for a random order. The original view keeps
+its storage order.
+
+```py
+rows = Permutation.from_table(table)
+training = rows.shuffle(seed=42).with_take(1000)
+```
+
+Shuffle before applying `with_skip` or `with_take`. To shuffle a filtered
+dataset, a split, or windows, use `permutation_builder(table)` and configure
+the shuffle before calling `execute()`.
+
 To choose your own windows or batches at read time, see [Use a custom sampler](/training/custom-samplers).
 
 ## Reading a contiguous range {#take-range}

@@ -1656,6 +1656,56 @@ class Permutation:
         return Permutation.from_tables(table, None, None)
 
     @classmethod
+    def from_table(cls, table: Table) -> "Permutation":
+        """Read a table in storage order, like an identity permutation.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory:///")
+        >>> table = db.create_table("rows", data=[{"id": 1}, {"id": 2}])
+        >>> Permutation.from_table(table)[0]
+        {'id': 1}
+        """
+        return cls.from_tables(table)
+
+    def shuffle(
+        self, *, seed: Optional[int] = None, clump_size: Optional[int] = None
+    ) -> "Permutation":
+        """Return a shuffled view of the whole table, keeping read settings.
+
+        Pass a seed for reproducible ordering. Set clump_size to shuffle
+        groups of contiguous rows together for better read locality.
+
+        Shuffle before applying a skip or take. For filtered rows, splits,
+        or windows, configure shuffling on the builder before
+        calling `execute()`.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory:///")
+        >>> table = db.create_table("train", data=[{"id": i} for i in range(8)])
+        >>> rows = Permutation.from_table(table).shuffle(seed=42)
+        >>> len(rows)
+        8
+        """
+        if self.permutation_table is not None:
+            raise ValueError("Use PermutationBuilder.shuffle when building the plan")
+        if self.offset is not None or self.limit is not None:
+            raise ValueError("Call shuffle before with_skip or with_take")
+
+        self._ensure_open()
+        plan = permutation_builder(self.base_table).shuffle(
+            seed=seed, clump_size=clump_size
+        )
+        new = copy.copy(self)
+        new.permutation_table = plan.execute()
+        new._plan_metadata = None
+        new.reader = LOOP.run(new._build_reader())
+        return new
+
+    @classmethod
     def from_tables(
         cls,
         base_table: Table,
