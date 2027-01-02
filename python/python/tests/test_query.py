@@ -1948,6 +1948,25 @@ def test_batch_vector_query_shares_filtered_flat_scan(table):
     assert results["query_index"].to_pylist() == [0, 1]
 
 
+@pytest.mark.asyncio
+async def test_batch_vector_query_index_projection(table, table_async):
+    vectors = [[0.0, 0.0], [9.0, 0.0]]
+    for fields in (["query_index", "id"], {"q": "query_index", "id": "id"}):
+        sync_query = table.search(vectors).limit(1).offset(1)
+        async_query = table_async.query().nearest_to(vectors).limit(1).offset(1)
+        for result in (
+            sync_query.select(fields).to_arrow(),
+            await async_query.select(fields).to_arrow(),
+        ):
+            assert result.column_names.count("query_index") == 1
+            assert result["query_index"].type == pa.int32()
+            assert "_distance" in result.column_names
+            if "q" in fields:
+                assert result["q"].equals(result["query_index"])
+            pairs = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+            assert sorted(pairs) == [(0, 2), (1, 1)]
+
+
 def test_dynamic_projection(table):
     rs = (
         LanceVectorQueryBuilder(table, [0, 0], "vector")

@@ -47,7 +47,7 @@ use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::scanner::Scanner;
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
-use lance::io::exec::ANNIvfBatchExec;
+use lance::io::exec::{ANNIvfBatchExec, QUERY_INDEX_COL};
 use lance_core::datatypes::{escape_field_path_for_project, format_field_path};
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
@@ -939,18 +939,19 @@ async fn create_plan_canonical(
             // Each query only sorts its own rows, so select what the combined rows
             // are sorted by as well.
             let order_by = base.order_by.as_deref().unwrap_or_default();
-            let select = if order_by.is_empty() {
-                base.select.clone()
-            } else {
-                select_with_order_keys(&base.select, order_by, ds_ref.schema())?
-            };
+            let select = select_with_order_keys(&base.select, order_by, schema)?;
+            let generated_index = schema.field_case_insensitive(QUERY_INDEX_COL).is_none();
             let plan_futures = vq
                 .query_vector
                 .iter()
                 .cloned()
-                .map(|query_vector| {
+                .enumerate()
+                .map(|(index, query_vector)| {
                     let mut sub_query = vq.with_single_query_vector(query_vector);
                     sub_query.base.select = select.clone();
+                    if generated_index {
+                        project_query_index(&mut sub_query.base.select, index);
+                    }
                     let options_ref = options.clone();
                     async move {
                         create_plan_canonical(
@@ -1985,7 +1986,7 @@ pub(crate) fn create_multi_vector_plan(
             let query_index_expr = datafusion_physical_plan::expressions::Literal::new(query_index);
             let query_index_expr =
                 Arc::new(query_index_expr) as Arc<dyn datafusion_physical_plan::PhysicalExpr>;
-            let mut projections = vec![(query_index_expr, "query_index".to_string())];
+            let mut projections = vec![(query_index_expr, QUERY_INDEX_COL.to_string())];
             projections.extend_from_slice(&project_all_columns);
             let projection =
                 ProjectionExec::try_new(projections, plan).map_err(|err| Error::Runtime {
@@ -2018,6 +2019,7 @@ fn select_with_order_keys(
     schema: &lance_core::datatypes::Schema,
 ) -> Result<Select> {
     let mut columns = match select {
+        Select::All if order_by.is_empty() => return Ok(Select::All),
         Select::All => schema
             .fields
             .iter()
@@ -2050,6 +2052,33 @@ fn select_with_order_keys(
         ));
     }
     Ok(Select::Dynamic(columns))
+}
+
+// The union prepends query_index. Only direct aliases need a value in
+// the child scan, at their requested position in the projection.
+fn project_query_index(select: &mut Select, index: usize) {
+    let Select::Dynamic(columns) = select else {
+        return;
+    };
+    // Leave duplicate output names for the scanner to reject.
+    if columns
+        .iter()
+        .filter(|(name, _)| name == QUERY_INDEX_COL)
+        .count()
+        > 1
+    {
+        return;
+    }
+    columns.retain_mut(|(name, sql)| {
+        if !matches!(sql.trim(), QUERY_INDEX_COL | "`query_index`") {
+            return true;
+        }
+        if name == QUERY_INDEX_COL {
+            return false;
+        }
+        *sql = format!("CAST({index} AS INT)");
+        true
+    });
 }
 
 /// Sort by the columns that [`select_with_order_keys`] added, and drop those.
@@ -7357,6 +7386,110 @@ mod tests {
         Ok(())
     }
 
+    async fn collect_batch_search(query: crate::query::VectorQuery) -> Result<RecordBatch> {
+        let schema = query.output_schema().await?;
+        let stream = query.execute().await?;
+        assert_eq!(stream.schema(), schema);
+        let batches = stream.try_collect::<Vec<_>>().await?;
+        let result = arrow_select::concat::concat_batches(&schema, &batches)?;
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .filter(|f| f.name() == "query_index")
+                .count(),
+            1
+        );
+        assert_eq!(result["query_index"].data_type(), &DataType::Int32);
+        assert!(result.column_by_name("_distance").is_some());
+        if let Some(q) = result.column_by_name("q") {
+            assert_eq!(q, &result["query_index"]);
+        }
+        Ok(result)
+    }
+
+    fn batch_hits(batch: &RecordBatch) -> Vec<(i32, i32)> {
+        use arrow_array::types::Int32Type;
+        let indices = batch["query_index"].as_primitive::<Int32Type>();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let mut pairs: Vec<_> = indices
+            .values()
+            .iter()
+            .zip(ids.values())
+            .map(|(&q, &id)| (q, id))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[tokio::test]
+    async fn test_vector_batch_query_index_projection() -> Result<()> {
+        use arrow_array::types::Int32Type;
+
+        let ids = Int32Array::from_iter_values(0..10);
+        let vectors = fixed_size_list_array((0..10).flat_map(|i| [i as f32, 0.0]).collect(), 2);
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(ids) as ArrayRef),
+            ("vector", Arc::new(vectors)),
+        ])?;
+        let table = crate::connect("memory://")
+            .execute()
+            .await?
+            .create_table("items", batch)
+            .execute()
+            .await?;
+        let query = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[9.0_f32, 0.0])?
+            .limit(2);
+
+        for select in [
+            Select::columns(&["query_index", "id"]),
+            Select::dynamic(&[("q", "query_index"), ("id", "id")]),
+            Select::columns(&["query_index"]),
+        ] {
+            let shared = query.clone().select(select);
+            let schema = shared.output_schema().await?;
+            let fallback = shared.offset(1);
+            let result = collect_batch_search(fallback.clone()).await?;
+            assert_eq!(result.schema().fields(), schema.fields());
+            if result.column_by_name("id").is_some() {
+                assert_eq!(batch_hits(&result), [(0, 1), (0, 2), (1, 7), (1, 8)]);
+            }
+            let ordered = fallback
+                .clone()
+                .order_by(Some(vec![ColumnOrdering::desc_nulls_last(
+                    "id".to_string(),
+                )]));
+            let sorted = collect_batch_search(ordered).await?;
+            assert_eq!(sorted.schema().fields(), schema.fields());
+            assert_eq!(
+                sorted["query_index"].as_primitive::<Int32Type>().values(),
+                &[1, 1, 0, 0]
+            );
+
+            let empty = collect_batch_search(fallback.only_if("id < 0")).await?;
+            assert_eq!(empty.schema().fields(), schema.fields());
+            assert_eq!(empty.num_rows(), 0);
+        }
+
+        for select in [
+            Select::columns(&["query_index", "query_index"]),
+            Select::dynamic(&[("query_index", "query_index"), ("query_index", "id")]),
+        ] {
+            let err = query
+                .clone()
+                .offset(1)
+                .select(select)
+                .output_schema()
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Duplicate column name"), "{err}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_vector_batch_offset_uses_selected_dataset() -> Result<()> {
         use arrow_array::types::Int32Type;
@@ -7445,9 +7578,7 @@ mod tests {
     #[tokio::test]
     async fn test_vector_query_limit_zero_and_multi_vector_fallback_with_filter() -> Result<()> {
         use crate::DistanceType;
-        use arrow_array::types::Int32Type;
         use arrow_schema::{Field, Schema};
-        use arrow_select::concat::concat_batches;
 
         let conn = crate::connect("memory://vector_fallback_filter")
             .execute()
@@ -7510,26 +7641,10 @@ mod tests {
             "expected multi-vector offset fallback to use UnionExec: {float_plan}"
         );
 
-        let float_batches = float_multi.execute().await?.try_collect::<Vec<_>>().await?;
-        let float_result = concat_batches(&float_batches[0].schema(), &float_batches)?;
-        assert_eq!(float_result.num_rows(), 2);
-        let mut float_pairs: Vec<(i32, i32)> = float_result["query_index"]
-            .as_primitive::<Int32Type>()
-            .values()
-            .iter()
-            .copied()
-            .zip(
-                float_result["id"]
-                    .as_primitive::<Int32Type>()
-                    .values()
-                    .iter()
-                    .copied(),
-            )
-            .collect();
-        float_pairs.sort_unstable();
+        let float_result = collect_batch_search(float_multi).await?;
         // For query 0 ([0, 0]), D rows by distance are [0, 2, 3]; offset(1) limit(1) -> id=2.
         // For query 1 ([10, 0]), D rows by distance are [3, 2, 0]; offset(1) limit(1) -> id=2.
-        assert_eq!(float_pairs, vec![(0, 2), (1, 2)]);
+        assert_eq!(batch_hits(&float_result), [(0, 2), (1, 2)]);
 
         // 2. Binary table for Hamming multi-vector fallback.
         let binary_vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
@@ -7571,28 +7686,17 @@ mod tests {
             "expected binary multi-vector fallback to use UnionExec: {binary_plan}"
         );
 
-        let binary_batches = binary_multi
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let binary_result = concat_batches(&binary_batches[0].schema(), &binary_batches)?;
-        assert_eq!(binary_result.num_rows(), 2);
-        let mut binary_pairs: Vec<(i32, i32)> = binary_result["query_index"]
-            .as_primitive::<Int32Type>()
-            .values()
-            .iter()
-            .copied()
-            .zip(
-                binary_result["id"]
-                    .as_primitive::<Int32Type>()
-                    .values()
-                    .iter()
-                    .copied(),
-            )
-            .collect();
-        binary_pairs.sort_unstable();
-        assert_eq!(binary_pairs, vec![(0, 0), (1, 2)]);
+        let control =
+            collect_batch_search(binary_multi.clone().select(Select::columns(&["id"]))).await?;
+        assert_eq!(batch_hits(&control), [(0, 0), (1, 2)]);
+        for select in [
+            Select::All,
+            Select::columns(&["query_index", "id"]),
+            Select::dynamic(&[("q", "query_index"), ("id", "id")]),
+        ] {
+            let result = collect_batch_search(binary_multi.clone().select(select)).await?;
+            assert_eq!(batch_hits(&result), batch_hits(&control));
+        }
 
         Ok(())
     }
