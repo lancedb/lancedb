@@ -239,6 +239,8 @@ class PkFusion:
         # projection so the surrogate can be built and dropped again before
         # returning.
         self.injected: List[str] = []
+        # The caller's own list of columns, before keys are added to it.
+        self.selected: List[str] = []
         # Projected output names holding the real primary key values, in key
         # order, hashed by `stamp`.
         self.stamp_columns: List[str] = list(pk_columns)
@@ -269,6 +271,7 @@ class PkFusion:
     def inject(self, columns):
         """`columns` with the key columns it is missing, to project in place of
         the `_rowid` an RTE table would refuse."""
+        self.selected = list(columns) if isinstance(columns, (list, tuple)) else []
         columns, self.injected, self.stamp_columns = _with_pk_columns(
             columns, self.pk_columns
         )
@@ -278,6 +281,11 @@ class PkFusion:
         self, vector_results: pa.Table, fts_results: pa.Table
     ) -> Tuple[pa.Table, pa.Table]:
         """Give both legs a surrogate `_rowid` built from the key."""
+        # An RTE table returns a key selected as "`id`" under its plain name. The
+        # injected column is then the one the caller asked for, so `strip` keeps it.
+        names = {*vector_results.column_names, *fts_results.column_names}
+        renamed = [name for name in self.selected if name not in names]
+        self.injected = [c for c in self.injected if f"`{c}`" not in renamed]
         # Vector first: `merge_results` concatenates in that order and keeps
         # the first occurrence, so first-seen ids preserve its tie break.
         vector_results, fts_results = _stamp_surrogate_row_ids(
