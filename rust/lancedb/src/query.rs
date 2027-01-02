@@ -2922,7 +2922,7 @@ impl VectorQuery {
 
     async fn run_hybrid(
         &self,
-        pk_fusion: Option<wal_fusion::PkFusion>,
+        mut pk_fusion: Option<wal_fusion::PkFusion>,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
         let max_batch_length = options.max_batch_length as usize;
@@ -2968,13 +2968,19 @@ impl VectorQuery {
         // An empty vector leg still says, through its stream schema, whether it ran
         // several independent query vectors.
         let vec_query_index = hybrid::query_index_field_of(&stream_schemas.1);
-        // Preserve leg output schemas even when a leg yields no batches.
-        // The WAL primary-key fallback retains its synthesized score schema.
-        let (fts_schema, vec_schema) = if pk_fusion.is_none() {
+        // With no batches, the stream schemas are the only record of the
+        // projected keys. Some RTE responses omit even the score columns,
+        // in which case we still need the synthesized schemas below.
+        let both_empty = fts_results.is_empty() && vec_results.is_empty();
+        let (fts_schema, vec_schema) = if pk_fusion.is_none()
+            || (both_empty
+                && stream_schemas.0.column_with_name(SCORE_COL).is_some()
+                && stream_schemas.1.column_with_name(DIST_COL).is_some())
+        {
             stream_schemas
         } else {
             let (fts_schema, vec_schema) = hybrid::query_schemas(&fts_results, &vec_results);
-            if fts_results.is_empty() && vec_results.is_empty() {
+            if both_empty {
                 (
                     Arc::new(arrow_schema::Schema::new_with_metadata(
                         fts_schema.fields().clone(),
@@ -2996,8 +3002,9 @@ impl VectorQuery {
         let mut vec_results = concat_batches(&vec_schema, vec_results.iter())?;
 
         // WAL-PK-FUSION: delete.
-        if let Some(pk_fusion) = &pk_fusion {
-            (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
+        if let Some(pk_fusion) = &mut pk_fusion {
+            (vec_results, fts_results) =
+                pk_fusion.stamp(vec_results, fts_results, &self.request.base.select)?;
         }
 
         let reranker = self
@@ -3252,7 +3259,7 @@ impl VectorQuery {
 
     async fn run_hybrid_output_schema(
         &self,
-        pk_fusion: Option<wal_fusion::PkFusion>,
+        mut pk_fusion: Option<wal_fusion::PkFusion>,
         options: QueryExecutionOptions,
     ) -> Result<SchemaRef> {
         let (fts_query, vector_query, row_id_alias) = self.hybrid_legs(pk_fusion.as_ref())?;
@@ -3267,8 +3274,9 @@ impl VectorQuery {
         let mut fts_results = RecordBatch::new_empty(fts_schema.clone());
         let mut vec_results = RecordBatch::new_empty(vec_schema.clone());
         // WAL-PK-FUSION: delete.
-        if let Some(pk_fusion) = &pk_fusion {
-            (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
+        if let Some(pk_fusion) = &mut pk_fusion {
+            (vec_results, fts_results) =
+                pk_fusion.stamp(vec_results, fts_results, &self.request.base.select)?;
         }
 
         let reranker = self
@@ -7561,6 +7569,57 @@ mod tests {
             .await
             .unwrap();
         concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_rte_hybrid_keeps_quoted_primary_key() {
+        let table = rank_window_table(&[(1, "apple", [0.0, 0.0]), (2, "pear", [1.0, 0.0])]).await;
+        table
+            .create_index(&["vector"], Index::IvfFlat(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+
+        let query = table
+            .query()
+            .full_text_search(
+                FullTextSearchQuery::new("apple".into())
+                    .with_column("text".into())
+                    .unwrap(),
+            )
+            .nearest_to(&[0.0_f32, 0.0])
+            .unwrap();
+        let quoted = query.clone().select(Select::columns(&["`id`", "text"]));
+        let planned = quoted.output_schema().await.unwrap();
+        let batch = collect_hybrid(quoted.clone()).await;
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 2]
+        );
+        assert_eq!(batch.schema().fields(), planned.fields());
+        assert!(batch.column_by_name(ROW_ID).is_none());
+
+        let empty = quoted.only_if("id < 0").execute().await.unwrap();
+        assert_eq!(empty.schema().fields(), planned.fields());
+        assert_eq!(
+            empty
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum::<usize>(),
+            0
+        );
+
+        let without_key = collect_hybrid(query.select(Select::columns(&["text"]))).await;
+        assert!(without_key.column_by_name("id").is_none());
     }
 
     /// The default RRF fusion must see more candidates than the page it

@@ -245,14 +245,32 @@ impl PkFusion {
 
     /// Give both legs a surrogate `_rowid` built from the key.
     pub(super) fn stamp(
-        &self,
+        &mut self,
         vector: RecordBatch,
         fts: RecordBatch,
+        select: &Select,
     ) -> Result<(RecordBatch, RecordBatch)> {
         // Vector first: `merge_results` concatenates in that order and keeps
         // the first occurrence, so first-seen ids preserve its tie break.
         let mut legs = [vector, fts];
         stamp_surrogate_row_ids(&mut legs, &self.columns)?;
+
+        // RTE can return a backtick-quoted key under its plain name, merging
+        // it with the injected key. Keep that column unless a leg returned
+        // the literal quoted name separately. Check before reranking, since
+        // a custom reranker can drop columns.
+        if let Select::Columns(names) = select {
+            for name in names {
+                if name.starts_with('`')
+                    && let Ok(parts) = lance_core::datatypes::parse_field_path(name)
+                    && let [key] = parts.as_slice()
+                    && let Some(index) = self.injected.iter().position(|(column, _)| column == key)
+                    && legs.iter().all(|leg| leg.column_by_name(name).is_none())
+                {
+                    self.injected.remove(index);
+                }
+            }
+        }
         let [vector, fts] = legs;
         Ok((vector, fts))
     }
@@ -486,6 +504,23 @@ mod tests {
     fn row_ids(batch: &RecordBatch) -> Vec<u64> {
         let ids: UInt64Array = downcast_array(batch.column_by_name(ROW_ID).unwrap());
         ids.values().to_vec()
+    }
+
+    #[test]
+    fn test_rte_hybrid_strips_injected_key_next_to_literal_quoted_name() {
+        let select = Select::columns(&["`id`"]);
+        let mut fusion = PkFusion::for_projection(&select, vec!["id".into()]);
+        let leg = batch(vec!["a", "b"], DIST_COL)
+            .try_with_column(
+                Field::new("`id`", DataType::Utf8, false),
+                Arc::new(StringArray::from(vec!["same", "same"])),
+            )
+            .unwrap();
+        let (stamped, _) = fusion.stamp(leg.clone(), leg, &select).unwrap();
+        assert_eq!(row_ids(&stamped), vec![0, 1]);
+        let stripped = fusion.strip(stamped).unwrap();
+        assert!(stripped.column_by_name("`id`").is_some());
+        assert!(stripped.column_by_name("id").is_none());
     }
 
     /// The same key in both legs has to land on the same id or the fusion will
