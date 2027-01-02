@@ -676,6 +676,7 @@
             "expanded": true,
             "pages": [
               "integrations/ai/agno",
+              "integrations/ai/automatio",
               "integrations/ai/hermes-agent",
               "integrations/ai/huggingface",
               "integrations/ai/langchain",
