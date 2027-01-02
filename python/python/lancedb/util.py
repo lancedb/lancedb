@@ -258,6 +258,18 @@ def _find_vector_columns(schema: pa.Schema, dim: Optional[int] = None) -> List[s
     return []
 
 
+def _has_several_vector_columns(schema: pa.Schema) -> bool:
+    def is_vector(data_type: pa.DataType) -> bool:
+        return is_vector_column(data_type) or _is_int8_vector_column(data_type)
+
+    columns = [
+        name
+        for field in schema
+        for name in _iter_vector_columns(field, [], None, is_vector)
+    ]
+    return len(columns) > 1
+
+
 def inf_vector_column_query(schema: pa.Schema, dim: Optional[int] = None) -> str:
     """
     Get the vector column name
@@ -565,6 +577,10 @@ def infer_vector_column_name(
 
     if schema is None:
         raise ValueError("schema is required to infer a vector column")
+    if query is None and _has_several_vector_columns(schema):
+        # A hybrid query gets its vector later. The builder then picks the column
+        # that matches the vector's dimension.
+        return None
     if (
         query_type == "auto"
         and isinstance(query, str)
