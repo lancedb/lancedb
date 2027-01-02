@@ -15,6 +15,7 @@ from .utils import (
     TEXT,
     MissingApiKeyError,
     _is_float32_coordinate,
+    _isolated_openai_client,
     retry_with_exponential_backoff,
 )
 
@@ -260,7 +261,8 @@ class TrustedRouterEmbeddings(TextEmbeddingFunction):
             raise MissingApiKeyError(
                 "Set TRUSTEDROUTER_API_KEY or provide api_key via a registry variable"
             )
-        return openai.OpenAI(
+        return _isolated_openai_client(
+            openai,
             base_url=TRUSTEDROUTER_BASE_URL,
             api_key=api_key,
             max_retries=0,

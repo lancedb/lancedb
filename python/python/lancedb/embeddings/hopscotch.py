@@ -15,6 +15,7 @@ from .utils import (
     TEXT,
     MissingApiKeyError,
     _is_float32_coordinate,
+    _isolated_openai_client,
     retry_with_exponential_backoff,
 )
 
@@ -253,6 +254,6 @@ class HopscotchEmbeddings(TextEmbeddingFunction):
             raise MissingApiKeyError(
                 "Set HOPSCOTCH_API_KEY or provide api_key via a registry variable"
             )
-        return openai.OpenAI(
-            base_url=HOPSCOTCH_BASE_URL, api_key=api_key, max_retries=0
+        return _isolated_openai_client(
+            openai, base_url=HOPSCOTCH_BASE_URL, api_key=api_key, max_retries=0
         )

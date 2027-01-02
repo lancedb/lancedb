@@ -87,6 +87,21 @@ AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
 
 
+def _isolated_openai_client(openai, **kwargs):
+    """Create an OpenAI SDK client for a host other than OpenAI.
+
+    The SDK also reads ``OPENAI_CUSTOM_HEADERS``, ``OPENAI_ORG_ID`` and
+    ``OPENAI_PROJECT_ID``. They belong to the user's OpenAI account, so drop them
+    and keep only the headers the provider sets itself.
+    """
+    client = openai.OpenAI(**kwargs)
+    client._custom_headers = dict(kwargs.get("default_headers") or {})
+    # Passing None to the constructor still reads the environment.
+    client.organization = None
+    client.project = None
+    return client
+
+
 def _is_float32_coordinate(value: object) -> bool:
     # Compare before casting so oversized JSON integers cannot overflow.
     return type(value) in (int, float) and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
