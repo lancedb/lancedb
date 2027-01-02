@@ -41,6 +41,8 @@ Polars has no JSON, UUID, tensor, map or `float16` types. `to_polars()` returns 
 
 A column created from a Polars `Enum` accepts strings outside its categories. With Polars 1.32 or later, `table.search().to_polars()` returns the column as `Categorical` if a result has a value outside the categories, and as `Enum` otherwise. If your code needs the `Enum` type or its category order, handle the other values first and then cast the column.
 
+Polars has no time zones for offsets that are not whole hours, such as `+05:30`. `to_polars()` returns these timestamps in UTC.
+
 ## Work with LazyFrames {#work-with-lazyframes}
 
 When you want to operate on the entire table (potentially larger than RAM), convert to a Polars `LazyFrame` so you can chain transformations without loading everything at once. This works for LanceDB Embedded tables only; with LanceDB Enterprise, `search(...).to_polars()` returns an eager DataFrame of query results.

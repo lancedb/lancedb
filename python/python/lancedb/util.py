@@ -1162,6 +1162,10 @@ def add_note(base_exception: BaseException, note: str):
         raise ValueError("Cannot add note to exception")
 
 
+# Polars reads these offsets as zones such as "Etc/GMT-5". It has none for "+05:30".
+_POLARS_OFFSET = re.compile(r"(\+(0\d|1[0-4])|-(0\d|1[0-2])):?00")
+
+
 def _polars_field(field: pa.Field) -> pa.Field:
     """Describe a column by types that Polars has.
 
@@ -1175,7 +1179,11 @@ def _polars_field(field: pa.Field) -> pa.Field:
     elif _field_extension_name(field) == "lance.json":
         # Tables store JSON as binary, but reads return it as text.
         data_type = pa.string()
-    if pa.types.is_struct(data_type):
+    if pa.types.is_timestamp(data_type):
+        offset = (data_type.tz or "").startswith(("+", "-"))
+        if offset and not _POLARS_OFFSET.fullmatch(data_type.tz):
+            data_type = pa.timestamp(data_type.unit, "UTC")
+    elif pa.types.is_struct(data_type):
         data_type = pa.struct([_polars_field(child) for child in data_type])
     elif pa.types.is_map(data_type):
         entry = pa.struct(
