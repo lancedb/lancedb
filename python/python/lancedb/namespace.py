@@ -783,6 +783,12 @@ def _supports_native_namespace(namespace_client_impl: str) -> bool:
     return namespace_client_impl in {"dir", "rest"}
 
 
+def _check_namespace_connection_open(inner: AsyncConnection) -> None:
+    # Custom existence checks bypass the Rust connection's closed-state check.
+    if not inner.is_open():
+        raise RuntimeError("Connection is closed")
+
+
 class LanceNamespaceDBConnection(DBConnection):
     """
     A LanceDB connection that uses a namespace for table management.
@@ -1482,6 +1488,7 @@ class LanceNamespaceDBConnection(DBConnection):
         """
         if self._route_pushdown_to_rust:
             return LOOP.run(self._inner.namespace_exists(namespace_id))
+        _check_namespace_connection_open(self._inner)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
             self._namespace_client.namespace_exists(request)
@@ -1507,6 +1514,7 @@ class LanceNamespaceDBConnection(DBConnection):
         """
         if self._route_pushdown_to_rust:
             return LOOP.run(self._inner.table_exists(table_id))
+        _check_namespace_connection_open(self._inner)
         request = TableExistsRequest(id=table_id)
         try:
             self._namespace_client.table_exists(request)
@@ -1770,9 +1778,10 @@ class AsyncLanceNamespaceDBConnection:
     def close(self) -> None:
         """Close the connection, releasing any underlying resources.
 
-        It is safe to call this method multiple times. Creating, opening, or
-        listing tables on a closed connection raises ``RuntimeError``. The
-        connection also closes when an ``async with`` block ends.
+        It is safe to call this method multiple times. The connection also closes
+        when an ``async with`` block ends. After closing, attempts to create, open
+        or list tables or to check whether a table or namespace exists raise
+        ``RuntimeError``.
 
         Examples
         --------
@@ -2277,6 +2286,7 @@ class AsyncLanceNamespaceDBConnection:
         """
         if self._route_pushdown_to_rust:
             return await self._inner.namespace_exists(namespace_id)
+        _check_namespace_connection_open(self._inner)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
             await asyncio.to_thread(self._namespace_client.namespace_exists, request)
@@ -2301,6 +2311,7 @@ class AsyncLanceNamespaceDBConnection:
         """
         if self._route_pushdown_to_rust:
             return await self._inner.table_exists(table_id)
+        _check_namespace_connection_open(self._inner)
         request = TableExistsRequest(id=table_id)
         try:
             await asyncio.to_thread(self._namespace_client.table_exists, request)

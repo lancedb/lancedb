@@ -107,6 +107,28 @@ async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
     assert len(threads) == 2 and get_ident() not in threads
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["table_exists", "namespace_exists"])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_closed_custom_namespace_rejects_existence_checks(method, use_async):
+    client = Mock(spec=LanceNamespace)
+    client.namespace_id.return_value = "closed-test"
+    if use_async:
+        db = lancedb.AsyncLanceNamespaceDBConnection(client)
+        async with db:
+            assert db.is_open()
+    else:
+        db = LanceNamespaceDBConnection(client)
+        db.close()
+
+    with pytest.raises(RuntimeError, match="Connection is closed"):
+        if use_async:
+            await getattr(db, method)(["events"])
+        else:
+            getattr(db, method)(["events"])
+    getattr(client, method).assert_not_called()
+
+
 def test_directory_namespace_exists(tmp_path):
     db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
     parent = ["existing"]
