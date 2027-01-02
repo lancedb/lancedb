@@ -3627,6 +3627,59 @@ def test_main_dataclass_keeps_markers_in_other_spellings(tmp_path):
     assert result.stdout.strip() == expected
 
 
+def test_main_class_in_a_branch_ships_its_own_source(tmp_path):
+    """`inspect.getsource` returns the first class of that name on older Pythons."""
+    script = tmp_path / "branches.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+
+            from lancedb import function
+
+            if False:
+                class Scale:
+                    def apply(self, value):
+                        return value + 1000
+            else:
+                class Scale:
+                    def apply(self, value):
+                        return value * 2
+
+            try:
+                import missing_accelerator
+            except ImportError:
+                class Offset:
+                    def apply(self, value):
+                        return value + 1
+
+
+            @function
+            def built(value: int) -> int:
+                return Offset().apply(Scale().apply(value))
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = json.loads(result.stdout)
+    assert expected == 15
+
+    (tmp_path / "user_function.py").write_text(source)
+    probe = "from user_function import built; print(built(7))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
 def test_main_postponed_dataclass_keeps_its_fields(tmp_path):
     """Dataclasses in the script already miss these markers, so they are fields."""
     script = tmp_path / "postponed.py"
