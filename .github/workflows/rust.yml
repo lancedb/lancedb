@@ -446,6 +446,9 @@ jobs:
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
           cargo build --profile ci --features aws,remote --tests --locked --target aarch64-pc-windows-msvc
       - name: Run tests
+        env:
+          # Match macOS ARM64's 8 MiB libtest stacks for unoptimized async tests.
+          RUST_MIN_STACK: "8388608"
         run: |
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
           # `--target` has to match the build step above. Without it cargo uses
