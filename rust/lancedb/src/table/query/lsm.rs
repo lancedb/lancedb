@@ -36,7 +36,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::scanner::{InMemoryMemTableRef, InMemoryMemTables};
 use lance::dataset::mem_wal::{
-    DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardSnapshot, ShardWriterConfig,
+    DatasetMemWalExt, LsmScanner, ReadOnlyRecoveryOptions, ShardManifestStore, ShardSnapshot,
+    ShardWriterConfig,
 };
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest};
 use uuid::Uuid;
@@ -45,7 +46,8 @@ use super::{NativeTable, selects_top_level};
 use crate::DistanceType;
 use crate::error::{Error, Result};
 use crate::expr::resolve_filter_expr;
-use crate::query::{DEFAULT_TOP_K, QueryFilter, Select, VectorQueryRequest};
+use crate::query::{DEFAULT_TOP_K, QueryFilter, QueryRequest, Select, VectorQueryRequest};
+use crate::table::merge::lsm::shard_writer_config_from_defaults;
 use crate::utils::default_vector_column;
 
 /// Over-fetch factor for the LSM vector/FTS arms. With the default of `1.0` a
@@ -137,28 +139,34 @@ pub(super) async fn create_lsm_plan(
     restore_projection(plan, &query, &pk_columns, ds_ref.schema())
 }
 
-/// Count currently live rows across base ∪ SSTables ∪ in-memory memtables that
-/// match `filter`.
+/// Count currently live rows across base ∪ SSTables ∪ in-memory memtables,
+/// restricted to those matching `filter` if one is given.
 ///
-/// Used by Embedded RTE deletes to report an exact `num_deleted_rows` count
-/// before writing tombstones. For single-column primary-key equality / `IN`
-/// filters, `LsmScanner::count_rows` automatically takes the direct
-/// `LsmPointLookupPlanner` path.
-pub async fn count_lsm_matching_rows(
+/// Used by `count_rows` on RTE tables, and by Embedded RTE deletes to report an
+/// exact `num_deleted_rows` count before writing tombstones. For single-column
+/// primary-key equality / `IN` filters, `LsmScanner::count_rows` automatically
+/// takes the direct `LsmPointLookupPlanner` path.
+pub async fn count_lsm_rows(
     table: &NativeTable,
     dataset: &Dataset,
     details: &MemWalIndexDetails,
-    pk_columns: &[String],
-    filter: &datafusion_expr::Expr,
+    filter: Option<QueryFilter>,
 ) -> Result<u64> {
+    let query = VectorQueryRequest::from_plain_query(QueryRequest {
+        filter,
+        ..Default::default()
+    });
+    reject_unsupported(&query)?;
+    let pk_columns = pk_columns(dataset)?;
     let (snapshots, in_memory) = build_read_context(table, dataset, details, &[]).await?;
-    let mut scanner = LsmScanner::new(Arc::new(dataset.clone()), snapshots, pk_columns.to_vec())
-        .with_mem_wal_dir_id(&details.dir_id);
-    for (shard_id, memtables) in in_memory {
-        scanner = scanner.with_in_memory_memtables(shard_id, memtables);
-    }
-    let resolved = resolve_filter_expr(filter, dataset.schema())?;
-    scanner = scanner.filter_expr(resolved);
+    let scanner = base_scanner(
+        dataset,
+        &details.dir_id,
+        &query,
+        pk_columns,
+        snapshots,
+        in_memory,
+    )?;
     Ok(scanner.count_rows().await?)
 }
 
@@ -361,62 +369,148 @@ async fn build_read_context(
         ));
     }
 
-    let mut snapshots: Vec<ShardSnapshot> = if shard_ids.is_empty() {
-        Vec::new()
-    } else {
-        // Use the dataset's own object store (not `ObjectStore::from_uri`, which
-        // builds a fresh registry and would miss `memory://` and custom-registered
-        // stores). The base path matches `list_mem_wal_latest_shard_ids`.
-        let store = dataset.storage(None).await?;
-        let base_path = dataset.branch_location().path;
-        let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
-        let io_parallelism = store.io_parallelism();
+    if wal_only {
+        let snapshots: Vec<ShardSnapshot> = if shard_ids.is_empty() {
+            Vec::new()
+        } else {
+            // Use the dataset's own object store (not `ObjectStore::from_uri`, which
+            // builds a fresh registry and would miss `memory://` and custom-registered
+            // stores). The base path matches `list_mem_wal_latest_shard_ids`.
+            let store = dataset.storage(None).await?;
+            let base_path = dataset.branch_location().path;
+            let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+            let io_parallelism = store.io_parallelism();
 
-        // `.buffered` keeps snapshot order and first-error order aligned with
-        // the sorted shard ID list while bounding concurrent shard fetches.
-        stream::iter(shard_ids)
-            .map(|shard_id| {
-                let store = store.clone();
-                let base_path = &base_path;
-                let dir_id = &details.dir_id;
-                let exclude = &exclude;
-                async move {
-                    let manifest_store = ShardManifestStore::new(
-                        store,
-                        base_path,
-                        dir_id,
-                        shard_id,
-                        scan_batch_size,
-                    );
-                    let manifest = manifest_store.latest().await?;
-                    Ok::<_, Error>(manifest.map(|m| snapshot_from_manifest(shard_id, &m, exclude)))
-                }
-            })
-            .buffered(io_parallelism)
-            .try_collect::<Vec<_>>()
-            .await?
-            .into_iter()
-            .flatten()
-            .collect()
-    };
+            // `.buffered` keeps snapshot order and first-error order aligned with
+            // the sorted shard ID list while bounding concurrent shard fetches.
+            stream::iter(shard_ids)
+                .map(|shard_id| {
+                    let store = store.clone();
+                    let base_path = &base_path;
+                    let dir_id = &details.dir_id;
+                    let exclude = &exclude;
+                    async move {
+                        let manifest_store = ShardManifestStore::new(
+                            store,
+                            base_path,
+                            dir_id,
+                            shard_id,
+                            scan_batch_size,
+                        );
+                        let manifest = manifest_store.latest().await?;
+                        Ok::<_, Error>(
+                            manifest.map(|m| snapshot_from_manifest(shard_id, &m, exclude)),
+                        )
+                    }
+                })
+                .buffered(io_parallelism)
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        return Ok((snapshots, in_memory));
+    }
 
-    // Overlay the live writer only after the on-disk reads have finished.
-    if !wal_only
-        && let Some((id, manifest, memtables)) = writer.read_snapshot(&details.dir_id).await?
-    {
-        if let Some(manifest) = manifest {
-            let snapshot = snapshot_from_manifest(id, &manifest, &exclude);
-            match snapshots.binary_search_by_key(&id, |s| s.shard_id) {
-                Ok(i) => snapshots[i] = snapshot,
-                Err(i) => snapshots.insert(i, snapshot),
+    let writer_config = shard_writer_config_from_defaults(&details.writer_config_defaults);
+    let table_budget = writer_config.max_unflushed_memtable_bytes;
+    let recovery_options = ReadOnlyRecoveryOptions::default()
+        .with_mem_index_registry(table.mem_index_registry())
+        .with_writer_options(writer_config.into())
+        .with_max_resident_bytes(table_budget);
+
+    // Unified live-shard selection and pre-recovery validation: if the cached
+    // writer has not observed peer fencing, skip redundant storage WAL replay
+    // for its shard (sampling and validating it in `read_snapshot` below); if
+    // peer fencing was already observed, validate fallback eligibility strictly
+    // before including the shard in storage recovery.
+    let skipped_live_shard = writer
+        .select_live_shard_for_read(&details.dir_id)
+        .await?
+        .filter(|id| shard_ids.binary_search(id).is_ok());
+
+    let shards_to_recover: Vec<Uuid> = shard_ids
+        .iter()
+        .copied()
+        .filter(|id| skipped_live_shard != Some(*id))
+        .collect();
+
+    let mut snapshots: Vec<ShardSnapshot> = Vec::with_capacity(shard_ids.len());
+    let mut used_bytes: usize = 0;
+    if !shards_to_recover.is_empty() {
+        let recovered = dataset
+            .recover_mem_wal_shards_read_only(&shards_to_recover, recovery_options.clone())
+            .await?;
+        for rec in recovered {
+            used_bytes = used_bytes.saturating_add(rec.resident_bytes());
+            let shard_id = rec.manifest.shard_id;
+            upsert_snapshot(
+                &mut snapshots,
+                snapshot_from_manifest(shard_id, &rec.manifest, &exclude),
+            );
+            if let Some(mem) = rec.in_memory {
+                in_memory.insert(shard_id, mem);
             }
-        }
-        if let Some(memtables) = memtables {
-            in_memory.insert(id, memtables);
         }
     }
 
+    // Always sample the cached writer after storage recovery so any
+    // `check_replaced` error surfaces and a newer live state wins over disk.
+    let mut live_supplied_skipped_manifest = false;
+    if let Some((id, manifest, memtables)) = writer.read_snapshot(&details.dir_id).await? {
+        if let Some(manifest) = manifest {
+            if skipped_live_shard == Some(id) {
+                live_supplied_skipped_manifest = true;
+            }
+            upsert_snapshot(
+                &mut snapshots,
+                snapshot_from_manifest(id, &manifest, &exclude),
+            );
+        }
+        match memtables {
+            Some(memtables) => {
+                in_memory.insert(id, memtables);
+            }
+            None => {
+                in_memory.remove(&id);
+            }
+        }
+    }
+
+    // If we skipped a shard expecting the live writer to supply it, and that
+    // writer closed, was peer-fenced, or switched to a different shard before
+    // `read_snapshot`, recover the skipped shard read-only under the remaining
+    // table budget, then run a final post-recovery poison check before returning.
+    if let Some(skipped_id) = skipped_live_shard
+        && !live_supplied_skipped_manifest
+    {
+        if let Some(rec) = dataset
+            .recover_mem_wal_shard_read_only(
+                skipped_id,
+                recovery_options.with_max_resident_bytes(table_budget.saturating_sub(used_bytes)),
+            )
+            .await?
+        {
+            upsert_snapshot(
+                &mut snapshots,
+                snapshot_from_manifest(skipped_id, &rec.manifest, &exclude),
+            );
+            if let Some(mem) = rec.in_memory {
+                in_memory.entry(skipped_id).or_insert(mem);
+            }
+        }
+        writer.check_post_recovery_poison(&details.dir_id).await?;
+    }
+
     Ok((snapshots, in_memory))
+}
+
+fn upsert_snapshot(snapshots: &mut Vec<ShardSnapshot>, snapshot: ShardSnapshot) {
+    match snapshots.binary_search_by_key(&snapshot.shard_id, |s| s.shard_id) {
+        Ok(i) => snapshots[i] = snapshot,
+        Err(i) => snapshots.insert(i, snapshot),
+    }
 }
 
 /// Convert a shard manifest into a read snapshot (current + not-yet-compacted
@@ -1211,6 +1305,77 @@ mod tests {
             let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
             assert_eq!(rows, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn count_rows_includes_rows_that_are_not_in_the_base_table() {
+        use arrow_array::{RecordBatch, RecordBatchIterator, record_batch};
+        use arrow_schema::Field;
+
+        use crate::Table;
+        use crate::connect;
+        use crate::table::RTEWriteSpec;
+
+        async fn check(table: &Table, stage: &str, total: usize, with_v_1: usize) {
+            let filter = || Some("v = 1".to_string());
+            assert_eq!(table.count_rows(None).await.unwrap(), total, "{stage}");
+            assert_eq!(
+                table.count_rows(filter()).await.unwrap(),
+                with_v_1,
+                "{stage}"
+            );
+            // The data loader plans on the base table, which still has 3 rows.
+            assert_eq!(
+                table.count_base_rows(None, None).await.unwrap(),
+                3,
+                "{stage}"
+            );
+            let base = table.count_base_rows(filter(), None).await.unwrap();
+            assert_eq!(base, 3, "{stage}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        // The primary key column must not be nullable.
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let batch = record_batch!(("id", Int32, [1, 2, 3]), ("v", Int32, [1, 1, 1])).unwrap();
+        let batch = RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        check(&table, "nothing written", 3, 3).await;
+
+        // 3 replaces a base row, 4 and 5 are new.
+        let batch = record_batch!(("id", Int32, [3, 4, 5]), ("v", Int32, [2, 2, 1])).unwrap();
+        let schema = batch.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+            .await
+            .unwrap();
+        check(&table, "upsert", 5, 3).await;
+
+        table.delete("id IN (1, 4)").await.unwrap();
+        check(&table, "delete", 3, 2).await;
+
+        table.close_rte_writers().await.unwrap();
+        check(&table, "flushed", 3, 2).await;
+
+        // A checked-out version has only the base rows.
+        let version = table.version().await.unwrap();
+        table.checkout(version).await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+        let filter = Some("v = 1".to_string());
+        assert_eq!(table.count_rows(filter).await.unwrap(), 3);
     }
 
     #[tokio::test]

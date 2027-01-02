@@ -600,15 +600,18 @@ async fn test_primary_key_rejects_concurrent_checkout_during_refresh() {
     assert_eq!(other.version().await.unwrap(), 2);
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn test_writable_dataset_and_writes_after_drop_and_recreate() {
+async fn test_writable_dataset_and_writes_after_drop_and_recreate(
+    #[values(true, false)] checks_every_read: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let conn1 = connect(uri)
-        .read_consistency_interval(Duration::ZERO)
-        .execute()
-        .await
-        .unwrap();
+    let mut conn1 = connect(uri);
+    if checks_every_read {
+        conn1 = conn1.read_consistency_interval(Duration::ZERO);
+    }
+    let conn1 = conn1.execute().await.unwrap();
     let conn2 = connect(uri)
         .read_consistency_interval(Duration::ZERO)
         .execute()
@@ -627,16 +630,14 @@ async fn test_writable_dataset_and_writes_after_drop_and_recreate() {
     let recreated = record_batch!(("id", Int32, [10, 20, 30]), ("val", Int32, [1, 2, 3])).unwrap();
     conn2.create_table("t", recreated).execute().await.unwrap();
 
-    assert_eq!(
-        t1.dataset()
-            .unwrap()
-            .writable_dataset()
-            .await
-            .unwrap()
-            .version()
-            .version,
-        1
-    );
+    if !checks_every_read {
+        t1.checkout_latest().await.unwrap();
+    }
+    let dataset = t1.dataset().unwrap();
+    let writable = dataset.writable_dataset().await.unwrap();
+    assert_eq!(writable.version().version, 1);
+    let snapshot = dataset.new_snapshot(None).await.unwrap();
+    assert_eq!(snapshot.get().await.unwrap().version().version, 1);
 
     t1.delete("id = 10").await.unwrap();
     t1.update()

@@ -121,6 +121,84 @@ def _normalize_blob_range_requests(
     return normalized
 
 
+_BLOB_DESCRIPTOR_REQUIRED_FIELDS = frozenset(
+    {"kind", "position", "size", "blob_id", "blob_uri"}
+)
+_BLOB_DESCRIPTOR_OPTIONAL_FIELDS = frozenset({"_lance_row_id", "source"})
+_BLOB_DESCRIPTOR_ALLOWED_FIELDS = (
+    _BLOB_DESCRIPTOR_REQUIRED_FIELDS | _BLOB_DESCRIPTOR_OPTIONAL_FIELDS
+)
+_BLOB_DESCRIPTOR_ERROR = (
+    "Blob query descriptors cannot be used as Blob values or written to a blob column. "
+    "Read blob payloads with blob_mode='bytes' (or open_blob_files() for lazy "
+    "handles), or use to_arrow()/to_list() for descriptors."
+)
+
+
+def _is_blob_descriptor_int(value: object) -> bool:
+    if value is None:
+        return True
+    if _is_bool_like(value):
+        return False
+    if isinstance(value, int):
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, np.integer)
+
+
+def _is_blob_descriptor_dict(value: object) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    keys = set(value.keys())
+    if not (
+        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= keys <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
+    ):
+        return False
+    return (
+        all(
+            _is_blob_descriptor_int(value[name])
+            for name in ("kind", "position", "size", "blob_id")
+        )
+        and (value["blob_uri"] is None or isinstance(value["blob_uri"], str))
+        and (
+            "_lance_row_id" not in value
+            or _is_blob_descriptor_int(value["_lance_row_id"])
+        )
+        and (
+            "source" not in value
+            or value["source"] is None
+            or isinstance(value["source"], Mapping)
+        )
+    )
+
+
+def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
+    if not pa.types.is_struct(data_type):
+        return False
+    names = set(struct_field_names(data_type))
+    if not (
+        _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
+    ):
+        return False
+    validators = {
+        "kind": pa.types.is_integer,
+        "position": pa.types.is_integer,
+        "size": pa.types.is_integer,
+        "blob_id": pa.types.is_integer,
+        "blob_uri": lambda dt: (
+            pa.types.is_string(dt)
+            or pa.types.is_large_string(dt)
+            or pa.types.is_string_view(dt)
+        ),
+        "_lance_row_id": pa.types.is_integer,
+        "source": pa.types.is_struct,
+    }
+    return all(
+        pa.types.is_null(field.type) or validators[field.name](field.type)
+        for field in data_type
+    )
+
+
 def _normalize_blob_descriptor(value):
     if isinstance(value, pa.Scalar):
         value = value.as_py()

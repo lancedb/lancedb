@@ -2640,6 +2640,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
+            derived_from_host_override: false,
         }
     );
     assert_eq!(
@@ -2647,6 +2648,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "https://example.com:10026".to_string(),
             tls: true,
+            derived_from_host_override: false,
         }
     );
     assert_eq!(
@@ -2654,6 +2656,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "http://[::1]:10025".to_string(),
             tls: false,
+            derived_from_host_override: false,
         }
     );
     assert_eq!(
@@ -2661,6 +2664,7 @@ fn normalizes_supported_uris() {
         SqlTarget {
             uri: "https://example.com:443".to_string(),
             tls: true,
+            derived_from_host_override: false,
         }
     );
 }
@@ -2672,6 +2676,7 @@ fn derives_plaintext_endpoint_from_host_override() {
         SqlTarget {
             uri: "http://localhost:10025".to_string(),
             tls: false,
+            derived_from_host_override: true,
         }
     );
     assert_eq!(
@@ -2679,6 +2684,7 @@ fn derives_plaintext_endpoint_from_host_override() {
         SqlTarget {
             uri: "http://localhost:81".to_string(),
             tls: false,
+            derived_from_host_override: true,
         }
     );
 }
@@ -2688,7 +2694,21 @@ fn rejects_unsafe_or_ambiguous_endpoints() {
     assert!(normalize_sql_host_override("ftp://localhost").is_err());
     assert!(normalize_sql_host_override("grpc://user@localhost").is_err());
     assert!(normalize_sql_host_override("grpc://localhost/path").is_err());
-    assert!(resolve_sql_host_override(Some("https://localhost"), None, "").is_err());
+    for host_override in [
+        None,
+        Some("https://localhost"),
+        Some("http://localhost:65535"),
+    ] {
+        let error = resolve_sql_host_override(host_override, None, "").unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("Flight SQL"), "{message}");
+        assert!(
+            message.contains("sql_host_override is required"),
+            "{message}"
+        );
+        assert!(!message.contains("Public SQL"), "{message}");
+    }
 }
 
 #[test]
@@ -3521,6 +3541,11 @@ async fn function_creation_and_description_use_sql_query_handles() {
                 "packages": []
             }
         });
+        let inline_timeout = defer.then_some(90_u32);
+        if let Some(seconds) = inline_timeout {
+            request_json["inline_init_timeout_seconds"] = seconds.into();
+            version_json["inline_init_timeout_seconds"] = seconds.into();
+        }
         if with_models {
             let models = serde_json::json!([{
                 "repo": "sentence-transformers/all-MiniLM-L6-v2",
@@ -3594,7 +3619,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         let job = if let Some(checkout) = checkout {
             db.create_checkout_function_async(request, &["team".into()], options, checkout)
                 .await
-        } else if options.error_classification.is_some() {
+        } else if options != crate::function::FunctionRegistrationOptions::default() {
             db.create_function_async_with_options(request, &["team".into()], options)
                 .await
         } else {
@@ -3613,6 +3638,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(created.total_gpu_count(), Some(0));
         assert_eq!(created.max_concurrency(), Some(4));
         assert_eq!(created.row_timeout_seconds(), Some(8.0));
+        assert_eq!(created.inline_init_timeout_seconds(), inline_timeout);
         assert_eq!(created.result_stability(), Some("input_and_context"));
         assert_eq!(created.runtime().unwrap().kind(), "python");
         assert_eq!(
@@ -3647,6 +3673,10 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(created_json["batch_size"], 12);
         assert_eq!(created_json["max_concurrency"], 4);
         assert_eq!(created_json["row_timeout_seconds"], 8.0);
+        assert_eq!(
+            created_json.get("inline_init_timeout_seconds"),
+            version_json.get("inline_init_timeout_seconds")
+        );
         assert_eq!(created_json["result_stability"], "input_and_context");
         assert_eq!(
             created_json["resolved_environment"]["packages"][0]["version"],
@@ -3678,6 +3708,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(described.batch_size(), Some(12));
         assert_eq!(described.max_concurrency(), Some(4));
         assert_eq!(described.row_timeout_seconds(), Some(8.0));
+        assert_eq!(described.inline_init_timeout_seconds(), inline_timeout);
         assert_eq!(described.result_stability(), Some("input_and_context"));
         assert_eq!(described.runtime().unwrap().kind(), "python");
         assert_eq!(described.requested_index_url(), Some(requested_index_url));
@@ -3723,6 +3754,10 @@ async fn function_creation_and_description_use_sql_query_handles() {
         assert_eq!(listed.items[0].batch_size(), Some(12));
         assert_eq!(listed.items[0].max_concurrency(), Some(4));
         assert_eq!(listed.items[0].row_timeout_seconds(), Some(8.0));
+        assert_eq!(
+            listed.items[0].inline_init_timeout_seconds(),
+            inline_timeout
+        );
         assert_eq!(
             listed.items[0].result_stability(),
             Some("input_and_context")
@@ -3818,6 +3853,21 @@ async fn function_creation_rejects_invalid_execution_controls_before_sql() {
         panic!("unexpected REST request: {}", request.url().path());
     })
     .with_sql_client(client.clone());
+
+    for timeout in [0, 1201] {
+        let request = crate::function::FunctionRegistrationRequest::from_json(REQUEST).unwrap();
+        let options = crate::function::FunctionRegistrationOptions {
+            inline_init_timeout_seconds: Some(timeout),
+            ..Default::default()
+        };
+        let error = db
+            .create_function_async_with_options(request, &[], options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { message } if message.contains("inline_init_timeout_seconds"))
+        );
+    }
 
     for timeout in [f64::NAN, f64::INFINITY, -1.0] {
         let mut request = crate::function::FunctionRegistrationRequest::from_json(REQUEST).unwrap();
@@ -6000,7 +6050,17 @@ async fn check_sql_connection_requires_a_reply_from_the_server() {
         "{:?}",
         started.elapsed()
     );
-    assert!(error.to_string().contains("sent no reply"), "{error}");
+    let error_message = error.to_string();
+    assert!(error_message.contains("sent no reply"), "{error_message}");
+    assert!(
+        error_message.contains(&format!("http://{silent}")),
+        "{error_message}"
+    );
+    assert!(error_message.contains("Flight SQL"), "{error_message}");
+    assert!(
+        error_message.contains("from sql_host_override"),
+        "{error_message}"
+    );
     accept.abort();
 
     // A live server passes even though it does not implement ListActions.
@@ -6026,4 +6086,218 @@ async fn check_sql_connection_requires_a_reply_from_the_server() {
         .unwrap();
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sql_endpoint_connect_failure_names_attempted_uri_and_override() {
+    // Bind without listening so another process cannot claim the port while
+    // connecting fails immediately (refused) or times out on platforms that drop.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let sql_port = reserved.local_addr().unwrap().port();
+    let rest_port = sql_port - 1;
+    let expected_uri = format!("http://127.0.0.1:{sql_port}");
+
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let derived_client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        None,
+        config.clone(),
+    );
+    let error = derived_client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Runtime { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+
+    let explicit_client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        Some(format!("grpc://127.0.0.1:{sql_port}")),
+        config,
+    );
+    let error = explicit_client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Runtime { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("from sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+}
+
+#[tokio::test]
+async fn execute_query_silent_listener_timeout_names_derived_endpoint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sql_port = listener.local_addr().unwrap().port();
+    let rest_port = sql_port - 1;
+    let expected_uri = format!("http://127.0.0.1:{sql_port}");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_task = accepts.clone();
+    let accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            read_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        None,
+        config,
+    );
+    let error = client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    accept.abort();
+
+    assert!(matches!(error, Error::Runtime { .. }), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("SQL query submission timed out"),
+        "{message}"
+    );
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn execute_query_non_grpc_listener_names_derived_endpoint_without_altering_server_status() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sql_port = listener.local_addr().unwrap().port();
+    let rest_port = sql_port - 1;
+    let expected_uri = format!("http://127.0.0.1:{sql_port}");
+    // Keep accepting connections until aborted so a reconnect after the initial
+    // HTTP/2 handshake failure still hits the non-gRPC listener rather than an
+    // unbound port (whose loopback SYN retry can outlast read_timeout on Windows).
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut preface = [0u8; 64];
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), socket.read(&mut preface)).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = socket.shutdown().await;
+            held.push(socket);
+        }
+    });
+
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = SqlClient::new(
+        "smoke".into(),
+        None,
+        "test-key".into(),
+        Some(format!("http://127.0.0.1:{rest_port}")),
+        None,
+        config,
+    );
+    let error = client
+        .execute(ExecuteQueryRequest::new(
+            "CREATE DATABASE IF NOT EXISTS smoke",
+        ))
+        .await
+        .unwrap_err();
+    server.abort();
+
+    assert!(matches!(error, Error::Sql { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&expected_uri), "{message}");
+    assert!(message.contains("Flight SQL"), "{message}");
+    assert!(message.contains("sql_host_override"), "{message}");
+    assert!(!message.contains("Public SQL"), "{message}");
+
+    // Negative control: server-sent gRPC status has no local error source and
+    // must not gain endpoint connection hints, whereas a sourced client status does.
+    let target = SqlTarget {
+        uri: expected_uri.clone(),
+        tls: false,
+        derived_from_host_override: true,
+    };
+    let sourced_status = tonic::Status::from_error(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "invalid HTTP/2 frame",
+    )));
+    let enriched = sql_connection_status_error("req-0", &sourced_status, &target, "");
+    let enriched_message = enriched.to_string();
+    assert!(
+        enriched_message.contains(&expected_uri),
+        "{enriched_message}"
+    );
+    assert!(
+        enriched_message.contains("Flight SQL"),
+        "{enriched_message}"
+    );
+    assert!(
+        enriched_message.contains("sql_host_override"),
+        "{enriched_message}"
+    );
+
+    let server_status = tonic::Status::unavailable("server overloaded");
+    let preserved = sql_connection_status_error("req-1", &server_status, &target, "");
+    let preserved_message = preserved.to_string();
+    assert!(
+        preserved_message.contains("server overloaded"),
+        "{preserved_message}"
+    );
+    assert!(
+        !preserved_message.contains("Attempted Flight SQL endpoint"),
+        "{preserved_message}"
+    );
+    assert!(
+        !preserved_message.contains("sql_host_override"),
+        "{preserved_message}"
+    );
 }

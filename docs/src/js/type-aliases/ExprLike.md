@@ -12,7 +12,8 @@ type ExprLike:
   | string
   | number
   | bigint
-  | boolean;
+  | boolean
+  | Date;
 ```
 
 Values accepted by expression operators.

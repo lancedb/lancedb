@@ -38,6 +38,7 @@ import {
   isMultiVector,
   makeEmptyTable,
   tableFromIPC,
+  unpackQueryVectors,
 } from "./arrow";
 
 import {
@@ -236,6 +237,7 @@ import {
   RecordBatchIterator,
   TakeQuery,
   VectorQuery,
+  closeNativeBatches,
   createAutoQuery,
   createEmbeddingQuery,
   instanceOfFullTextQuery,
@@ -1279,9 +1281,15 @@ export abstract class Table {
   /**
    * Search the table with a given query vector.
    *
-   * This is a convenience method for preparing a vector query and
-   * is the same thing as calling `nearestTo` on the builder returned
-   * by `query`.  @see {@link Query#nearestTo} for more details.
+   * This is a convenience method for preparing a vector query. For a single
+   * vector, it is the same thing as calling `nearestTo` on the builder
+   * returned by `query`.
+   *
+   * The vector can come from a row that a query returned, such as
+   * `row.vector`. A multivector row and an array of row vectors work too.
+   * A multivector row that mixes vectors and nulls is refused.
+   *
+   * @see {@link Query#nearestTo} for more details.
    */
   abstract vectorSearch(vector: IntoVector | MultiVector): VectorQuery;
   /**
@@ -1859,6 +1867,11 @@ export abstract class Table {
    *
    * The table will be set back into standard mode, and will track the latest
    * version of the table.
+   *
+   * In LanceDB Embedded, if the table was dropped and created again at the same
+   * path, the handle can move to the new table, whose version can be lower. It
+   * can also miss the new table, because this compares commit times. Open the
+   * table again before writing to it.
    */
   abstract checkoutLatest(): Promise<void>;
 
@@ -2548,9 +2561,8 @@ export class LocalTable extends Table {
     requests: readonly BlobRangeRequest[],
     options?: BlobReadOptions,
   ): Promise<(Buffer | null)[]> {
-    const rowIds = rowIdsToBigInts(requests.map((request) => request.rowId));
-    const ranges = requests.map((request, i) => ({
-      rowId: rowIds[i],
+    const ranges = requests.map((request) => ({
+      rowId: rowIdToBigInt(request.rowId),
       offset: request.offset,
       length: request.length,
     }));
@@ -2689,15 +2701,16 @@ export class LocalTable extends Table {
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
-    if (isMultiVector(vector)) {
-      let query = this.query().nearestTo(vector[0]);
-      for (const v of vector.slice(1)) {
+    const unpacked = unpackQueryVectors(vector);
+    if (isMultiVector(unpacked)) {
+      let query = this.query().nearestTo(unpacked[0]);
+      for (const v of unpacked.slice(1)) {
         query = query.addQueryVector(v);
       }
       return query;
     }
 
-    return this.query().nearestTo(vector);
+    return this.query().nearestTo(unpacked);
   }
 
   // TODO: Support BatchUDF
@@ -3751,8 +3764,13 @@ class TableDeltaReaderImpl implements TableDeltaReader {
 
   async #release(): Promise<void> {
     const iterator = this.#iterator;
+    const setup = this.#setup;
     this.#iterator = undefined;
     this.#setup = undefined;
+    if (iterator === undefined && setup !== undefined) {
+      // `schema()` opened the stream, but no batch was read.
+      await closeNativeBatches(setup);
+    }
     if (iterator?.return !== undefined) {
       try {
         await iterator.return();
@@ -3964,21 +3982,23 @@ function toBlobFiles(
 }
 
 function rowIdsToBigInts(rowIds: readonly (bigint | number)[]): bigint[] {
-  return rowIds.map((id) => {
-    if (typeof id === "bigint") {
-      return id;
-    }
-    if (!Number.isInteger(id)) {
-      throw new Error("Row id must be an integer (or bigint)");
-    }
-    if (id < 0) {
-      throw new Error("Row id cannot be negative");
-    }
-    if (!Number.isSafeInteger(id)) {
-      throw new Error("Row id is too large for number; use bigint instead");
-    }
-    return BigInt(id);
-  });
+  return rowIds.map(rowIdToBigInt);
+}
+
+function rowIdToBigInt(id: bigint | number): bigint {
+  if (typeof id === "bigint") {
+    return id;
+  }
+  if (!Number.isInteger(id)) {
+    throw new Error("Row id must be an integer (or bigint)");
+  }
+  if (id < 0) {
+    throw new Error("Row id cannot be negative");
+  }
+  if (!Number.isSafeInteger(id)) {
+    throw new Error("Row id is too large for number; use bigint instead");
+  }
+  return BigInt(id);
 }
 
 function validateIndexOptions(options?: OptimizeIndicesOptions): void {

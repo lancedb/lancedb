@@ -506,7 +506,7 @@ impl NativeStagedWrite {
         let paths: Vec<_> = self
             .journal
             .store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await?;
@@ -582,7 +582,7 @@ impl NativeStagedWrite {
                     .take(data_path.parts_count() - 1)
                     .collect();
                 let blobs = parent.join(stem);
-                let mut blob_paths = store.list_objects(Some(&blobs));
+                let mut blob_paths = store.list(Some(&blobs));
                 while let Some(blob) = blob_paths.try_next().await? {
                     delete_if_present(&store, &blob.location).await?;
                 }

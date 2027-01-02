@@ -480,6 +480,7 @@
               "training/data-loading",
               "training/training-cache",
               "training/permutation",
+              "training/custom-samplers",
               "training/observability",
               "training/distributed-training",
               "training/checkpointing",
@@ -637,6 +638,7 @@
               "integrations/embedding/openai",
               "integrations/embedding/openclip",
               "integrations/embedding/sentence-transformers",
+              "integrations/embedding/trustedrouter",
               "integrations/embedding/voyageai",
               "integrations/embedding/superlinked"
             ]

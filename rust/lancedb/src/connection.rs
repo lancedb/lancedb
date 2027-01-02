@@ -2629,6 +2629,15 @@ impl ConnectNamespaceBuilder {
     /// the result. For example, `when_not_matched_by_source_delete` can delete
     /// a row whose match appears in another call.
     ///
+    /// A write can be committed even though it returns an error, for example when
+    /// the reply is lost. After such an error the table handle tries for up to 10
+    /// seconds to move to the latest version, so [`crate::Table::version`],
+    /// [`crate::Table::schema`], [`crate::Table::list_indices`] and reads can
+    /// show the write. The refresh can fail too, and it does not show whose write
+    /// was committed. Dropping the future of a write skips the refresh. Call
+    /// [`crate::Table::checkout_latest`] and check the affected rows or indexes
+    /// before writing again.
+    ///
     /// Queries with a nonempty `order_by` or a dynamic projection
     /// (`Select::dynamic`) run in Embedded. This also applies to vector and
     /// full-text searches with `disable_scoring_autoprojection` set.

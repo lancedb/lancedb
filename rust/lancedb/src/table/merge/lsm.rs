@@ -16,9 +16,10 @@
 //! time; its writer is cached in the [`ShardWriterCache`] held alongside the
 //! dataset, and [`close_rte_writers`] closes it.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -29,20 +30,25 @@ use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion_physical_plan::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
+use lance::dataset::mem_wal::scanner::InMemoryMemTables;
+use lance::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, ShardManifestStore, ShardWriter, ShardWriterConfig, WalTailer,
     evaluate_sharding_spec, validate_maintained_indexes_with,
 };
 use lance::index::DatasetIndexExt;
 use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
-use lance_core::datatypes::Schema as LanceSchema;
-use lance_index::mem_wal::{MemWalIndexDetails, ShardingField, ShardingSpec};
+use lance_core::FenceReason;
+use lance_core::datatypes::{Schema as LanceSchema, SchemaCompareOptions};
+use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
+use lance_io::storage::{Path as ObjectPath, Storage};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::index::IndexConfig;
+use crate::table::dataset::DatasetConsistencyWrapper;
 use crate::table::delete::DeleteResult;
 use crate::table::merge::{MergeInsertBuilder, MergeResult};
 use crate::table::{BaseTable, NativeTable, RTEWriteSpec};
@@ -71,6 +77,140 @@ const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_52
 // =============================================================================
 // enable_rte
 // =============================================================================
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook fired after `enable_rte` validates its pinned snapshot and
+    /// before `InitializeMemWalBuilder::execute` commits `__lance_mem_wal`.
+    pub(crate) static BEFORE_ENABLE_RTE_COMMIT_HOOK: (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
+}
+
+/// Validate computed / Function columns before installing an [`RTEWriteSpec`].
+///
+/// Unregistered SQL computed columns (`ComputedColumnKind::Sql`) and unknown
+/// future kinds remain refused. Registered Function columns
+/// (`ComputedColumnKind::Function`) are admitted only when nullable, outside
+/// the unenforced primary key and shard key (resolved through Lance's path /
+/// backtick ancestry rules), and backed by strictly valid Function metadata
+/// including physical assignment columns and persisted `output_schema`.
+fn validate_computed_columns_for_rte(
+    dataset: &Dataset,
+    schema: &ArrowSchema,
+    spec: &RTEWriteSpec,
+) -> Result<()> {
+    use crate::table::computed_columns::{
+        COMPUTED_COLUMN_META_KEY, ComputedColumnKind, FUNCTION_BINDINGS_META_KEY,
+        computed_column_from_field, computed_columns, ensure_rte_function_metadata,
+    };
+
+    let lance_schema = dataset.schema();
+    let declared = computed_columns(schema);
+    let has_function_metadata = schema.metadata().contains_key(FUNCTION_BINDINGS_META_KEY)
+        || declared
+            .iter()
+            .any(|col| matches!(col.kind, ComputedColumnKind::Function { .. }));
+
+    // Collect top-level names of all unenforced primary-key fields (including
+    // root ancestors if a key path is nested).
+    let mut pk_roots = HashSet::<&str>::new();
+    for pk_field in lance_schema.unenforced_primary_key() {
+        pk_roots.insert(pk_field.name.as_str());
+        if let Some(ancestry) = lance_schema.field_ancestry_by_id(pk_field.id)
+            && let Some(root) = ancestry.first()
+        {
+            pk_roots.insert(root.name.as_str());
+        }
+    }
+
+    for col in &declared {
+        match &col.kind {
+            ComputedColumnKind::Function { .. } => {
+                let field = schema
+                    .field_with_name(&col.name)
+                    .map_err(|_| Error::InvalidInput {
+                        message: format!(
+                            "an RTE write spec cannot find Function column '{}' in table schema",
+                            col.name
+                        ),
+                    })?;
+                if !field.is_nullable() {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "an RTE write spec requires Function column '{}' to be nullable",
+                            col.name
+                        ),
+                    });
+                }
+                if pk_roots.contains(col.name.as_str()) {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "an RTE write spec cannot use Function column '{}' in the unenforced primary key",
+                            col.name
+                        ),
+                    });
+                }
+            }
+            ComputedColumnKind::Sql { .. } => {
+                return Err(Error::NotSupported {
+                    message: "an RTE write spec cannot be installed on a table with computed \
+                              columns: rows in un-compacted tiers are invisible to refresh"
+                        .into(),
+                });
+            }
+            ComputedColumnKind::Unrecognized { kind } => {
+                return Err(Error::NotSupported {
+                    message: format!(
+                        "an RTE write spec cannot be installed on a table with unsupported \
+                         computed column '{}' (kind '{}')",
+                        col.name, kind
+                    ),
+                });
+            }
+        }
+    }
+
+    // Resolve shard column via Lance's exact field resolution (supports
+    // backtick-quoted names and nested struct paths) and refuse if the leaf
+    // field or any ancestor (including its top-level root) is computed/Function.
+    let shard_column = match spec {
+        RTEWriteSpec::Bucket { column, .. } | RTEWriteSpec::Identity { column, .. } => {
+            Some(column.as_str())
+        }
+        RTEWriteSpec::Unsharded { .. } => None,
+    };
+    if let Some(shard_col) = shard_column
+        && let Some(shard_field) = lance_schema.field(shard_col)
+    {
+        let ancestry = lance_schema.field_ancestry_by_id(shard_field.id);
+        let root_name = ancestry
+            .as_deref()
+            .and_then(|chain| chain.first())
+            .map(|f| f.name.as_str())
+            .unwrap_or(shard_field.name.as_str());
+        let root_is_computed = schema
+            .field_with_name(root_name)
+            .ok()
+            .is_some_and(|f| computed_column_from_field(f).is_some());
+        let any_ancestor_marked = ancestry
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(std::iter::once(shard_field))
+            .any(|f| f.metadata.get(COMPUTED_COLUMN_META_KEY).map(String::as_str) == Some("true"));
+        if root_is_computed || any_ancestor_marked {
+            return Err(Error::InvalidInput {
+                message: format!("an RTE write spec cannot shard on Function column '{shard_col}'"),
+            });
+        }
+    }
+
+    if has_function_metadata {
+        ensure_rte_function_metadata(schema)?;
+    }
+
+    Ok(())
+}
 
 /// Install an [`RTEWriteSpec`] on the table.
 ///
@@ -122,13 +262,7 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
         .await?)
         .clone();
     let schema = arrow_schema::Schema::from(dataset.schema());
-    if !crate::table::computed_columns::computed_columns(&schema).is_empty() {
-        return Err(Error::NotSupported {
-            message: "an RTE write spec cannot be installed on a table with computed \
-                      columns: rows in un-compacted tiers are invisible to refresh"
-                .into(),
-        });
-    }
+    validate_computed_columns_for_rte(&dataset, &schema, &spec)?;
     if crate::materialized_view::read_definition(&dataset.schema().metadata)?.is_some() {
         return Err(Error::NotSupported {
             message: "an RTE write spec cannot be installed on a materialized view: \
@@ -181,6 +315,13 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
     }
     for (key, value) in writer_config_defaults {
         builder = builder.add_writer_config_default(key, value);
+    }
+    #[cfg(test)]
+    if let Ok((entered, proceed)) =
+        BEFORE_ENABLE_RTE_COMMIT_HOOK.try_with(|(e, p)| (Arc::clone(e), Arc::clone(p)))
+    {
+        entered.wait().await;
+        proceed.wait().await;
     }
     builder.execute().await?;
     table.dataset.update(dataset);
@@ -428,6 +569,9 @@ pub(crate) async fn close_rte_writers(table: &NativeTable) -> Result<()> {
 // ShardWriter cache
 // =============================================================================
 
+/// An open writer and the shard it writes to.
+type CachedShardWriter = (Uuid, Arc<ShardWriterEntry>);
+
 /// Per-table cache holding the single open RTE `ShardWriter`.
 ///
 /// Held by [`DatasetConsistencyWrapper`](crate::table::dataset::DatasetConsistencyWrapper)
@@ -440,8 +584,8 @@ pub(crate) async fn close_rte_writers(table: &NativeTable) -> Result<()> {
 #[derive(Default)]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct ShardWriterCache {
-    /// `Some((shard_id, entry))` once a writer has been opened for the session.
-    slot: RwLock<Option<(Uuid, Arc<ShardWriterEntry>)>>,
+    /// `Some` once a writer has been opened for the session.
+    slot: Arc<RwLock<Option<CachedShardWriter>>>,
 }
 
 impl std::fmt::Debug for ShardWriterCache {
@@ -450,11 +594,94 @@ impl std::fmt::Debug for ShardWriterCache {
     }
 }
 
+/// How long a single-`HEAD` freshness probe on `manifest(v + 1)` may be trusted
+/// without falling back to a full `writer.check_fenced()` scan. Matches Lance's
+/// `ShardManifestStore` `MAX_POSITION_AGE` (1h), leaving a 23h safety margin
+/// before `MIN_PRUNE_AGE` (24h).
+const MAX_FRESHNESS_PROBE_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Outcome of sampling a cached [`ShardWriterEntry`] for an RTE read.
+enum EntrySnapshot {
+    Live(InMemoryMemTables, Option<Box<ShardManifest>>),
+    PeerFenced,
+    Closed,
+}
+
+/// RAII guard tracking in-flight non-durable memtable writes for Dekker
+/// coordination against `peer_fenced` read fallback validation.
+struct InFlightWriteGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightWriteGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Observe any terminal poison latched on `writer` in O(1) without iterating
+/// frozen memtables or scanning pending WAL batches.
+///
+/// Call 1 acquires and releases `state.read()`, serializing after any active
+/// SSTable flush failure publishing under `state.write()`. Call 2's
+/// `wal_flusher.check_poisoned()?` is the poison-observation boundary
+/// `t_poison_obs`.
+async fn observe_terminal_poison(writer: &ShardWriter) -> lance::Result<()> {
+    if !writer.config().enable_memtable {
+        return Ok(());
+    }
+    writer.active_memtable_ref().await?;
+    writer.active_memtable_ref().await?;
+    Ok(())
+}
+
+/// Verify that `writer` has no disallowed terminal poison at `t_poison_obs`.
+async fn check_terminal_poison(
+    writer: &ShardWriter,
+    context: &str,
+    allow_peer_fenced: bool,
+) -> Result<()> {
+    match observe_terminal_poison(writer).await {
+        Ok(()) => Ok(()),
+        Err(e) if allow_peer_fenced && e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+            Ok(())
+        }
+        Err(e) => Err(Error::Runtime {
+            message: format!("{context}: {e}"),
+        }),
+    }
+}
+
 struct ShardWriterEntry {
     /// The `dir_id` of the MemWAL the writer was opened for. Another process
     /// can drop and re-initialize the MemWAL under this one, leaving the cached
     /// writer bound to a directory the index no longer names.
     dir_id: String,
+    /// The table's columns, and the version they were read from, when the
+    /// writer was opened. A writer keeps writing these columns for its lifetime.
+    schema: LanceSchema,
+    version: u64,
+    /// Object store backing this shard's MemWAL manifest directory (matches
+    /// `ShardWriter::open_with_dataset`).
+    storage: Arc<Storage>,
+    /// Shard manifest directory path (`_mem_wal/{dir_id}/{shard_id}/manifest`).
+    manifest_dir: ObjectPath,
+    /// Latched to `true` (`SeqCst`) as soon as a peer epoch takeover is
+    /// observed. Blocks further write admission; recovery eligibility is
+    /// validated separately via [`Self::validate_peer_fallback`].
+    peer_fenced: AtomicBool,
+    /// Number of admitted non-durable memtable writes currently in flight.
+    in_flight_non_durable_writes: AtomicUsize,
+    /// Monotonic timestamp at which the writer's manifest version was last
+    /// confirmed to be the shard tip (conservative lower bound).
+    confirmed_at: StdMutex<Instant>,
+    #[cfg(test)]
+    force_probe_expired: AtomicBool,
     inner: RwLock<Option<ShardWriter>>,
     /// Coordinates RTE writes against deletes on this shard writer:
     /// - `put` (`merge_insert`) takes a shared read guard so concurrent upserts
@@ -466,11 +693,96 @@ struct ShardWriterEntry {
 }
 
 impl ShardWriterEntry {
-    fn new(writer: ShardWriter) -> Self {
+    fn new(
+        writer: ShardWriter,
+        dataset: &Dataset,
+        storage: Arc<Storage>,
+        manifest_dir: ObjectPath,
+        opened_at: Instant,
+    ) -> Self {
         Self {
             dir_id: writer.config().dir_id.clone(),
+            schema: dataset.schema().clone(),
+            version: dataset.version().version,
+            storage,
+            manifest_dir,
+            peer_fenced: AtomicBool::new(false),
+            in_flight_non_durable_writes: AtomicUsize::new(0),
+            confirmed_at: StdMutex::new(opened_at),
+            #[cfg(test)]
+            force_probe_expired: AtomicBool::new(false),
             inner: RwLock::new(Some(writer)),
             write_lock: RwLock::new(()),
+        }
+    }
+
+    fn is_peer_fenced(&self) -> bool {
+        self.peer_fenced.load(Ordering::SeqCst)
+    }
+
+    fn is_position_fresh(&self, probe_started: Instant) -> bool {
+        #[cfg(test)]
+        if self.force_probe_expired.load(Ordering::Acquire) {
+            return false;
+        }
+        let confirmed = *self
+            .confirmed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        probe_started.saturating_duration_since(confirmed) <= MAX_FRESHNESS_PROBE_AGE
+    }
+
+    fn renew_confirmed_at(&self, probe_started: Instant) {
+        let mut confirmed = self
+            .confirmed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if probe_started > *confirmed {
+            *confirmed = probe_started;
+        }
+        #[cfg(test)]
+        self.force_probe_expired.store(false, Ordering::Release);
+    }
+
+    /// Whether the table's columns changed after this writer was opened.
+    ///
+    /// Field ids are compared too: a column that was dropped and added again
+    /// has a new id, and values written under the old one would read as null.
+    /// An older snapshot of the table does not count as a change.
+    fn is_outdated(&self, dataset: &Dataset) -> bool {
+        fn columns(schema: &LanceSchema) -> impl Iterator<Item = impl PartialEq + '_> {
+            schema
+                .fields_pre_order()
+                .map(|field| (field.id, &field.name, &field.logical_type, field.nullable))
+        }
+        dataset.version().version > self.version
+            && !columns(&self.schema).eq(columns(dataset.schema()))
+    }
+
+    async fn reject_fenced_write(&self, writer: &ShardWriter, prefix: &str) -> Error {
+        if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+            return err;
+        }
+        match writer.check_fenced().await {
+            Err(fence_err) => {
+                if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+                    return err;
+                }
+                Error::Runtime {
+                    message: format!("{prefix}: {fence_err}"),
+                }
+            }
+            Ok(()) => {
+                if let Err(err) = check_terminal_poison(writer, prefix, false).await {
+                    return err;
+                }
+                Error::Runtime {
+                    message: format!(
+                        "{prefix}: shard {} writer was already fenced by a peer",
+                        writer.shard_id()
+                    ),
+                }
+            }
         }
     }
 
@@ -480,6 +792,18 @@ impl ShardWriterEntry {
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "merge_insert: shard writer was closed before this write".to_string(),
         })?;
+        let in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
+            .then(|| InFlightWriteGuard::enter(&self.in_flight_non_durable_writes));
+        if self.is_peer_fenced() {
+            // Preserve the SeqCst increment-then-check Dekker ordering, then release the
+            // guard immediately before awaiting storage diagnostics so rejected writes
+            // never block concurrent storage-recovery reads.
+            drop(in_flight);
+            return Err(self
+                .reject_fenced_write(writer, "merge_insert: shard writer put failed")
+                .await);
+        }
+        let _in_flight = in_flight;
         writer.put(batches).await.map_err(|e| Error::Runtime {
             message: format!("merge_insert: shard writer put failed: {}", e),
         })?;
@@ -491,6 +815,15 @@ impl ShardWriterEntry {
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "delete: shard writer was closed before this write".to_string(),
         })?;
+        let in_flight = (writer.config().enable_memtable && !writer.config().durable_write)
+            .then(|| InFlightWriteGuard::enter(&self.in_flight_non_durable_writes));
+        if self.is_peer_fenced() {
+            drop(in_flight);
+            return Err(self
+                .reject_fenced_write(writer, "delete: shard writer delete failed")
+                .await);
+        }
+        let _in_flight = in_flight;
         writer.delete(keys).await.map_err(|e| Error::Runtime {
             message: format!("delete: shard writer delete failed: {}", e),
         })?;
@@ -507,37 +840,183 @@ impl ShardWriterEntry {
         Ok(())
     }
 
-    /// The cached writer's latest in-memory manifest (current generation +
-    /// SSTables). `Ok(None)` if the writer was already closed.
-    /// Used by the RTE read path to snapshot this shard authoritatively
-    /// without re-reading the on-disk manifest.
-    async fn manifest(&self) -> Result<Option<lance_index::mem_wal::ShardManifest>> {
-        let guard = self.inner.read().await;
-        let Some(writer) = guard.as_ref() else {
-            return Ok(None);
-        };
-        writer.manifest().await.map_err(|e| Error::Runtime {
-            message: format!("read: shard writer manifest read failed: {}", e),
-        })
+    async fn is_closed(&self) -> bool {
+        self.inner.read().await.is_none()
     }
 
-    /// Atomically capture the cached writer's active + frozen-awaiting-flush
-    /// memtables for unified LSM scanning. `Ok(None)` if the writer was
-    /// already closed.
-    async fn in_memory_memtable_refs(
+    /// Validate that falling back to read-only storage recovery is safe for an
+    /// already-`peer_fenced` writer:
+    /// 1. Any non-`PeerClaimedEpoch` terminal failure (notably
+    ///    `PersistenceFailure`) takes precedence over peer recovery and
+    ///    non-durable write errors.
+    /// 2. Under `durable_write = false`, no non-durable write may be in flight
+    ///    and every locally buffered batch (across frozen and active memtables,
+    ///    both inserts and tombstones) must already be WAL-durable.
+    async fn validate_peer_fallback(&self, writer: &ShardWriter) -> Result<()> {
+        const CONTEXT: &str = "read: shard writer memtable capture failed";
+        check_terminal_poison(writer, CONTEXT, true).await?;
+        if writer.config().enable_memtable && !writer.config().durable_write {
+            let in_flight = self.in_flight_non_durable_writes.load(Ordering::SeqCst);
+            let stats = writer.memtable_stats().await.map_err(|e| Error::Runtime {
+                message: format!("read: shard writer stats read failed: {}", e),
+            })?;
+            // Re-check terminal poison before returning any durability error so
+            // a PersistenceFailure published concurrently takes precedence.
+            check_terminal_poison(writer, CONTEXT, true).await?;
+            if in_flight > 0 {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "read: cached RTE shard writer for shard {} was fenced by a peer \
+                         while {} non-durable local write(s) were in flight; retry after \
+                         in-flight writes complete or call close_rte_writers",
+                        writer.shard_id(),
+                        in_flight,
+                    ),
+                });
+            }
+            let buffered = stats.global_offset.saturating_add(stats.batch_count);
+            if stats.durable_batch_count < buffered {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "read: cached RTE shard writer for shard {} was fenced by a peer \
+                         while {} non-durable local batch(es) were not yet WAL-persisted \
+                         (durable={}, buffered={}); call close_rte_writers to discard \
+                         unpersisted local writes and read from storage",
+                        writer.shard_id(),
+                        buffered - stats.durable_batch_count,
+                        stats.durable_batch_count,
+                        buffered,
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that no peer writer has claimed a newer epoch for this shard.
+    ///
+    /// Fast path (1 `HEAD`, 0 manifest `GET`/`LIST`, 0 `wal/` reads): probes
+    /// `manifest(v + 1)` via `Storage::stat` while `confirmed_at` is within
+    /// `MAX_FRESHNESS_PROBE_AGE` (1h << 24h `MIN_PRUNE_AGE`).
+    ///
+    /// Slow path (`writer.check_fenced()`): disambiguates `v + 1` existence
+    /// (peer takeover vs concurrent own-writer flush), missing manifest, or an
+    /// aged `confirmed_at`.
+    async fn verify_not_peer_fenced(
         &self,
-    ) -> Result<Option<lance::dataset::mem_wal::scanner::InMemoryMemTables>> {
+        writer: &ShardWriter,
+        manifest: Option<&ShardManifest>,
+    ) -> Result<bool> {
+        if let Some(m) = manifest
+            && m.writer_epoch > writer.epoch()
+        {
+            self.peer_fenced.store(true, Ordering::SeqCst);
+            self.validate_peer_fallback(writer).await?;
+            return Ok(false);
+        }
+
+        let probe_started = Instant::now();
+        if let Some(m) = manifest
+            && let Some(next_version) = m.version.checked_add(1)
+            && self.is_position_fresh(probe_started)
+        {
+            let next_path = self
+                .manifest_dir
+                .clone()
+                .join(manifest_filename(next_version).as_str());
+            match self.storage.stat(&next_path).await {
+                Err(lance_io::storage::Error::NotFound { .. }) => {
+                    self.renew_confirmed_at(probe_started);
+                    return Ok(true);
+                }
+                Ok(_) => {
+                    // Version `v + 1` exists: either a peer claimed a newer
+                    // epoch or our own writer flushed. Disambiguate below.
+                }
+                Err(e) => {
+                    return Err(Error::Runtime {
+                        message: format!(
+                            "read: failed to verify RTE shard {} freshness: {}",
+                            writer.shard_id(),
+                            e
+                        ),
+                    });
+                }
+            }
+        }
+
+        match writer.check_fenced().await {
+            Ok(()) => {
+                self.renew_confirmed_at(probe_started);
+                Ok(true)
+            }
+            Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+                self.peer_fenced.store(true, Ordering::SeqCst);
+                self.validate_peer_fallback(writer).await?;
+                Ok(false)
+            }
+            Err(e) => Err(Error::Runtime {
+                message: format!(
+                    "read: failed to verify RTE shard {} epoch: {}",
+                    writer.shard_id(),
+                    e
+                ),
+            }),
+        }
+    }
+
+    /// The writer's memtables (active and frozen but not flushed) and its latest
+    /// manifest, verified against peer epoch takeover and terminal poison.
+    async fn snapshot(&self) -> Result<EntrySnapshot> {
         let guard = self.inner.read().await;
         let Some(writer) = guard.as_ref() else {
-            return Ok(None);
+            return Ok(EntrySnapshot::Closed);
         };
-        writer
-            .in_memory_memtable_refs()
-            .await
-            .map(Some)
-            .map_err(|e| Error::Runtime {
+        if self.is_peer_fenced() {
+            self.validate_peer_fallback(writer).await?;
+            return Ok(EntrySnapshot::PeerFenced);
+        }
+        // Capture memtables before the manifest. If a flush interleaves, dedup
+        // tolerates the same rows appearing in both a memtable and a freshly
+        // flushed generation, but would drop rows present in neither. Manifest
+        // last guarantees any generation flushed mid-capture is still covered.
+        let memtables = match writer.in_memory_memtable_refs().await {
+            Ok(memtables) => memtables,
+            Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+                self.peer_fenced.store(true, Ordering::SeqCst);
+                self.validate_peer_fallback(writer).await?;
+                return Ok(EntrySnapshot::PeerFenced);
+            }
+            Err(e) => {
+                return Err(Error::Runtime {
+                    message: format!("read: shard writer memtable capture failed: {}", e),
+                });
+            }
+        };
+        let manifest = writer.manifest().await.map_err(|e| Error::Runtime {
+            message: format!("read: shard writer manifest read failed: {}", e),
+        })?;
+
+        if !self
+            .verify_not_peer_fenced(writer, manifest.as_ref())
+            .await?
+        {
+            return Ok(EntrySnapshot::PeerFenced);
+        }
+
+        // Final poison observation on both successful probe paths (`HEAD -> NotFound`
+        // and slow-path `check_fenced() -> Ok(())`) before returning `Live`.
+        match observe_terminal_poison(writer).await {
+            Ok(()) => Ok(EntrySnapshot::Live(memtables, manifest.map(Box::new))),
+            Err(e) if e.fence_reason() == Some(FenceReason::PeerClaimedEpoch) => {
+                self.peer_fenced.store(true, Ordering::SeqCst);
+                self.validate_peer_fallback(writer).await?;
+                Ok(EntrySnapshot::PeerFenced)
+            }
+            Err(e) => Err(Error::Runtime {
                 message: format!("read: shard writer memtable capture failed: {}", e),
-            })
+            }),
+        }
     }
 }
 
@@ -549,8 +1028,15 @@ impl ShardWriterCache {
     /// A cached writer opened for a MemWAL other than `dir_id` is retired and
     /// replaced: the MemWAL it wrote to was dropped by another process, so its
     /// rows are no longer part of the table and its commits would be fenced.
+    ///
+    /// A cached writer opened before the table's columns changed is closed and
+    /// replaced too, because it would keep writing the old columns.
+    ///
+    /// `handle` is the table handle that owns this cache. A new writer is opened
+    /// on its current dataset if that has the same schema and MemWAL as `dataset`.
     async fn writer_for_shard(
         &self,
+        handle: &DatasetConsistencyWrapper,
         dataset: &Dataset,
         dir_id: &str,
         shard_id: Uuid,
@@ -563,26 +1049,46 @@ impl ShardWriterCache {
                 && entry.dir_id == dir_id
             {
                 check_shard_match(*cached, shard_id, op)?;
-                return Ok(entry.clone());
+                if !entry.is_outdated(dataset) && !entry.is_closed().await {
+                    return Ok(entry.clone());
+                }
             }
         }
-        let mut guard = self.slot.write().await;
+        let mut guard = self.slot.clone().write_owned().await;
         // Re-check: another caller may have opened the writer meanwhile.
         if let Some((cached, entry)) = guard.as_ref()
             && entry.dir_id == dir_id
         {
             check_shard_match(*cached, shard_id, op)?;
-            return Ok(entry.clone());
+            if !entry.is_outdated(dataset) && !entry.is_closed().await {
+                return Ok(entry.clone());
+            }
+            // A caller that times out or is cancelled stops waiting, but the swap
+            // has to finish: until a new writer is open, queries can't see rows
+            // that only the old one holds. So it runs in a task of its own, which
+            // keeps the slot locked.
+            let entry = entry.clone();
+            let dataset = dataset_to_open(handle, dataset, dir_id).await?;
+            let op = op.to_string();
+            let swap = tokio::spawn(async move {
+                // Close it before opening the next one, which would fence it off
+                // from the rows it still holds.
+                let closed = entry.close().await;
+                // Open the next one even if that failed. It replays the rows that
+                // reached the WAL. Until one is open, the closed writer stays in
+                // the slot, and reads fail rather than leave out rows.
+                let opened = open_shard_writer(&dataset, shard_id, config, &op).await?;
+                *guard = Some((shard_id, opened.clone()));
+                closed?;
+                Ok(opened)
+            });
+            return swap.await.map_err(|error| Error::Runtime {
+                message: format!("replacing the RTE shard writer failed: {error}"),
+            })?;
         }
+        let dataset = dataset_to_open(handle, dataset, dir_id).await?;
         let retired = guard.take();
-        let opened = dataset
-            .mem_wal_writer_builder(shard_id)
-            .with_shard_spec_id(config.shard_spec_id)
-            .with_mem_index_registry(config.mem_index_registry.clone())
-            .with_options(config.into())
-            .open()
-            .await
-            .map(|writer| Arc::new(ShardWriterEntry::new(writer)));
+        let opened = open_shard_writer(&dataset, shard_id, config, op).await;
         if let Ok(entry) = &opened {
             *guard = Some((shard_id, entry.clone()));
         }
@@ -595,52 +1101,20 @@ impl ShardWriterCache {
                  shard {retired_shard} of the retired MemWAL could not be closed: {error}"
             );
         }
-        opened.map_err(|e| Error::Runtime {
-            message: format!("{op}: failed to open RTE shard writer for shard {shard_id}: {e}"),
-        })
+        opened
     }
 
     /// Install `dataset`'s maintained index set on the cached writer, if one is
-    /// open, so a change reaches a table that is already being written to.
+    /// open, and wait for the frozen memtable flush to land so indexed reads can
+    /// use the new indexes immediately.
     ///
-    /// Reported rather than propagated: the index is committed durably by the
-    /// time this runs, and the writer this process happens to hold may be fenced
-    /// or poisoned -- which is not a reason to fail creating an index. Any
-    /// writer opened afterwards reads the committed set.
-    ///
-    /// Holds the entry's read lock across the refresh, so a concurrent close
-    /// waits rather than retiring the writer mid-freeze. Writes take the same
-    /// lock first, so the order matches theirs.
+    /// Releases the entry lock before waiting on the flush fence so a
+    /// concurrent `close_rte_writers()` can still cancel a retrying flush.
     pub(crate) async fn refresh_maintained_indexes(&self, dataset: &Dataset) {
-        let entry = {
-            let guard = self.slot.read().await;
-            guard.as_ref().map(|(_, entry)| entry.clone())
-        };
-        let Some(entry) = entry else {
+        let Some(fence) = self.install_maintained_indexes(dataset).await else {
             return;
         };
-        let guard = entry.inner.read().await;
-        let Some(writer) = guard.as_ref() else {
-            return;
-        };
-        // Replacing the configs freezes the active memtable so the next one carries
-        // the new indexes. The outgoing one keeps the set it was built with, so
-        // its flush has to land before a read: while it is still frozen, an
-        // indexed read sees a resident memtable that cannot answer and is
-        // refused.
-        let frozen = match dataset.refresh_mem_wal_index_configs(writer).await {
-            Ok(frozen) => frozen,
-            Err(error) => {
-                log::warn!(
-                    "the maintained index set changed but the open shard writer could \
-                     not be refreshed, so it keeps the set it opened with: {error}"
-                );
-                return;
-            }
-        };
-        if let Some(fence) = frozen
-            && let Err(error) = fence.wait().await
-        {
+        if let Err(error) = fence.wait().await {
             log::warn!(
                 "the shard writer took the new maintained index set, but the memtable \
                  it froze was not flushed, so an indexed read stays refused until \
@@ -649,51 +1123,305 @@ impl ShardWriterCache {
         }
     }
 
+    /// Install `dataset`'s maintained index set on the cached writer without
+    /// waiting for the outgoing memtable flush. Used by `drop_index`, where the
+    /// frozen memtable still carries every surviving index.
+    pub(crate) async fn refresh_maintained_indexes_no_wait(&self, dataset: &Dataset) {
+        let _ = self.install_maintained_indexes(dataset).await;
+    }
+
+    /// Install `dataset`'s maintained index set while holding the entry's read
+    /// lock so a concurrent close waits rather than retiring the writer
+    /// mid-freeze. Returns the flush fence after releasing the lock.
+    async fn install_maintained_indexes(
+        &self,
+        dataset: &Dataset,
+    ) -> Option<lance::dataset::mem_wal::FreezeFence> {
+        let entry = {
+            let guard = self.slot.read().await;
+            guard.as_ref().map(|(_, entry)| entry.clone())
+        };
+        let entry = entry?;
+        let guard = entry.inner.read().await;
+        let writer = guard.as_ref()?;
+        // Replacing the configs freezes the active memtable so the next one carries
+        // the new indexes. Reported rather than propagated: the index change is
+        // already committed durably, and the cached writer may be fenced or
+        // poisoned. Any writer opened afterwards reads the committed set.
+        match dataset.refresh_mem_wal_index_configs(writer).await {
+            Ok(frozen) => frozen,
+            Err(error) => {
+                log::warn!(
+                    "the maintained index set changed but the open shard writer could \
+                     not be refreshed, so it keeps the set it opened with: {error}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Return the shard id of the currently cached open, un-fenced writer for
+    /// `dir_id`, or `None` if no writer is cached, the cached writer belongs to
+    /// another `dir_id`, the cached entry is already closed, or peer fencing
+    /// was already observed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn cached_shard_id(&self, dir_id: &str) -> Option<Uuid> {
+        let (shard_id, entry) = {
+            let guard = self.slot.read().await;
+            let (shard_id, entry) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id)?;
+            (*shard_id, entry.clone())
+        };
+        if entry.is_closed().await || entry.is_peer_fenced() {
+            return None;
+        }
+        Some(shard_id)
+    }
+
+    /// Unified multi-shard selection and pre-recovery validation on a single
+    /// cached entry observation:
+    /// - Returns `Ok(Some(shard_id))` when the open entry has not observed peer
+    ///   fencing yet (the caller skips `shard_id` from initial storage recovery
+    ///   and relies on [`Self::read_snapshot`] to either serve it live or
+    ///   validate fallback eligibility before recovering it).
+    /// - When peer fencing was already observed on the entry, validates fallback
+    ///   eligibility (poison precedence and non-durable write durability)
+    ///   strictly **before** returning `Ok(None)` so the caller may safely
+    ///   include `shard_id` in initial storage recovery.
+    /// - Returns `Ok(None)` when no open entry is cached for `dir_id` (any
+    ///   `check_replaced` error is still surfaced by [`Self::read_snapshot`]).
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn select_live_shard_for_read(&self, dir_id: &str) -> Result<Option<Uuid>> {
+        let (shard_id, entry) = {
+            let guard = self.slot.read().await;
+            let Some((shard_id, entry)) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id) else {
+                return Ok(None);
+            };
+            (*shard_id, entry.clone())
+        };
+        let guard = entry.inner.read().await;
+        let Some(writer) = guard.as_ref() else {
+            return Ok(None);
+        };
+        if entry.is_peer_fenced() {
+            entry.validate_peer_fallback(writer).await?;
+            return Ok(None);
+        }
+        Ok(Some(shard_id))
+    }
+
+    /// Post-recovery final poison observation for a peer-fenced cached entry
+    /// (zero storage I/O). Ensures any `PersistenceFailure` published during
+    /// fallback storage recovery is surfaced before returning recovered rows.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn check_post_recovery_poison(&self, dir_id: &str) -> Result<()> {
+        let entry = {
+            let guard = self.slot.read().await;
+            let Some((_, entry)) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id) else {
+                return Ok(());
+            };
+            check_replaced(entry, "read").await?;
+            entry.clone()
+        };
+        let guard = entry.inner.read().await;
+        let Some(writer) = guard.as_ref() else {
+            return Ok(());
+        };
+        if entry.is_peer_fenced() {
+            check_terminal_poison(writer, "read: shard writer memtable capture failed", true)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn expire_freshness_probe_for_test(&self) {
+        let entry = {
+            let guard = self.slot.read().await;
+            guard.as_ref().map(|(_, entry)| entry.clone())
+        };
+        if let Some(entry) = entry {
+            entry.force_probe_expired.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn force_freeze_active_for_test(&self) {
+        let entry = {
+            let guard = self.slot.read().await;
+            guard.as_ref().map(|(_, entry)| entry.clone())
+        };
+        if let Some(entry) = entry {
+            let guard = entry.inner.read().await;
+            if let Some(writer) = guard.as_ref() {
+                writer
+                    .force_freeze_active()
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn evict_slot_without_closing(&self) -> Option<(Uuid, EvictedShardWriter)> {
+        let mut guard = self.slot.write().await;
+        guard
+            .take()
+            .map(|(shard_id, entry)| (shard_id, EvictedShardWriter(entry)))
+    }
+
     /// Snapshot the cached writer's shard for the RTE read path: its shard id,
     /// authoritative in-memory manifest, and active + frozen memtable refs.
     /// Returns `None` when no writer is currently cached (e.g. nothing has been
-    /// written this session, or the writer was closed), or when the cached
-    /// writer belongs to a MemWAL other than `dir_id`.
+    /// written this session, or the writer was closed), when the cached writer
+    /// belongs to a MemWAL other than `dir_id`, or when a peer has fenced the
+    /// cached writer and fallback to read-only storage recovery is validated.
+    /// Errors if replacing an outdated writer failed, if a non-peer terminal
+    /// poison (`PersistenceFailure`) was latched, or if non-durable local writes
+    /// are not yet WAL-persisted.
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) async fn read_snapshot(
         &self,
         dir_id: &str,
-    ) -> Result<
-        Option<(
-            Uuid,
-            Option<lance_index::mem_wal::ShardManifest>,
-            Option<lance::dataset::mem_wal::scanner::InMemoryMemTables>,
-        )>,
-    > {
-        let cached = {
-            let guard = self.slot.read().await;
-            guard.as_ref().map(|(id, entry)| (*id, entry.clone()))
-        };
-        let Some((shard_id, entry)) = cached else {
-            return Ok(None);
-        };
-        // A writer for a retired MemWAL holds no rows of the current one.
-        if entry.dir_id != dir_id {
-            return Ok(None);
+    ) -> Result<Option<(Uuid, Option<ShardManifest>, Option<InMemoryMemTables>)>> {
+        loop {
+            let (shard_id, entry) = {
+                let guard = self.slot.read().await;
+                // A writer for a retired MemWAL holds no rows of the current one.
+                let Some((shard_id, entry)) = guard.as_ref().filter(|(_, e)| e.dir_id == dir_id)
+                else {
+                    return Ok(None);
+                };
+                check_replaced(entry, "read").await?;
+                (*shard_id, entry.clone())
+            };
+            match entry.snapshot().await? {
+                EntrySnapshot::Live(memtables, manifest) => {
+                    return Ok(Some((shard_id, manifest.map(|m| *m), Some(memtables))));
+                }
+                EntrySnapshot::PeerFenced => return Ok(None),
+                EntrySnapshot::Closed => {
+                    // It was closed in the meantime. If it is being replaced, the slot is
+                    // locked until that is done, so look again.
+                }
+            }
         }
-        // Capture memtables before the manifest. If a flush interleaves, dedup
-        // tolerates the same rows appearing in both a memtable and a freshly
-        // flushed generation, but would drop rows present in neither. Manifest
-        // last guarantees any generation flushed mid-capture is still covered.
-        let memtables = entry.in_memory_memtable_refs().await?;
-        let manifest = entry.manifest().await?;
-        Ok(Some((shard_id, manifest, memtables)))
     }
 
     /// Close the cached writer, if any, and clear the slot.
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) async fn drain_and_close(&self) -> Result<()> {
-        let cached = { self.slot.write().await.take() };
+        let cached = {
+            let mut guard = self.slot.write().await;
+            if let Some((_, entry)) = guard.as_ref() {
+                check_replaced(entry, "close").await?;
+            }
+            guard.take()
+        };
         if let Some((_, entry)) = cached {
             entry.close().await?;
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub struct EvictedShardWriter(Arc<ShardWriterEntry>);
+
+#[cfg(test)]
+impl EvictedShardWriter {
+    pub(crate) async fn close(self) -> Result<()> {
+        self.0.close().await
+    }
+}
+
+/// The dataset to open a writer on for a write that was planned on `dataset`.
+///
+/// Reading the input can take long, and `drop_index` finds no writer to refresh
+/// before the first write opens one. So use the handle's current dataset, unless
+/// its schema or its MemWAL are no longer the ones the write was planned for.
+/// Field metadata counts too: the writer refuses rows whose nested fields differ
+/// from its schema in metadata only. Dictionary values do not: the handle that
+/// created a table keeps them in memory, and a manifest read from disk has none.
+///
+/// Call this with the cache slot locked. `drop_index` updates the handle before
+/// it looks in the slot, so it either is seen here or finds the new writer.
+async fn dataset_to_open(
+    handle: &DatasetConsistencyWrapper,
+    dataset: &Dataset,
+    dir_id: &str,
+) -> Result<Arc<Dataset>> {
+    let current = handle.cached()?;
+    let same_schema = SchemaCompareOptions {
+        compare_metadata: true,
+        compare_field_ids: true,
+        ..Default::default()
+    };
+    if current.version().version > dataset.version().version
+        && current.manifest().branch == dataset.manifest().branch
+        && current
+            .schema()
+            .compare_with_options(dataset.schema(), &same_schema)
+        && let Some(details) = current.mem_wal_index_details().await?
+        && details.dir_id == dir_id
+    {
+        return Ok(current);
+    }
+    Ok(Arc::new(dataset.clone()))
+}
+
+async fn open_shard_writer(
+    dataset: &Dataset,
+    shard_id: Uuid,
+    config: ShardWriterConfig,
+    op: &str,
+) -> Result<Arc<ShardWriterEntry>> {
+    let opened_at = Instant::now();
+    let storage = dataset.storage(None).await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_shard_spec_id(config.shard_spec_id)
+        .with_mem_index_registry(config.mem_index_registry.clone())
+        .with_options(config.into())
+        .open()
+        .await
+        .map_err(|e| Error::Runtime {
+            message: format!("{op}: failed to open RTE shard writer for shard {shard_id}: {e}"),
+        })?;
+    let manifest_dir = shard_manifest_path(
+        &dataset.branch_location().path,
+        &writer.config().dir_id,
+        &writer.shard_id(),
+    );
+    Ok(Arc::new(ShardWriterEntry::new(
+        writer,
+        dataset,
+        storage,
+        manifest_dir,
+        opened_at,
+    )))
+}
+
+/// Error if a cached writer is closed.
+///
+/// While a writer is replaced, the slot is locked. So a closed one in the slot
+/// means that no new writer could be opened, and rows may be only in the WAL.
+async fn check_replaced(entry: &ShardWriterEntry, op: &str) -> Result<()> {
+    if entry.is_closed().await {
+        return Err(Error::Runtime {
+            message: format!(
+                "{op}: the RTE shard writer could not be reopened after a schema change, so \
+                 some rows may be only in the WAL; the next merge_insert or delete tries again"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Error if a cached writer is open for a shard other than the one needed.
@@ -883,11 +1611,19 @@ pub(crate) async fn execute_lsm_merge_insert(
     };
     align_batch_schema(empty_batch, &target_schema)?;
 
+    // Build shard writer config upfront so pre-allocation NULL synthesis
+    // budgeting uses the exact `max_memtable_size` before any batch allocates
+    // synthesized Function NULL arrays.
+    let mut config = shard_writer_config_from_defaults(&plan.writer_config_defaults);
+    config.mem_index_registry = table.mem_index_registry();
+
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
     // failure raised here leaves the RTE untouched.
     let mut batches: Vec<RecordBatch> = Vec::new();
     let mut total_rows: u64 = 0;
+    let mut cumulative_aligned_bytes: usize = 0;
+    let mut cumulative_synth_bytes: usize = 0;
 
     while let Some(batch) = new_data.try_next().await? {
         if batch.num_rows() == 0 {
@@ -899,6 +1635,22 @@ pub(crate) async fn execute_lsm_merge_insert(
         } else {
             batch
         };
+        validate_batch_present_columns_for_lsm(&batch, &target_schema)?;
+        let batch_synth_bytes = estimate_omitted_function_null_bytes(&batch, &target_schema);
+        cumulative_synth_bytes = cumulative_synth_bytes.saturating_add(batch_synth_bytes);
+        cumulative_aligned_bytes = cumulative_aligned_bytes
+            .saturating_add(batch.get_array_memory_size())
+            .saturating_add(batch_synth_bytes);
+        if batch_synth_bytes > 0 && cumulative_aligned_bytes > config.max_memtable_size {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "merge_insert: aligned RTE write would allocate ~{cumulative_aligned_bytes} bytes \
+                     (including ~{cumulative_synth_bytes} bytes of synthesized Function NULL columns), \
+                     exceeding max_memtable_size ({} bytes); split the write into smaller batches",
+                    config.max_memtable_size
+                ),
+            });
+        }
         let batch = align_batch_schema(batch, &target_schema)?;
         total_rows += batch.num_rows() as u64;
         batches.push(batch);
@@ -915,12 +1667,17 @@ pub(crate) async fn execute_lsm_merge_insert(
         return Ok(lsm_merge_result(0));
     };
 
-    let mut config = shard_writer_config_from_defaults(&plan.writer_config_defaults);
-    config.mem_index_registry = table.mem_index_registry();
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset, &plan.dir_id, shard_id, config, "merge_insert")
+        .writer_for_shard(
+            &table.dataset,
+            dataset,
+            &plan.dir_id,
+            shard_id,
+            config,
+            "merge_insert",
+        )
         .await?;
     writer.put(batches).await?;
 
@@ -970,12 +1727,22 @@ pub(crate) async fn execute_lsm_delete(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset, &details.dir_id, shard_id, config, "delete")
+        .writer_for_shard(
+            &table.dataset,
+            dataset,
+            &details.dir_id,
+            shard_id,
+            config,
+            "delete",
+        )
         .await?;
 
     let _write_guard = writer.write_lock.write().await;
-    let num_deleted_rows = crate::table::query::lsm::count_lsm_matching_rows(
-        table, dataset, &details, pk_columns, &pk_filter,
+    let num_deleted_rows = crate::table::query::lsm::count_lsm_rows(
+        table,
+        dataset,
+        &details,
+        Some(crate::query::QueryFilter::Datafusion(pk_filter)),
     )
     .await?;
 
@@ -1173,7 +1940,7 @@ fn encode_scalar(array: &dyn Array, row: usize) -> Result<Vec<u8>> {
 }
 
 /// Deterministic shard id for a bucket index.
-fn bucket_shard_id(bucket: u32) -> Uuid {
+pub fn bucket_shard_id(bucket: u32) -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, format!("bucket-{}", bucket).as_bytes())
 }
 
@@ -1201,7 +1968,7 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
 /// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
-fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
+pub fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
     let usize_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<usize>().ok());
@@ -1309,36 +2076,248 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
 /// Columns are matched by name; column order in the input is irrelevant.
 /// Unknown and duplicate source fields are rejected rather than silently
 /// dropped.
-fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
-    if batch.schema() == *target {
-        return Ok(batch);
+/// Arrow buffers are 64-byte aligned; non-empty buffers reserve at least one
+/// 64-byte slab.
+const ARROW_BUFFER_ALIGNMENT: usize = 64;
+
+/// Conservative per-array overhead covering the `Array` wrapper, `ArrayData`,
+/// `Vec<Buffer>` / `Vec<ArrayData>` headers, and `NullBuffer` struct so small
+/// batches with many omitted Function outputs cannot undercount retained Arrow
+/// memory relative to `Array::get_array_memory_size()`.
+const ARROW_ARRAY_OVERHEAD_BYTES: usize = 320;
+
+fn aligned_arrow_buffer(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.next_multiple_of(ARROW_BUFFER_ALIGNMENT)
     }
+}
+
+/// Conservative pre-allocation byte footprint of `arrow_array::new_null_array(dt, rows)`,
+/// including Arrow 64-byte buffer alignment and recursive per-array object overhead.
+fn estimate_null_array_bytes(dt: &DataType, rows: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    estimate_null_array_bytes_recursive(dt, rows)
+}
+
+fn estimate_null_array_bytes_recursive(dt: &DataType, rows: usize) -> usize {
+    let bitmap = aligned_arrow_buffer(rows.div_ceil(8));
+    let buf_bytes = match dt {
+        DataType::Null => 0,
+        DataType::Boolean => bitmap.saturating_mul(2),
+        DataType::Int8 | DataType::UInt8 => aligned_arrow_buffer(rows).saturating_add(bitmap),
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => {
+            aligned_arrow_buffer(rows.saturating_mul(2)).saturating_add(bitmap)
+        }
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
+        | DataType::Decimal32(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(4)).saturating_add(bitmap)
+        }
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(arrow_schema::IntervalUnit::DayTime)
+        | DataType::Decimal64(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(8)).saturating_add(bitmap)
+        }
+        DataType::Decimal128(_, _)
+        | DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => {
+            aligned_arrow_buffer(rows.saturating_mul(16)).saturating_add(bitmap)
+        }
+        DataType::Decimal256(_, _) => {
+            aligned_arrow_buffer(rows.saturating_mul(32)).saturating_add(bitmap)
+        }
+        DataType::FixedSizeBinary(w) => {
+            aligned_arrow_buffer(rows.saturating_mul((*w).max(0) as usize)).saturating_add(bitmap)
+        }
+        DataType::Utf8 | DataType::Binary => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(4)).saturating_add(bitmap)
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(8)).saturating_add(bitmap)
+        }
+        DataType::Utf8View | DataType::BinaryView => {
+            aligned_arrow_buffer(rows.saturating_mul(16)).saturating_add(bitmap)
+        }
+        DataType::List(child) | DataType::Map(child, _) => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(4))
+                .saturating_add(bitmap)
+                .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0))
+        }
+        DataType::LargeList(child) => {
+            aligned_arrow_buffer(rows.saturating_add(1).saturating_mul(8))
+                .saturating_add(bitmap)
+                .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0))
+        }
+        DataType::ListView(child) => aligned_arrow_buffer(rows.saturating_mul(4))
+            .saturating_mul(2)
+            .saturating_add(bitmap)
+            .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0)),
+        DataType::LargeListView(child) => aligned_arrow_buffer(rows.saturating_mul(8))
+            .saturating_mul(2)
+            .saturating_add(bitmap)
+            .saturating_add(estimate_null_array_bytes_recursive(child.data_type(), 0)),
+        DataType::FixedSizeList(child, len) => {
+            let child_rows = rows.saturating_mul((*len).max(0) as usize);
+            bitmap.saturating_add(estimate_null_array_bytes_recursive(
+                child.data_type(),
+                child_rows,
+            ))
+        }
+        DataType::Struct(fields) => {
+            let mut sum = bitmap;
+            for f in fields {
+                sum = sum.saturating_add(estimate_null_array_bytes_recursive(f.data_type(), rows));
+            }
+            sum
+        }
+        DataType::Dictionary(k, v) => estimate_null_array_bytes_recursive(k, rows)
+            .saturating_add(estimate_null_array_bytes_recursive(v, 0)),
+        DataType::RunEndEncoded(r, v) => {
+            let ree_rows = usize::from(rows > 0);
+            estimate_null_array_bytes_recursive(r.data_type(), ree_rows)
+                .saturating_add(estimate_null_array_bytes_recursive(v.data_type(), ree_rows))
+        }
+        DataType::Union(fields, mode) => {
+            let offsets = match mode {
+                arrow_schema::UnionMode::Dense => aligned_arrow_buffer(rows.saturating_mul(4)),
+                arrow_schema::UnionMode::Sparse => 0,
+            };
+            let mut sum = aligned_arrow_buffer(rows).saturating_add(offsets);
+            let child_rows = match mode {
+                arrow_schema::UnionMode::Dense => usize::from(rows > 0),
+                arrow_schema::UnionMode::Sparse => rows,
+            };
+            for (_, f) in fields.iter() {
+                sum = sum.saturating_add(estimate_null_array_bytes_recursive(
+                    f.data_type(),
+                    child_rows,
+                ));
+            }
+            sum
+        }
+    };
+    ARROW_ARRAY_OVERHEAD_BYTES.saturating_add(buf_bytes)
+}
+
+/// Zero-copy validation of caller-supplied columns before pricing or allocating
+/// synthesized Function NULL arrays.
+fn validate_batch_present_columns_for_lsm(batch: &RecordBatch, target: &SchemaRef) -> Result<()> {
+    use crate::table::computed_columns::{ComputedColumnKind, computed_column_from_field};
+
     crate::table::merge::validate_merge_source_fields(
         batch.schema().fields(),
         target.fields(),
         "",
     )?;
+    for field in target.fields() {
+        let computed = computed_column_from_field(field);
+        match batch.column_by_name(field.name()) {
+            Some(column) => {
+                if computed.is_some() {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "merge_insert: computed column '{}' cannot be written directly; omit it so the server computes it on refresh",
+                            field.name()
+                        ),
+                    });
+                }
+                if column.data_type() != field.data_type() {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "merge_insert: input column '{}' has dtype {:?}, expected {:?}",
+                            field.name(),
+                            column.data_type(),
+                            field.data_type()
+                        ),
+                    });
+                }
+            }
+            None => match computed.map(|c| c.kind) {
+                Some(ComputedColumnKind::Function { .. }) => {
+                    if !field.is_nullable() {
+                        return Err(Error::InvalidInput {
+                            message: format!(
+                                "merge_insert: Function column '{}' must be nullable for RTE writes",
+                                field.name()
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "merge_insert: input is missing column '{}' required by the table schema",
+                            field.name()
+                        ),
+                    });
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Pre-allocation byte estimate for all omitted nullable Function columns in `batch`.
+fn estimate_omitted_function_null_bytes(batch: &RecordBatch, target: &SchemaRef) -> usize {
+    use crate::table::computed_columns::{ComputedColumnKind, computed_column_from_field};
+
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for field in target.fields() {
+        if batch.column_by_name(field.name()).is_none()
+            && matches!(
+                computed_column_from_field(field).map(|c| c.kind),
+                Some(ComputedColumnKind::Function { .. })
+            )
+        {
+            total = total.saturating_add(estimate_null_array_bytes(field.data_type(), rows));
+        }
+    }
+    total
+}
+
+fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    use crate::table::computed_columns::{ComputedColumnKind, computed_column_from_field};
+
+    // Always reject caller-supplied computed/Function columns even if the
+    // caller's schema matches `target` identically.
+    let target_has_computed = target
+        .fields()
+        .iter()
+        .any(|field| computed_column_from_field(field).is_some());
+    if !target_has_computed && batch.schema() == *target {
+        return Ok(batch);
+    }
+    validate_batch_present_columns_for_lsm(&batch, target)?;
     let mut columns = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
-        let column = batch
-            .column_by_name(field.name())
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "merge_insert: input is missing column '{}' required by the table schema",
-                    field.name()
-                ),
-            })?;
-        if column.data_type() != field.data_type() {
-            return Err(Error::InvalidInput {
-                message: format!(
-                    "merge_insert: input column '{}' has dtype {:?}, expected {:?}",
-                    field.name(),
-                    column.data_type(),
-                    field.data_type()
-                ),
-            });
-        }
-        columns.push(column.clone());
+        let column = match batch.column_by_name(field.name()) {
+            Some(column) => column.clone(),
+            None => {
+                debug_assert!(matches!(
+                    computed_column_from_field(field).map(|c| c.kind),
+                    Some(ComputedColumnKind::Function { .. })
+                ));
+                arrow_array::new_null_array(field.data_type(), batch.num_rows())
+            }
+        };
+        columns.push(column);
     }
     RecordBatch::try_new(target.clone(), columns).map_err(|e| Error::Arrow { source: e })
 }
@@ -1362,8 +2341,14 @@ fn lsm_merge_result(num_rows: u64) -> MergeResult {
 mod tests {
     use super::*;
     use arrow_array::{ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray, UInt64Array};
+    use arrow_array::{RecordBatchIterator, record_batch};
     use arrow_schema::Field;
     use lance_index::mem_wal::ShardingField;
+
+    use crate::Table;
+    use crate::query::ExecutableQuery;
+    use crate::table::NewColumnTransform;
+    use crate::table::lsm_manifest_io_test_utils::{ManifestIoTracker, open_table_with_tracker};
 
     fn lance_schema(batch: &RecordBatch) -> LanceSchema {
         LanceSchema::try_from(batch.schema().as_ref()).unwrap()
@@ -1820,6 +2805,1011 @@ mod tests {
             .unwrap(),
             unsharded_shard_id()
         );
+    }
+
+    /// `ids`, all with the same `tag`. The primary key must not be nullable.
+    fn tagged(ids: &[i32], tag: &str) -> RecordBatch {
+        let schema = ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]);
+        let tags = vec![tag; ids.len()];
+        let ids: ArrayRef = Arc::new(Int32Array::from(ids.to_vec()));
+        let tags: ArrayRef = Arc::new(StringArray::from(tags));
+        RecordBatch::try_new(Arc::new(schema), vec![ids, tags]).unwrap()
+    }
+
+    async fn tagged_rte_table(uri: &str, spec: RTEWriteSpec) -> Table {
+        let db = crate::connect(uri).execute().await.unwrap();
+        let batch = tagged(&[1, 2], "old");
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(spec).await.unwrap();
+        table
+    }
+
+    async fn upsert(table: &Table, batch: RecordBatch, timeout: Option<Duration>) -> Result<()> {
+        let schema = batch.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        if let Some(timeout) = timeout {
+            merge.timeout(timeout);
+        }
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        merge.execute(Box::new(reader)).await.map(|_| ())
+    }
+
+    /// The sorted rows of a table, with a null `tag` if it has no such column.
+    async fn rows(table: &Table) -> Vec<(i32, Option<String>)> {
+        let batches = table.query().execute().await.unwrap();
+        let mut rows = Vec::new();
+        for batch in batches.try_collect::<Vec<_>>().await.unwrap() {
+            let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+            let tags = batch.column_by_name("tag").map(|tags| {
+                let tags = tags.as_any().downcast_ref::<StringArray>().unwrap();
+                tags.iter().map(|tag| tag.map(str::to_string)).collect()
+            });
+            let tags: Vec<_> = tags.unwrap_or_else(|| vec![None; ids.len()]);
+            rows.extend(ids.values().iter().copied().zip(tags));
+        }
+        rows.sort();
+        rows
+    }
+
+    /// A column that is dropped and added again looks the same to the writer
+    /// that was opened before, but has a new field id.
+    #[tokio::test]
+    async fn upserts_follow_schema_changes_made_while_a_writer_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = tagged_rte_table(dir.path().to_str().unwrap(), RTEWriteSpec::unsharded()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        table.drop_columns(&["tag"]).await.unwrap();
+        let batch = record_batch!(("id", Int32, [4])).unwrap();
+        upsert(&table, batch, None).await.unwrap();
+
+        let tag = Field::new("tag", DataType::Utf8, true);
+        let schema = Arc::new(ArrowSchema::new(vec![tag]));
+        table
+            .add_columns()
+            .transform(NewColumnTransform::AllNulls(schema))
+            .execute()
+            .await
+            .unwrap();
+        upsert(&table, tagged(&[2, 5], "new"), None).await.unwrap();
+        let new = || Some("new".to_string());
+        let expected = vec![(1, None), (2, new()), (3, None), (4, None), (5, new())];
+        assert_eq!(rows(&table).await, expected);
+        table.close_rte_writers().await.unwrap();
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    /// Replacing an outdated writer waits for the writes that still run on it.
+    /// If the upsert that needs the new writer gives up while it waits, the rows
+    /// that only the old writer holds must stay visible.
+    #[tokio::test]
+    async fn timed_out_writer_replacement_keeps_acknowledged_rows_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = tagged_rte_table(dir.path().to_str().unwrap(), RTEWriteSpec::unsharded()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        // A running upsert holds this lock until its rows are written.
+        let cache = table.as_native().unwrap().dataset.shard_writer().clone();
+        let (_, entry) = cache.slot.read().await.clone().unwrap();
+        let running = entry.inner.read().await;
+
+        table.drop_columns(&["tag"]).await.unwrap();
+        let batch = record_batch!(("id", Int32, [5])).unwrap();
+        let timeout = Duration::from_millis(200);
+        let error = upsert(&table, batch.clone(), Some(timeout)).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+
+        let writer = running.as_ref().unwrap();
+        writer.put(vec![tagged(&[4], "old")]).await.unwrap();
+        drop(running);
+        let expected = vec![(1, None), (2, None), (3, None), (4, None)];
+        assert_eq!(rows(&table).await, expected);
+
+        // The table still takes upserts.
+        upsert(&table, batch, None).await.unwrap();
+        let expected = [expected, vec![(5, None)]].concat();
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    /// If the outdated writer fails to close, a new one still opens, and rows of
+    /// the old one stay visible.
+    #[tokio::test]
+    async fn failed_close_of_an_outdated_writer_keeps_its_rows_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let table = tagged_rte_table(uri, RTEWriteSpec::unsharded()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        // Another process that opens a writer fences off the first one, which
+        // then can't flush its rows.
+        let db = crate::connect(uri).execute().await.unwrap();
+        let other = db.open_table("items").execute().await.unwrap();
+        upsert(&other, tagged(&[4], "old"), None).await.unwrap();
+
+        table.drop_columns(&["tag"]).await.unwrap();
+        let batch = record_batch!(("id", Int32, [5])).unwrap();
+        upsert(&table, batch.clone(), None).await.unwrap_err();
+        let expected = vec![(1, None), (2, None), (3, None), (4, None)];
+        assert_eq!(rows(&table).await, expected);
+
+        upsert(&table, batch, None).await.unwrap();
+        let expected = [expected, vec![(5, None)]].concat();
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    /// If no new writer opens either, rows can be only in the WAL. Reads must fail
+    /// until a writer has recovered them.
+    #[tokio::test]
+    async fn failed_writer_replacement_fails_reads_until_a_writer_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        tagged_rte_table(uri, RTEWriteSpec::unsharded()).await;
+        let db = crate::connect(uri).execute().await.unwrap();
+        let storage = ManifestIoTracker::new(String::new(), Duration::ZERO);
+        let table = open_table_with_tracker(&db, storage.clone(), None).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+        table.drop_columns(&["tag"]).await.unwrap();
+
+        storage.fail_writes(true);
+        let batch = record_batch!(("id", Int32, [4])).unwrap();
+        for _ in 0..2 {
+            upsert(&table, batch.clone(), None).await.unwrap_err();
+            let error = table.query().execute().await.err().unwrap().to_string();
+            assert!(error.contains("only in the WAL"), "{error}");
+            table.close_rte_writers().await.unwrap_err();
+        }
+
+        storage.fail_writes(false);
+        upsert(&table, batch, None).await.unwrap();
+        let expected = vec![(1, None), (2, None), (3, None), (4, None)];
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    /// On a table with several shards, a query reads the manifests from storage
+    /// before it looks at the open writer. If the writer is flushed and replaced
+    /// in between, the query must not miss the flushed rows.
+    #[tokio::test]
+    async fn queries_see_rows_flushed_by_a_writer_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = RTEWriteSpec::bucket("id", 2);
+        let table = tagged_rte_table(dir.path().to_str().unwrap(), spec).await;
+        // 5 is in another shard than 4.
+        upsert(&table, tagged(&[5], "old"), None).await.unwrap();
+        table.close_rte_writers().await.unwrap();
+        upsert(&table, tagged(&[4], "old"), None).await.unwrap();
+        let native = table.as_native().unwrap();
+        let shards = native.dataset.get().await.unwrap();
+        let shards = shards.list_mem_wal_latest_shard_ids().await.unwrap();
+        assert_eq!(shards.len(), 2);
+        table.drop_columns(&["tag"]).await.unwrap();
+
+        // The query stops at this lock, after it has read the manifests.
+        let cache = native.dataset.shard_writer().clone();
+        let (_, entry) = cache.slot.read().await.clone().unwrap();
+        let writer = entry.inner.write().await;
+        let query = tokio::spawn({
+            let table = table.clone();
+            async move { rows(&table).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let flushed = writer.as_ref().unwrap().force_freeze_active().await;
+        flushed.unwrap().wait().await.unwrap();
+        let replacement = tokio::spawn({
+            let table = table.clone();
+            let batch = record_batch!(("id", Int32, [4])).unwrap();
+            async move { upsert(&table, batch, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(writer);
+
+        let expected = vec![(1, None), (2, None), (4, None), (5, None)];
+        assert_eq!(query.await.unwrap(), expected);
+        replacement.await.unwrap().unwrap();
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    fn test_function_binding(
+        binding_id: &str,
+        input_name: &str,
+        input_type: &str,
+        output_name: &str,
+        output_type: &str,
+        output_nullable: bool,
+        assignment_name: Option<&str>,
+    ) -> crate::function::FunctionBinding {
+        let mut output_fields = vec![serde_json::json!({
+            "name": output_name,
+            "nullable": true,
+            "type": parse_simple_json_type(output_type),
+        })];
+        let mut raw = serde_json::json!({
+            "binding_id": binding_id,
+            "function": {
+                "name": "test_fn",
+                "version": "1",
+                "object_id": "fixture",
+                "location": "memory:///fixture",
+                "manifest_digest": "sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"
+            },
+            "inputs": [{
+                "parameter": input_name,
+                "field_id": 1,
+                "field_path": input_name,
+                "arrow_type": input_type,
+                "nullable": true
+            }],
+            "outputs": [{
+                "result_field": "$value",
+                "output_name": output_name,
+                "output_field_id": 10,
+                "output_ordinal": 0,
+                "arrow_type": output_type,
+                "nullable": output_nullable
+            }],
+            "input_schema": {
+                "fields": [{
+                    "name": input_name,
+                    "nullable": true,
+                    "type": parse_simple_json_type(input_type)
+                }]
+            }
+        });
+        if let Some(assign) = assignment_name {
+            raw["assignment"] = serde_json::json!({
+                "output_name": assign,
+                "output_field_id": -1
+            });
+            output_fields.push(serde_json::json!({
+                "name": assign,
+                "nullable": true,
+                "type": {"type": "bool"}
+            }));
+        }
+        raw["output_schema"] = serde_json::json!({ "fields": output_fields });
+        serde_json::from_value(raw).unwrap()
+    }
+
+    fn parse_simple_json_type(raw: &str) -> serde_json::Value {
+        if raw.starts_with('{') {
+            serde_json::from_str(raw).unwrap()
+        } else if let Some(inner) = raw
+            .strip_prefix("fixed_size_list<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            let (elem, len) = inner.split_once(',').unwrap();
+            serde_json::json!({
+                "type": "fixed_size_list",
+                "length": len.trim().parse::<i64>().unwrap(),
+                "fields": [{
+                    "name": "item",
+                    "nullable": false,
+                    "type": {"type": elem.trim()}
+                }]
+            })
+        } else {
+            serde_json::json!({"type": raw})
+        }
+    }
+
+    #[tokio::test]
+    async fn enable_rte_and_embedded_upsert_on_function_table() {
+        use crate::table::computed_columns::{
+            FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL, FUNCTION_BINDINGS_META_KEY,
+            function_bindings_metadata, function_computed_column_metadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let assign_col = "__function_assignment_fb_oci";
+        let oci_binding = test_function_binding(
+            "fb_oci",
+            "text",
+            "utf8",
+            "fn_summary",
+            "utf8",
+            true,
+            Some(assign_col),
+        );
+        let sql_binding =
+            test_function_binding("fb_sql", "text", "utf8", "sql_score", "int64", false, None);
+
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("fn_summary", DataType::Utf8, true).with_metadata(
+                    function_computed_column_metadata("fb_oci", 0, &["text".into()]),
+                ),
+                Field::new(assign_col, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(
+                        "fb_oci",
+                        FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                        &["text".into()],
+                    ),
+                ),
+                Field::new("sql_score", DataType::Int64, true).with_metadata(
+                    function_computed_column_metadata("fb_sql", 0, &["text".into()]),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[oci_binding, sql_binding]).unwrap(),
+            )]),
+        ));
+
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("alpha"), Some("beta")])),
+                Arc::new(StringArray::from(vec![Some("sum_a"), Some("sum_b")])),
+                Arc::new(BooleanArray::from(vec![Some(true), Some(true)])),
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+            ],
+        )
+        .unwrap();
+        let table_uri = dir.path().join("fn_rte.lance");
+        Dataset::write(
+            RecordBatchIterator::new([Ok(initial)], schema.clone()),
+            table_uri.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let table = db.open_table("fn_rte").execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+
+        // Reverse order: enable RTE on a table that already carries registered Function columns.
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Embedded WAL upsert omitting Function columns succeeds and synthesizes typed NULLs.
+        let caller_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(StringArray::from(vec![Some("beta_v2"), Some("gamma")])),
+            ],
+        )
+        .unwrap();
+        let caller_schema = caller_batch.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(caller_batch)],
+                caller_schema,
+            )))
+            .await
+            .unwrap();
+
+        // Supplying a Function output column or assignment column is rejected.
+        for bad_col in ["fn_summary", assign_col, "sql_score"] {
+            let bad_field = schema.field_with_name(bad_col).unwrap().clone();
+            let bad_array = arrow_array::new_null_array(bad_field.data_type(), 1);
+            let bad_batch = RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("text", DataType::Utf8, true),
+                    bad_field,
+                ])),
+                vec![
+                    Arc::new(Int32Array::from(vec![4])),
+                    Arc::new(StringArray::from(vec![Some("delta")])),
+                    bad_array,
+                ],
+            )
+            .unwrap();
+            let bad_schema = bad_batch.schema();
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all()
+                .use_rte(true);
+            let err = merge
+                .execute(Box::new(RecordBatchIterator::new(
+                    [Ok(bad_batch)],
+                    bad_schema,
+                )))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(bad_col)),
+                "{bad_col}: {err:?}"
+            );
+        }
+
+        // Verify untouched base row 1 retains its Function values while WAL rows 2 and 3 hold NULL.
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        for b in batches {
+            let ids = b["id"].as_primitive::<Int32Type>();
+            let summaries = b["fn_summary"].as_string::<i32>();
+            let assigns = b[assign_col].as_boolean();
+            let scores = b["sql_score"].as_primitive::<Int64Type>();
+            for i in 0..b.num_rows() {
+                seen.push((
+                    ids.value(i),
+                    summaries
+                        .is_valid(i)
+                        .then(|| summaries.value(i).to_string()),
+                    assigns.is_valid(i).then(|| assigns.value(i)),
+                    scores.is_valid(i).then(|| scores.value(i)),
+                ));
+            }
+        }
+        seen.sort_by_key(|r| r.0);
+        assert_eq!(
+            seen,
+            vec![
+                (1, Some("sum_a".to_string()), Some(true), Some(10)),
+                (2, None, None, None),
+                (3, None, None, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_rte_refuses_invalid_computed_and_function_columns() {
+        use crate::table::computed_columns::{
+            COMPUTED_COLUMN_META_KEY, FUNCTION_BINDINGS_META_KEY, KIND_META_KEY,
+            function_bindings_metadata, function_computed_column_metadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let write_raw_table = |name: &str, s: SchemaRef| {
+            let path = dir.path().join(format!("{name}.lance"));
+            async move {
+                Dataset::write(
+                    RecordBatchIterator::new([Ok(RecordBatch::new_empty(s.clone()))], s),
+                    path.to_str().unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        // 1. Unrecognized computed kind -> NotSupported.
+        let unrecognized_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("future_col", DataType::Int64, true).with_metadata(HashMap::from([
+                (COMPUTED_COLUMN_META_KEY.into(), "true".into()),
+                (KIND_META_KEY.into(), "future_kind".into()),
+            ])),
+        ]));
+        write_raw_table("t_unrecognized", unrecognized_schema).await;
+        let t1 = db.open_table("t_unrecognized").execute().await.unwrap();
+        t1.set_unenforced_primary_key(["id"]).await.unwrap();
+        let err = t1.enable_rte(RTEWriteSpec::unsharded()).await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+
+        // 2. Non-nullable Function column -> InvalidInput.
+        let score_binding =
+            test_function_binding("fb_nn", "text", "utf8", "score", "int64", false, None);
+        let non_null_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("score", DataType::Int64, false).with_metadata(
+                    function_computed_column_metadata("fb_nn", 0, &["text".into()]),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&score_binding)).unwrap(),
+            )]),
+        ));
+        write_raw_table("t_non_null", non_null_schema).await;
+        let t2 = db.open_table("t_non_null").execute().await.unwrap();
+        t2.set_unenforced_primary_key(["id"]).await.unwrap();
+        let err = t2.enable_rte(RTEWriteSpec::unsharded()).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("nullable")),
+            "{err:?}"
+        );
+
+        // 3. Function column in unenforced primary key -> InvalidInput.
+        let pk_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("score", DataType::Int64, false).with_metadata({
+                    let mut m = function_computed_column_metadata("fb_nn", 0, &["text".into()]);
+                    m.insert("lance-schema:unenforced-primary-key".into(), "true".into());
+                    m
+                }),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&score_binding)).unwrap(),
+            )]),
+        ));
+        write_raw_table("t_pk", pk_schema).await;
+        let t3 = db.open_table("t_pk").execute().await.unwrap();
+        let err = t3.enable_rte(RTEWriteSpec::unsharded()).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        // 4. Function column as shard key: bare, backtick-quoted, and nested struct path.
+        let struct_type = serde_json::json!({
+            "type": "struct",
+            "fields": [{"name": "child", "nullable": false, "type": {"type": "int64"}}]
+        })
+        .to_string();
+        let struct_binding = test_function_binding(
+            "fb_struct",
+            "text",
+            "utf8",
+            "fn_struct",
+            &struct_type,
+            false,
+            None,
+        );
+        let shard_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("score", DataType::Int64, true).with_metadata(
+                    function_computed_column_metadata("fb_nn", 0, &["text".into()]),
+                ),
+                Field::new(
+                    "fn_struct",
+                    DataType::Struct(vec![Field::new("child", DataType::Int64, false)].into()),
+                    true,
+                )
+                .with_metadata(function_computed_column_metadata(
+                    "fb_struct",
+                    0,
+                    &["text".into()],
+                )),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[score_binding, struct_binding]).unwrap(),
+            )]),
+        ));
+        let t4 = db
+            .create_empty_table("t_shard", shard_schema)
+            .execute()
+            .await
+            .unwrap();
+        t4.set_unenforced_primary_key(["id"]).await.unwrap();
+        for bad_spec in [
+            RTEWriteSpec::bucket("score", 4),
+            RTEWriteSpec::identity("score"),
+            RTEWriteSpec::bucket("`score`", 4),
+            RTEWriteSpec::identity("`score`"),
+            RTEWriteSpec::bucket("fn_struct.child", 4),
+            RTEWriteSpec::identity("fn_struct.child"),
+        ] {
+            let err = t4.enable_rte(bad_spec.clone()).await.unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains("shard on Function column")),
+                "{bad_spec:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn estimate_null_array_bytes_accounts_for_wide_and_nested_types() {
+        use arrow_schema::TimeUnit;
+
+        assert_eq!(estimate_null_array_bytes(&DataType::Int64, 0), 0);
+
+        let fsl =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
+        let one_m = estimate_null_array_bytes(&fsl, 1_000_000);
+        assert!(
+            one_m >= 1_000_000 * 1536 * 4,
+            "1M rows of 1536-dim f32 must exceed 6 GiB, got {one_m}"
+        );
+
+        let struct_dt = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Float32, true),
+            ]
+            .into(),
+        );
+        let list_dt = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let large_list_dt = DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let map_dt = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Int64, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+
+        // Verify estimator never undercounts Arrow's actual `get_array_memory_size()`
+        // across small and medium batches for scalar, binary, temporal, and nested types.
+        let types = [
+            DataType::Null,
+            DataType::Boolean,
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(38, 4),
+            DataType::FixedSizeBinary(32),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Second),
+            fsl,
+            struct_dt,
+            list_dt,
+            large_list_dt,
+            map_dt,
+            dict_dt,
+        ];
+        for dt in &types {
+            for rows in [1usize, 8, 1000] {
+                let actual = arrow_array::new_null_array(dt, rows).get_array_memory_size();
+                let est = estimate_null_array_bytes(dt, rows);
+                assert!(
+                    est >= actual,
+                    "estimator undercounted {dt:?} ({rows} rows): est={est} < actual={actual}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_lsm_merge_insert_enforces_pre_allocation_null_budget() {
+        use crate::table::computed_columns::{
+            FUNCTION_BINDINGS_META_KEY, function_bindings_metadata,
+            function_computed_column_metadata,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let emb_binding = test_function_binding(
+            "fb_emb",
+            "text",
+            "utf8",
+            "emb",
+            "fixed_size_list<float32, 1536>",
+            false,
+            None,
+        );
+        let fsl_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
+        let schema =
+            Arc::new(ArrowSchema::new_with_metadata(
+                vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("text", DataType::Utf8, true),
+                    Field::new("emb", fsl_type, true).with_metadata(
+                        function_computed_column_metadata("fb_emb", 0, &["text".into()]),
+                    ),
+                ],
+                HashMap::from([(
+                    FUNCTION_BINDINGS_META_KEY.to_string(),
+                    function_bindings_metadata(&[emb_binding]).unwrap(),
+                )]),
+            ));
+        let table = db
+            .create_empty_table("fn_budget", schema)
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        // 64 KiB budget: each synthesized 1536-dim f32 NULL row costs ~6.14 KiB + bitmap.
+        table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_writer_config_defaults([("max_memtable_size", "65536")]),
+            )
+            .await
+            .unwrap();
+
+        let make_caller = |ids: Vec<i32>| {
+            let texts: Vec<Option<&str>> = vec![Some("row"); ids.len()];
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("text", DataType::Utf8, true),
+                ])),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let live_row_count = || async {
+            table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>()
+        };
+
+        // 1. Small batch (4 rows -> ~25 KiB) succeeds.
+        let small = make_caller(vec![1, 2, 3, 4]);
+        let small_schema = small.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(small)],
+                small_schema,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(live_row_count().await, 4);
+
+        // 2. Single over-budget batch (16 rows -> ~98 KiB > 64 KiB) rejected before allocation.
+        let big = make_caller((10..26).collect());
+        let big_schema = big.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(big)], big_schema)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        assert_eq!(live_row_count().await, 4);
+
+        // 3. Multi-batch cumulative over-budget (6 + 6 rows -> ~37 KiB each, ~74 KiB total)
+        //    rejected before `writer.put`, leaving zero partial writes.
+        let b1 = make_caller((30..36).collect());
+        let b2 = make_caller((36..42).collect());
+        let multi_schema = b1.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(b1), Ok(b2)],
+                multi_schema,
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        assert_eq!(live_row_count().await, 4);
+
+        // 4. Many tiny batches (128 x 1-row) with 16 omitted Int64 Function outputs:
+        //    per-array Arrow object + 64-byte buffer alignment overhead exceeds 64 KiB
+        //    and MUST reject cumulatively before `writer.put` leaves any rows.
+        let mut tiny_fields = vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, true),
+        ];
+        let mut tiny_bindings = Vec::with_capacity(16);
+        for i in 0..16 {
+            let bid = format!("fb_i64_{i}");
+            let col = format!("score_{i}");
+            tiny_bindings.push(test_function_binding(
+                &bid, "text", "utf8", &col, "int64", false, None,
+            ));
+            tiny_fields.push(
+                Field::new(&col, DataType::Int64, true)
+                    .with_metadata(function_computed_column_metadata(&bid, 0, &["text".into()])),
+            );
+        }
+        let tiny_schema = Arc::new(ArrowSchema::new_with_metadata(
+            tiny_fields,
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&tiny_bindings).unwrap(),
+            )]),
+        ));
+        let tiny_table = db
+            .create_empty_table("fn_tiny_budget", tiny_schema)
+            .execute()
+            .await
+            .unwrap();
+        tiny_table.set_unenforced_primary_key(["id"]).await.unwrap();
+        tiny_table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_writer_config_defaults([("max_memtable_size", "65536")]),
+            )
+            .await
+            .unwrap();
+        let tiny_batches: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> =
+            (0..128).map(|id| Ok(make_caller(vec![id]))).collect();
+        let caller_schema = make_caller(vec![0]).schema();
+        let mut merge = tiny_table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .use_rte(true);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                tiny_batches,
+                caller_schema,
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("max_memtable_size")),
+            "{err:?}"
+        );
+        let tiny_rows: usize = tiny_table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(tiny_rows, 0);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn concurrent_enable_rte_and_sql_declare_mutually_exclude_in_both_orders() {
+        use tokio::sync::Barrier;
+
+        for enable_wins in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let table = db
+                .create_table("race", tagged(&[1, 2], "init"))
+                .execute()
+                .await
+                .unwrap();
+            table.set_unenforced_primary_key(["id"]).await.unwrap();
+
+            let t_enable = db.open_table("race").execute().await.unwrap();
+            let t_declare = db.open_table("race").execute().await.unwrap();
+
+            let enable_entered = Arc::new(Barrier::new(2));
+            let enable_proceed = Arc::new(Barrier::new(2));
+            let declare_entered = Arc::new(Barrier::new(2));
+            let declare_proceed = Arc::new(Barrier::new(2));
+
+            let enable_task = tokio::spawn({
+                let entered = Arc::clone(&enable_entered);
+                let proceed = Arc::clone(&enable_proceed);
+                async move {
+                    BEFORE_ENABLE_RTE_COMMIT_HOOK
+                        .scope((entered, proceed), async move {
+                            t_enable.enable_rte(RTEWriteSpec::unsharded()).await
+                        })
+                        .await
+                }
+            });
+            let declare_task = tokio::spawn({
+                let entered = Arc::clone(&declare_entered);
+                let proceed = Arc::clone(&declare_proceed);
+                async move {
+                    crate::table::schema_evolution::BEFORE_DECLARE_COMMIT_HOOK
+                        .scope((entered, proceed), async move {
+                            t_declare
+                                .add_columns()
+                                .computed("doubled", "id * 2")
+                                .execute()
+                                .await
+                        })
+                        .await
+                }
+            });
+
+            // Both operations finish snapshot validation concurrently before either commits.
+            tokio::join!(enable_entered.wait(), declare_entered.wait());
+
+            if enable_wins {
+                enable_proceed.wait().await;
+                enable_task.await.unwrap().unwrap();
+                declare_proceed.wait().await;
+                let err = declare_task.await.unwrap().unwrap_err();
+                let reopened = db.open_table("race").execute().await.unwrap();
+                assert!(
+                    reopened.get_rte_spec().await.unwrap().is_some(),
+                    "enable_rte won so RTE must be enabled"
+                );
+                assert!(
+                    reopened
+                        .schema()
+                        .await
+                        .unwrap()
+                        .field_with_name("doubled")
+                        .is_err(),
+                    "losing SQL declare must not commit alongside RTE; err was {err:?}"
+                );
+            } else {
+                declare_proceed.wait().await;
+                declare_task.await.unwrap().unwrap();
+                enable_proceed.wait().await;
+                let err = enable_task.await.unwrap().unwrap_err();
+                let reopened = db.open_table("race").execute().await.unwrap();
+                assert!(
+                    reopened.get_rte_spec().await.unwrap().is_none(),
+                    "losing enable_rte must not commit alongside SQL computed column; err was {err:?}"
+                );
+                assert!(
+                    reopened
+                        .schema()
+                        .await
+                        .unwrap()
+                        .field_with_name("doubled")
+                        .is_ok(),
+                    "SQL declare won so doubled column must exist"
+                );
+            }
+        }
     }
 }
 

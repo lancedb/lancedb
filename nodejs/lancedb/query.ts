@@ -22,6 +22,7 @@ import {
 } from "./arrow";
 import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
@@ -42,6 +43,7 @@ import {
   Table as NativeTable,
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
+  inspectPageTokenCursorKind,
 } from "./native";
 import {
   QueryPage,
@@ -55,6 +57,23 @@ import {
   type Reranker,
 } from "./rerankers";
 
+/**
+ * Release a native stream and the files it holds open.
+ *
+ * It never throws, so that it cannot hide the error that ended the read.
+ *
+ * @hidden
+ */
+export async function closeNativeBatches(
+  native: Promise<NativeBatchIterator>,
+): Promise<void> {
+  try {
+    await (await native).close();
+  } catch {
+    // The stream never opened, or is already closed.
+  }
+}
+
 async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
@@ -64,14 +83,24 @@ async function* iterateRecordBatches(
     throw new Error("Invalid iterator state");
   }
 
-  for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
-    const { batches } = tableFromIPC(buffer);
+  let ended = false;
+  try {
+    for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
+      const { batches } = tableFromIPC(buffer);
 
-    if (batches.length !== 1) {
-      throw new Error("Expected only one batch");
+      if (batches.length !== 1) {
+        throw new Error("Expected only one batch");
+      }
+
+      yield batches[0];
     }
-
-    yield batches[0];
+    ended = true;
+  } finally {
+    // The caller can stop early. Without this, the stream keeps its files open
+    // until garbage collection.
+    if (!ended) {
+      await closeNativeBatches(promisedInner);
+    }
   }
 }
 
@@ -81,7 +110,34 @@ export function RecordBatchIterator(
   // Attach a rejection handler eagerly because the async generator body does
   // not run until the caller begins iterating.
   void promisedInner.catch(() => undefined);
-  return iterateRecordBatches(promisedInner);
+  const batches = iterateRecordBatches(promisedInner);
+
+  // Stopping a generator before its first `next()` skips its `finally`, but the
+  // native stream is already open.
+  const next = batches.next.bind(batches);
+  const stop = batches.return.bind(batches);
+  const fail = batches.throw.bind(batches);
+  let started = false;
+  let closed: Promise<void> | undefined;
+  const closeUnstarted = () => {
+    if (!started) {
+      started = true;
+      closed = closeNativeBatches(promisedInner);
+    }
+  };
+  batches.next = () => {
+    started = true;
+    return next();
+  };
+  batches.return = (value) => {
+    closeUnstarted();
+    return stop(value).finally(() => closed);
+  };
+  batches.throw = (error) => {
+    closeUnstarted();
+    return fail(error).finally(() => closed);
+  };
+  return batches;
 }
 
 /**
@@ -2402,6 +2458,15 @@ function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
   };
 }
 
+/** The schema's embedding functions as stored, or undefined if it has none. */
+function embeddingMetadataOf(schema: Schema): string | undefined {
+  const metadata = schema.metadata.get("embedding_functions");
+  // `LanceSchema` stores an empty list when no column has an embedding function.
+  return metadata !== undefined && parseEmbeddingMetadata(metadata).length === 0
+    ? undefined
+    : metadata;
+}
+
 async function snapshotEmbeddingRoute(
   table: NativeTable,
   checkDeadline: () => void,
@@ -2413,43 +2478,8 @@ async function snapshotEmbeddingRoute(
   checkDeadline();
   return {
     table: pinned,
-    embeddingMetadata: schema.metadata.get("embedding_functions"),
+    embeddingMetadata: embeddingMetadataOf(schema),
   };
-}
-
-type PageTokenCursorKind =
-  | "vector_frontier"
-  | "fts_search_after"
-  | "incompatible"
-  | "invalid";
-
-function inspectPageTokenCursorKind(pageToken: string): PageTokenCursorKind {
-  if (!pageToken.startsWith("lpt1.")) {
-    return "invalid";
-  }
-  const encoded = pageToken.slice("lpt1.".length);
-  if (encoded.length === 0) {
-    return "invalid";
-  }
-  try {
-    const json = Buffer.from(encoded, "base64url").toString("utf8");
-    const parsed = JSON.parse(json) as {
-      v?: unknown;
-      cursor?: { kind?: unknown };
-    };
-    if (parsed?.v !== 1 || typeof parsed?.cursor?.kind !== "string") {
-      return "invalid";
-    }
-    if (parsed.cursor.kind === "vector_frontier") {
-      return "vector_frontier";
-    }
-    if (parsed.cursor.kind === "fts_search_after") {
-      return "fts_search_after";
-    }
-    return "incompatible";
-  } catch {
-    return "invalid";
-  }
 }
 
 async function resolvePinnedEmbeddingMetadata(
@@ -2468,7 +2498,7 @@ async function resolvePinnedEmbeddingMetadata(
   checkDeadline();
   const schema = tableFromIPC(schemaBuf).schema;
   checkDeadline();
-  return schema.metadata.get("embedding_functions");
+  return embeddingMetadataOf(schema);
 }
 
 export function createAutoQuery(
@@ -2498,7 +2528,7 @@ export function createAutoQuery(
     checkDeadline();
     const pageToken = pagination?.pageToken;
     if (pageToken !== undefined) {
-      const kind = inspectPageTokenCursorKind(pageToken);
+      const { kind, errorMessage } = inspectPageTokenCursorKind(pageToken);
       if (kind === "fts_search_after") {
         // Continuations must not resolve a fresh latest snapshot or re-route to
         // vector search based on newer schema metadata; keep the table handle's
@@ -2535,7 +2565,7 @@ export function createAutoQuery(
           { code: "query_mismatch" },
         );
       }
-      throw new PaginationError("Invalid page token", {
+      throw new PaginationError(errorMessage ?? "Invalid page token", {
         code: "invalid_token",
       });
     }
@@ -2603,9 +2633,9 @@ export function createEmbeddingQuery(
             { code: "unsupported" },
           );
         }
-        const kind = inspectPageTokenCursorKind(pageToken);
+        const { kind, errorMessage } = inspectPageTokenCursorKind(pageToken);
         if (kind === "invalid") {
-          throw new PaginationError("Invalid page token", {
+          throw new PaginationError(errorMessage ?? "Invalid page token", {
             code: "invalid_token",
           });
         }

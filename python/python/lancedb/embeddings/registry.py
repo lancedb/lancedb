@@ -20,11 +20,13 @@ from typing import (
 
 from pydantic import BaseModel, TypeAdapter
 
-from ..util import _format_field_path
+from ..util import _format_field_path, _with_column_names
+from ._nodejs import UNSUPPORTED_NODE_OPTIONS, from_node_options
 from .base import (
     EmbeddingFunction,
     EmbeddingFunctionConfig,
     UntrustedEmbeddingFunction,
+    _UnsupportedNodeEmbeddingFunction,
 )
 
 
@@ -76,11 +78,13 @@ def _parse_embedding_function_metadata(
     if not isinstance(configs, list):
         raise ValueError("Invalid embedding_functions metadata: expected a list")
 
-    for index, config in enumerate(configs):
-        if not isinstance(config, dict):
+    parsed = []
+    for index, stored in enumerate(configs):
+        if not isinstance(stored, dict):
             raise ValueError(
                 f"Invalid embedding_functions metadata: entry {index} must be an object"
             )
+        config = _with_column_names(stored)
         for field, expected in (
             ("name", str),
             ("source_column", str),
@@ -92,7 +96,11 @@ def _parse_embedding_function_metadata(
                     f"Invalid embedding_functions metadata: entry {index} "
                     f"requires {field!r} to be a {expected.__name__}"
                 )
-    return cast(list[_StoredEmbeddingFunction], configs)
+        if config is not stored:
+            model = from_node_options(config["name"], config["model"])
+            config = {**config, "model": model}
+        parsed.append(config)
+    return cast(list[_StoredEmbeddingFunction], parsed)
 
 
 def _embedding_column_pairs(
@@ -342,6 +350,16 @@ class EmbeddingFunctionRegistry:
                 f"Embedding function {name!r} is not registered in this process. "
                 "Register it before using it from table metadata."
             ) from None
+        unsupported = args.get(UNSUPPORTED_NODE_OPTIONS)
+        if isinstance(unsupported, tuple):
+            func = _UnsupportedNodeEmbeddingFunction(
+                function_name=name, reasons=unsupported
+            )
+            func._original_args = args
+            func._registry_name = name
+            func._registry_variable_tokens = variable_tokens
+            func._registry_generation = reset_generation
+            return func
         # Credentials such as API keys stay unresolved until the config is
         # approved, so neither the checks nor their messages can contain them.
         public = cls._resolve_variables(args, defer_credentials=True)

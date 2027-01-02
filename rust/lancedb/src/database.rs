@@ -653,7 +653,7 @@ pub trait Database:
         namespace_path: &[String],
         options: crate::function::FunctionRegistrationOptions,
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
-        if options.error_classification.is_some() {
+        if options.error_classification.is_some() || options.inline_init_timeout_seconds.is_some() {
             return function_catalog_not_supported();
         }
         self.create_function_async_with_result_stability(

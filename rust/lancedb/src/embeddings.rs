@@ -80,6 +80,54 @@ pub trait EmbeddingFunction: std::fmt::Debug + Send + Sync {
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> Result<Arc<dyn Array>>;
 }
 
+/// Compute the source embeddings of the rows that have a text, and leave the
+/// others null.
+///
+/// `embed` only receives the texts, and isn't called if every row is null.
+/// `skip_empty` is for providers that refuse empty strings, whose rows are then
+/// null too.
+#[cfg(any(
+    feature = "openai",
+    feature = "bedrock",
+    feature = "sentence-transformers"
+))]
+fn embed_present_texts(
+    function: &dyn EmbeddingFunction,
+    source: ArrayRef,
+    skip_empty: bool,
+    embed: impl FnOnce(ArrayRef) -> Result<ArrayRef>,
+) -> Result<ArrayRef> {
+    use arrow::array::{AsArray, UInt32Array};
+
+    let is_present = |text: Option<&str>| text.is_some_and(|text| !(skip_empty && text.is_empty()));
+    let present: Vec<bool> = match source.data_type() {
+        DataType::Utf8 => source.as_string::<i32>().iter().map(is_present).collect(),
+        DataType::LargeUtf8 => source.as_string::<i64>().iter().map(is_present).collect(),
+        // `embed` rejects other types.
+        _ => return embed(source),
+    };
+    if present.iter().all(|present| *present) {
+        return embed(source);
+    }
+    if !present.contains(&true) {
+        let dest_type = function.dest_type()?;
+        return Ok(arrow_array::new_null_array(&dest_type, source.len()));
+    }
+
+    let mut next = 0;
+    let indices: UInt32Array = present
+        .iter()
+        .map(|present| {
+            present.then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect();
+    let texts = arrow::compute::filter(&source, &BooleanArray::from(present))?;
+    Ok(arrow::compute::take(&embed(texts)?, &indices, None)?)
+}
+
 /// Defines an embedding from input data into a lower-dimensional space
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct EmbeddingDefinition {

@@ -1530,15 +1530,6 @@ def test_partial_merge_insert_coerces_blob_v2(tmp_path, source_type, with_ranges
         updates = [{"id": 1, "image": value}, {"id": 2, "image": value}]
     else:
         images = pa.array([value, value], type=source_type)
-        view_storage_types = {
-            pa.binary_view(): pa.large_binary(),
-            pa.string_view(): pa.string(),
-        }
-        if source_type in view_storage_types:
-            try:
-                images.cast(view_storage_types[source_type])
-            except pa.ArrowNotImplementedError:
-                pytest.skip(f"PyArrow does not support casting {source_type}")
         updates = pa.table({"id": [1, 2], "image": images})
 
     initial = _blob_layout_data([{"id": 1, "image": {"data": b"before"}}], with_ranges)

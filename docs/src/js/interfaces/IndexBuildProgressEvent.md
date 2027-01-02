@@ -24,7 +24,7 @@ Work completed in this stage. Unset when unknown.
 ### event
 
 ```ts
-event: "complete" | "start" | "progress";
+event: "start" | "progress" | "complete";
 ```
 
 `"start"`, `"progress"`, or `"complete"`.

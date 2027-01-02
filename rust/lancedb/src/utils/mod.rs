@@ -306,11 +306,16 @@ pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result
     for field in schema.fields() {
         collect_vector_columns(field, &mut Vec::new(), &mut all_vectors);
     }
-    let candidates: Vec<&str> = all_vectors
+    let mut matches: Vec<_> = all_vectors
         .iter()
-        .filter(|(_, d)| dim.is_none_or(|query_dim| i32::try_from(*d).ok() == Some(query_dim)))
-        .map(|(name, _)| name.as_str())
+        .filter(|(_, d, _)| dim.is_none_or(|query_dim| i32::try_from(*d).ok() == Some(query_dim)))
         .collect();
+    // Any fixed-size list has a dimension. Integers or booleans next to a vector, such
+    // as a bounding box, don't make the choice ambiguous.
+    if matches.iter().any(|(_, _, supported)| *supported) {
+        matches.retain(|(_, _, supported)| *supported);
+    }
+    let candidates: Vec<&str> = matches.iter().map(|(name, _, _)| name.as_str()).collect();
     if candidates.is_empty() {
         let message = match dim {
             Some(query_dim) if all_vectors.is_empty() => format!(
@@ -320,7 +325,7 @@ pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result
             Some(query_dim) => {
                 let available = all_vectors
                     .iter()
-                    .map(|(name, d)| format!("{name} (dim={d})"))
+                    .map(|(name, d, _)| format!("{name} (dim={d})"))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
@@ -344,16 +349,18 @@ pub(crate) fn default_vector_column(schema: &Schema, dim: Option<i32>) -> Result
     }
 }
 
+/// Collect the path and dimension of each list column, and if its type is supported.
 fn collect_vector_columns(
     field: &Field,
     path: &mut Vec<String>,
-    candidates: &mut Vec<(String, usize)>,
+    candidates: &mut Vec<(String, usize, bool)>,
 ) {
     path.push(field.name().clone());
     match infer_vector_dim(field.data_type()) {
         Ok(d) => {
             let path_segments = path.iter().map(String::as_str).collect::<Vec<_>>();
-            candidates.push((lance_core::datatypes::format_field_path(&path_segments), d));
+            let name = lance_core::datatypes::format_field_path(&path_segments);
+            candidates.push((name, d, supported_vector_data_type(field.data_type())));
         }
         Err(_) => {
             if let DataType::Struct(fields) = field.data_type() {
@@ -1060,6 +1067,40 @@ mod tests {
             .to_string();
         assert!(err.contains("image.embedding"));
         assert!(err.contains("text.embedding"));
+    }
+
+    #[test]
+    fn test_default_vector_column_prefers_supported_lists() {
+        let list = |name: &str, item: DataType| {
+            let item = Arc::new(Field::new("item", item, true));
+            Field::new(name, DataType::FixedSizeList(item, 4), true)
+        };
+        for item in [DataType::Int32, DataType::Int8, DataType::Boolean] {
+            let nested = DataType::Struct(vec![list("tokens", item.clone())].into());
+            let schema = Schema::new(vec![
+                list("bbox", item.clone()),
+                Field::new("text", nested, true),
+                list("vector", DataType::Float32),
+            ]);
+            for dim in [None, Some(4)] {
+                assert_eq!(default_vector_column(&schema, dim).unwrap(), "vector");
+            }
+
+            // A list without a rival is still found. Queries can hold int8 vectors.
+            let schema = Schema::new(vec![list("embedding", item)]);
+            assert_eq!(
+                default_vector_column(&schema, Some(4)).unwrap(),
+                "embedding"
+            );
+        }
+
+        // Binary vectors are lists of uint8.
+        let schema = Schema::new(vec![
+            list("bits", DataType::UInt8),
+            list("vector", DataType::Float16),
+        ]);
+        let err = default_vector_column(&schema, Some(4)).unwrap_err();
+        assert!(err.to_string().contains("More than one"));
     }
 
     #[test]

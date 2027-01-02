@@ -692,6 +692,16 @@ fn validate_field_extension(input: &Field, target: &Field, path: &str) -> Result
     let input_metadata = input.extension_type_metadata();
     let target_name = target.extension_type_name();
     let target_metadata = target.extension_type_metadata();
+    // PyArrow infers this type from `uuid.UUID` values. Their bytes are all a plain
+    // 16-byte column stores.
+    let uuid_bytes = DataType::FixedSizeBinary(16);
+    if input_name == Some("arrow.uuid")
+        && target_name.is_none()
+        && input.data_type() == &uuid_bytes
+        && target.data_type() == &uuid_bytes
+    {
+        return Ok(());
+    }
     // Arrow JSON text encodes to Lance JSONB at write time.
     let json_text = is_arrow_json_field(input);
     let json_conversion = json_text && is_json_field(target);
@@ -3556,6 +3566,48 @@ mod tests {
             "expected InvalidInput for conflicting extension metadata, got: {err}"
         );
         assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::binary(None, true)]
+    #[case::uuid(Some("arrow.uuid"), true)]
+    #[case::other_extension(Some("my.id"), false)]
+    #[tokio::test]
+    async fn test_add_uuids_to_fixed_size_binary(
+        #[case] target_extension: Option<&str>,
+        #[case] accepted: bool,
+    ) {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let field = |extension: Option<&str>, metadata: Option<&str>| {
+            let metadata = [
+                (EXTENSION_TYPE_NAME_KEY, extension),
+                (EXTENSION_TYPE_METADATA_KEY, metadata),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_string(), value?.to_string())));
+            Field::new("id", DataType::FixedSizeBinary(16), false).with_metadata(metadata.collect())
+        };
+        // PyArrow writes empty extension metadata for UUIDs.
+        let input = Arc::new(Schema::new(vec![field(Some("arrow.uuid"), Some(""))]));
+        let ids = arrow_array::FixedSizeBinaryArray::try_from_iter([[1_u8; 16]].iter()).unwrap();
+        let batch = RecordBatch::try_new(input, vec![Arc::new(ids)]).unwrap();
+        let target_metadata = target_extension.map(|_| "");
+        let target = field(target_extension, target_metadata);
+        let table = crate::connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_empty_table("ids", Arc::new(Schema::new(vec![target.clone()])))
+            .execute()
+            .await
+            .unwrap();
+
+        let result = table.add(batch).execute().await;
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        assert_eq!(table.count_rows(None).await.unwrap(), accepted as usize);
+        assert_eq!(table.schema().await.unwrap().field(0), &target);
     }
 
     #[tokio::test]

@@ -183,6 +183,8 @@ class _StreamingOptions(BaseModel):
     block_size: _Version | None = None
     max_shuffle_distance: _RowOffset | None = None
     reshuffle_blocks_per_epoch: bool | None = None
+    reshuffle_splits_per_epoch: bool | None = None
+    split_ranks: tuple[_RowOffset, ...] | None = None
 
 
 class _Spec(_Coordinates):
@@ -237,7 +239,8 @@ class _Spec(_Coordinates):
             raise ValueError("A StreamingDataset ref cannot include offset or limit")
         if self.permutation is not None:
             plan_options = options.model_dump(
-                exclude_none=True, exclude={"num_splits", "rank", "world_size"}
+                exclude_none=True,
+                exclude={"num_splits", "rank", "world_size", "split_ranks"},
             )
             if (
                 self.permutation.split is not None
@@ -262,12 +265,18 @@ class _Spec(_Coordinates):
             raise ValueError("Block shuffle options require block_size")
         if options.block_size is not None and options.shuffle_clump_size is not None:
             raise ValueError("A block plan cannot include shuffle_clump_size")
+        if (
+            options.block_size is not None
+            and options.reshuffle_splits_per_epoch is not None
+        ):
+            raise ValueError("A block plan cannot include reshuffle_splits_per_epoch")
         if not options.shuffle and any(
             value is not None
             for value in (
                 options.shuffle_seed,
                 options.epoch,
                 options.shuffle_clump_size,
+                options.reshuffle_splits_per_epoch,
                 *block_options,
             )
         ):
@@ -488,10 +497,14 @@ def _capture_permutation(source: Permutation) -> tuple[_Spec, Table, int, Table 
 def _capture_streaming(
     source: StreamingDataset,
 ) -> tuple[_Spec, Table, int, Table | None]:
+    source._refresh_rank()
     plan = source._perm_table
     coordinates = None
     options = _StreamingOptions(
-        num_splits=source._num_splits, rank=source._rank, world_size=source._world_size
+        num_splits=source._num_splits,
+        rank=source._rank,
+        world_size=source._world_size,
+        split_ranks=source._split_ranks,
     )
     if source._uses_external_plan or source._uses_split_strategy:
         # A custom plan cannot be reconstructed from a seed. Keep its exact
@@ -528,6 +541,10 @@ def _capture_streaming(
                 getattr(source, "_reshuffle_blocks_per_epoch", None)
                 if source._shuffle
                 else None
+            ),
+            # Recorded only when set, so other refs keep their digest.
+            reshuffle_splits_per_epoch=(
+                None if source._reshuffle_splits_per_epoch else False
             ),
         )
     if plan is None:

@@ -247,7 +247,7 @@ public class LanceDbNamespaceClientBuilder {
   /** The custom endpoint when set, else the LanceDB Cloud URL for this database and region. */
   String resolveUri() {
     if (endpoint.isPresent()) {
-      return endpoint.get();
+      return LanceDbRestClient.stripTrailingSlashes(endpoint.get());
     }
     return String.format(CLOUD_URL_PATTERN, database, region.orElse(DEFAULT_REGION));
   }

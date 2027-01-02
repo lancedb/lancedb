@@ -138,7 +138,7 @@ class CohereReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        return self._keep_relevance_score(self._rerank(vector_results, query))
+        return self._drop_search_score(self._rerank(vector_results, query), "_distance")
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        return self._keep_relevance_score(self._rerank(fts_results, query))
+        return self._drop_search_score(self._rerank(fts_results, query), "_score")
