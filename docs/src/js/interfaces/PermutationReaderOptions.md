@@ -66,5 +66,6 @@ optional split: string | number;
 Zero-based split index or exact stored split name.
 
 Defaults to `0`. Names are resolved against the plan's `split_names`
-metadata using the first matching entry. Missing, malformed, or unknown
-names fail with `InvalidInputError`.
+metadata and must match exactly one entry. Missing or malformed metadata,
+unknown names, and ambiguous names fail with `InvalidInputError`.
+Use a zero-based index to select a split whose name is duplicated.
