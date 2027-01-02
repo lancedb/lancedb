@@ -549,6 +549,20 @@ def test_create_table_all_empty_vector_column(mem_db: DBConnection, list_type, v
     assert table.count_rows() == 2
 
 
+@pytest.mark.parametrize("first", [None, []])
+@pytest.mark.parametrize("policy", ["drop", "fill", "null"])
+def test_infer_vector_after_placeholder_batch(mem_db, first, policy):
+    data = pa.table(
+        {"id": [1, 2], "vector": pa.array([first, [1.0, 2.0]], pa.list_(pa.float32()))}
+    )
+    expected = mem_db.create_table("single", data=data, on_bad_vectors=policy)
+    actual = mem_db.create_table(
+        "streamed", data=iter([data.slice(0, 1), data.slice(1)]), on_bad_vectors=policy
+    )
+    assert actual.to_arrow().equals(expected.to_arrow())
+    assert actual.search([1.0, 2.0]).limit(1).to_list()[0]["id"] == 2
+
+
 def test_create_table_mostly_empty_vector_column_drop_bad_vectors(
     mem_db: DBConnection,
 ):

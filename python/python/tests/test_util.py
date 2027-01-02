@@ -2133,6 +2133,86 @@ def test_infer_target_schema_all_empty_lists(name, data_type, values):
     assert reader.read_all().column(name).to_pylist() == values
 
 
+@pytest.mark.parametrize("first", [None, []])
+@pytest.mark.parametrize("policy", ["error", "drop", "fill", "null"])
+def test_vector_inference_keeps_integer_lists(first, policy):
+    # The second batch fits in uint8 but the third does not.
+    data = pa.table(
+        {"vector": pa.array([first, [0, 200], [300, -5]], pa.list_(pa.int64()))}
+    )
+    batches = iter([data.slice(i, 1) for i in range(3)])
+    assert _sanitize_data(batches, on_bad_vectors=policy).read_all().equals(data)
+
+
+def test_vector_inference_cannot_take_width_from_a_discarded_row():
+    data = pa.table(
+        {
+            "id": [1, 2, 3],
+            "vector_a": pa.array(
+                [[1, 2], [float("nan"), 2], [3, 4]], pa.list_(pa.float32())
+            ),
+            "vector_b": pa.array([[], [9], [5, 6]], pa.list_(pa.float32())),
+        }
+    )
+    batches = iter(data.to_batches(max_chunksize=1))
+    result = _sanitize_data(batches, on_bad_vectors="drop").read_all()
+    assert 3 in result.column("id").to_pylist()
+
+
+def test_vector_inference_limits_placeholder_lookahead():
+    # PyArrow 16 cannot compute the `nbytes` of a view column.
+    placeholder = pa.record_batch(
+        {
+            "vector": pa.array([None], pa.list_(pa.float32())),
+            "text": pa.array(["a string that is not inlined"], pa.string_view()),
+        }
+    )
+    consumed = []
+
+    def batches():
+        for i in range(20):
+            consumed.append(i)
+            yield placeholder
+
+    reader = _sanitize_data(batches(), on_bad_vectors="null")
+    assert len(consumed) < 20
+    assert reader.schema == placeholder.schema
+    assert reader.read_all().num_rows == 20
+
+
+_NAN = float("nan")
+
+
+@pytest.mark.parametrize(
+    ("policy", "rows", "split"),
+    [
+        ("drop", [None, [1, _NAN], [1, 2, 3], [4, 5, 6]], 2),
+        ("null", [None, [1, _NAN], [1, 2, 3], [4, 5, 6]], 2),
+        ("drop", [None, [1, 2], [3, _NAN], [4]], 1),
+        ("null", [None, [1, 2], [3, _NAN], [4]], 1),
+        ("null", [None, [1, _NAN], [2, _NAN], [3]], 1),
+    ],
+)
+def test_vector_inference_matches_single_batch_width(policy, rows, split):
+    data = pa.table({"vector": pa.array(rows, pa.list_(pa.float32()))})
+    batches = iter([data.slice(0, 1), data.slice(1, split - 1), data.slice(split)])
+    actual = _sanitize_data(batches, on_bad_vectors=policy).read_all()
+    assert actual.equals(_sanitize_data(data, on_bad_vectors=policy).read_all())
+
+
+@pytest.mark.parametrize("first", [None, []])
+@pytest.mark.parametrize(
+    ("policy", "nullable"), [("error", True), ("error", False), ("null", False)]
+)
+def test_vector_inference_keeps_leading_placeholder(first, policy, nullable):
+    if first is None and not nullable:
+        pytest.skip("A non-nullable column has no null vectors")
+    schema = pa.schema([pa.field("vector", pa.list_(pa.float32()), nullable)])
+    data = pa.table({"vector": [first, [1.0, 2.0]]}, schema)
+    batches = iter([data.slice(0, 1), data.slice(1)])
+    assert _sanitize_data(batches, on_bad_vectors=policy).read_all().equals(data)
+
+
 def test_infer_target_schema_ignores_empty_lists_for_modal_dim():
     data = pa.table(
         {"vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float64()))}
