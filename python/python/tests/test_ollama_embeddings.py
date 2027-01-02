@@ -443,3 +443,53 @@ def test_ollama_copy_initialized_client(monkeypatch, method):
     assert copied._ollama_client is not client
     assert copied.options == original.options
     assert copied.options is not original.options
+
+
+def test_ollama_equality_and_copy_ignore_dimension_cache(monkeypatch):
+    import copy
+    import pickle
+    from types import SimpleNamespace
+    from lancedb.embeddings import ollama
+
+    def make_client(host=None, **kwargs):
+        return SimpleNamespace(
+            embed=lambda **_: SimpleNamespace(embeddings=[[1.0, 2.0]])
+        )
+
+    monkeypatch.setattr(
+        ollama,
+        "attempt_import_or_raise",
+        lambda *_: SimpleNamespace(Client=make_client),
+    )
+
+    first = get_registry().get("ollama").create(options={"seed": 7})
+    second = get_registry().get("ollama").create(options={"seed": 7})
+    different = get_registry().get("ollama").create(options={"seed": 8})
+    mapping = {first: "cached"}
+
+    assert first.ndims() == 2
+    assert "_ollama_client" in first.__dict__
+    assert "_dimension_cache" in first.__dict__
+
+    assert first == second
+    assert second == first
+    assert second in mapping
+    assert mapping[second] == "cached"
+    assert first != different
+
+    assert second.ndims() == 2
+    assert first == second
+    assert second == first
+
+    for copied in (
+        copy.deepcopy(first),
+        first.model_copy(deep=True),
+        first.model_copy(update={"name": "other-model"}),
+        pickle.loads(pickle.dumps(first)),
+    ):
+        assert "_ollama_client" not in copied.__dict__
+        assert "_dimension_cache" not in copied.__dict__
+
+    execution_copy = first.model_copy(update={"batch_size": 4})
+    assert "_ollama_client" in execution_copy.__dict__
+    assert "_dimension_cache" in execution_copy.__dict__

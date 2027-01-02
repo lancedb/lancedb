@@ -101,6 +101,57 @@ def test_embedding_function_hash_ignores_cached_property_values():
     assert function in functions
 
 
+def test_embedding_function_equality_ignores_cached_property_values():
+    from lancedb.embeddings.utils import weak_lru
+
+    loads = 0
+
+    class CachedClientEmbeddingFunction(TextEmbeddingFunction):
+        value: int = 1
+
+        @cached_property
+        def client(self):
+            return object()
+
+        @weak_lru(maxsize=1)
+        def load_shared(self):
+            nonlocal loads
+            loads += 1
+            return object()
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = CachedClientEmbeddingFunction()
+    second = CachedClientEmbeddingFunction()
+    different = CachedClientEmbeddingFunction(value=2)
+    mapping = {first: "cached"}
+
+    assert first == second
+    assert second in mapping
+
+    first_client = first.client
+    assert "client" in vars(first)
+    assert first == second
+    assert second == first
+    assert second in mapping
+    assert mapping[second] == "cached"
+    assert first != different
+
+    shared = first.load_shared()
+    assert second.load_shared() is shared
+    assert loads == 1
+
+    second_client = second.client
+    assert second_client is not first_client
+    assert first == second
+    assert second == first
+    assert first != different
+
+
 @pytest.mark.parametrize(
     ("first_value", "second_value"),
     [

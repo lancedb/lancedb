@@ -141,9 +141,14 @@ class OllamaEmbeddings(TextEmbeddingFunction):
 
     @classmethod
     def _cached_property_names(cls) -> tuple[str, ...]:
-        # The client is cached manually so changes to connection options can
-        # invalidate it. Exclude it from deep copies and pickle like SDK clients.
-        return (*super()._cached_property_names(), "_ollama_client")
+        # The client and probed dimension are cached manually so changes to
+        # connection or model options can invalidate them. Exclude them from
+        # equality, deep copies, and pickle like SDK clients.
+        return (
+            *super()._cached_property_names(),
+            "_ollama_client",
+            "_dimension_cache",
+        )
 
     def _client_config(self) -> tuple[Optional[str], dict]:
         return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})

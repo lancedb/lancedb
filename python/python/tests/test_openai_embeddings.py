@@ -250,3 +250,25 @@ def test_openai_deep_copy_after_client_init(monkeypatch):
         assert provider._openai_client is client
         with copied._openai_client as other:
             assert other is not client
+
+
+def test_openai_equality_ignores_cached_client(monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    first = OpenAIEmbeddings.create(name="text-embedding-3-small", dim=256)
+    second = OpenAIEmbeddings.create(name="text-embedding-3-small", dim=256)
+    different = OpenAIEmbeddings.create(name="text-embedding-3-small", dim=512)
+    mapping = {first: "entry"}
+
+    with first._openai_client as first_client:
+        assert first == second
+        assert second == first
+        assert second in mapping
+        assert mapping[second] == "entry"
+        assert first != different
+
+        with second._openai_client as second_client:
+            assert second_client is not first_client
+            assert first == second
+            assert second == first
+            assert first != different
