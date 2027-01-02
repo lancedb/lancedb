@@ -4,6 +4,7 @@
 
 import importlib
 import math
+import operator
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import List, Optional
@@ -42,6 +43,10 @@ def __getattr__(name: str):
         # `import lancedb` must not do.
         return importlib.import_module(".errors", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Largest finite float32, the type the client stores backoff seconds in.
+_F32_MAX = 3.4028234663852886e38
 
 
 @dataclass
@@ -154,6 +159,15 @@ class RetryConfig:
 
         You can also set this via the environment variable
         `LANCE_CLIENT_RETRY_STATUSES`. Use a comma-separated list of integers.
+
+    Raises
+    ------
+    ValueError
+        If a retry count is not an integer from 0 to 255, if a backoff value is
+        not a non-negative number of seconds up to the float32 maximum
+        (about 3.4e38), or if a status is not an integer from 100 to 999.
+        A bool is refused in every field, so pass `1` or `0` instead of
+        `True` or `False`.
     """
 
     retries: Optional[int] = None
@@ -162,6 +176,52 @@ class RetryConfig:
     backoff_factor: Optional[float] = None
     backoff_jitter: Optional[float] = None
     statuses: Optional[List[int]] = None
+
+    @staticmethod
+    def __check_int(name: str, value, minimum: int, maximum: int) -> None:
+        number = None
+        if not isinstance(value, bool):
+            try:
+                number = operator.index(value)
+            except TypeError:
+                pass
+        if number is None or not minimum <= number <= maximum:
+            raise ValueError(
+                f"Invalid value for {name}: {value!r}, must be an integer "
+                f"from {minimum} to {maximum}"
+            )
+
+    @staticmethod
+    def __check_seconds(name: str, value) -> None:
+        seconds = math.nan
+        if not isinstance(value, (bool, str, bytes)):
+            try:
+                seconds = float(value)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if not 0 <= seconds <= _F32_MAX:
+            raise ValueError(
+                f"Invalid value for {name}: {value!r}, must be a finite "
+                "non-negative number of seconds"
+            )
+
+    def __post_init__(self):
+        # The client stores retry counts as u8 and backoff values as f32
+        # seconds, and accepts the status codes that HTTP defines.
+        for name in ("retries", "connect_retries", "read_retries"):
+            if getattr(self, name) is not None:
+                self.__check_int(name, getattr(self, name), 0, 255)
+        for name in ("backoff_factor", "backoff_jitter"):
+            if getattr(self, name) is not None:
+                self.__check_seconds(name, getattr(self, name))
+        if self.statuses is not None:
+            if not isinstance(self.statuses, (list, tuple)):
+                raise ValueError(
+                    f"Invalid value for statuses: {self.statuses!r}, must be a "
+                    "list of HTTP status codes"
+                )
+            for status in self.statuses:
+                self.__check_int("statuses", status, 100, 999)
 
 
 @dataclass
