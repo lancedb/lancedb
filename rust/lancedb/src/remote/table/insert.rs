@@ -117,9 +117,10 @@ pub struct RemoteWriteExec<S: HttpSend = Sender> {
     identifier: String,
     client: RestfulLanceDbClient<S>,
     freshness: WriteFreshness,
-    // An add can rebuild the execution plan on a safe retry. Share only the
-    // first request ID across attempts, never the authorization headers.
-    add_request_id: Option<Arc<OnceLock<http::HeaderValue>>>,
+    // Single-request writes (add / merge_insert) can rebuild the execution plan
+    // on a safe retry. Share only the first request ID across attempts, never
+    // the authorization headers.
+    request_id: Option<Arc<OnceLock<http::HeaderValue>>>,
     schema_cache: Option<BackgroundCache<SchemaRef, Error>>,
     input: Arc<dyn ExecutionPlan>,
     op: WriteOp,
@@ -222,7 +223,7 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             identifier,
             client,
             freshness: WriteFreshness::default(),
-            add_request_id: None,
+            request_id: None,
             schema_cache: None,
             input,
             op,
@@ -297,8 +298,8 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
         self
     }
 
-    pub(super) fn with_add_request_id(mut self, id: Arc<OnceLock<http::HeaderValue>>) -> Self {
-        self.add_request_id = Some(id);
+    pub(super) fn with_request_id(mut self, id: Arc<OnceLock<http::HeaderValue>>) -> Self {
+        self.request_id = Some(id);
         self
     }
 
@@ -798,7 +799,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             self.max_request_duration,
         );
         exec.freshness = self.freshness.clone();
-        exec.add_request_id = self.add_request_id.clone();
+        exec.request_id = self.request_id.clone();
         exec.schema_cache = self.schema_cache.clone();
         Ok(Arc::new(exec))
     }
@@ -840,7 +841,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
         let result_slot = self.result.clone();
         let table_name = self.table_name.clone();
         let upload_id = self.upload_id.clone();
-        let add_request_id = self.add_request_id.clone();
+        let request_id_slot = self.request_id.clone();
         let tracker = self.tracker.clone();
         let branch = self.branch.clone();
         let max_bytes_per_request = self.max_bytes_per_request;
@@ -927,7 +928,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             };
 
             let result: DataFusionResult<(String, _)> = async {
-                let (request_id, response) = if let Some(id) = add_request_id {
+                let (request_id, response) = if let Some(id) = request_id_slot {
                     let mut headers = client
                         .dynamic_headers()
                         .await

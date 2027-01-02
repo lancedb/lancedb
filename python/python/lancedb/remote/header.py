@@ -65,9 +65,10 @@ class HeaderProvider(ABC):
     before each request to ensure fresh header values are always used.
     Return a UUID as ``x-request-id`` to choose the request ID shown in errors and logs;
     LanceDB Enterprise replaces values that are not UUIDs. Retried reads and
-    single-request adds keep the first request ID. On each add retry, the SDK
-    calls the provider again to refresh other headers, including authorization.
-    SQL queries generate their own request IDs.
+    single-request writes (adds, updates, deletes, schema/metadata updates, and
+    ``merge_insert``) keep the first request ID. On each retry, the SDK calls the
+    provider again to refresh other headers, including authorization. SQL queries
+    generate their own request IDs.
 
     Error Handling
     --------------
