@@ -606,6 +606,91 @@ def test_base_reranker_multivector_without_row_ids():
     assert VectorReranker().rerank_multivector(results, None).equals(results[0])
 
 
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_base_reranker_multivector_deduplicates_before_rerank_vector(deduplicate):
+    seen_rowids = []
+
+    class RecordingVectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            seen_rowids.append(vector_results["_rowid"].to_pylist())
+            return vector_results
+
+    results = [
+        pa.table({"_rowid": [1, 2], "text": ["a", "b"]}),
+        pa.table({"_rowid": [1, 3], "text": ["a_dup", "c"]}),
+    ]
+    reranked = RecordingVectorReranker().rerank_multivector(
+        results, "query", deduplicate=deduplicate
+    )
+    if deduplicate:
+        assert seen_rowids == [[1, 2, 3]]
+        assert reranked["_rowid"].to_pylist() == [1, 2, 3]
+        assert reranked["text"].to_pylist() == ["a", "b", "c"]
+    else:
+        assert seen_rowids == [[1, 2, 1, 3]]
+        assert reranked["_rowid"].to_pylist() == [1, 2, 1, 3]
+        assert reranked["text"].to_pylist() == ["a", "b", "a_dup", "c"]
+
+
+def test_base_reranker_multivector_empty_tables_deduplicate():
+    seen_lengths = []
+
+    class RecordingVectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            seen_lengths.append(len(vector_results))
+            return vector_results
+
+    empty_schema = pa.schema([("_rowid", pa.uint64()), ("text", pa.string())])
+    results = [empty_schema.empty_table(), empty_schema.empty_table()]
+    reranked = RecordingVectorReranker().rerank_multivector(
+        results, "query", deduplicate=True
+    )
+    assert seen_lengths == [0]
+    assert len(reranked) == 0
+    assert "_rowid" in reranked.column_names
+
+
+def test_base_reranker_multivector_query_builder_deduplicates_before_rerank(mem_db):
+    table = mem_db.create_table(
+        "docs",
+        [
+            {"id": 0, "text": "alpha", "vector": [0.0, 0.0]},
+            {"id": 1, "text": "beta", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "gamma", "vector": [2.0, 0.0]},
+        ],
+    )
+    q1 = table.search([0.0, 0.0]).limit(2).with_row_id(True)
+    q2 = table.search([1.0, 0.0]).limit(2).with_row_id(True)
+
+    raw_rowids = (
+        q1.to_arrow()["_rowid"].to_pylist() + q2.to_arrow()["_rowid"].to_pylist()
+    )
+    expected_unique = list(dict.fromkeys(raw_rowids))
+    assert len(raw_rowids) > len(expected_unique)
+
+    seen_rowids = []
+
+    class RecordingVectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            seen_rowids.append(vector_results["_rowid"].to_pylist())
+            return vector_results
+
+    reranked = RecordingVectorReranker().rerank_multivector(
+        [q1, q2], "query", deduplicate=True
+    )
+    assert seen_rowids == [expected_unique]
+    assert reranked["_rowid"].to_pylist() == expected_unique
+
+
 def test_mrr_reranker_empty_input():
     reranker = MRRReranker()
     with pytest.raises(ValueError, match="must not be empty"):

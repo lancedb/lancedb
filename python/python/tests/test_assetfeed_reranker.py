@@ -248,3 +248,29 @@ def test_null_documents_excluded_before_max_documents_check(api):
     assert len(result) == 100
     assert len(calls) == 1
     assert len(calls[0][1]["documents"]) == 100
+
+
+def test_rerank_multivector_deduplicates_before_max_documents(api):
+    calls, reply = api
+    reply["results"] = [
+        {"index": i, "relevance_score": float(80 - i)} for i in range(80)
+    ]
+    t1 = pa.table(
+        {
+            "_rowid": pa.array(range(0, 60), type=pa.uint64()),
+            "text": [f"doc-{i}" for i in range(0, 60)],
+            "_distance": pa.array([0.1] * 60, type=pa.float32()),
+        }
+    )
+    t2 = pa.table(
+        {
+            "_rowid": pa.array(range(20, 80), type=pa.uint64()),
+            "text": [f"doc-{i}" for i in range(20, 80)],
+            "_distance": pa.array([0.2] * 60, type=pa.float32()),
+        }
+    )
+
+    result = AssetFeedReranker().rerank_multivector([t1, t2], "query", deduplicate=True)
+    assert len(result) == 80
+    assert len(calls) == 1
+    assert calls[0][1]["documents"] == [f"doc-{i}" for i in range(80)]
