@@ -862,3 +862,27 @@ def test_bedrock_ragged_vectors(monkeypatch, batch_size):
         None,
         [1.0, 1.0],
     ]
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "name",
+        "region",
+        "assumed_role",
+        "profile_name",
+        "role_session_name",
+        "source_input_type",
+        "query_input_type",
+    ],
+)
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_bedrock_text_rejects_blank_string_fields(field_name, blank):
+    with pytest.raises(ValidationError, match=field_name):
+        get_registry().get("bedrock-text").create(**{field_name: blank})
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_bedrock_image_rejects_blank_region(blank):
+    with pytest.raises(ValidationError, match="region"):
+        get_registry().get("bedrock-image").create(region=blank)

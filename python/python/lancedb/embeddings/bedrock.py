@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, List, Literal, Union
 
 import numpy as np
-from pydantic import ConfigDict
+from pydantic import ConfigDict, ValidationInfo, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
@@ -85,11 +85,27 @@ def _extract_single_cohere_embedding(
     return _extract_cohere_embeddings(response, 1, nested_float=nested_float)[0]
 
 
+def _require_non_blank_str(
+    value: Union[str, None], field_name: str
+) -> Union[str, None]:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return stripped
+
+
 class _BedrockEmbeddingFunction(EmbeddingFunction):
     name: str
     region: str = "us-east-1"
 
     model_config = ConfigDict(ignored_types=(cached_property,))
+
+    @field_validator("name", "region")
+    @classmethod
+    def _validate_base_strings(cls, value: str, info: ValidationInfo) -> str:
+        return _require_non_blank_str(value, info.field_name)
 
     def model_copy(self, *, update=None, deep=False):
         source = self
@@ -255,6 +271,19 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     role_session_name: str = "lancedb-embeddings"
     source_input_type: str = "search_document"
     query_input_type: str = "search_query"
+
+    @field_validator(
+        "assumed_role",
+        "profile_name",
+        "role_session_name",
+        "source_input_type",
+        "query_input_type",
+    )
+    @classmethod
+    def _validate_text_strings(
+        cls, value: Union[str, None], info: ValidationInfo
+    ) -> Union[str, None]:
+        return _require_non_blank_str(value, info.field_name)
 
     @cached_property
     def client(self):

@@ -79,7 +79,10 @@ results = await query.limit(1).to_list()
 
 ## AWS settings {#aws-settings}
 
-Pass these options to `create()` with either registry entry.
+Pass these options to `create()` with either registry entry. Empty strings and
+strings containing only whitespace raise a Pydantic `ValidationError`. For
+`bedrock-text`, you can omit `profile_name` and `assumed_role` or set them to
+`None`.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
