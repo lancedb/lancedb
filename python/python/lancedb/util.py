@@ -1360,6 +1360,7 @@ def _without_spare_values(
     """
     is_table = isinstance(data, pa.Table)
     batches = None
+    columns = None
     for i, field in enumerate(data.schema):
         if not _contains_fixed_size_list(field.type):
             continue
@@ -1380,8 +1381,13 @@ def _without_spare_values(
                 for chunk, copy in zip(chunks, spare)
             ]
             column = pa.chunked_array(chunks, field.type) if is_table else chunks[0]
-            data = data.set_column(i, field, column)
-    return data
+            if columns is None:
+                columns = list(data.columns)
+            columns[i] = column
+    if columns is None:
+        return data
+    builder = pa.Table.from_arrays if is_table else pa.RecordBatch.from_arrays
+    return builder(columns, schema=data.schema)
 
 
 def polars_schema(schema: pa.Schema) -> pa.Schema:
