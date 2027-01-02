@@ -4,7 +4,7 @@
 import datetime
 from collections.abc import Mapping
 from functools import singledispatch
-from typing import Any, AsyncIterator, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
@@ -190,7 +190,12 @@ def _without_unit_multiplier(col: np.ndarray, name: str) -> np.ndarray:
     return plain
 
 
-def _value_without_unit_multiplier(value: Any, name: str) -> Any:
+def _value_without_unit_multiplier(
+    value: Any,
+    name: str,
+    *,
+    normalize_child: Optional[Callable[[Any, str], Any]] = None,
+) -> Any:
     # Returns `value` itself when nothing in it changes, so rows are only
     # copied when they hold such a value.
     if isinstance(value, (np.datetime64, np.timedelta64)):
@@ -202,13 +207,13 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
         if not value.dtype.isnative:
             value = value.astype(value.dtype.newbyteorder("="))
         return _without_unit_multiplier(value, name)
+
+    if normalize_child is None:
+        normalize_child = _value_without_unit_multiplier
     if isinstance(value, dict):
         # A map may be given as a dict, so its keys may be NumPy times too.
         items = [
-            (
-                _value_without_unit_multiplier(k, name),
-                _value_without_unit_multiplier(v, name),
-            )
+            (normalize_child(k, name), normalize_child(v, name))
             for k, v in value.items()
         ]
         if all(
@@ -223,10 +228,7 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
         elements = list(np.asarray(value).flat)
         # A masked cell is written as null, so its value is left as it is.
         masked = np.ma.getmaskarray(value).flat
-        items = [
-            v if m else _value_without_unit_multiplier(v, name)
-            for v, m in zip(elements, masked)
-        ]
+        items = [v if m else normalize_child(v, name) for v, m in zip(elements, masked)]
         if all(new is old for new, old in zip(items, elements)):
             return value
         array = np.empty(value.shape, dtype=object)
@@ -237,7 +239,7 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
             return np.ma.array(array, mask=np.ma.getmaskarray(value))
         return array
     if isinstance(value, (list, tuple, set)):
-        items = [_value_without_unit_multiplier(v, name) for v in value]
+        items = [normalize_child(v, name) for v in value]
         if all(new is old for new, old in zip(items, value)):
             return value
         # Arrow reads any of these as a list, so a plain one keeps the meaning.

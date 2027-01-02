@@ -50,11 +50,30 @@ def _validate_scalar_parameter_type(data_type: pa.DataType) -> None:
         )
 
 
+def _nested_parameter(value: Any, name: str) -> Any:
+    # PyArrow honors a top-level mask but can read the backing data
+    # directly for a nested ndarray. Keep NumPy scalars for inference
+    # (tolist would turn nanosecond timestamps into integers).
+    if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+        if value.ndim == 0:
+            return None
+        if value.ndim == 1:
+            value = [
+                None if masked else item
+                for item, masked in zip(value.data, np.ma.getmaskarray(value))
+            ]
+    return _value_without_unit_multiplier(
+        value, name, normalize_child=_nested_parameter
+    )
+
+
 def _parameter_array(value: Any, name: str) -> pa.Array:
     """One parameter as a one-element array of its own type."""
     # Arrow has no unit such as datetime64[3ms] and would read each count of
     # three milliseconds as one millisecond, so convert to the plain unit.
-    value = _value_without_unit_multiplier(value, name)
+    value = _value_without_unit_multiplier(
+        value, name, normalize_child=_nested_parameter
+    )
     if isinstance(value, pa.Scalar):
         _validate_scalar_parameter_type(value.type)
         # Both repeat calls need the generic Scalar overload missing from the stubs.
@@ -103,7 +122,9 @@ def to_parameter_batch(
     Scalars keep the type pyarrow infers for them (numpy scalars keep their
     dtype), a ``pyarrow.Scalar`` keeps its own type, and a 1-D numpy or
     pyarrow array becomes a ``FixedSizeList`` of its element type, which is
-    what a vector column stores.
+    what a vector column stores. Masked elements in nested NumPy vectors
+    bind as nulls. As with a list of only None values, a fully masked nested
+    vector may need an explicit Arrow type to specify its element type.
     """
     if parameters is None:
         return None
