@@ -17,6 +17,10 @@ export { Expr as NativeExpr } from "./native";
 /** Values accepted by expression operators. */
 export type ExprLike = Expr | string | number | bigint | boolean | Date;
 
+// Numeric literals by value, so that neg() can return a literal that still
+// takes the type of the column it is compared with.
+const numericLiterals = new WeakMap<Expr, number>();
+
 function coerce(value: ExprLike): Expr {
   if (value instanceof Expr) {
     return value;
@@ -111,6 +115,51 @@ export class Expr {
   /** Divide by a value. */
   div(other: ExprLike): Expr {
     return new Expr(this.inner.div(coerce(other).inner));
+  }
+
+  /**
+   * Remainder after dividing by a value. As in SQL, the result takes the sign
+   * of the left side: where `x` is -7, `col("x").mod(3)` is -1, not 2.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const even = col("id").mod(2).eq(0);
+   * ```
+   */
+  mod(other: ExprLike): Expr {
+    return new Expr(this.inner.modulo(coerce(other).inner));
+  }
+
+  /**
+   * Negate a number. A negated numeric literal stays a literal, so it still
+   * takes the type of the column it is compared with.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const positive = col("change").neg().gt(0);
+   * ```
+   */
+  neg(): Expr {
+    const value = numericLiterals.get(this);
+    if (value !== undefined) {
+      return lit(-value);
+    }
+    return new Expr(this.inner.neg());
+  }
+
+  /**
+   * Absolute value of a number.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const large = col("change").abs().gt(5);
+   * ```
+   */
+  abs(): Expr {
+    return new Expr(this.inner.abs());
   }
 
   /** Convert a string to lowercase. */
@@ -214,10 +263,11 @@ export function lit(value: string | number | bigint | Date): Expr {
     // Native literals only take JavaScript numbers, so cast the decimal text.
     return lit(value.toString()).cast(dataType);
   }
-  if (Number.isSafeInteger(value)) {
-    return new Expr(nativeLitInt(value));
-  }
-  return new Expr(nativeLit(value));
+  const expr = new Expr(
+    Number.isSafeInteger(value) ? nativeLitInt(value) : nativeLit(value),
+  );
+  numericLiterals.set(expr, value);
+  return expr;
 }
 
 /** Create a boolean literal. */
@@ -230,7 +280,9 @@ export function litInt(value: number): Expr {
   if (!Number.isSafeInteger(value)) {
     throw new RangeError("Integer literals must be safe integers");
   }
-  return new Expr(nativeLitInt(value));
+  const expr = new Expr(nativeLitInt(value));
+  numericLiterals.set(expr, value);
+  return expr;
 }
 
 /** Call a registered SQL function, such as `func("lower", col("firstName"))`. */

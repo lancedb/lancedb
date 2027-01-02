@@ -40,6 +40,27 @@ inner: Expr;
 
 ## Methods
 
+### abs()
+
+```ts
+abs(): Expr
+```
+
+Absolute value of a number.
+
+#### Returns
+
+[`Expr`](Expr.md)
+
+#### Example
+
+```ts
+import { col } from "@lancedb/lancedb";
+const large = col("change").abs().gt(5);
+```
+
+***
+
 ### add()
 
 ```ts
@@ -294,6 +315,32 @@ Compare for less than or equal to.
 
 ***
 
+### mod()
+
+```ts
+mod(other): Expr
+```
+
+Remainder after dividing by a value. As in SQL, the result takes the sign
+of the left side: where `x` is -7, `col("x").mod(3)` is -1, not 2.
+
+#### Parameters
+
+* **other**: [`ExprLike`](../type-aliases/ExprLike.md)
+
+#### Returns
+
+[`Expr`](Expr.md)
+
+#### Example
+
+```ts
+import { col } from "@lancedb/lancedb";
+const even = col("id").mod(2).eq(0);
+```
+
+***
+
 ### mul()
 
 ```ts
@@ -327,6 +374,28 @@ Compare for inequality.
 #### Returns
 
 [`Expr`](Expr.md)
+
+***
+
+### neg()
+
+```ts
+neg(): Expr
+```
+
+Negate a number. A negated numeric literal stays a literal, so it still
+takes the type of the column it is compared with.
+
+#### Returns
+
+[`Expr`](Expr.md)
+
+#### Example
+
+```ts
+import { col } from "@lancedb/lancedb";
+const positive = col("change").neg().gt(0);
+```
 
 ***
 

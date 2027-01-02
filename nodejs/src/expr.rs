@@ -3,10 +3,10 @@
 
 //! Napi bindings for the LanceDB expression builder API.
 
-use std::ops::{Add, Div, Mul, Not, Sub};
+use std::ops::{Add, Div, Mul, Neg, Not, Rem, Sub};
 
 use lancedb::expr::{
-    DfExpr, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
+    DfExpr, abs, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -119,6 +119,28 @@ impl Expr {
     pub fn div(&self, other: &Expr) -> Self {
         Self {
             inner: self.inner.clone().div(other.inner.clone()),
+        }
+    }
+
+    #[napi]
+    #[allow(clippy::use_self)] // NAPI doesn't allow Self here but clippy reports it
+    pub fn modulo(&self, other: &Expr) -> Self {
+        Self {
+            inner: self.inner.clone().rem(other.inner.clone()),
+        }
+    }
+
+    #[napi]
+    pub fn neg(&self) -> Self {
+        Self {
+            inner: self.inner.clone().neg(),
+        }
+    }
+
+    #[napi]
+    pub fn abs(&self) -> Self {
+        Self {
+            inner: abs(self.inner.clone()),
         }
     }
 
