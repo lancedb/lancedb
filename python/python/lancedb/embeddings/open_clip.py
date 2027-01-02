@@ -2,11 +2,9 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import copy
 from functools import cached_property
 import io
 import os
-import threading
 import urllib.parse as urlparse
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
@@ -16,12 +14,7 @@ import pyarrow as pa
 from pydantic import ConfigDict, Field
 
 from ..util import attempt_import_or_raise
-from .base import (
-    _STRIPPED,
-    ImageEmbeddingFunction,
-    UntrustedEmbeddingFunction,
-    _strip_hardcoded_credentials,
-)
+from .base import ImageEmbeddingFunction, _CachedModelEmbeddingFunction
 from .registry import register
 from .utils import IMAGES, _file_uri_to_path, _outside_float32_range
 
@@ -30,12 +23,8 @@ if TYPE_CHECKING:
     import torch
 
 
-_BACKEND_CONFIG_FIELDS = frozenset({"name", "pretrained", "device"})
-_BACKEND_CACHE_ATTRS = ("_model", "_preprocess", "_tokenizer", "_loaded_gen")
-
-
 @register("open-clip", safe_to_restore=True)
-class OpenClipEmbeddings(ImageEmbeddingFunction):
+class OpenClipEmbeddings(_CachedModelEmbeddingFunction, ImageEmbeddingFunction):
     """
     An embedding function that uses the OpenClip API
     For multi-modal text-to-image search
@@ -55,81 +44,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         super().__init__(*args, **kwargs)
         self._load_backend()
 
-    @classmethod
-    def _cached_property_names(cls) -> tuple[str, ...]:
-        return (*super()._cached_property_names(), *_BACKEND_CACHE_ATTRS)
-
-    @cached_property
-    def _load_lock(self):
-        return self.__dict__.setdefault("_load_lock", threading.Lock())
-
-    @cached_property
-    def _cache_lock(self):
-        return self.__dict__.setdefault("_cache_lock", threading.Lock())
-
-    def __setattr__(self, name, value):
-        trusted_update = (
-            name in type(self).model_fields
-            and hasattr(self, "_original_args")
-            and not isinstance(self, UntrustedEmbeddingFunction)
-        )
-        runtime_value = value
-        if trusted_update:
-            sensitive = set(self.sensitive_keys())
-            if not (
-                name in sensitive
-                and isinstance(value, str)
-                and not value.startswith("$var:")
-            ):
-                runtime_value = (
-                    type(self)._resolve_variables({name: value}).get(name, value)
-                )
-        if name in type(self).model_fields:
-            type(self).__pydantic_validator__.validate_assignment(
-                self, name, runtime_value
-            )
-        else:
-            super().__setattr__(name, runtime_value)
-        if trusted_update and name not in set(self.sensitive_keys()):
-            sanitized = _strip_hardcoded_credentials(name, value)
-            args = copy.deepcopy(self._original_args)
-            if sanitized is _STRIPPED:
-                args.pop(name, None)
-            else:
-                args[name] = copy.deepcopy(sanitized)
-            super().__setattr__("_original_args", args)
-            from .registry import EmbeddingFunctionRegistry
-
-            EmbeddingFunctionRegistry.get_instance()._trust(self)
-        if name in _BACKEND_CONFIG_FIELDS:
-            with self._cache_lock:
-                self.__dict__["_backend_gen"] = self.__dict__.get("_backend_gen", 0) + 1
-                for attr in _BACKEND_CACHE_ATTRS:
-                    self.__dict__.pop(attr, None)
-                self._ndims = None
-
-    def model_copy(self, *, update=None, deep=False):
-        backend_changed = bool(
-            update and not set(update).isdisjoint(_BACKEND_CONFIG_FIELDS)
-        )
-        if not deep and not backend_changed:
-            cached = {
-                attr: self.__dict__[attr]
-                for attr in _BACKEND_CACHE_ATTRS
-                if attr in self.__dict__
-            }
-            copied = super().model_copy(update=update, deep=False)
-            copied.__dict__.update(cached)
-            return copied
-        copied = super().model_copy(update=update, deep=deep)
-        if backend_changed and any(
-            getattr(copied, name) != getattr(self, name)
-            for name in _BACKEND_CONFIG_FIELDS
-        ):
-            copied._load_backend()
-        elif any(attr not in copied.__dict__ for attr in _BACKEND_CACHE_ATTRS):
-            copied._ndims = None
-        return copied
+    _backend_config_fields = frozenset({"name", "pretrained", "device"})
+    _backend_cache_attrs = ("_model", "_preprocess", "_tokenizer", "_loaded_gen")
 
     def _has_cached_backend(self, gen: int) -> bool:
         loaded_gen = self.__dict__.get("_loaded_gen")

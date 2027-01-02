@@ -838,6 +838,114 @@ class EmbeddingFunction(BaseModel, ABC):
         )
 
 
+class _CachedModelEmbeddingFunction(EmbeddingFunction):
+    """Keep model configuration, metadata and the loaded backend in sync."""
+
+    _backend_config_fields: ClassVar[frozenset[str]]
+    _backend_cache_attrs: ClassVar[tuple[str, ...]]
+
+    @abstractmethod
+    def _ensure_backend(self) -> tuple:
+        """Load or return the backend for the current configuration."""
+
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), *cls._backend_cache_attrs)
+
+    @cached_property
+    def _load_lock(self):
+        return self.__dict__.setdefault("_load_lock", threading.Lock())
+
+    @cached_property
+    def _cache_lock(self):
+        return self.__dict__.setdefault("_cache_lock", threading.RLock())
+
+    def __setattr__(self, name, value):
+        if name not in type(self).model_fields:
+            return super().__setattr__(name, value)
+
+        runtime_value = value
+        publish_metadata = False
+        sanitized = _STRIPPED
+        if hasattr(self, "_original_args") and not isinstance(
+            self, UntrustedEmbeddingFunction
+        ):
+            sensitive = name in self.sensitive_keys()
+            if not (
+                sensitive and isinstance(value, str) and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+            if not sensitive:
+                publish_metadata = True
+                sanitized = _strip_hardcoded_credentials(name, value)
+                if sanitized is not _STRIPPED:
+                    sanitized = copy.deepcopy(sanitized)
+
+        # Publish the field, its serialized value and cache invalidation together.
+        with self._cache_lock:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+            if publish_metadata:
+                args = self._original_args.copy()
+                if sanitized is _STRIPPED:
+                    args.pop(name, None)
+                else:
+                    args[name] = sanitized
+                super().__setattr__("_original_args", args)
+            if name in self._backend_config_fields:
+                self.__dict__["_backend_gen"] = self.__dict__.get("_backend_gen", 0) + 1
+                for attr in self._backend_cache_attrs:
+                    self.__dict__.pop(attr, None)
+                self._ndims = None
+            if publish_metadata:
+                from .registry import EmbeddingFunctionRegistry
+
+                EmbeddingFunctionRegistry.get_instance()._trust(self)
+
+    def __copy__(self):
+        with self._cache_lock:
+            snapshot = super().__copy__()
+        snapshot.__dict__.pop("_load_lock", None)
+        snapshot.__dict__.pop("_cache_lock", None)
+        return snapshot
+
+    def __getstate__(self):
+        with self._cache_lock:
+            return super().__getstate__()
+
+    def __deepcopy__(self, memo=None):
+        with self._cache_lock:
+            return super().__deepcopy__(memo)
+
+    def model_copy(self, *, update=None, deep=False):
+        # Take one snapshot before copying metadata or loading another model.
+        source = self.__copy__()
+        backend_changed = bool(
+            update and not set(update).isdisjoint(self._backend_config_fields)
+        )
+        copied = super(_CachedModelEmbeddingFunction, source).model_copy(
+            update=update, deep=deep
+        )
+        if not deep and not backend_changed:
+            # The base class drops cached properties on non-execution updates
+            # such as normalize=True. The loaded weights are still reusable.
+            for attr in self._backend_cache_attrs:
+                if attr in source.__dict__:
+                    copied.__dict__[attr] = source.__dict__[attr]
+            return copied
+        if backend_changed and any(
+            getattr(copied, name) != getattr(source, name)
+            for name in self._backend_config_fields
+        ):
+            copied._ensure_backend()
+        elif any(attr not in copied.__dict__ for attr in self._backend_cache_attrs):
+            copied._ndims = None
+        return copied
+
+
 class ImageEmbeddingFunction(EmbeddingFunction):
     """Base for embedding functions that download image URLs.
 
