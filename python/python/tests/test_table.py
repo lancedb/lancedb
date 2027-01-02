@@ -775,6 +775,46 @@ def test_add_dictionary(mem_db: DBConnection):
     )
 
 
+@pytest.mark.parametrize("shared_handle", [True, False])
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_overlapping_appends(tmp_path, shared_handle, interrupt):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("records", [{"id": 0}])
+    other = table if shared_handle else db.open_table("records")
+    started = threading.Event()
+    resume = threading.Event()
+
+    # Hold the stream open until the other append has committed.
+    def batches():
+        yield pa.RecordBatch.from_pydict({"id": [1]})
+        started.set()
+        assert resume.wait(timeout=15)
+        if interrupt:
+            raise RuntimeError("interrupted append input")
+        yield pa.RecordBatch.from_pydict({"id": [2]})
+
+    reader = pa.RecordBatchReader.from_batches(table.schema, batches())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(table.add, reader, write_parallelism=1)
+        try:
+            assert started.wait(timeout=15)
+            assert other.add([{"id": 3}]).version == 2
+        finally:
+            resume.set()
+        if interrupt:
+            with pytest.raises(RuntimeError, match="interrupted append input"):
+                pending.result(timeout=15)
+        else:
+            assert pending.result(timeout=15).version == 3
+
+    latest = db.open_table("records")
+    expected = [0, 3] if interrupt else [0, 1, 2, 3]
+    assert sorted(latest.to_arrow()["id"].to_pylist()) == expected
+    assert len(latest.list_versions()) == (2 if interrupt else 3)
+    latest.checkout(2)
+    assert sorted(latest.to_arrow()["id"].to_pylist()) == [0, 3]
+
+
 def test_add(mem_db: DBConnection):
     schema = pa.schema(
         [
