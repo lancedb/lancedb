@@ -23,13 +23,14 @@ use arrow::row::{OwnedRow, Row, RowConverter, Rows, SortField};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, RecordBatch, RecordBatchOptions, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, RecordBatch, RecordBatchOptions, StructArray, UInt64Array,
     new_empty_array,
 };
 use arrow_cast::display::array_value_to_string;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::{TryStreamExt, stream};
 use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_core::datatypes::parse_field_path;
 use lance_core::{ROW_ID, ROW_OFFSET};
 use lance_datafusion::planner::Planner;
 
@@ -680,7 +681,7 @@ impl FixedWindows {
                     SplitStrategy::Weighted { .. } => SAMPLE_WEIGHT_COLUMN,
                     _ => SPLIT_ID_COLUMN,
                 };
-                let schema = self.batch(0..0, self.entry_column(), true)?.schema();
+                let schema = self.calculation_batch(0..0)?.schema();
                 let planner = Planner::new(schema);
                 let expr = planner.optimize_expr(planner.parse_expr(sql)?)?;
                 calculation = Some((column, planner.create_physical_expr(&expr)?));
@@ -693,7 +694,7 @@ impl FixedWindows {
             let Some((column, calculation)) = &calculation else {
                 return windows.batch(range, ROW_ID, with_key);
             };
-            let entries = windows.batch(range, windows.entry_column(), true)?;
+            let entries = windows.calculation_batch(range)?;
             let values = calculation
                 .evaluate(&entries)?
                 .into_array(entries.num_rows())?;
@@ -711,6 +712,25 @@ impl FixedWindows {
             stream::iter(batches),
             schema,
         )))
+    }
+
+    /// Windows by position, with the columns that an expression can use.
+    fn calculation_batch(&self, range: Range<u64>) -> Result<RecordBatch> {
+        let batch = self.batch(range, self.entry_column(), true)?;
+        let Some((key, _)) = &self.key else {
+            return Ok(batch);
+        };
+        // Name the key as the table does: without quotes, and nested in its structs.
+        let path = parse_field_path(key)?;
+        let mut column = batch[key.as_str()].clone();
+        for name in path[1..].iter().rev() {
+            let field = Field::new(name, column.data_type().clone(), true);
+            column = Arc::new(StructArray::from(vec![(Arc::new(field), column)]));
+        }
+        Ok(RecordBatch::try_from_iter([
+            (self.entry_column(), batch[self.entry_column()].clone()),
+            (path[0].as_str(), column),
+        ])?)
     }
 
     /// Windows by position, with their starts, or anchors, in a column named `start_name`.
@@ -1149,6 +1169,64 @@ mod tests {
             starts.collect::<HashSet<_>>(),
             HashSet::from([29, 30, 31, 32])
         );
+    }
+
+    #[tokio::test]
+    async fn splits_can_calculate_with_nested_and_quoted_keys() {
+        let episodes = Arc::new(Int64Array::from(vec![0, 0, 0, 0, 1, 1, 1, 1])) as ArrayRef;
+        let field = Arc::new(Field::new("episode", DataType::Int64, true));
+        let meta = Arc::new(StructArray::from(vec![(field, episodes.clone())])) as ArrayRef;
+        let columns = [
+            ("meta", meta),
+            ("my key", episodes.clone()),
+            ("t", episodes),
+        ];
+        let rows = RecordBatch::try_from_iter(columns).unwrap();
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db.create_table("frames", rows).execute().await.unwrap();
+
+        for (key, calculation) in [
+            ("meta.episode", "meta.episode"),
+            ("meta.episode", "meta.episode % 2"),
+            ("meta.episode", "cast(window_start / 4 as bigint)"),
+            ("`my key`", "`my key` % 2"),
+        ] {
+            let plan = PermutationBuilder::new(table.clone())
+                .with_windows(WindowSpec::fixed_by_key(2, 2, key))
+                .with_split_strategy(
+                    SplitStrategy::Calculated {
+                        calculation: calculation.into(),
+                    },
+                    None,
+                )
+                .build()
+                .await
+                .unwrap();
+            let expected = [(0, "0"), (2, "0"), (4, "1"), (6, "1")];
+            let expected = expected.map(|(start, split)| (start, split.to_string()));
+            assert_eq!(entries(&plan).await, expected, "{calculation}");
+        }
+
+        // A weight too, also for windows around an anchor.
+        let spec = WindowSpec::offsets([("t", vec![0, 1])], 2, WindowEnds::Drop);
+        let weight = "CASE WHEN meta.episode = 1 AND window_anchor > 4 THEN 1 ELSE 0 END";
+        let plan = PermutationBuilder::new(table)
+            .with_windows(spec.with_key("meta.episode"))
+            .with_split_strategy(
+                SplitStrategy::Weighted {
+                    weight: weight.into(),
+                    num_samples: 5,
+                    replacement: true,
+                    sizes: SplitSizes::Fixed(1),
+                    seed: Some(3),
+                },
+                None,
+            )
+            .build()
+            .await
+            .unwrap();
+        let picked = plan.count_rows(Some("window_anchor = 6".into())).await;
+        assert_eq!(picked.unwrap(), 5);
     }
 
     async fn reader(table: &Table, plan: &Table) -> PermutationReader {
