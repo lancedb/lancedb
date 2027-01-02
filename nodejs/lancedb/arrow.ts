@@ -4348,6 +4348,331 @@ export function materializeViewColumns(table: ArrowTable): ArrowTable {
 }
 
 /**
+ * Rebuild `data` with `fn` applied to every dictionary-encoded node in it.
+ *
+ * `type` is the schema's type.  Like the Arrow IPC writers, `fn` must take the
+ * dictionary id from it: the type of a batch's own `Data` can carry another
+ * id, for example after `Table.concat`.
+ */
+function mapDictionaryData(
+  type: DataType,
+  data: ArrowData,
+  fn: (type: Dictionary, data: ArrowData<Dictionary>) => ArrowData,
+): ArrowData {
+  if (DataType.isDictionary(type)) {
+    return fn(type, data as ArrowData<Dictionary>);
+  }
+  const fields: Field[] = type.children ?? [];
+  // The children of an empty batch can be `Vector`s, which have no `children`.
+  const children = data.children?.map((child, i) =>
+    fields[i] === undefined
+      ? child
+      : mapDictionaryData(fields[i].type, child, fn),
+  );
+  if (
+    children === undefined ||
+    children.every((child, i) => child === data.children[i])
+  ) {
+    return data;
+  }
+  return new ArrowData(
+    data.type,
+    data.offset,
+    data.length,
+    data.nullCount,
+    data as unknown as ArrowData<DataType>,
+    children,
+  );
+}
+
+/** Whether dictionary values of `type` are equal exactly when their bytes are. */
+function hasComparableBytes(type: DataType): boolean {
+  return (
+    DataType.isInt(type) ||
+    DataType.isFloat(type) ||
+    isUtf8(type) ||
+    isLargeUtf8(type) ||
+    isBinary(type) ||
+    isLargeBinary(type)
+  );
+}
+
+function sameBytes(a?: ArrayBufferView, b?: ArrayBufferView): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return (a?.byteLength ?? 0) === (b?.byteLength ?? 0);
+  }
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  return Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(
+    Buffer.from(b.buffer, b.byteOffset, b.byteLength),
+  );
+}
+
+/**
+ * Whether two dictionaries are stored in the same way, byte for byte.
+ *
+ * Each batch of `query().toArrow()` has its own copy of the whole dictionary of
+ * its fragment, and comparing the copies is much cheaper than hashing them.
+ */
+function sameDictionary(a: Vector, b: Vector): boolean {
+  return (
+    a.data.length === b.data.length &&
+    a.data.every((chunk, i) => {
+      const other = b.data[i];
+      return (
+        hasComparableBytes(chunk.type) &&
+        chunk.type.toString() === other.type.toString() &&
+        utilTypes.isTypedArray(chunk.values) &&
+        utilTypes.isTypedArray(other.values) &&
+        chunk.values.BYTES_PER_ELEMENT === other.values.BYTES_PER_ELEMENT &&
+        chunk.length === other.length &&
+        chunk.offset === other.offset &&
+        // Arrow keeps its own null count, and ignores the bitmap when it is 0
+        chunk.nullCount === other.nullCount &&
+        sameBytes(chunk.valueOffsets, other.valueOffsets) &&
+        sameBytes(chunk.values, other.values) &&
+        sameBytes(chunk.nullBitmap, other.nullBitmap)
+      );
+    })
+  );
+}
+
+/**
+ * A key for each entry of a dictionary chunk, equal only for equal values.
+ *
+ * Values are compared by their stored bytes, because decoding is not exact: it
+ * drops a leading UTF-8 byte order mark, and `-0` and `0` are the same `Map`
+ * key.  Booleans are single bits, and exact.  Values of other types never
+ * compare equal, so they are never merged.
+ */
+function dictionaryKeys(data: ArrowData): unknown[] {
+  const { type, valueOffsets } = data;
+  if (DataType.isBool(type)) {
+    return Array.from(new Vector([data]));
+  }
+  const values: unknown = data.values;
+  if (!hasComparableBytes(type) || !utilTypes.isTypedArray(values)) {
+    return Array.from({ length: data.length }, () => ({}));
+  }
+  const bytes = Buffer.from(
+    values.buffer,
+    values.byteOffset,
+    values.byteLength,
+  );
+  const start = (i: number) =>
+    valueOffsets ? Number(valueOffsets[i]) : i * values.BYTES_PER_ELEMENT;
+  return Array.from({ length: data.length }, (_, i) =>
+    data.getValid(i) ? bytes.toString("latin1", start(i), start(i + 1)) : null,
+  );
+}
+
+/**
+ * Arrow JS 15 to 20 throw a TypeError when they write a sliced `LargeUtf8` or
+ * `LargeBinary` chunk, whose first offset is not 0.  Make it start at 0.
+ */
+function rebaseLargeOffsets(chunk: ArrowData): ArrowData {
+  const { type } = chunk;
+  const offsets = chunk.valueOffsets as unknown as BigInt64Array;
+  if (!(isLargeUtf8(type) || isLargeBinary(type)) || !offsets?.[0]) {
+    return chunk;
+  }
+  const first = offsets[0];
+  return new ArrowData(type, chunk.offset, chunk.length, chunk.nullCount, {
+    [BufferType.OFFSET]: offsets.map((offset) => offset - first),
+    [BufferType.DATA]: (chunk.values as Uint8Array).subarray(Number(first)),
+    [BufferType.VALIDITY]: chunk.nullBitmap,
+  } as unknown as ArrowData<DataType>);
+}
+
+/**
+ * Whether the Arrow IPC writers can write `dictionaries`, one per batch and in
+ * batch order, as they are: each one is the one before it, or adds chunks.
+ */
+function dictionariesOnlyGrow(dictionaries: Vector[]): boolean {
+  return dictionaries.every((dictionary, i) => {
+    const previous = dictionaries[i - 1];
+    return (
+      previous === undefined ||
+      previous === dictionary ||
+      (previous.data.length > 0 &&
+        previous.data.every((chunk, j) => chunk === dictionary.data[j]))
+    );
+  });
+}
+
+type MergedDictionary = {
+  dictionary: Vector;
+  /** For each original dictionary, the new index of each of its entries. */
+  remaps: Map<Vector, Int32Array>;
+};
+
+/**
+ * Merge `dictionaries` into one made of every chunk that adds a value.
+ *
+ * Returns undefined for an ordered dictionary that would need values from more
+ * than one of them, because a merge cannot keep the order.
+ */
+function mergeDictionaries(
+  dictionaries: Set<Vector>,
+  ordered: boolean,
+): MergedDictionary | undefined {
+  const chunks: ArrowData[] = [];
+  const contributors = new Set<Vector>();
+  const indexOfKey = new Map<unknown, number>();
+  const remaps = new Map<Vector, Int32Array>();
+  let length = 0;
+  let previous: { dictionary: Vector; remap: Int32Array } | undefined;
+  for (const dictionary of dictionaries) {
+    if (previous && sameDictionary(previous.dictionary, dictionary)) {
+      remaps.set(dictionary, previous.remap);
+      continue;
+    }
+    const remap = new Int32Array(dictionary.length);
+    let start = 0;
+    for (const chunk of dictionary.data) {
+      const known = indexOfKey.size;
+      dictionaryKeys(chunk).forEach((key, i) => {
+        const index = indexOfKey.get(key) ?? length + i;
+        indexOfKey.set(key, index);
+        remap[start + i] = index;
+      });
+      if (indexOfKey.size > known) {
+        chunks.push(chunk);
+        contributors.add(dictionary);
+        length += chunk.length;
+      }
+      start += chunk.length;
+    }
+    remaps.set(dictionary, remap);
+    previous = { dictionary, remap };
+  }
+  if (ordered && contributors.size > 1) {
+    return undefined;
+  }
+  // Without any value, every dictionary is empty and the first one will do.
+  const kept = chunks.length > 0 ? chunks : [...dictionaries][0].data;
+  return { dictionary: new Vector(kept.map(rebaseLargeOffsets)), remaps };
+}
+
+/** Point a dictionary-encoded `data` at the merged dictionary. */
+function remapDictionaryData(
+  data: ArrowData<Dictionary>,
+  { dictionary, remaps }: MergedDictionary,
+): ArrowData {
+  const remap = data.dictionary && remaps.get(data.dictionary);
+  if (remap === undefined) {
+    return data;
+  }
+  const { indices } = data.type;
+  const capacity = 2 ** (indices.bitWidth - (indices.isSigned ? 1 : 0));
+  if (dictionary.length > capacity) {
+    throw new RangeError(
+      `Merged dictionary has ${dictionary.length} entries, more than ` +
+        `${indices} indices can address. Use a wider dictionary index type.`,
+    );
+  }
+  const old = data.values as ArrayLike<number | bigint>;
+  const values = new indices.ArrayType(data.length) as unknown as (
+    | number
+    | bigint
+  )[];
+  for (let i = 0; i < data.length; i++) {
+    // A null slot can hold any index, even one past the dictionary.  It is 0.
+    if (!data.getValid(i)) {
+      continue;
+    }
+    const index = remap[Number(old[i])];
+    if (index === undefined) {
+      throw new RangeError(
+        `Invalid dictionary index ${old[i]} at row ${i} for a ${data.type} ` +
+          `dictionary of length ${remap.length}.`,
+      );
+    }
+    values[i] = typeof values[i] === "bigint" ? BigInt(index) : index;
+  }
+  return new ArrowData(
+    data.type,
+    data.offset,
+    data.length,
+    data.nullCount,
+    {
+      [BufferType.DATA]: values,
+      [BufferType.VALIDITY]: data.nullBitmap,
+    } as unknown as ArrowData<Dictionary>,
+    [],
+    dictionary,
+  );
+}
+
+/**
+ * Give each dictionary-encoded column one dictionary for all record batches.
+ *
+ * The Arrow IPC file format cannot replace a dictionary from one batch to the
+ * next.  Arrow JS 17 and later throw "The Arrow File format does not support
+ * replacement dictionaries".  Arrow JS 15 and 16 write the later dictionary
+ * as an extension of the first, so the indices of later batches point at the
+ * wrong values.  Every batch of `query().toArrow()` has its own dictionary, as
+ * does a table joined with `concat`.
+ *
+ * Tables whose batches already share their dictionaries are returned as-is.
+ */
+/** @internal */
+export function shareDictionaries(table: ArrowTable): ArrowTable {
+  if (table.batches.length < 2 || table.schema.dictionaries.size === 0) {
+    return table;
+  }
+  const mapBatches = (fn: Parameters<typeof mapDictionaryData>[2]) =>
+    table.batches.map(({ schema, data }) =>
+      mapDictionaryData(new Struct(schema.fields), data, fn),
+    );
+  // Several columns can share one dictionary id.
+  const found = new Map<number, Vector[]>();
+  const orderedIds = new Set<number>();
+  mapBatches((type, data) => {
+    const dictionaries = found.get(type.id) ?? [];
+    found.set(type.id, dictionaries);
+    if (data.dictionary !== undefined) {
+      dictionaries.push(data.dictionary);
+    }
+    if (type.isOrdered || data.type.isOrdered) {
+      orderedIds.add(type.id);
+    }
+    return data;
+  });
+  const merged = new Map<number, MergedDictionary>();
+  for (const [id, dictionaries] of found) {
+    const result = dictionariesOnlyGrow(dictionaries)
+      ? undefined
+      : mergeDictionaries(new Set(dictionaries), orderedIds.has(id));
+    if (result !== undefined) {
+      merged.set(id, result);
+    }
+  }
+  if (merged.size === 0) {
+    return table;
+  }
+  const Batch = RecordBatch as unknown as new (
+    ...args: unknown[]
+  ) => RecordBatch;
+  const batches = mapBatches((type, data) => {
+    const target = merged.get(type.id);
+    return target === undefined ? data : remapDictionaryData(data, target);
+  }).map((data, i) => {
+    // Only apache-arrow 21 has record batch metadata, and older releases
+    // reject a third argument.
+    const batch = table.batches[i] as RecordBatch & { metadata?: unknown };
+    return batch.metadata === undefined
+      ? new Batch(batch.schema, data)
+      : new Batch(batch.schema, data, batch.metadata);
+  });
+  return new ArrowTable(table.schema, batches);
+}
+
+/**
  * Serialize an Arrow Table into a buffer using the Arrow IPC File serialization
  *
  * This function will apply `embeddings` to the table in a manner similar to
@@ -4504,7 +4829,7 @@ export function prepareTableForIpc(table: ArrowTable): ArrowTable {
 }
 
 async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
-  table = materializeViewColumns(table);
+  table = shareDictionaries(materializeViewColumns(table));
   validateBlobSchema(table.schema);
   const writer = RecordBatchFileWriter.writeAll(prepareTableForIpc(table));
   return ipcBuffer(writer);
