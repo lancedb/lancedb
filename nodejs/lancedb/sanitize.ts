@@ -514,10 +514,8 @@ function sanitizeTypeWithContext(
   }
   if (
     !("typeId" in typeLike) ||
-    !(
-      typeof typeLike.typeId !== "function" ||
-      typeof typeLike.typeId !== "number"
-    )
+    (typeof typeLike.typeId !== "function" &&
+      typeof typeLike.typeId !== "number")
   ) {
     throw Error("Expected a Type to have a typeId property");
   }

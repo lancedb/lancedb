@@ -109,6 +109,15 @@ describe("sanitize", function () {
       },
     );
 
+    it.each([{}, { typeId: "bogus" }, { typeId: null }, { typeId: undefined }])(
+      "should reject type objects without a numeric or callable typeId: %p",
+      function (invalidType) {
+        expect(() => sanitizeType(invalidType)).toThrow(
+          "Expected a Type to have a typeId property",
+        );
+      },
+    );
+
     // These types only exist in Arrow 20 (IntervalMonthDayNano) and 21 (the
     // rest), so the objects come from a second copy of the newest release.  The
     // library itself may be running on an older Arrow (see the CI matrix), in
