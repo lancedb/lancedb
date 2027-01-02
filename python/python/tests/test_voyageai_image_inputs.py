@@ -639,3 +639,44 @@ def test_voyageai_multimodal_arrow_binary_slices_without_full_copy(monkeypatch):
     )
     assert token_sizes == [2] * 10
     assert len(auto_res) == row_count
+
+
+@pytest.mark.parametrize("input_kind", ["pil", "bytes", "path"])
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_transform_input_preserves_exif_orientation(input_kind, orientation, tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    ImageOps = pytest.importorskip("PIL.ImageOps")
+    image = Image.new("RGB", (80, 40), "red")
+    image.paste("blue", (40, 0, 80, 20))
+    image.paste("green", (0, 20, 40, 40))
+    image.paste("yellow", (40, 20, 80, 40))
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    with BytesIO() as buffer:
+        image.save(buffer, format="JPEG", exif=exif)
+        payload = buffer.getvalue()
+    with Image.open(BytesIO(payload)) as caller_image:
+        original_pixels = caller_image.tobytes()
+        with ImageOps.exif_transpose(caller_image) as expected:
+            expected_size = expected.size
+            expected_corners = [
+                expected.getpixel(point)
+                for point in [(5, 5), (expected.width - 6, expected.height - 6)]
+            ]
+        source = caller_image
+        if input_kind == "bytes":
+            source = payload
+        elif input_kind == "path":
+            source = tmp_path / "phone.jpg"
+            source.write_bytes(payload)
+        result = transform_input(source)
+        encoded = result["content"][0]["image_base64"].split(",", 1)[1]
+        with Image.open(BytesIO(base64.b64decode(encoded))) as decoded:
+            assert decoded.size == expected_size
+            assert decoded.getexif().get(0x0112) is None
+            for point, color in zip(
+                [(5, 5), (decoded.width - 6, decoded.height - 6)], expected_corners
+            ):
+                assert decoded.getpixel(point) == pytest.approx(color, abs=5)
+        assert caller_image.tobytes() == original_pixels
+        assert caller_image.getexif()[0x0112] == orientation
