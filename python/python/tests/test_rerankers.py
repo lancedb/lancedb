@@ -3126,6 +3126,25 @@ async def test_hybrid_query_rank_fusion_copies_payloads_once():
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+def test_rank_fusion_keeps_first_vector_hit_with_all_scores(reranker_cls):
+    vector = pa.table(
+        {
+            "_rowid": [1, 2, 1, 2],
+            "text": ["first", "second", "later", "last"],
+            "_distance": [0.1, 0.2, 0.8, 0.9],
+        }
+    )
+    fts = pa.table({"_rowid": [1, 1], "text": ["a", "b"], "_score": [3.0, 2.0]})
+
+    result = reranker_cls(return_score="all").rerank_hybrid("q", vector, fts)
+
+    assert result["_rowid"].to_pylist() == [1, 2]
+    assert result["text"].to_pylist() == ["first", "second"]
+    assert result["_distance"].to_pylist() == [0.1, 0.2]
+    assert result["_score"].to_pylist() == [3.0, None]
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 def test_rank_fusion_honors_merge_override(reranker_cls, return_score):
     class MergeThenSort(reranker_cls):
