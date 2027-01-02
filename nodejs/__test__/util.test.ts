@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { runInNewContext } from "node:vm";
-import type { Vector } from "apache-arrow";
-import { IntoSql, toSQL } from "../lancedb/util";
+import { Field, List, TimeUnit, Timestamp, type Vector } from "apache-arrow";
+import { IntoSql, needsUpdateSchema, toSQL } from "../lancedb/util";
 import { arrowVersions } from "./arrow_versions";
 test.each([
   ["string", "'string'"],
@@ -97,6 +97,70 @@ test("toSQL serializes a Date from another realm", () => {
 test("toSQL serializes a Date from another realm inside an array", () => {
   const date: Date = runInNewContext("new Date('2021-01-01T00:00:00.000Z')");
   expect(toSQL([date])).toBe("['2021-01-01T00:00:00.000Z']");
+});
+
+test("needsUpdateSchema is true for timestamp numbers from a query", () => {
+  expect(needsUpdateSchema(1_767_322_245_000)).toBe(true);
+  expect(needsUpdateSchema([1_767_322_245_000, null])).toBe(true);
+  expect(needsUpdateSchema("2026-01-02T03:04:05Z")).toBe(false);
+  expect(needsUpdateSchema(null)).toBe(false);
+});
+
+test.each([
+  TimeUnit.SECOND,
+  TimeUnit.MILLISECOND,
+  TimeUnit.MICROSECOND,
+  TimeUnit.NANOSECOND,
+])("toSQL reads a timestamp number as epoch milliseconds (%s)", (unit) => {
+  const millis = Date.parse("2026-01-02T03:04:05.000Z");
+  const type = new Timestamp(unit);
+  const expected =
+    unit === TimeUnit.SECOND
+      ? `arrow_cast(${Math.floor(millis / 1000)}, 'Timestamp(Second, Some("UTC"))')`
+      : unit === TimeUnit.MILLISECOND
+        ? `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`
+        : unit === TimeUnit.MICROSECOND
+          ? `arrow_cast(${BigInt(millis) * 1_000n}, 'Timestamp(Microsecond, Some("UTC"))')`
+          : `arrow_cast(${BigInt(millis) * 1_000_000n}, 'Timestamp(Nanosecond, Some("UTC"))')`;
+  expect(toSQL(millis, type)).toBe(expected);
+  expect(toSQL(millis)).toBe(String(millis));
+  expect(
+    toSQL([millis, null], new List(new Field("item", type, true))),
+  ).toContain(expected);
+});
+
+test.each([
+  [TimeUnit.MICROSECOND, "1500", "Microsecond"],
+  [TimeUnit.NANOSECOND, "1500000", "Nanosecond"],
+])(
+  "toSQL preserves fractional epoch milliseconds at %s precision",
+  (unit, ticks, unitName) => {
+    const type = new Timestamp(unit);
+    expect(toSQL(1.5, type)).toBe(
+      `arrow_cast(${ticks}, 'Timestamp(${unitName}, Some("UTC"))')`,
+    );
+    expect(toSQL(-1.5, type)).toBe(
+      `arrow_cast(-${ticks}, 'Timestamp(${unitName}, Some("UTC"))')`,
+    );
+  },
+);
+
+test("toSQL floors fractional seconds, including before the epoch", () => {
+  const type = new Timestamp(TimeUnit.SECOND);
+  expect(toSQL(1500, type)).toBe(
+    `arrow_cast(1, 'Timestamp(Second, Some("UTC"))')`,
+  );
+  expect(toSQL(-1500, type)).toBe(
+    `arrow_cast(-2, 'Timestamp(Second, Some("UTC"))')`,
+  );
+});
+
+test("toSQL rejects a non-finite timestamp number", () => {
+  const type = new Timestamp(TimeUnit.MICROSECOND);
+  expect(() => toSQL(Number.NaN, type)).toThrow(
+    "Timestamp update values must be finite epoch milliseconds",
+  );
+  expect(() => toSQL(Number.POSITIVE_INFINITY, type)).toThrow(RangeError);
 });
 
 test("toSQL throws RangeError on invalid cross-realm Date", () => {

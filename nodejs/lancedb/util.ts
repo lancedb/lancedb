@@ -34,6 +34,19 @@ export function containsExtendedDate(value: unknown): boolean {
   return Array.isArray(value) && value.some(containsExtendedDate);
 }
 
+/**
+ * Whether the update needs the destination type.
+ *
+ * Queries return timestamps as epoch milliseconds. Without the column type, a
+ * number is written into SQL as-is and then read in the column's own unit.
+ */
+export function needsUpdateSchema(value: unknown): boolean {
+  if (typeof value === "number" || containsExtendedDate(value)) {
+    return true;
+  }
+  return Array.isArray(value) && value.some(needsUpdateSchema);
+}
+
 export function toSQL(
   value: IntoSql | bigint | Float32Array | Vector,
   type?: DataType,
@@ -198,10 +211,81 @@ function temporalCastType(type: DataType | undefined): string | undefined {
   return undefined;
 }
 
+const TIMESTAMP_UNIT_NAME = [
+  "Second",
+  "Millisecond",
+  "Microsecond",
+  "Nanosecond",
+] as const;
+
+/** Scale epoch milliseconds to the destination timestamp unit without float rounding. */
+function millisToTimestampTicks(millis: number, unit: TimeUnit): bigint {
+  if (unit === TimeUnit.SECOND) {
+    // Ingestion floors fractional seconds, including before the epoch.
+    return BigInt(Math.floor(millis / 1000));
+  }
+  if (unit === TimeUnit.MILLISECOND) {
+    return Number.isInteger(millis)
+      ? BigInt(millis)
+      : BigInt(Math.trunc(millis));
+  }
+  const scale = unit === TimeUnit.MICROSECOND ? 1_000n : 1_000_000n;
+  if (Number.isInteger(millis)) {
+    if (!Number.isSafeInteger(millis)) {
+      throw new RangeError(
+        "Timestamp update values must be safe epoch milliseconds",
+      );
+    }
+    return BigInt(millis) * scale;
+  }
+  // Keep the integer millisecond and the fractional remainder separate so a
+  // current-era instant does not lose precision when scaled in IEEE doubles.
+  const whole = Math.trunc(millis);
+  if (!Number.isSafeInteger(whole)) {
+    throw new RangeError(
+      "Timestamp update values must be safe epoch milliseconds",
+    );
+  }
+  const fraction = millis - whole;
+  return BigInt(whole) * scale + BigInt(Math.round(fraction * Number(scale)));
+}
+
+function assertTimestampTicks(ticks: bigint, type: DataType): void {
+  if (ticks !== BigInt.asIntN(64, ticks)) {
+    throw new RangeError(
+      `Timestamp value ${ticks} is out of range for ${type}`,
+    );
+  }
+}
+
+/** SQL for an instant given as epoch milliseconds, matching Date ingestion. */
+function timestampMillisSql(millis: number, type: DataType): string {
+  if (!DataType.isTimestamp(type)) {
+    // Date columns still ingest through a millisecond timestamp literal.
+    return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
+  }
+  const ticks = millisToTimestampTicks(millis, type.unit);
+  assertTimestampTicks(ticks, type);
+  const unit = TIMESTAMP_UNIT_NAME[type.unit];
+  // Cast at the destination precision so representable fractional milliseconds
+  // survive on microsecond and nanosecond columns.
+  return `arrow_cast(${ticks}, 'Timestamp(${unit}, Some("UTC"))')`;
+}
+
 function toSqlLiteral(value: IntoSql, type?: DataType): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
+    // Queries return timestamps as epoch milliseconds. Cast those numbers so
+    // SQL does not reread them in the column's own TimeUnit.
+    if (type !== undefined && DataType.isTimestamp(type)) {
+      if (!Number.isFinite(value)) {
+        throw new RangeError(
+          "Timestamp update values must be finite epoch milliseconds",
+        );
+      }
+      return timestampMillisSql(value, type);
+    }
     // toString() gives "NaN" / "Infinity", which SQL reads as column names.
     if (Number.isNaN(value)) {
       return "CAST('NaN' AS DOUBLE)";
@@ -217,18 +301,9 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
     return "NULL";
   } else if (isDate(value)) {
     const iso = Date.prototype.toISOString.call(value);
-    if (isTemporalColumn(type)) {
+    if (type !== undefined && isTemporalColumn(type)) {
       // Use a typed epoch literal to bypass Arrow's four-digit year parser.
-      const millis = Date.prototype.getTime.call(value);
-      if (
-        type !== undefined &&
-        DataType.isTimestamp(type) &&
-        type.unit === TimeUnit.SECOND
-      ) {
-        // Ingestion floors fractional seconds, including before the epoch.
-        return `arrow_cast(${Math.floor(millis / 1000)}, 'Timestamp(Second, Some("UTC"))')`;
-      }
-      return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
+      return timestampMillisSql(Date.prototype.getTime.call(value), type);
     }
     return `'${iso}'`;
   } else if (Array.isArray(value)) {

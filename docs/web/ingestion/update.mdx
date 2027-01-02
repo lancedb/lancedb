@@ -85,7 +85,17 @@ tables. Otherwise, the call raises `ValueError` before writing any rows. Use
 [`merge_insert`](/ingestion/merge-insert) with the new source values to generate
 embeddings automatically.
 
-Nested-field updates are not supported by these operations. For schema changes,
+TypeScript `update({ values })` accepts a `Date` or a number of epoch milliseconds
+for timestamp columns. Queries return timestamps as epoch milliseconds, so a value
+read from a table can be written back with `values`. Those numbers are not read in
+the column's native unit (`second`, `microsecond`, or `nanosecond`). Callers that
+already pass numbers in the column's native unit should send the expression through
+`valuesSql` to keep raw SQL unit semantics, or switch `values` to a `Date` or epoch
+milliseconds.
+
+`update` can assign a nested struct field by its field path, for example `meta.ts`
+or `` meta.`a.b` ``. Quote a segment with backticks when the name contains a dot or
+a backtick, and escape an embedded backtick by doubling it. For schema changes,
 see [schema evolution](/management/table#schema). Treat derived values separately:
 changing an input field is not a guarantee that every stored feature has been
 recomputed. See [Refresh a computed column](/feature-engineering/refresh-column).
