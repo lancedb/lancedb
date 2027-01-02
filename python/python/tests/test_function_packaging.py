@@ -4598,6 +4598,31 @@ def test_class_attribute_with_the_name_of_a_global(tmp_path):
     assert result.stdout.strip() == str(expected)
 
 
+def test_class_comprehension_uses_global_even_after_class_assignment(helper_package):
+    module = helper_package(
+        "fx_class_comprehension",
+        {
+            "__init__.py": """
+                sum = max
+                rows = "client-only-secret"
+
+                class Score:
+                    sum = 0
+                    rows = [[1, 2]]
+                    values = [sum(row) for row in rows]
+
+                    def __call__(self, value: int) -> int:
+                        return value + self.values[0]
+            """
+        },
+    )
+    source = artifact(function(module.Score))
+    assert b"client-only-secret" not in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    assert namespace["Score"]()(7) == module.Score()(7) == 9
+
+
 def test_udf_definition_alias_warns():
     with pytest.warns(DeprecationWarning, match="UdfDefinition is deprecated"):
         from lancedb import UdfDefinition
