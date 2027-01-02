@@ -1167,7 +1167,7 @@ def _polars_field(field: pa.Field) -> pa.Field:
 
     Extension types become their storage type, maps become lists of key and value
     structs, dictionaries of anything but strings become their values, and half
-    floats become 32-bit floats.
+    floats become 32-bit floats. All decimals become 128-bit ones.
     """
     data_type = field.type
     if isinstance(data_type, pa.BaseExtensionType):
@@ -1199,6 +1199,9 @@ def _polars_field(field: pa.Field) -> pa.Field:
             data_type = _polars_field(pa.field(field.name, value_type)).type
     elif pa.types.is_float16(data_type):
         data_type = pa.float32()
+    elif pa.types.is_decimal(data_type):
+        precision = min(data_type.precision, 38)
+        data_type = pa.decimal128(precision, data_type.scale)
     metadata = {
         key: value
         for key, value in (field.metadata or {}).items()

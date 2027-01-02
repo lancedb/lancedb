@@ -39,6 +39,8 @@ Run vector search and keep the results as a Polars `DataFrame` for further proce
 
 Polars has no JSON, UUID, tensor, map or `float16` types. `to_polars()` returns JSON columns as strings, UUID columns as binary values, fixed-shape tensor columns as arrays, map columns as lists of `key` and `value` structs, and `float16` values as `float32`. Dictionary columns of strings become categorical columns, and those of other types become plain values.
 
+Decimal columns of every width become 128-bit decimals, which have up to 38 digits. If a value has more digits, `to_polars()` raises an error. Use `table.search().to_arrow()` to read such values.
+
 A column created from a Polars `Enum` accepts strings outside its categories. With Polars 1.32 or later, `table.search().to_polars()` returns the column as `Categorical` if a result has a value outside the categories, and as `Enum` otherwise. If your code needs the `Enum` type or its category order, handle the other values first and then cast the column.
 
 ## Work with LazyFrames {#work-with-lazyframes}
