@@ -232,6 +232,7 @@ export {
   CompactionOptions,
   PrewarmDataOptions,
   OptimizeIndicesOptions,
+  CountRowsOptions,
   Version,
   WriteProgress,
   FtsToken,

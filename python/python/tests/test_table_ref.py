@@ -410,14 +410,14 @@ def test_table_ref_permutation_round_trip(tmp_path):
         TableRef.from_dict(wire).open_permutation(db=db, permutation_db=plans)
 
 
-def test_table_ref_rejects_identity_permutation_with_stale_count(tmp_db):
+def test_table_ref_keeps_identity_permutation_snapshot(tmp_db):
     base = tmp_db.create_table("identity_snapshot", [{"id": 1}, {"id": 2}])
     source = Permutation.identity(base)
     base.add([{"id": 3}])
 
-    assert source.num_rows == 2
-    with pytest.raises(ValueError, match="identity permutation row count differs"):
-        TableRef.from_source(source)
+    ref = TableRef.from_source(source)
+    assert ref.spec["version"] == 1
+    assert ref.provenance["num_rows"] == source.num_rows == 2
 
     current = Permutation.identity(base)
     ref = TableRef.from_source(current)

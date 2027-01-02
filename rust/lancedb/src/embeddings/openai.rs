@@ -7,11 +7,8 @@ use arrow::array::{AsArray, Float32Builder};
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array};
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
-use async_openai::{
-    Client,
-    config::OpenAIConfig,
-    types::{CreateEmbeddingRequest, Embedding, EmbeddingInput, EncodingFormat},
-};
+use backoff::backoff::Backoff;
+use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
     task,
@@ -230,15 +227,6 @@ impl OpenAIEmbeddingFunction {
             });
         }
 
-        let mut creds = OpenAIConfig::new().with_api_key(self.api_key.clone());
-
-        if let Some(api_base) = &self.api_base {
-            creds = creds.with_api_base(api_base.clone());
-        }
-        if let Some(org_id) = &self.org_id {
-            creds = creds.with_org_id(org_id.clone());
-        }
-
         let texts: Vec<&str> = match source.data_type() {
             DataType::Utf8 => source
                 .as_string::<i32>()
@@ -255,35 +243,106 @@ impl OpenAIEmbeddingFunction {
 
         let n_dims = self.model.ndims();
         let model = self.model.to_string();
-        let client = Client::with_config(creds);
-        let embed = client.embeddings();
+        let client = reqwest::Client::builder().build().map_err(request_error)?;
+        let base = self
+            .api_base
+            .as_deref()
+            .unwrap_or("https://api.openai.com/v1");
+        let url = format!("{}/embeddings", base.trim_end_matches('/'));
         let sizes = request_sizes(texts.iter().map(|text| text.len()));
 
-        // TODO: retry logic
         task::block_in_place(move || {
             handle.block_on(async {
                 let mut values = Float32Builder::with_capacity(texts.len() * n_dims);
-                let mut texts = texts.into_iter();
+                let mut remaining = texts.as_slice();
                 for size in sizes {
-                    let req = CreateEmbeddingRequest {
-                        model: model.clone(),
-                        input: EmbeddingInput::StringArray(
-                            texts.by_ref().take(size).map(str::to_owned).collect(),
-                        ),
-                        encoding_format: Some(EncodingFormat::Float),
-                        user: None,
-                        dimensions: None,
+                    let (input, rest) = remaining.split_at(size);
+                    remaining = rest;
+                    let request = EmbeddingRequest {
+                        model: &model,
+                        input,
+                        encoding_format: "float",
                     };
-                    let res = embed.create(req).await.map_err(|e| crate::Error::Runtime {
-                        message: format!("OpenAI embed request failed: {e}"),
-                    })?;
-                    let embeddings = ordered_embedding_values(&res.data, size, n_dims)?;
+                    let data = self.request_embeddings(&client, &url, &request).await?;
+                    let embeddings = ordered_embedding_values(&data, size, n_dims)?;
                     values.append_slice(embeddings.values());
                 }
                 Ok(values.finish())
             })
         })
     }
+
+    async fn request_embeddings(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        request: &EmbeddingRequest<'_>,
+    ) -> Result<Vec<Embedding>> {
+        let mut backoff = backoff::ExponentialBackoff::default();
+        loop {
+            let mut req = client.post(url).bearer_auth(&self.api_key).json(request);
+            if let Some(org) = self.org_id.as_deref().filter(|id| !id.is_empty()) {
+                req = req.header("OpenAI-Organization", org);
+            }
+            let response = req.send().await.map_err(request_error)?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response
+                    .json::<EmbeddingResponse>()
+                    .await
+                    .map_err(request_error)?
+                    .data);
+            }
+
+            let Ok(ApiErrorResponse { error }) = response.json().await else {
+                return Err(request_error(status));
+            };
+            // OpenAI uses 429 for both temporary rate limits and exhausted billing quotas.
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && error.r#type.as_deref() != Some("insufficient_quota")
+                && let Some(delay) = backoff.next_backoff()
+            {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(request_error(format_args!("{status}: {}", error.message)));
+        }
+    }
+}
+
+fn request_error(error: impl std::fmt::Display) -> Error {
+    Error::Runtime {
+        message: format!("OpenAI embed request failed: {error}"),
+    }
+}
+
+#[derive(Serialize)]
+struct EmbeddingRequest<'a> {
+    model: &'a str,
+    input: &'a [&'a str],
+    encoding_format: &'a str,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingResponse {
+    data: Vec<Embedding>,
+}
+
+#[derive(Deserialize)]
+struct Embedding {
+    index: u32,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorResponse {
+    error: ApiError,
+}
+
+#[derive(Deserialize)]
+struct ApiError {
+    message: String,
+    r#type: Option<String>,
 }
 
 /// The most inputs that one embedding request may hold.
@@ -333,10 +392,7 @@ fn ordered_embedding_values(
     }
 
     let mut ordered = vec![None; expected_count];
-    for Embedding {
-        index, embedding, ..
-    } in embeddings
-    {
+    for Embedding { index, embedding } in embeddings {
         let slot = ordered
             .get_mut(*index as usize)
             .ok_or_else(|| Error::Runtime {
@@ -375,7 +431,6 @@ mod tests {
     fn response_embedding(index: u32, embedding: &[f32]) -> Embedding {
         Embedding {
             index,
-            object: "embedding".into(),
             embedding: embedding.to_vec(),
         }
     }
@@ -510,6 +565,12 @@ mod tests {
     /// starts with the number that its text starts with. Returns the API base and the number of
     /// inputs of each request so far.
     fn fake_openai() -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+        fake_openai_with_limit(None)
+    }
+
+    fn fake_openai_with_limit(
+        mut first_error: Option<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
         use std::io::{BufRead, BufReader, Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -519,6 +580,11 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut reader = BufReader::new(stream.unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "POST /v1/embeddings HTTP/1.1");
+                let mut authorized = false;
+                let mut organization = false;
                 let mut content_length = 0;
                 loop {
                     let mut line = String::new();
@@ -527,6 +593,8 @@ mod tests {
                     if line == "\r\n" {
                         break;
                     }
+                    authorized |= line.trim() == "authorization: bearer test";
+                    organization |= line.trim() == "openai-organization: org-test";
                     if let Some(value) = line.strip_prefix("content-length:") {
                         content_length = value.trim().parse().unwrap();
                     }
@@ -534,8 +602,20 @@ mod tests {
                 let mut body = vec![0; content_length];
                 reader.read_exact(&mut body).unwrap();
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(authorized);
+                assert_eq!(request["model"], "text-embedding-ada-002");
+                assert_eq!(request["encoding_format"], "float");
                 let inputs = request["input"].as_array().unwrap();
                 seen.lock().unwrap().push(inputs.len());
+
+                if let Some(kind) = first_error.take() {
+                    assert!(organization);
+                    let body =
+                        serde_json::json!({"error": {"message": "limit reached", "type": kind}})
+                            .to_string();
+                    write!(reader.into_inner(), "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
 
                 let data = inputs
                     .iter()
@@ -569,6 +649,32 @@ mod tests {
             }
         });
         (api_base, counts)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn query_retries_rate_limits_but_not_exhausted_quota() {
+        for kind in ["rate_limit_exceeded", "insufficient_quota"] {
+            let (base, counts) = fake_openai_with_limit(Some(kind));
+            let result = OpenAIEmbeddingFunction::new("test")
+                .api_base(base)
+                .org_id("org-test")
+                .compute_query_embeddings(Arc::new(StringArray::from(vec!["7 query"])));
+            if kind == "insufficient_quota" {
+                assert!(
+                    matches!(result, Err(Error::Runtime { message }) if message.contains("429") && message.contains("limit reached"))
+                );
+                assert_eq!(*counts.lock().unwrap(), [1]);
+            } else {
+                assert_eq!(
+                    result
+                        .unwrap()
+                        .as_primitive::<arrow_array::types::Float32Type>()
+                        .value(0),
+                    7.0
+                );
+                assert_eq!(*counts.lock().unwrap(), [1, 1]);
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

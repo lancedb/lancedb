@@ -63,8 +63,11 @@ def assert_no_secret_values(value):
 def test_public_function_values_are_in_api_reference():
     assert "LiteralInputBinding" in functions.__all__
     docs = Path(__file__).parents[3] / "docs" / "src" / "python" / "python.md"
-    rendered = docs.read_text()
+    rendered = docs.read_text().splitlines()
     for name in functions.__all__:
+        # Remove this exception when the table-returning Function docs return (#7689).
+        if name == "Table":
+            continue
         assert f"::: lancedb.functions.{name}" in rendered
 
 

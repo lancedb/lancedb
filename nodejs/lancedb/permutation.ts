@@ -229,6 +229,47 @@ export class PermutationBuilder {
   }
 
   /**
+   * Control whether the filter may be evaluated with scalar indexes, both in
+   * the scan that loads row ids and in the row count.
+   *
+   * By default, a scalar index on a filtered column is used when one is
+   * available. `useScalarIndex(false)` evaluates the filter by scanning the
+   * column data instead, which can be faster for filters that select a large
+   * share of the table. The permutation contains the same rows either way.
+   * See `Query.useScalarIndex` for the limits of this option.
+   *
+   * @param enabled - `false` evaluates the filter without scalar indexes.
+   * @returns A new PermutationBuilder instance
+   */
+  useScalarIndex(enabled: boolean = true): PermutationBuilder {
+    const newInner = this.inner.useScalarIndex(enabled);
+    return new PermutationBuilder(newInner);
+  }
+
+  /**
+   * Evaluate the filter without the named scalar indexes, both in the scan
+   * that loads row ids and in the row count.
+   *
+   * Other scalar indexes are still used, and the permutation contains the
+   * same rows either way. Each call replaces the names given before. A name
+   * that is not an index of the table fails {@link PermutationBuilder#execute}.
+   * See `Query.ignoredScalarIndices` for the limits of this option.
+   *
+   * @param names - Names of the scalar indexes to skip
+   * @returns A new PermutationBuilder instance
+   * @example
+   * ```ts
+   * builder.filter("task = 't42' AND ts < 1700000000").ignoredScalarIndices([
+   *   "ts_idx",
+   * ]);
+   * ```
+   */
+  ignoredScalarIndices(names: string[]): PermutationBuilder {
+    const newInner = this.inner.ignoredScalarIndices(copyOptionArray(names));
+    return new PermutationBuilder(newInner);
+  }
+
+  /**
    * Execute the permutation and create the destination table.
    *
    * @returns A Promise that resolves to the new Table instance

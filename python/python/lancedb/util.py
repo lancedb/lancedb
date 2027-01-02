@@ -1579,6 +1579,18 @@ def _leaf_to_tensor(array: pa.Array, field: pa.Field, torch, column_name: str):
                 f"Cannot convert column `{column_name}` of type {data_type} to a "
                 f"torch tensor without copying: {err}"
             ) from err
+        if pa.types.is_unsigned_integer(data_type) and not hasattr(
+            torch, numpy_values.dtype.name
+        ):
+            signed_dtype = np.dtype(f"int{data_type.bit_width}")
+            # Within the signed range, both dtypes have the same bit pattern.
+            if int(numpy_values.max(initial=0)) > np.iinfo(signed_dtype).max:
+                raise ValueError(
+                    f"Column `{column_name}` contains {data_type} values outside "
+                    f"the {signed_dtype} range. PyTorch 2.3 or newer is required "
+                    f"to convert these values to a {data_type} tensor."
+                )
+            numpy_values = numpy_values.view(signed_dtype)
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(

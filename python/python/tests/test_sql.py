@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import socket
 import threading
 from datetime import timedelta
 from uuid import UUID
@@ -783,3 +784,108 @@ async def test_namespace_sql_execution_controls_are_forwarded(method):
         cancel_on_drop=True,
     )
     assert native.options == [(timedelta(seconds=30), timedelta(seconds=5), True)]
+
+
+def test_execute_query_derived_endpoint_connect_error_names_override():
+    # Hold the derived port open without listening so another process cannot
+    # claim it. Connecting either fails immediately (refused) or times out.
+    with socket.socket() as sql_socket:
+        sql_socket.bind(("127.0.0.1", 0))
+        sql_port = sql_socket.getsockname()[1]
+        rest_port = sql_port - 1
+        db = lancedb.connect(
+            "db://smoke",
+            api_key="test-key",
+            host_override=f"http://127.0.0.1:{rest_port}",
+            client_config={"timeout_config": {"connect_timeout": 5}},
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            db.execute_query("CREATE DATABASE IF NOT EXISTS smoke")
+
+    message = str(exc_info.value)
+    assert f"http://127.0.0.1:{sql_port}" in message
+    assert "Flight SQL" in message
+    assert "sql_host_override" in message
+    assert "Public SQL" not in message
+
+
+def test_execute_query_derived_endpoint_silent_listener_names_override():
+    stop = threading.Event()
+    held = []
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    listener.settimeout(0.1)
+    sql_port = listener.getsockname()[1]
+    rest_port = sql_port - 1
+
+    def accept_silently():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+                held.append(conn)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    worker = threading.Thread(target=accept_silently, daemon=True)
+    worker.start()
+    try:
+        db = lancedb.connect(
+            "db://smoke",
+            api_key="test-key",
+            host_override=f"http://127.0.0.1:{rest_port}",
+            client_config={"timeout_config": {"connect_timeout": 5}},
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            db.execute_query(
+                "CREATE DATABASE IF NOT EXISTS smoke",
+                read_timeout=timedelta(milliseconds=300),
+            )
+    finally:
+        stop.set()
+        listener.close()
+        worker.join(timeout=2)
+        for conn in held:
+            conn.close()
+
+    message = str(exc_info.value)
+    assert "SQL query submission timed out" in message
+    assert f"http://127.0.0.1:{sql_port}" in message
+    assert "Flight SQL" in message
+    assert "sql_host_override" in message
+    assert "Public SQL" not in message
+
+
+def test_execute_query_without_sql_host_override_succeeds_on_derived_port():
+    flight = pytest.importorskip("pyarrow.flight")
+    batch = pa.record_batch({"ok": [1]})
+
+    class EchoServer(flight.FlightServerBase):
+        def do_get(self, context, ticket):
+            return flight.RecordBatchStream(pa.Table.from_batches([batch]))
+
+    with EchoServer("grpc://127.0.0.1:0") as server:
+        db = lancedb.connect(
+            "db://smoke",
+            api_key="test-key",
+            host_override=f"http://127.0.0.1:{server.port - 1}",
+        )
+        result = db.execute_query("CREATE DATABASE IF NOT EXISTS smoke").read_all()
+        assert result.to_pydict() == {"ok": [1]}
+
+
+def test_execute_query_https_host_override_names_flight_sql_override():
+    db = lancedb.connect(
+        "db://smoke",
+        api_key="test-key",
+        host_override="https://127.0.0.1:10024",
+    )
+    with pytest.raises(ValueError) as exc_info:
+        db.execute_query("CREATE DATABASE IF NOT EXISTS smoke")
+
+    message = str(exc_info.value)
+    assert "Flight SQL" in message
+    assert "sql_host_override" in message
+    assert "Public SQL" not in message

@@ -709,10 +709,13 @@ pub trait QueryBase {
     /// affected; see [`VectorQuery::bypass_vector_index`] for the vector-index
     /// switch.
     ///
-    /// LanceDB Enterprise does not support this option yet, so queries against
-    /// Enterprise tables that set `use_scalar_index(false)` return an error.
-    /// Queries routed through the RTE scanner (see [`QueryBase::use_rte`])
-    /// ignore it.
+    /// Enterprise tables send `use_scalar_index(false)` with the request. A
+    /// LanceDB Enterprise server that does not support the option ignores it
+    /// and uses every eligible scalar index, with the same results. On
+    /// Enterprise, vector, full-text and MinHash search prefilters accept the
+    /// option but keep the indexes the server plans. Queries routed through the
+    /// RTE scanner (see [`QueryBase::use_rte`]) ignore it. To skip only some
+    /// indexes, use [`QueryBase::ignored_scalar_indices`].
     ///
     /// ```
     /// use lancedb::query::{ExecutableQuery, QueryBase};
@@ -733,6 +736,51 @@ pub trait QueryBase {
         Self: HasQuery + Sized,
     {
         self.mut_query().use_scalar_index = Some(enabled);
+        self
+    }
+
+    /// Evaluate the filter without the named scalar indexes.
+    ///
+    /// The conditions those indexes would answer stay in the filter and are
+    /// checked on the rows the rest of the plan selects, while other scalar
+    /// indexes are still used. This helps a filter that combines a selective
+    /// condition with a broad one: keep the index on the selective column and
+    /// skip the index on the broad one. The query returns the same rows either
+    /// way, with the same `fast_search` exception as
+    /// [`QueryBase::use_scalar_index`].
+    ///
+    /// Each call replaces the names given before, and an empty list uses every
+    /// index again. A name that is not an index of the table is an error. This
+    /// option has no effect when [`QueryBase::use_scalar_index`] is `false`.
+    ///
+    /// Enterprise tables send the names with the request. A LanceDB Enterprise
+    /// server that does not support the option ignores it, uses every eligible
+    /// scalar index and does not check the names. On Enterprise, vector,
+    /// full-text and MinHash search prefilters accept the option but keep the
+    /// indexes the server plans. Queries routed through the RTE scanner (see
+    /// [`QueryBase::use_rte`]) ignore it.
+    ///
+    /// ```
+    /// use lancedb::query::{ExecutableQuery, QueryBase};
+    ///
+    /// # use lancedb::Table;
+    /// # async fn query(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let results = table
+    ///     .query()
+    ///     .only_if("task = 't42' AND ts < 1700000000")
+    ///     .ignored_scalar_indices(["ts_idx"])
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn ignored_scalar_indices<I, S>(mut self, names: I) -> Self
+    where
+        Self: HasQuery + Sized,
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.mut_query().ignored_scalar_indices = names.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1404,6 +1452,11 @@ pub struct QueryRequest {
     /// evaluating the filter. See [`QueryBase::use_scalar_index`].
     pub use_scalar_index: Option<bool>,
 
+    /// Names of scalar indexes the filter is evaluated without. Empty (the
+    /// default) uses every eligible index. See
+    /// [`QueryBase::ignored_scalar_indices`].
+    pub ignored_scalar_indices: Vec<String>,
+
     /// Controls RTE read routing. When unset (the default), a query against a
     /// table that carries an RTE write spec (see
     /// [`crate::Table::enable_rte`]) is routed through the LSM scanner so
@@ -1471,6 +1524,7 @@ impl Default for QueryRequest {
             ordered_results: true,
             scan_in_order: None,
             use_scalar_index: None,
+            ignored_scalar_indices: Vec::new(),
             use_rte: None,
             pagination: None,
             explicit_limit: false,

@@ -19,6 +19,8 @@ on:
       - python/python/lancedb/remote/errors.py
       - ci/build_no_lock.py
       - ci/tests/test_build_no_lock.py
+      - ci/run_bounded_rust_tests.py
+      - ci/tests/test_run_bounded_rust_tests.py
       - .github/actions/setup-protoc/**
       - .github/workflows/rust.yml
 
@@ -174,7 +176,9 @@ jobs:
           sudo apt update
           sudo apt install -y protobuf-compiler libssl-dev
       - name: Test build output cleanup
-        run: python3 -m unittest discover -s ci/tests -p test_build_no_lock.py -v
+        run: |
+          python3 -m unittest discover -s ci/tests -p test_build_no_lock.py -v
+          python3 -m unittest discover -s ci/tests -p test_run_bounded_rust_tests.py -v
       - name: Build all
         run: |
           df -h .
@@ -310,7 +314,8 @@ jobs:
   macos:
     name: ${{ matrix.phase == 'tests' && format('macos ({0})', matrix.mac-runner) || format('macos-doc ({0})', matrix.mac-runner) }}
     # Rebuilding macOS test binaries can consume most of an hour even with a restored cache.
-    timeout-minutes: ${{ matrix.phase == 'tests' && 120 || 60 }}
+    # On macOS 26, doctests can take nearly an hour before the cache is saved on main.
+    timeout-minutes: ${{ matrix.phase == 'tests' && 120 || matrix.mac-runner == 'macos-26' && 90 || 60 }}
     strategy:
       matrix:
         mac-runner: ["macos-15", "macos-26"]
@@ -347,6 +352,12 @@ jobs:
         env:
           PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
           CARGO_TEST_TARGETS: ${{ matrix.phase == 'doc' && '--doc' || '--lib --tests' }}
+          MAC_RUNNER: ${{ matrix.mac-runner }}
+          MAC_PHASE: ${{ matrix.phase }}
+          # Align libtest worker stacks with the 8 MiB macOS main-thread stack while
+          # pinned Lance v17.0.0-beta.8 builds unoptimized (`opt-level = 0`) async
+          # futures on ARM64 (upstream fix in lance-format/lance#14456).
+          RUST_MIN_STACK: "8388608"
         run: |
           # Don't run the s3 integration tests since docker isn't available
           # on this image.
@@ -355,7 +366,16 @@ jobs:
             | grep -v s3-test | sort | uniq | paste -s -d "," -`
           # Separate jobs give each phase its own time and disk budget. Examples
           # are already built by the Linux job, so avoid retaining them here.
-          cargo test --profile ci --features $ALL_FEATURES --locked $CARGO_TEST_TARGETS
+          if [ "$MAC_RUNNER" = "macos-15" ] && [ "$MAC_PHASE" = "tests" ]; then
+            # macOS 15 runs out of disk retaining all test binaries simultaneously.
+            # Run tests in small batches and discard each completed test executable.
+            python3 ../ci/run_bounded_rust_tests.py \
+              --profile ci \
+              --features "$ALL_FEATURES" \
+              --batch-size 2
+          else
+            cargo test --profile ci --features $ALL_FEATURES --locked $CARGO_TEST_TARGETS
+          fi
 
   windows:
     strategy:

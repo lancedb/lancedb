@@ -294,6 +294,24 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
     }
 }
 
+/// Convert a failed blob read like `infer_error`, but raise
+/// `BlobSourceNotFoundError` when the file that holds the bytes is missing.
+pub fn blob_read_error(error: LanceError) -> PyErr {
+    if matches!(&error, LanceError::Lance { source } if source.is_not_found()) {
+        return blob_source_not_found(error.to_string());
+    }
+    Err::<(), _>(error).infer_error().unwrap_err()
+}
+
+pub fn blob_source_not_found(message: String) -> PyErr {
+    Python::attach(|py| {
+        py.import(intern!(py, "lancedb.exceptions"))
+            .and_then(|module| module.getattr(intern!(py, "BlobSourceNotFoundError")))
+            .and_then(|cls| cls.call1((message,)))
+            .map_or_else(|err| err, PyErr::from_value)
+    })
+}
+
 fn http_from_rust_error(
     py: Python<'_>,
     err: &(dyn std::error::Error + 'static),

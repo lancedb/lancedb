@@ -8981,6 +8981,20 @@ def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
     table = mem_db.create_table("struct_subschema", data=initial)
     updates = pa.table({"id": [1], "info": [source]})
 
+    if source == {"nested": {"a": 2}}:
+        version = table.version
+        with pytest.raises(
+            ValueError, match="rewrite_rows requires the target data type"
+        ):
+            (
+                table.merge_insert("id")
+                .when_matched_update_all()
+                .write_mode("rewrite_rows")
+                .execute(updates)
+            )
+        assert table.version == version
+        assert table.to_arrow().equals(initial)
+
     result = table.merge_insert("id").when_matched_update_all().execute(updates)
 
     assert result.num_updated_rows == 1
@@ -9024,7 +9038,10 @@ def test_merge_insert_partial_struct_with_map(
     assert table.to_arrow()["info"].to_pylist() == [expected, expected]
 
 
-def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
+@pytest.mark.parametrize("write_mode", [None, "rewrite_columns"])
+def test_repeated_partial_merge_insert_with_scalar_index(
+    mem_db: DBConnection, write_mode
+):
     def make_batch(start: int) -> pa.Table:
         return pa.table(
             {
@@ -9042,12 +9059,13 @@ def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
 
     ids = [f"id-{i:04}" for i in range(100, 200)]
     for value in (999.0, 888.0):
-        result = (
-            table.merge_insert("id")
-            .when_matched_update_all()
-            .execute(pa.table({"id": ids, "value_a": [value] * 100}))
-        )
+        merge = table.merge_insert("id").when_matched_update_all()
+        if write_mode is not None:
+            merge.write_mode(write_mode)
+        result = merge.execute(pa.table({"id": ids, "value_a": [value] * 100}))
         assert result.num_updated_rows == 100
+        if write_mode == "rewrite_columns":
+            assert table.index_stats("id_idx").num_unindexed_rows == 0
 
     actual = table.to_arrow().sort_by("id")
     assert actual.num_rows == 300
@@ -11940,6 +11958,118 @@ def test_optimize_compaction_boolean_flags(mem_db):
         }
     )
     assert stats.compaction.fragments_removed == 2
+
+
+def _make_fri_test_rows(start: int, count: int) -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(list(range(start, start + count)), pa.int32()),
+            "text": pa.array(
+                [f"doc tok{i} shared" for i in range(start, start + count)],
+                pa.string(),
+            ),
+        }
+    )
+
+
+def _create_fri_btree_fts_table(tmp_path, name: str):
+    db = lancedb.connect(
+        tmp_path,
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    tbl = db.create_table(name, _make_fri_test_rows(0, 60))
+    tbl.add(_make_fri_test_rows(60, 60))
+    tbl.create_index("id", config=BTree())
+    tbl.create_index("text", config=FTS())
+    return tbl
+
+
+def _run_repeated_deferred_optimize_rounds(tbl, *, rounds: int = 3, after_round=None):
+    for round_idx in range(rounds):
+        base = 5000 + round_idx * 200
+        tbl.add(_make_fri_test_rows(base, 40))
+        tbl.add(_make_fri_test_rows(base + 40, 40))
+        stats = tbl.optimize(
+            compaction_options={
+                "target_rows_per_fragment": 1000,
+                "defer_index_remap": True,
+            }
+        )
+        assert stats.compaction.fragments_removed > 0
+        if after_round is not None:
+            after_round(tbl)
+
+
+def test_optimize_recovers_after_deferred_compaction(tmp_path):
+    """Regression test for OSS-4019 / lancedb#6760 (p6.py and p5.py, pure lancedb)."""
+    # p6.py: deferred compaction -> appends -> optimize_indices() -> default optimize()
+    t = _create_fri_btree_fts_table(tmp_path, "p6")
+
+    deferred = t.optimize(
+        compaction_options={
+            "target_rows_per_fragment": 1000,
+            "defer_index_remap": True,
+        }
+    )
+    assert deferred.compaction.fragments_removed > 0
+
+    for s in range(3):
+        t.add(_make_fri_test_rows(2000 + s * 50, 50))
+    t.optimize_indices()
+
+    eager = t.optimize()
+    assert eager.compaction.fragments_removed > 0
+    assert t.count_rows("id = 2010") == 1
+    fts_ids = t.search("tok100", query_type="fts").limit(3).to_arrow()["id"].to_pylist()
+    assert fts_ids == [100]
+
+    # p5.py: repeated deferred optimize() keeps FRI drained so eager optimize() works
+    _run_repeated_deferred_optimize_rounds(t)
+
+    t.delete("id < 30")
+    t.add(_make_fri_test_rows(7000, 40))
+    final_eager = t.optimize()
+    assert final_eager.compaction.fragments_removed > 0
+    assert t.count_rows("id = 75") == 1
+    assert t.count_rows("id = 10") == 0
+
+
+def test_optimize_drains_frag_reuse_index(tmp_path):
+    """Verify exact __lance_frag_reuse version count drains to 0 (requires pylance)."""
+    pytest.importorskip("lance")
+
+    def fri_versions(tbl) -> int:
+        fri_stats = tbl.to_lance().stats.index_stats("__lance_frag_reuse")
+        if fri_stats is None:
+            return 0
+        return fri_stats.get("num_versions", 0)
+
+    def assert_fri_drained(tbl) -> None:
+        assert fri_versions(tbl) == 0
+
+    # Direct recovery from an undrained FRI created via raw Lance deferred compaction:
+    t_direct = _create_fri_btree_fts_table(tmp_path, "direct_zero_new_rows")
+    t_direct.to_lance().optimize.compact_files(
+        target_rows_per_fragment=1000,
+        defer_index_remap=True,
+    )
+    t_direct.checkout_latest()
+    assert fri_versions(t_direct) > 0
+    # Delete 30/120 rows (25% > 10% threshold) so eager compaction has real
+    # deletion-materialization work with zero new rows appended.
+    t_direct.delete("id < 30")
+    direct = t_direct.optimize()
+    assert direct.compaction.fragments_removed > 0
+    assert_fri_drained(t_direct)
+    assert t_direct.count_rows("id = 75") == 1
+    assert t_direct.count_rows("id = 10") == 0
+    direct_fts_ids = (
+        t_direct.search("tok75", query_type="fts").limit(3).to_arrow()["id"].to_pylist()
+    )
+    assert direct_fts_ids == [75]
+
+    # p5.py: repeated deferred optimize() must keep FRI drained (not grow 1->2->3)
+    _run_repeated_deferred_optimize_rounds(t_direct, after_round=assert_fri_drained)
 
 
 @pytest.mark.parametrize("option", ["max_source_rows", "max_source_bytes"])

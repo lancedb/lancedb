@@ -87,6 +87,14 @@ impl PrewarmDataOptions {
     }
 }
 
+/// How `countRows` evaluates its filter.
+#[napi(object)]
+#[derive(Default)]
+pub struct CountRowsOptions {
+    pub use_scalar_index: Option<bool>,
+    pub ignored_scalar_indices: Option<Vec<String>>,
+}
+
 /// Index settings shared by optimize and optimizeIndices.
 #[napi(object)]
 #[derive(Default)]
@@ -350,6 +358,59 @@ impl StagedWrite {
     }
 }
 
+/// Result of inspecting a pagination token's cursor kind via Lance's canonical
+/// `decode_page_token` decoder.
+///
+/// Internal helper consumed by `nodejs/lancedb/query.ts` (not re-exported from
+/// the public `@lancedb/lancedb` package entrypoint).
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTokenCursorInspection {
+    #[napi(ts_type = "'vector_frontier' | 'fts_search_after' | 'incompatible' | 'invalid'")]
+    pub kind: String,
+    pub error_message: Option<String>,
+}
+
+/// Classify a pagination token's cursor kind using Lance's canonical
+/// `decode_page_token` SSOT decoder.
+///
+/// Internal helper consumed by `nodejs/lancedb/query.ts` (not re-exported from
+/// the public `@lancedb/lancedb` package entrypoint).
+#[napi(catch_unwind)]
+pub fn inspect_page_token_cursor_kind(page_token: String) -> PageTokenCursorInspection {
+    match lance::dataset::scanner::decode_page_token(&page_token) {
+        Ok(Some(tok)) => {
+            let kind = match tok.cursor {
+                lance::dataset::scanner::CursorState::VectorFrontier(_) => "vector_frontier",
+                lance::dataset::scanner::CursorState::FtsSearchAfter { .. } => "fts_search_after",
+                lance::dataset::scanner::CursorState::ScanKeyset(_)
+                | lance::dataset::scanner::CursorState::OrderKeyset { .. }
+                | lance::dataset::scanner::CursorState::RankedWindowHandle { .. } => "incompatible",
+                // CursorState is #[non_exhaustive]; conservatively classify unknown
+                // future variants as incompatible so callers fail closed with query_mismatch.
+                _ => "incompatible",
+            };
+            PageTokenCursorInspection {
+                kind: kind.to_string(),
+                error_message: None,
+            }
+        }
+        Ok(None) => PageTokenCursorInspection {
+            kind: "invalid".to_string(),
+            error_message: Some(
+                lancedb::query::PaginationError::InvalidPageToken {
+                    message: "page_token must not be empty".to_string(),
+                }
+                .to_string(),
+            ),
+        },
+        Err(err) => PageTokenCursorInspection {
+            kind: "invalid".to_string(),
+            error_message: Some(lancedb::query::PaginationError::from(err).to_string()),
+        },
+    }
+}
+
 #[napi]
 pub struct Table {
     // We keep a duplicate of the table name so we can use it for error
@@ -570,9 +631,17 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
-    pub async fn count_rows(&self, filter: Option<String>) -> napi::Result<i64> {
+    pub async fn count_rows(
+        &self,
+        filter: Option<String>,
+        options: Option<CountRowsOptions>,
+    ) -> napi::Result<i64> {
+        let options = options.unwrap_or_default();
+        let mut count_options = lancedb::table::CountRowsOptions::new()
+            .ignored_scalar_indices(options.ignored_scalar_indices.unwrap_or_default());
+        count_options.use_scalar_index = options.use_scalar_index;
         self.inner_ref()?
-            .count_rows(filter)
+            .count_rows_with_options(filter, count_options)
             .await
             .map(|val| val as i64)
             .default_error()
@@ -3704,7 +3773,7 @@ fn parse_cleanup_options(
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexConfig, from_tag_hint};
+    use super::{IndexConfig, from_tag_hint, inspect_page_token_cursor_kind};
 
     #[test]
     fn from_tag_hint_uses_escaped_javascript_string_literals() {
@@ -3838,6 +3907,321 @@ mod tests {
             .unwrap()
             .max_failed_rows,
             Some(0)
+        );
+    }
+
+    fn make_raw_lpt1_token(json: &serde_json::Value) -> String {
+        use base64::Engine as _;
+
+        format!(
+            "lpt1.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(json).unwrap())
+        )
+    }
+
+    #[test]
+    fn test_inspect_page_token_cursor_kind_valid_variants() {
+        use lance::dataset::SnapshotIdentity;
+        use lance::dataset::scanner::{
+            CursorState, EncodedSortKey, PageTokenV1, ScanResumePoint,
+            VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA, VectorFrontierCursor,
+            VectorPaginationMode, encode_page_token,
+        };
+
+        let snap = SnapshotIdentity::parse(&format!("v1:{}", "a".repeat(64))).unwrap();
+        let query_fp = "b".repeat(64);
+        let cases = [
+            (
+                CursorState::VectorFrontier(Box::new(VectorFrontierCursor {
+                    compute_profile: VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA,
+                    mode: VectorPaginationMode::ProgressiveRelaxed.as_wire_u8(),
+                    active_start: 0,
+                    active_end: 1,
+                    main_score_key: 0,
+                    main_row_id: 1,
+                    catchup_start: None,
+                    catchup_score_key: None,
+                    catchup_row_id: None,
+                    flat_exhausted: false,
+                    frontier_emitted: 1,
+                    band_start_emitted: None,
+                    band_size: None,
+                    band_last_exact_key: None,
+                    band_last_exact_row_id: None,
+                    exhausted_b64: String::new(),
+                    prefetch_chunk_id: None,
+                    prefetch_offset: None,
+                })),
+                "vector_frontier",
+            ),
+            (
+                CursorState::FtsSearchAfter {
+                    score_bits: 1.5_f32.to_bits(),
+                    row_addr: 42,
+                },
+                "fts_search_after",
+            ),
+            (
+                CursorState::ScanKeyset(ScanResumePoint {
+                    frag_ord: 0,
+                    frag_id: 1,
+                    row_off: 2,
+                }),
+                "incompatible",
+            ),
+            (
+                CursorState::OrderKeyset {
+                    keys: vec![EncodedSortKey::Int64("7".to_string())],
+                    row_addr: 9,
+                },
+                "incompatible",
+            ),
+            (
+                CursorState::RankedWindowHandle {
+                    handle_id: "h1".to_string(),
+                    next_pos: 10,
+                },
+                "incompatible",
+            ),
+        ];
+
+        for (cursor, expected_kind) in cases {
+            let token = encode_page_token(&PageTokenV1::new(1, &snap, query_fp.clone(), 1, cursor))
+                .unwrap();
+            let inspected = inspect_page_token_cursor_kind(token);
+            assert_eq!(inspected.kind, expected_kind);
+            assert_eq!(inspected.error_message, None);
+        }
+    }
+
+    #[test]
+    fn test_inspect_page_token_cursor_kind_invalid_tokens() {
+        let valid_snap = format!("v1:{}", "a".repeat(64));
+        let valid_fp = "b".repeat(64);
+        let base_fts_payload = serde_json::json!({
+            "v": 1,
+            "snapshot_version": 1,
+            "snapshot_id": valid_snap,
+            "query_fp": valid_fp,
+            "emitted": 1,
+            "cursor": {
+                "kind": "fts_search_after",
+                "score_bits": 1.0_f32.to_bits(),
+                "row_addr": 1
+            }
+        });
+        let mutated_token = |mutate: fn(&mut serde_json::Value)| {
+            let mut payload = base_fts_payload.clone();
+            mutate(&mut payload);
+            make_raw_lpt1_token(&payload)
+        };
+        let invalid_cases = [
+            ("empty", String::new(), "page_token must not be empty"),
+            (
+                "bad_prefix",
+                "not-a-token".to_string(),
+                "unsupported or missing page token prefix",
+            ),
+            (
+                "oversized",
+                format!(
+                    "lpt1.{}",
+                    "a".repeat(lance::dataset::scanner::MAX_PAGE_TOKEN_BYTES)
+                ),
+                "exceeds maximum allowed size",
+            ),
+            (
+                "missing_fields_vector_kind",
+                make_raw_lpt1_token(&serde_json::json!({
+                    "v": 1,
+                    "cursor": { "kind": "vector_frontier" }
+                })),
+                "malformed page token payload",
+            ),
+            (
+                "invalid_snapshot_id",
+                mutated_token(|p| p["snapshot_id"] = serde_json::json!("bad-snap")),
+                "invalid snapshot identity",
+            ),
+            (
+                "invalid_query_fp",
+                mutated_token(|p| p["query_fp"] = serde_json::json!("not-64-hex")),
+                "invalid query fingerprint",
+            ),
+            (
+                "unknown_json_field",
+                mutated_token(|p| p["extra_field"] = serde_json::json!(true)),
+                "malformed page token payload",
+            ),
+            (
+                "fts_neg_zero_score_bits",
+                mutated_token(|p| {
+                    p["cursor"]["score_bits"] = serde_json::json!((-0.0_f32).to_bits())
+                }),
+                "invalid FTS score_bits",
+            ),
+            (
+                "fts_nan_score_bits",
+                mutated_token(|p| {
+                    p["cursor"]["score_bits"] = serde_json::json!(f32::NAN.to_bits())
+                }),
+                "invalid FTS score_bits",
+            ),
+        ];
+
+        for (label, token, expected_substr) in invalid_cases {
+            let inspected = inspect_page_token_cursor_kind(token);
+            assert_eq!(inspected.kind, "invalid", "case={label}");
+            let msg = inspected
+                .error_message
+                .unwrap_or_else(|| panic!("case={label}: expected error_message"));
+            assert!(
+                msg.starts_with("Invalid page token: "),
+                "case={label}: unexpected message prefix: {msg}"
+            );
+            assert!(
+                msg.contains(expected_substr),
+                "case={label}: expected {expected_substr:?} in {msg:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_napi_optimize_recovers_after_deferred_compaction_t2() {
+        use std::sync::Arc;
+
+        use arrow_array::{Int32Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use lancedb::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use lancedb::index::{
+            Index,
+            scalar::{BTreeIndexBuilder, FtsIndexBuilder},
+        };
+        use lancedb::table::{CompactionOptions as RustCompactionOptions, OptimizeAction};
+
+        use super::{OptimizeIndicesOptions, Table};
+
+        let make_batch = |start: i32, count: i32| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, false),
+            ]));
+            let ids: Vec<i32> = (start..start + count).collect();
+            let texts: Vec<String> = ids.iter().map(|i| format!("doc tok{i}")).collect();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let fri_versions = |dir: &tempfile::TempDir| {
+            let table_uri = dir.path().join("t2.lance").to_string_lossy().into_owned();
+            async move {
+                let ds = lance::Dataset::open(&table_uri).await.unwrap();
+                ds.frag_reuse_index()
+                    .await
+                    .unwrap()
+                    .map(|fri| fri.details.versions.len())
+                    .unwrap_or(0)
+            }
+        };
+
+        let setup = || async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = lancedb::connect(dir.path().to_str().unwrap())
+                .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+                .execute()
+                .await
+                .unwrap();
+            let tbl = db
+                .create_table("t2", make_batch(0, 60))
+                .execute()
+                .await
+                .unwrap();
+            tbl.add(make_batch(60, 60)).execute().await.unwrap();
+            tbl.create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+                .execute()
+                .await
+                .unwrap();
+            tbl.create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+                .execute()
+                .await
+                .unwrap();
+
+            let deferred = tbl
+                .optimize(OptimizeAction::Compact {
+                    options: RustCompactionOptions {
+                        target_rows_per_fragment: 1000,
+                        defer_index_remap: true,
+                        ..Default::default()
+                    },
+                    remap_options: None,
+                })
+                .await
+                .unwrap();
+            assert!(deferred.compaction.unwrap().fragments_removed > 0);
+            assert!(
+                fri_versions(&dir).await > 0,
+                "expected pending FRI after deferred compaction"
+            );
+
+            for s in 0..3 {
+                tbl.add(make_batch(2000 + s * 50, 50))
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+            (dir, tbl)
+        };
+
+        // Repro t2.mjs path 1: direct Node.js Table::optimize() over pending FRI.
+        let (dir1, rust_tbl1) = setup().await;
+        let napi_tbl1 = Table {
+            name: rust_tbl1.name().to_string(),
+            inner: Some(rust_tbl1.clone()),
+        };
+        let stats1 = napi_tbl1.optimize(None, None, None, None).await.unwrap();
+        assert!(stats1.compaction.fragments_removed > 0);
+        assert_eq!(fri_versions(&dir1).await, 0);
+        assert_eq!(
+            rust_tbl1
+                .count_rows(Some("id = 2010".into()))
+                .await
+                .unwrap(),
+            1
+        );
+
+        // Repro t2.mjs path 2: Node.js Table::optimize_indices({ retrain: true }) -> Table::optimize().
+        let (dir2, rust_tbl2) = setup().await;
+        let napi_tbl2 = Table {
+            name: rust_tbl2.name().to_string(),
+            inner: Some(rust_tbl2.clone()),
+        };
+        napi_tbl2
+            .optimize_indices(Some(OptimizeIndicesOptions {
+                retrain: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            fri_versions(&dir2).await,
+            0,
+            "optimizeIndices({{ retrain: true }}) must drain pending FRI"
+        );
+        let stats2 = napi_tbl2.optimize(None, None, None, None).await.unwrap();
+        assert!(stats2.compaction.fragments_removed > 0);
+        assert_eq!(
+            rust_tbl2
+                .count_rows(Some("id = 2010".into()))
+                .await
+                .unwrap(),
+            1
         );
     }
 }

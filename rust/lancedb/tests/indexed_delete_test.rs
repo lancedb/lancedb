@@ -5,17 +5,15 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     future::Future,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use futures::TryStreamExt;
-use lancedb::{
-    Table, connect,
-    index::Index,
-    query::{ExecutableQuery, QueryBase},
-};
+use lancedb::{Table, connect, index::Index};
 
 struct ThreadCountingAllocator;
 
@@ -99,37 +97,40 @@ async fn create_indexed_table(name: &str) -> Table {
     table
 }
 
-async fn warm_index(table: &Table, predicate: &str) {
-    table
-        .query()
-        .only_if(predicate)
-        .execute()
-        .await
+async fn warm_index(table: &Table, predicate: &str) -> usize {
+    // A scalar index in the plan can still fall back to a scan at execution.
+    // Warm the same row ID projection as delete and verify actual index work.
+    let dataset = table.dataset().unwrap().get().await.unwrap();
+    let mut scan = dataset.scan();
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let captured = comparisons.clone();
+    scan.with_row_id()
+        .project(&["_rowid"])
         .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+        .filter(predicate)
+        .unwrap()
+        .scan_stats_callback(Arc::new(move |stats| {
+            captured.store(stats.index_comparisons, Ordering::Relaxed);
+        }));
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), VALUE_COUNT);
+    comparisons.load(Ordering::Relaxed)
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn large_in_delete_compiles_predicate_once() {
+async fn large_in_delete_avoids_per_page_in_list_materialization() {
     let clustered = in_predicate(0..VALUE_COUNT);
-    let spread = in_predicate((0..VALUE_COUNT).map(|id| id * (ROW_COUNT / VALUE_COUNT)));
+    // Spreading values across the first half keeps the BTree lookup selective
+    // enough to avoid a full scan while still touching multiple pages.
+    let spread = in_predicate((0..VALUE_COUNT).map(|id| id * (ROW_COUNT / 2 / VALUE_COUNT)));
     let clustered_table = create_indexed_table("clustered_ids").await;
     let spread_table = create_indexed_table("spread_ids").await;
 
-    let plan = spread_table
-        .query()
-        .only_if(&spread)
-        .explain_plan(false)
-        .await
-        .unwrap();
-    assert!(plan.contains("ScalarIndexQuery"), "unexpected plan: {plan}");
-
-    // Remove page-loading noise from the allocation comparison. Predicate
-    // compilation is deliberately not cached, so each delete still compiles it.
-    warm_index(&clustered_table, &spread).await;
-    warm_index(&spread_table, &spread).await;
+    let clustered_work = warm_index(&clustered_table, &clustered).await;
+    let spread_work = warm_index(&spread_table, &spread).await;
+    assert!(
+        clustered_work > 0 && spread_work > clustered_work,
+        "expected more BTree comparisons for spread ({spread_work}) than clustered ({clustered_work})"
+    );
 
     let (clustered_result, clustered_bytes) =
         measure_allocated_bytes(clustered_table.delete(&clustered)).await;
@@ -143,8 +144,7 @@ async fn large_in_delete_compiles_predicate_once() {
 
     // Both predicates contain the same number and size of values. Spreading them
     // across BTree pages may add modest page-processing overhead, but it must not
-    // rematerialize all values per page. This ratio fails by a wide margin if
-    // Lance's compile-once path is moved back inside the per-page loop.
+    // rematerialize all literals as an expression for every page.
     assert!(
         spread_bytes * 2 < clustered_bytes * 3,
         "spread delete allocated {spread_bytes} bytes versus {clustered_bytes} for one page"

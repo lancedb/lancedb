@@ -3486,6 +3486,7 @@ describe("merge insert", () => {
     const result = await documents
       .mergeInsert("id")
       .whenMatchedUpdateAll()
+      .writeMode("rewrite_columns")
       .execute([{ id: 1, title: "after" }]);
     expect(result.numUpdatedRows).toBe(1);
     await expect(
