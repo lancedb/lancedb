@@ -70,6 +70,7 @@ export function inferSchema(
 class SchemaInferrer {
   private readonly fields = new FieldTree();
   private readonly structCollections: StructCollection[];
+  private readonly structFields = new Map<DataType, Map<string, Field>>();
 
   constructor(
     private readonly providedSchema: Schema | undefined,
@@ -110,7 +111,13 @@ class SchemaInferrer {
         }
       }
       for (const { path, type, label } of this.structCollections) {
-        assertKnownFields(valueAtPath(effectiveRecord, path), type, label, row);
+        assertKnownFields(
+          valueAtPath(effectiveRecord, path),
+          type,
+          label,
+          row,
+          this.structFields,
+        );
       }
     }
 
@@ -1251,6 +1258,23 @@ function valueAtPath(record: Record<string, unknown>, path: string[]): unknown {
   return value;
 }
 
+function structFieldsByName(
+  type: Struct,
+  cache: Map<DataType, Map<string, Field>>,
+): Map<string, Field> {
+  let byName = cache.get(type);
+  if (byName === undefined) {
+    byName = new Map();
+    for (const child of type.children) {
+      if (!byName.has(child.name)) {
+        byName.set(child.name, child);
+      }
+    }
+    cache.set(type, byName);
+  }
+  return byName;
+}
+
 /**
  * Rejects fields of structs inside lists and maps that the schema does not
  * have.  Arrow's builders only read the fields they know, so the values would
@@ -1261,6 +1285,7 @@ function assertKnownFields(
   type: DataType,
   label: string,
   row: number,
+  fieldCache: Map<DataType, Map<string, Field>>,
 ): void {
   if (DataType.isStruct(type)) {
     if (
@@ -1278,25 +1303,34 @@ function assertKnownFields(
             field.type,
             `${label}.${field.name}`,
             row,
+            fieldCache,
           );
         }
       }
       return;
     }
+    const fieldsByName = structFieldsByName(type, fieldCache);
     // Arrow also accepts a plain Map from field name to value as a struct.
     const entries = isPlainMap(value) ? value : Object.entries(value);
     for (const [name, child] of entries) {
       if (child === undefined) {
         continue;
       }
-      const field = type.children.find((candidate) => candidate.name === name);
+      const field =
+        typeof name === "string" ? fieldsByName.get(name) : undefined;
       if (field === undefined) {
         throw new Error(
           `Found field not in schema: ${label}.${String(name)} at row ${row}`,
         );
       }
       if (!isBlobField(field)) {
-        assertKnownFields(child, field.type, `${label}.${name}`, row);
+        assertKnownFields(
+          child,
+          field.type,
+          `${label}.${name}`,
+          row,
+          fieldCache,
+        );
       }
     }
     return;
@@ -1316,12 +1350,30 @@ function assertKnownFields(
     for (const [index, [key, item]] of entries.entries()) {
       // An object as key has no readable form, so its position is named.
       const name = typeof key === "object" ? index : String(key);
-      assertKnownFields(key, fields[0].type, `${label}[${name}]`, row);
-      assertKnownFields(item, fields[1].type, `${label}[${name}]`, row);
+      assertKnownFields(
+        key,
+        fields[0].type,
+        `${label}[${name}]`,
+        row,
+        fieldCache,
+      );
+      assertKnownFields(
+        item,
+        fields[1].type,
+        `${label}[${name}]`,
+        row,
+        fieldCache,
+      );
     }
   } else if (Array.isArray(value)) {
     for (const [index, item] of value.entries()) {
-      assertKnownFields(item, fields[0].type, `${label}[${index}]`, row);
+      assertKnownFields(
+        item,
+        fields[0].type,
+        `${label}[${index}]`,
+        row,
+        fieldCache,
+      );
     }
   }
 }
