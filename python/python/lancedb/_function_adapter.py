@@ -16,9 +16,10 @@ import re
 import sys
 import time
 import traceback
+import types
 import typing
 from array import array
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 
@@ -616,6 +617,52 @@ def _resolved_annotations(callable_obj, parameters):
             annotation = evaluated
         resolved.append(annotation)
     return resolved
+
+
+def _dict_converter(annotation, data_type):
+    """Build a converter for a parameter annotated to receive maps as dicts.
+
+    Arrow reads a map as a list of key and value pairs. Returns None when the
+    annotation has no dict in the place of a map.
+    """
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is typing.Annotated:
+        return _dict_converter(arguments[0], data_type)
+    if origin in (typing.Union, types.UnionType):
+        choices = [choice for choice in arguments if choice is not type(None)]
+        return _dict_converter(choices[0], data_type) if len(choices) == 1 else None
+    if pa.types.is_map(data_type) and (origin or annotation) in (dict, Mapping):
+        convert_item = (
+            _dict_converter(arguments[1], data_type.item_type) if arguments else None
+        )
+
+        def convert_map(pairs):
+            if pairs is None:
+                return None
+            result = {}
+            for key, item in pairs:
+                if key in result:
+                    raise ValueError(f"map argument has duplicate key {key!r}")
+                result[key] = convert_item(item) if convert_item else item
+            return result
+
+        return convert_map
+    if (
+        origin is list
+        and arguments
+        and (
+            pa.types.is_list(data_type)
+            or pa.types.is_large_list(data_type)
+            or pa.types.is_fixed_size_list(data_type)
+        )
+    ):
+        convert_value = _dict_converter(arguments[0], data_type.value_type)
+        if convert_value is not None:
+            return lambda values: (
+                None if values is None else [convert_value(value) for value in values]
+            )
+    return None
 
 
 def _validate_python_value(value, field, path):
@@ -1661,7 +1708,34 @@ class Udf:
         else:
             self.call = self.entry
 
+        if self.mode == MODE_ROWS:
+            self._bind_dict_arguments(bound)
         self._bind_blob_readers()
+
+    def _bind_dict_arguments(self, parameters):
+        annotations = {
+            parameter.name: annotation
+            for parameter, annotation in zip(
+                parameters, _resolved_annotations(self.entry, parameters), strict=True
+            )
+        }
+        converters = [
+            _dict_converter(annotations[name], self.input_schema.field(name).type)
+            for name in self.params
+        ]
+        if not any(converters):
+            return
+        call = self.call
+
+        def call_with_dicts(*args):
+            return call(
+                *(
+                    convert(arg) if convert else arg
+                    for convert, arg in zip(converters, args, strict=True)
+                )
+            )
+
+        self.call = call_with_dicts
 
     def _begin_replay_stats(self):
         self._replay_stats = _ReplayStats()
