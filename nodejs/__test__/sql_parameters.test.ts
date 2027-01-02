@@ -278,4 +278,35 @@ describe("SQL parameter encoding", () => {
       { a: 1.5, b: 1.5 },
     ]);
   });
+
+  test.each([
+    new Uint8Array([1, 2]),
+    Buffer.from([1, 2]),
+    new Int32Array([1, 2]),
+    new ArrayBuffer(4),
+    new Date("2026-01-01T00:00:00.000Z"),
+    new Map([["a", 1]]),
+    new Set([1]),
+    /abc/,
+    Object("ab"),
+    Object(1),
+    Object(true),
+    runInNewContext("new Uint8Array([1, 2])"),
+    runInNewContext("new Date('2026-01-01T00:00:00.000Z')"),
+  ])("rejects non-plain parameter object: %p", async (parameters) => {
+    await expect(toParameterBuffer(parameters as never)).rejects.toThrow(
+      "Query parameters must be scalar values or a one-row Arrow table",
+    );
+  });
+
+  test("accepts null-prototype and cross-realm plain parameter objects", async () => {
+    const nullProto = Object.assign(Object.create(null), { min: 7 });
+    const crossPlain = runInNewContext("({ min: 9 })");
+
+    const decodedNullProto = tableFromIPC(await toParameterBuffer(nullProto));
+    expect(decodedNullProto.getChild("min")?.get(0)).toBe(7n);
+
+    const decodedCrossPlain = tableFromIPC(await toParameterBuffer(crossPlain));
+    expect(decodedCrossPlain.getChild("min")?.get(0)).toBe(9n);
+  });
 });

@@ -44,6 +44,24 @@ export type QueryParameters =
   | TableLike
   | RecordBatchLike;
 
+function isPlainParameterObject(value: object): boolean {
+  if (
+    types.isDate(value) ||
+    types.isMap(value) ||
+    types.isSet(value) ||
+    types.isRegExp(value) ||
+    types.isBoxedPrimitive(value) ||
+    types.isAnyArrayBuffer(value) ||
+    ArrayBuffer.isView(value) ||
+    types.isPromise(value) ||
+    types.isNativeError(value)
+  ) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
 /** @internal */
 export async function toParameterBuffer(
   parameters: QueryParameters,
@@ -65,6 +83,11 @@ export async function toParameterBuffer(
       "batches" in arrow ? arrow : { schema: arrow.schema, batches: [arrow] },
     );
   } else {
+    if (!Array.isArray(parameters) && !isPlainParameterObject(parameters)) {
+      throw new Error(
+        "Query parameters must be scalar values or a one-row Arrow table",
+      );
+    }
     const entries = Array.isArray(parameters)
       ? parameters.map((value, index) => [String(index + 1), value] as const)
       : Object.entries(parameters);
