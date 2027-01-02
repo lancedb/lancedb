@@ -4,6 +4,7 @@
 
 import importlib
 import math
+import operator
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import List, Optional
@@ -202,7 +203,9 @@ class ClientConfig:
     blob_request_concurrency: Optional[int]
         Maximum concurrent blob HTTP requests across all handles on this
         connection. Defaults to 8. Set a positive integer here or via
-        `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`.
+        `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`. Any other value passed here,
+        ``True`` and ``False`` included, raises ``ValueError`` when the
+        ``ClientConfig`` is created.
     extra_headers: Optional[dict]
         Additional headers to include in requests.
     id_delimiter: Optional[str]
@@ -240,3 +243,19 @@ class ClientConfig:
             self.timeout_config = TimeoutConfig(**self.timeout_config)
         if isinstance(self.tls_config, dict):
             self.tls_config = TlsConfig(**self.tls_config)
+        if self.blob_request_concurrency is not None:
+            self.__check_blob_request_concurrency(self.blob_request_concurrency)
+
+    @staticmethod
+    def __check_blob_request_concurrency(value) -> None:
+        number = None
+        if not isinstance(value, bool):
+            try:
+                number = operator.index(value)
+            except TypeError:
+                pass
+        if number is None or number < 1:
+            raise ValueError(
+                f"Invalid value for blob_request_concurrency: {value!r}, "
+                "must be a positive integer"
+            )
