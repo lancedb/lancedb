@@ -3,6 +3,7 @@
 
 import contextlib
 import logging
+import operator
 import warnings
 from typing import Any, List, Optional, Tuple, Union, Literal
 
@@ -67,6 +68,13 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         self.table = table
         self.columns = columns
         self.filter = filter
+        if batch_size is not None:
+            try:
+                batch_size = operator.index(batch_size)
+            except TypeError:
+                raise TypeError("batch_size must be an integer or None") from None
+            if batch_size <= 0:
+                raise ValueError("batch_size must be positive")
         self.batch_size = batch_size
         # Match PyArrow Scanner semantics: accept int (including bool) >= 0 and
         # reject negative values. When forwarding to LanceDB's local scanner,
