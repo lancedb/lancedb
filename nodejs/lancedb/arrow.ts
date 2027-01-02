@@ -1180,6 +1180,11 @@ export class MakeArrowTableOptions {
  * `bigint` values too (converted to `number`), except float vector
  * (fixed-size list) columns.
  *
+ * A float column also takes text that is a number, such as `"2.5"`.  Blank text
+ * and text that is not a number, such as `"1,5"`, throw a `TypeError` instead of
+ * being stored as 0 or `NaN`, also inside lists, maps and structs (except in
+ * Float32 and Float64 vector columns).
+ *
  * A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
  * also inside lists, maps and structs.  A `bigint` is a whole number like any
  * other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
@@ -3168,10 +3173,27 @@ function isFloat16(type: DataType): boolean {
   return DataType.isFloat(type) && type.precision === Precision.HALF;
 }
 
+/**
+ * Throws for text that Arrow would store in a float column as NaN, or as 0 if it
+ * is blank.
+ */
+function checkFloatText(value: unknown, type: string): void {
+  if (typeof value !== "string") return;
+  const text = value.trim();
+  if (
+    text === "" ||
+    (Number.isNaN(Number(text)) && !/^[+-]?nan$/i.test(text))
+  ) {
+    throw new TypeError(`Cannot convert ${JSON.stringify(value)} to ${type}`);
+  }
+}
+
 function toFloat16(value: unknown): unknown {
-  return value === null || value === undefined
-    ? value
-    : roundToFloat16(Number(value));
+  if (value === null || value === undefined) {
+    return value;
+  }
+  checkFloatText(value, "Float16");
+  return roundToFloat16(Number(value));
 }
 
 /** Like `toFloat16`, but keeps bigints, which Arrow rejects in float vectors. */
@@ -3185,6 +3207,7 @@ function toFloat16Item(value: unknown): unknown {
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
+ * Text that is not a number is rejected, see `checkFloatText`.
  * Float16 columns also get their numbers rounded, see `roundToFloat16`.
  * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
@@ -3205,7 +3228,11 @@ function numberConverter(
       : numberConverter(type.dictionary);
   }
   if (DataType.isFloat(type)) {
-    return (value) => (typeof value === "bigint" ? Number(value) : value);
+    const name = String(type);
+    return (value) => {
+      checkFloatText(value, name);
+      return typeof value === "bigint" ? Number(value) : value;
+    };
   }
   if (DataType.isDecimal(type)) {
     return decimalConverter(type);

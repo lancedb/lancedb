@@ -45,6 +45,11 @@ Integer, time and duration columns of any width accept both `number` and
 `bigint` values too (converted to `number`), except float vector
 (fixed-size list) columns.
 
+A float column also takes text that is a number, such as `"2.5"`.  Blank text
+and text that is not a number, such as `"1,5"`, throw a `TypeError` instead of
+being stored as 0 or `NaN`, also inside lists, maps and structs (except in
+Float32 and Float64 vector columns).
+
 A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
 also inside lists, maps and structs.  A `bigint` is a whole number like any
 other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
