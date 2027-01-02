@@ -344,7 +344,9 @@ def test_linear_combination(tmp_path):
     _run_test_hybrid_reranker(reranker, tmp_path)
 
 
-@pytest.mark.parametrize("weight", [float("nan"), -0.1, 1.1])
+@pytest.mark.parametrize(
+    "weight", [float("nan"), -0.1, 1.1, True, False, np.bool_(True), np.bool_(False)]
+)
 def test_linear_combination_rejects_invalid_weight(weight):
     with pytest.raises(ValueError, match="weight must be between 0 and 1"):
         LinearCombinationReranker(weight=weight)
@@ -356,14 +358,28 @@ def test_linear_combination_accepts_boundary_weight(weight):
 
 
 @pytest.mark.parametrize(
-    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40, 10**400]
+    "fill",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1e40,
+        -1e40,
+        10**400,
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+    ],
 )
 def test_linear_combination_rejects_invalid_fill(fill):
     with pytest.raises(ValueError, match="fill must be finite"):
         LinearCombinationReranker(fill=fill)
 
 
-@pytest.mark.parametrize("weight", [float("nan"), -0.1, 1.1])
+@pytest.mark.parametrize(
+    "weight", [float("nan"), -0.1, 1.1, True, False, np.bool_(True), np.bool_(False)]
+)
 def test_linear_combination_rejects_invalid_weight_assignment(weight):
     reranker = LinearCombinationReranker(weight=0.7)
 
@@ -374,7 +390,18 @@ def test_linear_combination_rejects_invalid_weight_assignment(weight):
 
 
 @pytest.mark.parametrize(
-    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40]
+    "fill",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1e40,
+        -1e40,
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+    ],
 )
 def test_linear_combination_rejects_invalid_fill_assignment(fill):
     reranker = LinearCombinationReranker(fill=1.0)
@@ -385,13 +412,14 @@ def test_linear_combination_rejects_invalid_fill_assignment(fill):
     assert reranker.fill == 1.0
 
 
-def test_linear_combination_merge_rejects_out_of_range_fill():
+@pytest.mark.parametrize("fill", [1e40, True, False, np.bool_(True), np.bool_(False)])
+def test_linear_combination_merge_rejects_out_of_range_fill(fill):
     vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
     fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
     reranker = LinearCombinationReranker()
 
     with pytest.raises(ValueError, match="fill must be finite"):
-        reranker.merge_results(vector_results, fts_results, fill=1e40)
+        reranker.merge_results(vector_results, fts_results, fill=fill)
 
 
 def test_linear_combination_accepts_float32_boundary_fill():
@@ -432,10 +460,108 @@ def test_linear_combination_accepts_valid_assignment_for_next_rerank():
     assert result["_relevance_score"].to_pylist() == pytest.approx([0.8, 0.5])
 
 
-@pytest.mark.parametrize("k", [float("nan"), float("inf"), float("-inf"), 0, -1])
+@pytest.mark.parametrize(
+    "k",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0,
+        -1,
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+    ],
+)
 def test_rrf_rejects_invalid_k(k):
     with pytest.raises(ValueError, match="K must be finite and greater than 0"):
         RRFReranker(K=k)
+
+
+@pytest.mark.parametrize(
+    "k",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0,
+        -1,
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+    ],
+)
+def test_rrf_rejects_invalid_k_assignment(k):
+    reranker = RRFReranker(K=60)
+
+    with pytest.raises(ValueError, match="K must be finite and greater than 0"):
+        reranker.K = k
+
+    assert reranker.K == 60
+
+
+def test_rrf_accepts_valid_k_assignment():
+    reranker = RRFReranker(K=60)
+    reranker.K = 10
+    results = pa.table({"id": [1, 2]})
+    reranked = reranker.rerank_vector("query", results)
+
+    assert reranker.K == 10
+    assert reranked["_relevance_score"].to_pylist() == pytest.approx([1 / 11, 1 / 12])
+
+
+@pytest.mark.parametrize(
+    "weight_vector,weight_fts",
+    [
+        (True, False),
+        (False, True),
+        (np.bool_(True), 0.0),
+        (0.0, np.bool_(True)),
+        (float("nan"), 0.5),
+        (0.5, float("nan")),
+    ],
+)
+def test_mrr_rejects_invalid_weights(weight_vector, weight_fts):
+    with pytest.raises(ValueError, match="must be between 0.0 and 1.0"):
+        MRRReranker(weight_vector=weight_vector, weight_fts=weight_fts)
+
+
+@pytest.mark.parametrize(
+    "attr,value,match",
+    [
+        ("weight_vector", True, "weight_vector must be between 0.0 and 1.0"),
+        ("weight_vector", np.bool_(False), "weight_vector must be between 0.0 and 1.0"),
+        ("weight_vector", 2.0, "weight_vector must be between 0.0 and 1.0"),
+        ("weight_vector", -0.1, "weight_vector must be between 0.0 and 1.0"),
+        ("weight_vector", float("nan"), "weight_vector must be between 0.0 and 1.0"),
+        ("weight_vector", 0.7, r"weight_vector \+ weight_fts must equal 1\.0"),
+        ("weight_fts", False, "weight_fts must be between 0.0 and 1.0"),
+        ("weight_fts", np.bool_(True), "weight_fts must be between 0.0 and 1.0"),
+        ("weight_fts", 2.0, "weight_fts must be between 0.0 and 1.0"),
+        ("weight_fts", -0.1, "weight_fts must be between 0.0 and 1.0"),
+        ("weight_fts", float("nan"), "weight_fts must be between 0.0 and 1.0"),
+        ("weight_fts", 0.3, r"weight_vector \+ weight_fts must equal 1\.0"),
+    ],
+)
+def test_mrr_rejects_invalid_weight_assignment(attr, value, match):
+    reranker = MRRReranker(weight_vector=0.5, weight_fts=0.5)
+
+    with pytest.raises(ValueError, match=match):
+        setattr(reranker, attr, value)
+
+    assert reranker.weight_vector == 0.5
+    assert reranker.weight_fts == 0.5
+
+
+def test_mrr_accepts_same_sum_weight_assignment():
+    reranker = MRRReranker(weight_vector=0.5, weight_fts=0.5)
+    reranker.weight_vector = 0.5
+    reranker.weight_fts = 0.5
+
+    assert reranker.weight_vector == 0.5
+    assert reranker.weight_fts == 0.5
 
 
 def test_rrf_accepts_finite_k():
