@@ -17,7 +17,7 @@ from .base import (
     _strip_hardcoded_credentials,
 )
 from .registry import register
-from .utils import TEXT
+from .utils import TEXT, _series_to_list
 
 _ENCODER_CONFIG_FIELDS = frozenset(
     {
@@ -219,7 +219,7 @@ class PylateEmbeddings(EmbeddingFunction):
     def _encode(
         self, texts: TEXT, *, is_query: bool
     ) -> list[Optional[list[list[float]]]]:
-        texts = self.sanitize_input(texts)
+        texts = _series_to_list(self.sanitize_input(texts))
         present = [i for i, text in enumerate(texts) if text is not None]
         embeddings: list[Optional[list[list[float]]]] = [None] * len(texts)
         if present:

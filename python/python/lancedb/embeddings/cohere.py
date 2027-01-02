@@ -21,6 +21,7 @@ from .utils import (
     TEXT,
     _get_http_status,
     _is_float32_coordinate,
+    _series_to_list,
     api_key_not_found_help,
     retry_with_exponential_backoff,
 )
@@ -374,7 +375,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         *,
         max_retries: int = 0,
     ) -> List[List[float]]:
-        texts = self.sanitize_input(texts)
+        texts = _series_to_list(self.sanitize_input(texts))
         if any(not isinstance(text, str) for text in texts):
             raise ValueError("Cohere API v2 text retrieval requires string inputs")
         if len(texts) == 0:

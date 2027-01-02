@@ -10,7 +10,7 @@ from pydantic import Field
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import _is_float32_coordinate
+from .utils import _is_float32_coordinate, _series_to_list
 
 if TYPE_CHECKING:
     import ollama
@@ -96,7 +96,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             The texts to embed
         """
         # TODO retry, rate limit, token limit
-        texts = self.sanitize_input(texts)
+        texts = _series_to_list(self.sanitize_input(texts))
         if isinstance(texts, np.ndarray):
             texts = texts.tolist()
         # Ollama rejects None, so null and empty texts get no embedding
