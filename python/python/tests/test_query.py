@@ -10,7 +10,7 @@ from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import random
-from threading import Thread
+from threading import Thread, get_ident
 from urllib.parse import parse_qsl, unquote, urlsplit
 import warnings
 
@@ -761,6 +761,49 @@ async def test_async_plain_scan_query_to_pandas_blob_mode_uses_native_path(
         first = df["blob"].iloc[0]
         assert first != b"one"
         assert not hasattr(first, "readall")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda table: table.to_pandas(),
+        lambda table: table.query().to_pandas(),
+        lambda table: (
+            table.query()
+            .fragment_ids([0])
+            .to_pandas(blob_mode="descriptions", flatten=True)
+        ),
+        lambda table: table.query().fragment_ids([0]).to_pandas(blob_mode="bytes"),
+    ],
+    ids=["table_lazy", "query_lazy", "query_flatten", "query_bytes"],
+)
+async def test_async_blob_to_pandas_scans_off_event_loop(
+    tmp_db_async, monkeypatch, read
+):
+    pytest.importorskip("lance")
+    from lance.dataset import LanceScanner
+
+    table = await _blob_query_table_async(tmp_db_async, "blobs", "v2")
+    scan_threads = []
+
+    def record_thread(method):
+        original = getattr(LanceScanner, method)
+
+        def recording(self, *args, **kwargs):
+            scan_threads.append(get_ident())
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(LanceScanner, method, recording)
+
+    record_thread("to_table")
+    record_thread("to_reader")
+
+    df = await read(table)
+
+    assert df["id"].tolist() == [1, 2, 3, 4]
+    assert scan_threads
+    assert get_ident() not in scan_threads
 
 
 def test_vector_query_to_pandas_blob_mode_requires_native_path(tmp_db):
