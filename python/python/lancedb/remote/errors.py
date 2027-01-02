@@ -137,6 +137,7 @@ def _http_error_class(
         input_class = {
             "column_not_found": ColumnNotFoundError,
             "schema_mismatch": SchemaMismatchError,
+            "invalid_input": InvalidInputError,
         }.get(error_code)
         if input_class is not None:
             return input_class
@@ -170,6 +171,10 @@ class ReferenceNotFoundError(HttpError, _ReferenceNotFoundError):
 
 class SchemaMismatchError(HttpError, _SchemaMismatchError):
     """Input to a remote HTTP request does not match the table schema."""
+
+
+class InvalidInputError(HttpError, ValueError):
+    """A LanceDB Enterprise HTTP request was rejected as invalid input."""
 
 
 class SqlError(LanceDBClientError):
