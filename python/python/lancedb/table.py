@@ -901,8 +901,14 @@ class OptimizeIndicesOptions(TypedDict, total=False):
 
     index_names: Optional[List[str]]
     """Names of the indexes to update. Omit to update every index. Unmatched
-    names are ignored, as in ``optimize_indices()``. In ``optimize()``,
-    matching happens after compaction and cleanup."""
+    names are ignored, as in ``optimize_indices()``. In ``optimize()``, the
+    index step usually runs after compaction and cleanup. If a previous
+    compaction with ``defer_index_remap=True`` left remaps that the initial
+    cleanup cannot clear, and this call does not defer remapping, the index
+    step runs before compaction and replaces the later step. If the name list
+    leaves out an index that is behind, or ``num_indices_to_merge=0`` leaves
+    remaps pending, compaction can fail. Run ``optimize_indices()`` without
+    those settings first to catch up the indexes."""
 
     retrain: bool
     """Rebuild vector indexes and retrain their models with the current data."""
