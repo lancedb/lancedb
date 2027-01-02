@@ -184,6 +184,15 @@ describe("PermutationBuilder", () => {
     expect(rowCount).toBe(5); // Values 60, 70, 80, 90, 100
   });
 
+  test("should combine repeated filters", async () => {
+    const permutationTable = await permutationBuilder(table)
+      .filter("value > 50")
+      .filter("value < 80")
+      .execute();
+
+    expect(await permutationTable.countRows()).toBe(2); // Values 60, 70
+  });
+
   test("should chain multiple operations", async () => {
     const builder = permutationBuilder(table)
       .filter("value <= 80")
