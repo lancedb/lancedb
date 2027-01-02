@@ -95,6 +95,11 @@ pub(super) async fn set_unenforced_primary_key(
     columns: &[&str],
 ) -> Result<()> {
     let mut dataset = (*table.dataset.writable_dataset().await?).clone();
+    crate::materialized_view::ensure_not_a_view(
+        &table.name,
+        &dataset.schema().metadata,
+        "set primary key on",
+    )?;
     let field_id = validate(dataset.schema(), columns)?.id;
 
     // Validate and commit against the same snapshot. Record only the key's

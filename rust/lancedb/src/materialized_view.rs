@@ -2768,6 +2768,70 @@ mod tests {
         );
         assert_refused(table.drop_columns(&["x"]).await, "drop_columns");
         assert_refused(
+            table.set_unenforced_primary_key(["x"]).await,
+            "set_unenforced_primary_key",
+        );
+        assert_refused(
+            table
+                .update_field_metadata(&[crate::table::FieldMetadataUpdate::new("x").set("k", "v")])
+                .await,
+            "update_field_metadata",
+        );
+        assert_refused(
+            table
+                .update_metadata(crate::table::MetadataUpdate::new().set("k", "v"))
+                .await,
+            "update_metadata",
+        );
+        assert_refused(
+            table
+                .update_config(crate::table::MetadataUpdate::new().set("k", "v"))
+                .await,
+            "update_config",
+        );
+        assert_refused(
+            table
+                .update_schema_metadata(crate::table::MetadataUpdate::new().set("k", "v"))
+                .await,
+            "update_schema_metadata",
+        );
+        let native = table.as_native().unwrap();
+        assert_refused(
+            native
+                .update_config([("k".to_string(), "v".to_string())])
+                .await,
+            "native update_config",
+        );
+        assert_refused(
+            native.delete_config_keys(&["k"]).await,
+            "native delete_config_keys",
+        );
+        assert_refused(
+            native
+                .replace_schema_metadata([("k".to_string(), "v".to_string())])
+                .await,
+            "native replace_schema_metadata",
+        );
+        #[allow(deprecated)]
+        assert_refused(
+            native
+                .replace_field_metadata([(0, HashMap::from([("k".to_string(), "v".to_string())]))])
+                .await,
+            "native replace_field_metadata",
+        );
+        let initial_version = table.version().await.unwrap();
+        table.checkout(initial_version).await.unwrap();
+        assert_refused(table.restore().await, "restore");
+        table.checkout_latest().await.unwrap();
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .metadata()
+                .contains_key(DEFINITION_META_KEY)
+        );
+        assert_refused(
             downstream.table().add(row()).execute().await,
             "add to a chained view",
         );

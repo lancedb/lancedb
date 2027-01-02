@@ -2013,6 +2013,22 @@ async fn test_schema_metadata_config() {
         metadata.get("test_key2"),
         Some(&"test_val2_update".to_string())
     );
+
+    // Reserved schema metadata keys must be rejected by NativeTable::replace_schema_metadata.
+    for reserved in [
+        crate::table::computed_columns::FUNCTION_BINDINGS_META_KEY,
+        crate::table::definition::COLUMN_DEFINITIONS_META_KEY,
+        crate::materialized_view::DEFINITION_META_KEY,
+    ] {
+        let err = native_tbl
+            .replace_schema_metadata([(reserved.to_string(), "forged".to_string())])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("reserved schema metadata key")),
+            "expected InvalidInput for reserved key {reserved}, got {err}"
+        );
+    }
 }
 
 #[tokio::test]
