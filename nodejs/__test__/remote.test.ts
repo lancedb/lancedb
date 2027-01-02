@@ -5432,4 +5432,47 @@ describe("scalar index controls on Enterprise", () => {
       },
     );
   });
+
+  it("keeps the ignored index names given when the query was built", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const rows = Buffer.from(tableToIPC(makeArrowTable([{ id: 1 }]), "stream"));
+
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          if (req.url === "/v1/table/test/describe/") {
+            res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+            return;
+          }
+          bodies.push(JSON.parse(body));
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .end(rows);
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+
+        // A promised vector defers the query until after the caller reuses
+        // and then clears the array.
+        const names = ["id_idx"];
+        const query = table
+          .vectorSearch(Promise.resolve([1, 0]))
+          .where("id > 1")
+          .ignoredScalarIndices(names);
+        names[0] = "other_idx";
+        names.length = 0;
+        await query.toArray();
+
+        expect(bodies).toHaveLength(1);
+        expect(bodies[0].ignored_scalar_indices).toEqual(["id_idx"]);
+      },
+    );
+  });
 });
