@@ -8836,6 +8836,395 @@ def test_create_table_nullable_source_with_primary_key_schema(
 
 
 @pytest.mark.parametrize(
+    "source", ["pandas", "pylist", "arrow", "sliced_arrow", "iterator"]
+)
+def test_create_table_nullable_source_with_nested_primary_key_schema(
+    mem_db: DBConnection, source
+):
+    key_struct = pa.field(
+        "s",
+        pa.struct(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("tag", pa.string(), nullable=False),
+            ]
+        ),
+        nullable=False,
+    )
+    base_schema = pa.schema([key_struct, pa.field("n", pa.int64())])
+    src_table = mem_db.create_table(
+        "nested_pk",
+        pa.Table.from_pylist([{"s": {"id": 1, "tag": "x"}, "n": 1}], base_schema),
+    )
+    src_table.set_unenforced_primary_key("s.id")
+    schema = src_table.schema
+
+    rows = [
+        {"s": {"id": 2, "tag": "a"}, "n": 3},
+        {"s": {"id": 3, "tag": None}, "n": None},
+    ]
+    if source == "pandas":
+        data = pytest.importorskip("pandas").DataFrame(rows)
+    elif source == "arrow":
+        data = pa.Table.from_pylist(rows)
+    elif source == "sliced_arrow":
+        padded = (
+            [{"s": {"id": None, "tag": "skip"}, "n": 0}] + rows + [{"s": None, "n": 9}]
+        )
+        data = pa.Table.from_pylist(padded).slice(1, 2)
+    elif source == "iterator":
+        data = iter([rows[:1], rows[1:]])
+    else:
+        data = rows
+
+    table = mem_db.create_table("nested_copy", data, schema=schema)
+
+    assert table.to_arrow().to_pylist() == rows
+    s_field = table.schema.field("s")
+    assert not s_field.nullable
+    assert not s_field.type.field("id").nullable
+    assert s_field.type.field("id").metadata == _PK_POSITION
+    # Non-key sibling fields keep the input's nullable flag.
+    assert s_field.type.field("tag").nullable
+
+    for name, bad_rows in (
+        ("null_key", [{"s": {"id": None, "tag": "a"}, "n": 1}]),
+        (
+            "mixed_null_key",
+            [
+                {"s": {"id": 1, "tag": "a"}, "n": 1},
+                {"s": {"id": None, "tag": "b"}, "n": 2},
+            ],
+        ),
+        ("all_null_struct", [{"s": None, "n": 1}]),
+        (
+            "mixed_null_struct",
+            [{"s": {"id": 1, "tag": "a"}, "n": 1}, {"s": None, "n": 2}],
+        ),
+    ):
+        with pytest.raises(Exception, match="contain"):
+            mem_db.create_table(name, bad_rows, schema=schema)
+
+
+@pytest.mark.asyncio
+async def test_create_table_deeply_nested_primary_key_schema(
+    mem_db_async: AsyncConnection,
+):
+    inner = pa.field(
+        "b",
+        pa.struct([pa.field("id", pa.int64(), nullable=False)]),
+        nullable=False,
+    )
+    meta = pa.field(
+        "meta",
+        pa.struct([pa.field("k", pa.string(), nullable=False)]),
+        nullable=False,
+    )
+    base_schema = pa.schema([pa.field("a", pa.struct([inner, meta]), nullable=False)])
+    src = await mem_db_async.create_table(
+        "deep_pk",
+        pa.Table.from_pylist(
+            [{"a": {"b": {"id": 1}, "meta": {"k": "v"}}}], base_schema
+        ),
+    )
+    await src.set_unenforced_primary_key("a.b.id")
+    schema = await src.schema()
+
+    rows = [{"a": {"b": {"id": 2}, "meta": None}}]
+    table = await mem_db_async.create_table("deep_copy", rows, schema=schema)
+
+    assert (await table.to_arrow()).to_pylist() == rows
+    a_field = (await table.schema()).field("a")
+    assert not a_field.nullable
+    assert not a_field.type.field("b").nullable
+    assert not a_field.type.field("b").type.field("id").nullable
+    assert a_field.type.field("b").type.field("id").metadata == _PK_POSITION
+    assert a_field.type.field("meta").nullable
+
+    for name, bad_rows in (
+        ("null_outer", [{"a": None}]),
+        ("null_mid", [{"a": {"b": None, "meta": None}}]),
+        (
+            "mixed_null_mid",
+            [
+                {"a": {"b": {"id": 1}, "meta": None}},
+                {"a": {"b": None, "meta": None}},
+            ],
+        ),
+    ):
+        with pytest.raises(Exception, match="contain"):
+            await mem_db_async.create_table(name, bad_rows, schema=schema)
+
+
+@pytest.mark.parametrize(
+    "parent_nullable,child_nullable",
+    [(True, False), (False, True)],
+)
+def test_create_table_rejects_nullable_nested_primary_key_schema(
+    mem_db: DBConnection, parent_nullable, child_nullable
+):
+    schema = pa.schema(
+        [
+            pa.field(
+                "s",
+                pa.struct(
+                    [
+                        pa.field(
+                            "id",
+                            pa.int64(),
+                            nullable=child_nullable,
+                            metadata=_PK_POSITION,
+                        )
+                    ]
+                ),
+                nullable=parent_nullable,
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="must not be nullable"):
+        mem_db.create_table("bad_pk_schema", [{"s": {"id": 1}}], schema=schema)
+
+
+def test_create_table_missing_nested_primary_key_components(mem_db: DBConnection):
+    pos = b"lance-schema:unenforced-primary-key:position"
+    same_struct_schema = pa.schema(
+        [
+            pa.field(
+                "s",
+                pa.struct(
+                    [
+                        pa.field("x", pa.int64(), nullable=False, metadata={pos: b"1"}),
+                        pa.field("y", pa.int64(), nullable=False, metadata={pos: b"2"}),
+                    ]
+                ),
+                nullable=False,
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="must not be nullable"):
+        mem_db.create_table(
+            "partial_same_struct", [{"s": {"x": 3}}], schema=same_struct_schema
+        )
+    assert "partial_same_struct" not in mem_db.table_names()
+
+    cross_struct_schema = pa.schema(
+        [
+            pa.field(
+                "a",
+                pa.struct(
+                    [pa.field("x", pa.int64(), nullable=False, metadata={pos: b"1"})]
+                ),
+                nullable=False,
+            ),
+            pa.field(
+                "b",
+                pa.struct(
+                    [
+                        pa.field("y", pa.int64(), nullable=False, metadata={pos: b"2"}),
+                        pa.field("other", pa.int64(), nullable=True),
+                    ]
+                ),
+                nullable=False,
+            ),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="must not be nullable"):
+        mem_db.create_table(
+            "partial_cross_struct",
+            [{"a": {"x": 1}, "b": {"other": 3}}],
+            schema=cross_struct_schema,
+        )
+    assert "partial_cross_struct" not in mem_db.table_names()
+
+    nullable_ancestor_schema = pa.schema(
+        [
+            pa.field(
+                "a",
+                pa.struct(
+                    [pa.field("x", pa.int64(), nullable=False, metadata={pos: b"1"})]
+                ),
+                nullable=False,
+            ),
+            pa.field(
+                "b",
+                pa.struct(
+                    [
+                        pa.field("y", pa.int64(), nullable=False, metadata={pos: b"2"}),
+                        pa.field("other", pa.int64(), nullable=True),
+                    ]
+                ),
+                nullable=True,
+            ),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="must not be nullable"):
+        mem_db.create_table(
+            "partial_nullable_ancestor",
+            [{"a": {"x": 1}, "b": {"other": 3}}],
+            schema=nullable_ancestor_schema,
+        )
+    assert "partial_nullable_ancestor" not in mem_db.table_names()
+
+    dup_target_schema = pa.schema(
+        [
+            pa.field(
+                "a",
+                pa.struct(
+                    [
+                        pa.field("x", pa.int64(), nullable=False, metadata={pos: b"1"}),
+                        pa.field("y", pa.int64(), nullable=False),
+                        pa.field("y", pa.int64(), nullable=False, metadata={pos: b"2"}),
+                    ]
+                ),
+                nullable=False,
+            )
+        ]
+    )
+    for bad_name, bad_rows in (
+        ("partial_dup_target_missing", [{"a": {"x": 1}}]),
+        ("partial_dup_target_present", [{"a": {"x": 1, "y": 2}}]),
+    ):
+        with pytest.raises(RuntimeError, match="must not be nullable"):
+            mem_db.create_table(bad_name, bad_rows, schema=dup_target_schema)
+        assert bad_name not in mem_db.table_names()
+
+    for label, enc_pos in (("plus", b"+2"), ("leading_zeros", b"00000000002")):
+        enc_schema = pa.schema(
+            [
+                pa.field(
+                    "a",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "x", pa.int64(), nullable=False, metadata={pos: b"1"}
+                            ),
+                            pa.field(
+                                "y", pa.int64(), nullable=False, metadata={pos: enc_pos}
+                            ),
+                        ]
+                    ),
+                    nullable=False,
+                )
+            ]
+        )
+        missing_name = f"partial_pos_{label}"
+        with pytest.raises(RuntimeError, match="must not be nullable"):
+            mem_db.create_table(missing_name, [{"a": {"x": 1}}], schema=enc_schema)
+        assert missing_name not in mem_db.table_names()
+
+        complete_table = mem_db.create_table(
+            f"complete_pos_{label}", [{"a": {"x": 1, "y": 2}}], schema=enc_schema
+        )
+        a_field = complete_table.schema.field("a")
+        assert not a_field.nullable
+        assert not a_field.type.field("x").nullable
+        assert not a_field.type.field("y").nullable
+        assert a_field.type.field("y").metadata == {pos: enc_pos}
+        assert complete_table.to_arrow().to_pylist() == [{"a": {"x": 1, "y": 2}}]
+
+    for label, top_pos in (("plus", b"+1"), ("leading_zeros", b"00000000001")):
+        mixed_schema = pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False, metadata={pos: top_pos}),
+                pa.field(
+                    "s",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "y", pa.int64(), nullable=False, metadata={pos: b"2"}
+                            ),
+                            pa.field("other", pa.int64(), nullable=True),
+                        ]
+                    ),
+                    nullable=False,
+                ),
+            ]
+        )
+        missing_name = f"partial_top_pos_{label}"
+        with pytest.raises(RuntimeError, match="must not be nullable"):
+            mem_db.create_table(
+                missing_name, [{"id": 1, "s": {"other": 99}}], schema=mixed_schema
+            )
+        assert missing_name not in mem_db.list_tables().tables
+
+        complete_table = mem_db.create_table(
+            f"complete_top_pos_{label}",
+            [{"id": 1, "s": {"y": 2, "other": 99}}],
+            schema=mixed_schema,
+        )
+        id_field = complete_table.schema.field("id")
+        s_field = complete_table.schema.field("s")
+        assert not id_field.nullable
+        assert id_field.metadata == {pos: top_pos}
+        assert not s_field.nullable
+        assert not s_field.type.field("y").nullable
+        assert s_field.type.field("y").metadata == {pos: b"2"}
+        assert complete_table.to_arrow().to_pylist() == [
+            {"id": 1, "s": {"y": 2, "other": 99}}
+        ]
+
+    for label, leaf_pos in (("plain", b"1"), ("plus", b"+1")):
+        struct_marker_schema = pa.schema(
+            [
+                pa.field(
+                    "a",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "x",
+                                pa.int64(),
+                                nullable=False,
+                                metadata={pos: leaf_pos},
+                            ),
+                            pa.field(
+                                "t",
+                                pa.struct([pa.field("other", pa.int64())]),
+                                nullable=False,
+                                metadata={pos: b"2"},
+                            ),
+                        ]
+                    ),
+                    nullable=False,
+                )
+            ]
+        )
+        missing_struct = f"partial_struct_marker_{label}"
+        with pytest.raises(RuntimeError, match="must not be nullable"):
+            mem_db.create_table(
+                missing_struct, [{"a": {"x": 1}}], schema=struct_marker_schema
+            )
+        assert missing_struct not in mem_db.list_tables().tables
+
+    single_pk_schema = pa.schema(
+        [
+            pa.field(
+                "s",
+                pa.struct(
+                    [
+                        pa.field("x", pa.int64(), nullable=False, metadata={pos: b"1"}),
+                        pa.field("other", pa.int64(), nullable=True),
+                    ]
+                ),
+                nullable=False,
+            )
+        ]
+    )
+    missing_single = mem_db.create_table(
+        "missing_single_pk", [{"s": {"other": 3}}], schema=single_pk_schema
+    )
+    assert missing_single.to_arrow().to_pylist() == [{"s": {"other": 3}}]
+
+    present_pk = mem_db.create_table(
+        "present_pk_missing_sibling", [{"s": {"x": 3}}], schema=single_pk_schema
+    )
+    s_field = present_pk.schema.field("s")
+    assert not s_field.nullable
+    assert not s_field.type.field("x").nullable
+    assert s_field.type.field("x").metadata == _PK_POSITION
+    assert present_pk.to_arrow().to_pylist() == [{"s": {"x": 3}}]
+
+
+@pytest.mark.parametrize(
     "metadata",
     [
         {b"lance-schema:unenforced-primary-key": b"false"},
@@ -8845,11 +9234,23 @@ def test_create_table_nullable_source_with_primary_key_schema(
 def test_create_table_ignores_unset_primary_key_metadata(
     mem_db: DBConnection, metadata
 ):
-    schema = pa.schema([pa.field("id", pa.int64(), nullable=False, metadata=metadata)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=metadata),
+            pa.field(
+                "s",
+                pa.struct(
+                    [pa.field("id", pa.int64(), nullable=False, metadata=metadata)]
+                ),
+                nullable=False,
+            ),
+        ]
+    )
 
-    table = mem_db.create_table("no_pk", [{"id": None}], schema=schema)
+    rows = [{"id": None, "s": {"id": None}}, {"id": None, "s": None}]
+    table = mem_db.create_table("no_pk", rows, schema=schema)
 
-    assert table.to_arrow().to_pylist() == [{"id": None}]
+    assert table.to_arrow().to_pylist() == rows
 
 
 def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):
