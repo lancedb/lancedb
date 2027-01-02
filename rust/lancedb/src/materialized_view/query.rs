@@ -17,6 +17,8 @@
 //! at parse time, which is also what an older engine does with a newer
 //! query: fail closed, never materialize it at the wrong cardinality.
 
+use std::borrow::Cow;
+
 use datafusion_sql::sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, GroupByExpr, Ident, JoinOperator, LimitClause, ObjectName,
     ObjectNamePart, Query, SelectItem, SetExpr, Statement, TableFactor, TableFunctionArgs,
@@ -28,7 +30,7 @@ use datafusion_sql::sqlparser::keywords::{
     RESERVED_FOR_TABLE_ALIAS,
 };
 use datafusion_sql::sqlparser::parser::Parser;
-use datafusion_sql::sqlparser::tokenizer::{Token, Tokenizer};
+use datafusion_sql::sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use lance_datafusion::planner::Planner;
 
 use super::{LateralSource, MaterializedViewDefinition, ViewLateral, ViewProjection};
@@ -490,6 +492,31 @@ pub fn check_grouping(definition: &MaterializedViewDefinition) -> Result<()> {
     Ok(())
 }
 
+/// Raw expressions can come from a public definition or legacy metadata.
+/// End a trailing line comment before adding SQL. A literal containing `--`
+/// must keep its exact spelling for the canonical comparison in [`parse`].
+fn render_fragment(sql: &str) -> Cow<'_, str> {
+    if sql.contains("--")
+        && matches!(
+            Tokenizer::new(&GenericDialect {}, sql).tokenize().as_deref(),
+            Ok([.., Token::Whitespace(Whitespace::SingleLineComment { comment, .. })])
+                if !comment.ends_with('\n')
+        )
+    {
+        Cow::Owned(format!("{sql}\n"))
+    } else {
+        Cow::Borrowed(sql)
+    }
+}
+
+fn render_list(expressions: &[String]) -> String {
+    expressions
+        .iter()
+        .map(|expr| render_fragment(expr))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The canonical query for `definition`; [`parse`] reads it back equal.
 pub fn render(definition: &MaterializedViewDefinition) -> String {
     let mut sql = String::from("SELECT ");
@@ -506,10 +533,11 @@ pub fn render(definition: &MaterializedViewDefinition) -> String {
                     .ok()
                     .and_then(|expr| column_ref_name(&expr))
                     .is_some_and(|name| name == p.output);
+                let expression = render_fragment(&p.expression);
                 if bare {
-                    p.expression.clone()
+                    expression.into_owned()
                 } else {
-                    format!("{} AS {}", p.expression, ident_sql(&p.output))
+                    format!("{expression} AS {}", ident_sql(&p.output))
                 }
             })
             .collect();
@@ -529,16 +557,18 @@ pub fn render(definition: &MaterializedViewDefinition) -> String {
                 sql.push_str(&format!(", UNNEST({})", ident_sql(column)))
             }
             LateralSource::Function { name, args } => {
-                sql.push_str(&format!(", {}({})", ident_sql(name), args.join(", ")))
+                sql.push_str(&format!(", {}({})", ident_sql(name), render_list(args)))
             }
         }
         sql.push_str(&format!(" AS {}", ident_sql(&lateral.alias)));
     }
     if let Some(filter) = &definition.filter {
-        sql.push_str(&format!(" WHERE {filter}"));
+        sql.push_str(" WHERE ");
+        sql.push_str(&render_fragment(filter));
     }
     if definition.is_grouped() {
-        sql.push_str(&format!(" GROUP BY {}", definition.group_by.join(", ")));
+        sql.push_str(" GROUP BY ");
+        sql.push_str(&render_list(&definition.group_by));
     }
     if let Some(limit) = definition.limit {
         sql.push_str(&format!(" LIMIT {limit}"));
@@ -579,6 +609,10 @@ mod tests {
             ),
             ("SELECT * FROM `select`.t", "SELECT * FROM `select`.t"),
             (
+                "SELECT '--' AS marker FROM docs WHERE body = '--' LIMIT 5",
+                "SELECT '--' AS marker FROM docs WHERE body = '--' LIMIT 5",
+            ),
+            (
                 "select k, array_agg(id) as ids, count(*) n from t where x > 1 group by k",
                 "SELECT k, array_agg(id) AS ids, count(*) AS n FROM t WHERE x > 1 GROUP BY k",
             ),
@@ -613,6 +647,36 @@ mod tests {
             assert_eq!(render(&definition), canonical, "{sql}");
             assert_eq!(parse(canonical).unwrap(), definition, "{sql}");
         }
+    }
+
+    #[test]
+    fn rendering_raw_expressions_preserves_sql_after_line_comments() {
+        let expected = parse("SELECT id * 2 AS twice, id FROM docs WHERE id > 1 LIMIT 5").unwrap();
+        let mut definition = expected.clone();
+        definition.filter = Some("id > 1 -- exclude the first row".into());
+        assert_eq!(parse(&definition.to_sql()).unwrap(), expected);
+
+        definition.projections[0].expression.push_str(" -- double");
+        definition.projections[1].expression.push_str(" -- key");
+        assert_eq!(parse(&definition.to_sql()).unwrap(), expected);
+    }
+
+    #[test]
+    fn rendering_keeps_function_arguments_and_grouping_keys_after_comments() {
+        let expected = parse("SELECT c.text FROM docs, chunk(body, 512) AS c").unwrap();
+        let mut definition = expected.clone();
+        let LateralSource::Function { args, .. } = &mut definition.lateral.as_mut().unwrap().source
+        else {
+            unreachable!()
+        };
+        args[0].push_str(" -- text");
+        args[1].push_str(" -- size");
+        assert_eq!(parse(&definition.to_sql()).unwrap(), expected);
+
+        let expected = parse("SELECT a, b, count(*) AS n FROM docs GROUP BY a, b").unwrap();
+        let mut definition = expected.clone();
+        definition.group_by[0].push_str(" -- first key");
+        assert_eq!(parse(&definition.to_sql()).unwrap(), expected);
     }
 
     #[test]
