@@ -356,6 +356,46 @@ describe("remote connection", () => {
     ]);
   });
 
+  it("does not send an update that leaves an embedding of the old value", async () => {
+    const updates: unknown[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (req.url === "/v1/table/test/describe/") {
+          const schema = {
+            fields: [
+              { name: "title", type: { type: "string" }, nullable: true },
+              { name: "vector", type: { type: "binary" }, nullable: true },
+            ],
+            metadata: {
+              ["embedding_functions"]: JSON.stringify([
+                {
+                  name: "animals",
+                  model: {},
+                  sourceColumn: "title",
+                  vectorColumn: "vector",
+                },
+              ]),
+            },
+          };
+          res.end(JSON.stringify({ version: 1, schema }));
+        } else {
+          updates.push(req.url);
+          res.end('{"updated_rows":1,"version":2}');
+        }
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await expect(
+          table.update({ where: "id = 1", values: { title: "a dog" } }),
+        ).rejects.toThrow(
+          'embedding source column "title" requires updating vector column "vector"',
+        );
+      },
+    );
+    expect(updates).toEqual([]);
+  });
+
   it.each([
     { dataStorageVersion: "2.0" },
     { enableV2ManifestPaths: false },

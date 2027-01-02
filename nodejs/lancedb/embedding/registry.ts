@@ -687,7 +687,9 @@ export function parseEmbeddingMetadata(json: string): EmbeddingMetadataEntry[] {
     vector_column?: string;
     model: EmbeddingFunction["TOptions"];
   };
-  const entries = <Raw[]>JSON.parse(json);
+  const parsed: Raw[] | Record<string, never> = JSON.parse(json);
+  // Old Python tables can store an empty object for no embedding functions.
+  const entries = JSON.stringify(parsed) === "{}" ? [] : <Raw[]>parsed;
   const seen = new Set<string>();
   return entries.map((f) => {
     const sourceColumn = f.sourceColumn ?? f.source_column;
@@ -704,5 +706,47 @@ export function parseEmbeddingMetadata(json: string): EmbeddingMetadataEntry[] {
     }
     seen.add(vectorColumn);
     return { name: f.name, sourceColumn, vectorColumn, model: f.model };
+  });
+}
+
+/** The source and vector column names of every embedding a table defines, read
+ * without loading the embedding functions. Covers definitions stored by the
+ * Rust SDK, which `embedding_functions` does not list. */
+export function embeddingColumnPairs(
+  metadata: Record<string, string>,
+): { sourceColumn: string; vectorColumn: string }[] {
+  const functions = metadata.embedding_functions;
+  const pairs =
+    functions === undefined ? [] : parseEmbeddingMetadata(functions);
+  return [
+    ...pairs.map(({ sourceColumn, vectorColumn }) => ({
+      sourceColumn,
+      vectorColumn,
+    })),
+    ...rustEmbeddingColumnPairs(metadata["lancedb::column_definitions"]),
+  ];
+}
+
+function rustEmbeddingColumnPairs(json: string | undefined) {
+  type RustColumnDefinition = {
+    kind:
+      | "Physical"
+      | {
+          // biome-ignore lint/style/useNamingConvention: the Rust wire spelling
+          Embedding: { source_column: string; dest_column: string | null };
+        };
+  };
+  const definitions: RustColumnDefinition[] =
+    json === undefined ? [] : JSON.parse(json);
+  return definitions.flatMap(({ kind }) => {
+    if (kind === "Physical") {
+      return [];
+    }
+    const { source_column: sourceColumn, dest_column: vectorColumn } =
+      kind.Embedding;
+    return {
+      sourceColumn,
+      vectorColumn: vectorColumn ?? `${sourceColumn}_embedding`,
+    };
   });
 }

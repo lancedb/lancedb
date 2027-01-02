@@ -78,17 +78,27 @@ Read the selected rows again and inspect the changed fields. For another
 connection or table handle, account for its
 [read consistency](/tables/consistency) settings.
 
-Python's `update` does not compute embeddings. When changing a configured embedding
-source column, provide every associated vector column in the same call. This applies
-to both literal values and SQL expressions, and to synchronous and asynchronous
-tables. Otherwise, the call raises `ValueError` before writing any rows. Use
-[`merge_insert`](/ingestion/merge-insert) with the new source values to generate
-embeddings automatically.
+In Python and TypeScript, `update` does not compute embeddings. When changing a
+configured embedding source column, provide every associated vector column in the same
+call. This applies to both literal values and SQL expressions, and to synchronous and
+asynchronous tables. Otherwise, the call raises `ValueError` in Python, or throws an
+`Error` in TypeScript, before writing any rows. Use
+[`merge_insert`](/ingestion/merge-insert), or `mergeInsert` in TypeScript, with the new
+source values to generate embeddings automatically. In TypeScript, this
+requires that the SDK can restore and run the embedding function from the table
+metadata. `mergeInsert` does not generate embeddings that were defined with the Rust
+SDK.
 
-Nested-field updates are not supported by these operations. For schema changes,
-see [schema evolution](/management/table#schema). Treat derived values separately:
-changing an input field is not a guarantee that every stored feature has been
-recomputed. See [Refresh a computed column](/feature-engineering/refresh-column).
+With LanceDB Embedded, you can also update a field inside a struct by its path, such
+as `info.title`. The other fields of the struct keep their values. This does not work
+for a struct inside a list. When `info` is an embedding source column, updating
+`info.title` also requires every associated vector column. Set the whole vector column,
+not only a field inside it. TypeScript enforces this.
+Python only checks updates of the whole `info` column, so provide the vectors yourself.
+
+For schema changes, see [schema evolution](/management/table#schema). Treat derived
+values separately: changing an input field is not a guarantee that every stored
+feature has been recomputed. See [Refresh a computed column](/feature-engineering/refresh-column).
 
 Updates can change index coverage and query cost. After a large update,
 inspect the workload and follow [index maintenance](/indexing/incremental-indexing)

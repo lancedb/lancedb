@@ -15,6 +15,7 @@ import {
   Int32,
   Int64,
   LargeBinary,
+  LargeList,
   List,
   Schema,
   Struct,
@@ -22,6 +23,12 @@ import {
   Uint64,
   Utf8,
 } from "../lancedb/arrow";
+import {
+  LanceSchema,
+  TextEmbeddingFunction,
+  getRegistry,
+  register,
+} from "../lancedb/embedding";
 
 describe("Embedded update with Arrow values", () => {
   let tmpDir: tmp.DirResult;
@@ -360,5 +367,333 @@ describe("Embedded update with Arrow values", () => {
       ).rejects.toThrow("Cannot update a column from an Arrow vector of");
       expect(await lists.version()).toBe(version);
     });
+  });
+});
+
+// The Rust SDK stores one definition per column. An embedding without a
+// destination column writes to `<source column>_embedding`.
+const DEFAULT_VECTOR_COLUMN = "title_embedding";
+const RUST_COLUMN_DEFINITIONS = `[
+  {"kind": "Physical"},
+  {"kind": "Physical"},
+  {"kind": {"Embedding": {
+    "source_column": "title", "dest_column": "vector", "embedding_name": "animals"
+  }}},
+  {"kind": {"Embedding": {
+    "source_column": "title", "dest_column": null, "embedding_name": "animals"
+  }}}
+]`;
+const NESTED_DEFINITIONS = `[
+  {"kind": "Physical"},
+  {"kind": {"Embedding": {
+    "source_column": "info", "dest_column": "vector", "embedding_name": "animals"
+  }}}
+]`;
+const HYBRID_DEFINITIONS = `[
+  {"kind": "Physical"},
+  {"kind": {"Embedding": {
+    "source_column": "title", "dest_column": "vector", "embedding_name": "animals"
+  }}}
+]`;
+const BACKTICK_DEFINITIONS = `[
+  {"kind": "Physical"},
+  {"kind": "Physical"},
+  {"kind": {"Embedding": {
+    "source_column": "title", "dest_column": "\`vector\`", "embedding_name": "animals"
+  }}}
+]`;
+
+describe("update of an embedding source column", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+
+  afterEach(() => {
+    getRegistry().reset();
+    tmpDir.removeCallback();
+  });
+
+  async function createArticles() {
+    @register("animals")
+    class AnimalEmbedding extends TextEmbeddingFunction {
+      ndims() {
+        return 2;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async generateEmbeddings(texts: string[]) {
+        return texts.map((text) => (text.includes("cat") ? [1, 0] : [0, 1]));
+      }
+    }
+    const animals = new AnimalEmbedding();
+    const db = await connect(tmpDir.name);
+    return await db.createTable(
+      "articles",
+      [
+        { id: 1, title: "a cat", views: 0 },
+        { id: 2, title: "a dog", views: 0 },
+      ],
+      {
+        schema: LanceSchema({
+          id: new Int32(),
+          title: animals.sourceField(),
+          views: new Int32(),
+          vector: animals.vectorField(),
+        }),
+      },
+    );
+  }
+
+  async function createRustArticles() {
+    const vectorType = new FixedSizeList(2, new Field("item", new Float32()));
+    const db = await connect(tmpDir.name);
+    return await db.createTable(
+      "rust_articles",
+      [
+        {
+          id: 1,
+          title: "a cat",
+          vector: [1, 0],
+          [DEFAULT_VECTOR_COLUMN]: [1, 0],
+        },
+      ],
+      {
+        schema: new Schema(
+          [
+            new Field("id", new Int32()),
+            new Field("title", new Utf8()),
+            new Field("vector", vectorType),
+            new Field(DEFAULT_VECTOR_COLUMN, vectorType),
+          ],
+          new Map([["lancedb::column_definitions", RUST_COLUMN_DEFINITIONS]]),
+        ),
+      },
+    );
+  }
+
+  async function readArticles(table: Table) {
+    const rows = await table.query().toArray();
+    return rows
+      .map((row) => ({
+        id: row.id,
+        title: row.title,
+        vector: Array.from(row.vector),
+      }))
+      .sort((a, b) => a.id - b.id);
+  }
+
+  it.each<[string, (table: Table) => Promise<unknown>]>([
+    [
+      "values",
+      (table) => table.update({ where: "id = 1", values: { title: "a dog" } }),
+    ],
+    [
+      "a Map of values",
+      (table) =>
+        table.update({
+          where: "id = 1",
+          values: new Map([["title", "a dog"]]),
+        }),
+    ],
+    [
+      "valuesSql",
+      (table) =>
+        table.update({ where: "id = 1", valuesSql: { title: "'a dog'" } }),
+    ],
+    [
+      "SQL updates",
+      (table) => table.update({ title: "'a dog'" }, { where: "id = 1" }),
+    ],
+    [
+      "a quoted column name",
+      (table) =>
+        table.update({ where: "id = 1", values: { "`title`": "a dog" } }),
+    ],
+  ])("rejects %s without the vector column", async (_input, update) => {
+    const table = await createArticles();
+    const version = await table.version();
+
+    await expect(update(table)).rejects.toThrow(
+      'Updating embedding source column "title" requires updating vector column "vector" in the same call',
+    );
+
+    expect(await table.version()).toBe(version);
+    expect(await readArticles(table)).toEqual([
+      { id: 1, title: "a cat", vector: [1, 0] },
+      { id: 2, title: "a dog", vector: [0, 1] },
+    ]);
+  });
+
+  it.each([
+    [{ title: "a dog", vector: [0, 1] }, "a dog", [0, 1]],
+    [{ "`title`": "a dog", "`vector`": [0, 1] }, "a dog", [0, 1]],
+    [{ vector: [0.5, 0.5] }, "a cat", [0.5, 0.5]],
+    [{ views: 7 }, "a cat", [1, 0]],
+  ])("accepts %j", async (values, title, vector) => {
+    const table = await createArticles();
+
+    await table.update({ where: "id = 1", values });
+
+    expect(await readArticles(table)).toEqual([
+      { id: 1, title, vector },
+      { id: 2, title: "a dog", vector: [0, 1] },
+    ]);
+  });
+
+  it.each(["info.title", "`info`.`title`"])(
+    "rejects a change of the nested source field %s",
+    async (path) => {
+      const db = await connect(tmpDir.name);
+      const infoType = new Struct([new Field("title", new Utf8())]);
+      const vectorType = new FixedSizeList(2, new Field("item", new Float32()));
+      const table = await db.createTable(
+        "nested",
+        [{ info: { title: "a cat" }, vector: [1, 0] }],
+        {
+          schema: new Schema(
+            [new Field("info", infoType), new Field("vector", vectorType)],
+            new Map([["lancedb::column_definitions", NESTED_DEFINITIONS]]),
+          ),
+        },
+      );
+
+      const update = table.update({ values: { [path]: "a dog" } });
+
+      await expect(update).rejects.toThrow('embedding source column "info"');
+      const [row] = await table.query().toArray();
+      expect(row.info.title).toBe("a cat");
+    },
+  );
+
+  it("rejects a change of only one field of the vector column", async () => {
+    const vectorType = new FixedSizeList(2, new Field("item", new Float32()));
+    const hybridType = new Struct([
+      new Field("dense", vectorType),
+      new Field("model", new Utf8()),
+    ]);
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "hybrid",
+      [{ title: "a cat", vector: { dense: [1, 0], model: "v1" } }],
+      {
+        schema: new Schema(
+          [new Field("title", new Utf8()), new Field("vector", hybridType)],
+          new Map([["lancedb::column_definitions", HYBRID_DEFINITIONS]]),
+        ),
+      },
+    );
+
+    const update = table.update({
+      values: { title: "a dog", "vector.model": "v2" },
+    });
+
+    await expect(update).rejects.toThrow('vector column "vector"');
+    const [row] = await table.query().toArray();
+    expect(row.title).toBe("a cat");
+  });
+
+  it("uses the options from the time of the call", async () => {
+    const table = await createArticles();
+    const options: { where?: string; values: { views: number } } = {
+      where: "id = 1",
+      values: { views: 7 },
+    };
+
+    const update = table.update(options);
+    options.where = undefined;
+    options.values.views = 9;
+    await update;
+
+    const rows = await table.query().select(["id", "views"]).toArray();
+    expect(new Map(rows.map(({ id, views }) => [id, views]))).toEqual(
+      new Map([
+        [1, 7],
+        [2, 0],
+      ]),
+    );
+  });
+
+  it("tells a quoted name from a column name with backticks", async () => {
+    const vectorType = new FixedSizeList(2, new Field("item", new Float32()));
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "backticks",
+      [{ title: "a cat", vector: [1, 0], "`vector`": [1, 0] }],
+      {
+        schema: new Schema(
+          [
+            new Field("title", new Utf8()),
+            new Field("vector", vectorType),
+            new Field("`vector`", vectorType),
+          ],
+          new Map([["lancedb::column_definitions", BACKTICK_DEFINITIONS]]),
+        ),
+      },
+    );
+
+    const update = table.update({
+      values: { title: "a dog", "`vector`": [0, 1] },
+    });
+
+    await expect(update).rejects.toThrow('vector column "`vector`"');
+  });
+
+  it("accepts empty embedding metadata of an old Python table", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("notes", [{ title: "a cat" }], {
+      schema: new Schema(
+        [new Field("title", new Utf8())],
+        new Map([["embedding_functions", "{}"]]),
+      ),
+    });
+
+    await table.update({ values: { title: "a dog" } });
+
+    const rows = await table.query().toArray();
+    expect(rows.map(({ title }) => title)).toEqual(["a dog"]);
+  });
+
+  it("updates a table with a column type that apache-arrow does not know", async () => {
+    const db = await connect(tmpDir.name);
+    const tags = new LargeList(new Field("item", new Int32()));
+    await db.createTable("tagged", [{ id: 1, tags: [1] }], {
+      schema: new Schema([
+        new Field("id", new Int32()),
+        new Field("tags", tags),
+      ]),
+    });
+    jest.resetModules();
+    jest.doMock("apache-arrow", () => jest.requireActual("apache-arrow-15"));
+    const { connect: connectWithArrow15 } =
+      require("../lancedb") as typeof import("../lancedb");
+    jest.dontMock("apache-arrow");
+    jest.resetModules();
+    const oldDb = await connectWithArrow15(tmpDir.name);
+    const table = await oldDb.openTable("tagged");
+
+    await table.update({ values: { id: 2 } });
+
+    expect(await table.countRows("id = 2")).toBe(1);
+  });
+
+  it("requires every vector column of a table created in Rust", async () => {
+    const table = await createRustArticles();
+    const title = "a dog";
+    const vector = [0, 1];
+
+    await expect(
+      table.update({ values: { title, [DEFAULT_VECTOR_COLUMN]: vector } }),
+    ).rejects.toThrow('vector column "vector"');
+    await expect(table.update({ values: { title, vector } })).rejects.toThrow(
+      `vector column "${DEFAULT_VECTOR_COLUMN}"`,
+    );
+    await table.update({
+      values: { title, vector, [DEFAULT_VECTOR_COLUMN]: vector },
+    });
+
+    expect(await readArticles(table)).toEqual([{ id: 1, title, vector }]);
   });
 });
