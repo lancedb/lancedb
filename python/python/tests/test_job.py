@@ -672,6 +672,56 @@ def test_progress_eta_ignores_samples_outside_row_processing(sample, field, valu
     assert _progress_eta(**samples) is None
 
 
+@pytest.mark.parametrize(
+    ("patch_prev", "patch_curr"),
+    [
+        ({}, {"rows_remaining": -5}),
+        ({"rows_remaining": -5}, {}),
+        ({}, {"rows_remaining": False, "state": "finished"}),
+        ({}, {"rows_planned": True}),
+        ({"rows_planned": True}, {"rows_planned": True}),
+        ({}, {"sample_at_millis": True}),
+        ({"sample_at_millis": False}, {}),
+        ({"rows_computed": -1}, {}),
+    ],
+)
+def test_progress_eta_rejects_booleans_and_negative_counters(patch_prev, patch_curr):
+    now = int(time.time() * 1_000)
+    previous = {
+        "state": "running",
+        "execution_epoch": 7,
+        "sample_at_millis": now - 1_000,
+        "rows_planned": 100,
+        "rows_computed": 20,
+        "rows_skipped": 0,
+        "rows_remaining": 80,
+    }
+    current = {
+        **previous,
+        "sample_at_millis": now,
+        "rows_computed": 40,
+        "rows_remaining": 60,
+    }
+    assert _progress_eta({**previous, **patch_prev}, {**current, **patch_curr}) is None
+
+
+def test_job_progress_callback_ignores_boolean_counters():
+    from lancedb.job import _job_progress_callback
+
+    class Bar:
+        total = None
+        n = 0
+
+        def update(self, delta):
+            self.n += delta
+
+    bar = Bar()
+    callback = _job_progress_callback(bar, lambda snapshot: snapshot)
+    callback({"rows_planned": True, "rows_remaining": False, "rows_computed": True})
+    assert bar.total is None
+    assert bar.n == 0
+
+
 @pytest.mark.asyncio
 async def test_wait_progress_eta_restarts_after_pause():
     now = int(time.time() * 1_000)

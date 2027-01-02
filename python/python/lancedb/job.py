@@ -139,13 +139,17 @@ _ETA_EXCLUDED_PHASES = ("queued", "starting", "initializing", "paused")
 _QUERY_PROGRESS_INTERVAL_SECONDS = 1.0
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _progress_eta(previous, current):
     """Best-effort remaining time from two same-execution observations."""
     if not previous or current.get("state") not in ("running", "finished"):
         return None
     remaining = current.get("rows_remaining")
     if current.get("state") == "finished":
-        return 0 if remaining == 0 else None
+        return 0 if _is_int(remaining) and remaining == 0 else None
     # An interval that starts or ends in one of these phases includes idle time,
     # so it does not measure the row processing rate.
     if any(
@@ -158,7 +162,7 @@ def _progress_eta(previous, current):
         return None
     sample_at = current.get("sample_at_millis")
     previous_at = previous.get("sample_at_millis")
-    if not isinstance(sample_at, int) or not isinstance(previous_at, int):
+    if not _is_int(sample_at) or not _is_int(previous_at):
         return None
     elapsed = sample_at - previous_at
     if not 0 < elapsed <= _ETA_MAX_SAMPLE_INTERVAL_MILLIS:
@@ -166,7 +170,7 @@ def _progress_eta(previous, current):
     if time.time() * 1_000 - sample_at > _ETA_MAX_SAMPLE_INTERVAL_MILLIS:
         return None
     planned = current.get("rows_planned")
-    if not isinstance(planned, int) or not isinstance(remaining, int):
+    if not _is_int(planned) or planned < 0 or not _is_int(remaining) or remaining < 0:
         return None
     if remaining == 0:
         return 0
@@ -179,7 +183,7 @@ def _progress_eta(previous, current):
         value = sample.get(key)
         if value is None:
             return 0
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+        return value if _is_int(value) and value >= 0 else None
 
     current_computed = _row_count(current, "rows_computed")
     current_skipped = _row_count(current, "rows_skipped")
@@ -196,7 +200,7 @@ def _progress_eta(previous, current):
     previous_accounted = previous_computed + previous_skipped
     advanced = accounted - previous_accounted
     previous_remaining = previous.get("rows_remaining")
-    if advanced <= 0 or not isinstance(previous_remaining, int):
+    if advanced <= 0 or not _is_int(previous_remaining) or previous_remaining < 0:
         return None
     if remaining > previous_remaining:
         return None
@@ -244,12 +248,10 @@ def _job_progress_callback(progress, enrich):
             remaining = None
             if hasattr(progress, "unit"):
                 progress.unit = " executors"
-        if isinstance(planned, int):
+        if _is_int(planned):
             epoch = snapshot.get("execution_epoch")
-            reset = (isinstance(last_planned, int) and planned < last_planned) or (
-                isinstance(last_epoch, int)
-                and isinstance(epoch, int)
-                and epoch != last_epoch
+            reset = (_is_int(last_planned) and planned < last_planned) or (
+                _is_int(last_epoch) and _is_int(epoch) and epoch != last_epoch
             )
             if reset:
                 last_rows = 0
@@ -259,15 +261,15 @@ def _job_progress_callback(progress, enrich):
                     progress.n = 0
             progress.total = planned
             last_planned = planned
-            if isinstance(epoch, int):
+            if _is_int(epoch):
                 last_epoch = epoch
         completed = None
-        if isinstance(planned, int) and isinstance(remaining, int):
+        if _is_int(planned) and _is_int(remaining):
             completed = max(planned - remaining, 0)
-        elif computed is not None:
+        elif _is_int(computed):
             completed = computed
         if completed is not None:
-            if isinstance(planned, int):
+            if _is_int(planned):
                 completed = min(completed, planned)
             if (first_snapshot or maintenance) and completed < last_rows:
                 # The server may have started a new execution while a
