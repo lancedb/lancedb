@@ -2302,26 +2302,24 @@ pub(crate) async fn count_rows_via_namespace(
 }
 
 fn unsupported_namespace_match_feature(match_query: &MatchQuery) -> Option<&'static str> {
-    if match_query.document_granularity.is_some() {
+    let MatchQuery {
+        column: _,
+        terms: _,
+        boost: _,
+        fuzziness,
+        max_expansions: _,
+        operator: _,
+        prefix_length: _,
+        last_as_prefix,
+        document_granularity,
+    } = match_query;
+    if document_granularity.is_some() {
         return Some("document_granularity");
     }
-    if match_query.fuzziness.is_none() {
+    if fuzziness.is_none() {
         return Some("automatic fuzziness");
     }
-    // Reconstruct the subset of MatchQuery fields representable by namespace
-    // QueryTable pushdown (`document_granularity` is already `None` here).
-    // Newer Lance MatchQuery options (such as `last_as_prefix: true` from
-    // lance#12853) compare unequal without referencing version-specific struct
-    // fields, falling back to local execution instead of silently dropping the
-    // option during JSON conversion into `lance_namespace_models::MatchQuery`.
-    let supported = MatchQuery::new(match_query.terms.clone())
-        .with_column(match_query.column.clone())
-        .with_boost(1.0)
-        .with_fuzziness(match_query.fuzziness)
-        .with_max_expansions(match_query.max_expansions)
-        .with_operator(match_query.operator)
-        .with_prefix_length(match_query.prefix_length);
-    if match_query.clone().with_boost(1.0) != supported {
+    if *last_as_prefix {
         return Some("last_as_prefix");
     }
     None
@@ -3633,7 +3631,7 @@ mod tests {
         use crate::index::{Index, scalar::FtsIndexBuilder};
         use lance_index::scalar::FullTextSearchQuery;
         use lance_index::scalar::inverted::query::{
-            BooleanQuery, BoostQuery, MultiMatchQuery, Occur,
+            BooleanQuery, BoostQuery, MultiMatchQuery, Occur, Operator,
         };
 
         // Plain-string normalization remains intact for default MatchQuery.
@@ -3644,34 +3642,13 @@ mod tests {
         assert!(plain_req.string_query.is_some());
         assert!(plain_req.structured_query.is_none());
 
-        // Construct a prefix MatchQuery via JSON so the test compiles against
-        // both pre-#12853 Lance (`17.0.0-beta.2`) and `lance >= #12853`.
-        let prefix_mq: MatchQuery = serde_json::from_value(serde_json::json!({
-            "terms": "lazy wal",
-            "column": "text",
-            "operator": "And",
-            "last_as_prefix": true,
-        }))
-        .unwrap();
-        let default_prefix_mq: MatchQuery = serde_json::from_value(serde_json::json!({
-            "terms": "wal",
-            "column": "text",
-            "last_as_prefix": true,
-        }))
-        .unwrap();
-        let supports_prefix = serde_json::to_value(&prefix_mq)
-            .unwrap()
-            .get("last_as_prefix")
-            == Some(&serde_json::Value::Bool(true));
-        if std::env::var_os("LANCEDB_REQUIRE_LANCE_PREFIX_SUPPORT").is_some() {
-            assert!(
-                supports_prefix,
-                "expected linked Lance commit to preserve MatchQuery::last_as_prefix"
-            );
-        }
-        if !supports_prefix {
-            return;
-        }
+        let prefix_mq = MatchQuery::new("lazy wal".to_string())
+            .with_column(Some("text".to_string()))
+            .with_operator(Operator::And)
+            .with_last_as_prefix(true);
+        let default_prefix_mq = MatchQuery::new("wal".to_string())
+            .with_column(Some("text".to_string()))
+            .with_last_as_prefix(true);
 
         // Plain-string default fields + `last_as_prefix: true` must NOT normalize to StringFtsQuery,
         // and all top-level + nested forms must route to local execution.

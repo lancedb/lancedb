@@ -43,6 +43,7 @@ import {
   Table as NativeTable,
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
+  inspectPageTokenCursorKind,
 } from "./native";
 import {
   QueryPage,
@@ -2481,41 +2482,6 @@ async function snapshotEmbeddingRoute(
   };
 }
 
-type PageTokenCursorKind =
-  | "vector_frontier"
-  | "fts_search_after"
-  | "incompatible"
-  | "invalid";
-
-function inspectPageTokenCursorKind(pageToken: string): PageTokenCursorKind {
-  if (!pageToken.startsWith("lpt1.")) {
-    return "invalid";
-  }
-  const encoded = pageToken.slice("lpt1.".length);
-  if (encoded.length === 0) {
-    return "invalid";
-  }
-  try {
-    const json = Buffer.from(encoded, "base64url").toString("utf8");
-    const parsed = JSON.parse(json) as {
-      v?: unknown;
-      cursor?: { kind?: unknown };
-    };
-    if (parsed?.v !== 1 || typeof parsed?.cursor?.kind !== "string") {
-      return "invalid";
-    }
-    if (parsed.cursor.kind === "vector_frontier") {
-      return "vector_frontier";
-    }
-    if (parsed.cursor.kind === "fts_search_after") {
-      return "fts_search_after";
-    }
-    return "incompatible";
-  } catch {
-    return "invalid";
-  }
-}
-
 async function resolvePinnedEmbeddingMetadata(
   table: NativeTable,
   pageToken: string,
@@ -2562,7 +2528,7 @@ export function createAutoQuery(
     checkDeadline();
     const pageToken = pagination?.pageToken;
     if (pageToken !== undefined) {
-      const kind = inspectPageTokenCursorKind(pageToken);
+      const { kind, errorMessage } = inspectPageTokenCursorKind(pageToken);
       if (kind === "fts_search_after") {
         // Continuations must not resolve a fresh latest snapshot or re-route to
         // vector search based on newer schema metadata; keep the table handle's
@@ -2599,7 +2565,7 @@ export function createAutoQuery(
           { code: "query_mismatch" },
         );
       }
-      throw new PaginationError("Invalid page token", {
+      throw new PaginationError(errorMessage ?? "Invalid page token", {
         code: "invalid_token",
       });
     }
@@ -2667,9 +2633,9 @@ export function createEmbeddingQuery(
             { code: "unsupported" },
           );
         }
-        const kind = inspectPageTokenCursorKind(pageToken);
+        const { kind, errorMessage } = inspectPageTokenCursorKind(pageToken);
         if (kind === "invalid") {
-          throw new PaginationError("Invalid page token", {
+          throw new PaginationError(errorMessage ?? "Invalid page token", {
             code: "invalid_token",
           });
         }
