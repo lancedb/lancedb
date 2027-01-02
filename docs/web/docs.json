@@ -622,6 +622,7 @@
             "group": "Embedding Providers",
             "pages": [
               "integrations/embedding/huggingface",
+              "integrations/embedding/aiapi-network",
               "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
               "integrations/embedding/cohere",
