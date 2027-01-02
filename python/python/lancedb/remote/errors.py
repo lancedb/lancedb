@@ -35,8 +35,14 @@ class LanceDBClientError(RuntimeError):
         self.request_id = request_id
         self.status_code = status_code
 
-    def __reduce__(self) -> tuple[type, tuple]:
-        return (self.__class__, (str(self), self.request_id, self.status_code))
+    def __reduce__(self) -> tuple[type, tuple, dict]:
+        # Pass the instance dict as state, as BaseException.__reduce__ does, so
+        # notes and attributes added after construction survive pickling.
+        return (
+            self.__class__,
+            (str(self), self.request_id, self.status_code),
+            self.__dict__,
+        )
 
 
 class HttpError(LanceDBClientError):
@@ -112,7 +118,7 @@ class HttpError(LanceDBClientError):
             tuple(namespace_path) if namespace_path is not None else None
         )
 
-    def __reduce__(self) -> tuple[type, tuple]:
+    def __reduce__(self) -> tuple[type, tuple, dict]:
         return (
             self.__class__,
             (
@@ -127,6 +133,7 @@ class HttpError(LanceDBClientError):
                 self.job_id,
                 self.job_request_id,
             ),
+            self.__dict__,
         )
 
 
@@ -235,6 +242,7 @@ class SqlError(LanceDBClientError):
                 self.job_id,
                 self.job_request_id,
             ),
+            self.__dict__,
         )
 
 
@@ -330,7 +338,7 @@ class ResponseInterruptedError(HttpError):
         self.rows = rows
         self.table_version = table_version
 
-    def __reduce__(self) -> tuple[type, tuple]:
+    def __reduce__(self) -> tuple[type, tuple, dict]:
         return (
             self.__class__,
             (
@@ -341,6 +349,7 @@ class ResponseInterruptedError(HttpError):
                 self.table_version,
                 self.is_transport_error,
             ),
+            self.__dict__,
         )
 
 
@@ -420,7 +429,7 @@ class RetryError(LanceDBClientError):
         self.max_connect_failures = max_connect_failures
         self.max_read_failures = max_read_failures
 
-    def __reduce__(self) -> tuple[type, tuple]:
+    def __reduce__(self) -> tuple[type, tuple, dict]:
         return (
             self.__class__,
             (
@@ -434,4 +443,5 @@ class RetryError(LanceDBClientError):
                 self.max_read_failures,
                 self.status_code,
             ),
+            self.__dict__,
         )
