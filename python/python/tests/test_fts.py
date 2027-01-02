@@ -422,6 +422,33 @@ def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score)
         assert set(one_sided.schema.names) == set(result.schema.names)
         assert one_sided.schema.field("_doc_index") == result.schema.field("_doc_index")
 
+    # With no hits the reranker is skipped, but its result schema still applies.
+    empty = search("missing").distance_range(lower_bound=100.0).to_arrow()
+    assert empty.num_rows == 0
+    assert pa.concat_tables([empty, result]).equals(result)
+
+
+def test_empty_hybrid_keeps_stored_doc_index_field():
+    from lancedb.query import LanceHybridQueryBuilder
+
+    field = pa.field(
+        "_doc_index",
+        pa.list_(pa.uint32()),
+        nullable=False,
+        metadata={"source": "stored"},
+    )
+    empty = pa.schema([field]).empty_table()
+    result = LanceHybridQueryBuilder._combine_hybrid_results(
+        fts_results=empty,
+        vector_results=empty,
+        norm="score",
+        fts_query="absent",
+        reranker=RRFReranker(),
+        limit=10,
+        with_row_ids=False,
+    )
+    assert result.schema.field("_doc_index").equals(field, check_metadata=True)
+
 
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):
