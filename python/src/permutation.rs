@@ -8,12 +8,15 @@ use std::{
 };
 
 use crate::{
-    arrow::RecordBatchStream, error::PythonErrorExt, runtime::future_into_py, table::Table,
+    arrow::{RecordBatchStream, batch_to_pyarrow, schema_to_pyarrow},
+    error::PythonErrorExt,
+    runtime::future_into_py,
+    table::Table,
 };
 use arrow::{
     array::{Array, ArrayData, RecordBatch, UInt64Array},
     datatypes::DataType,
-    pyarrow::{PyArrowType, ToPyArrow},
+    pyarrow::PyArrowType,
 };
 use lance_table::{
     format::RowIdMeta,
@@ -520,7 +523,7 @@ impl PyPermutationReader {
         let reader = slf.reader.clone();
         future_into_py(slf.py(), async move {
             let schema = reader.output_schema(selection).await.infer_error()?;
-            Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
+            Python::attach(|py| schema_to_pyarrow(&schema, py).map(Bound::unbind))
         })
     }
 
@@ -581,7 +584,7 @@ impl PyPermutationReader {
                 .take_offsets(&indices, selection)
                 .await
                 .infer_error()?;
-            Ok(PyArrowType(batch))
+            Python::attach(|py| batch_to_pyarrow(batch, py).map(Bound::unbind))
         })
     }
 
@@ -599,7 +602,7 @@ impl PyPermutationReader {
                 .take_range(start, length, selection)
                 .await
                 .infer_error()?;
-            Ok(PyArrowType(batch))
+            Python::attach(|py| batch_to_pyarrow(batch, py).map(Bound::unbind))
         })
     }
 
@@ -623,7 +626,10 @@ impl PyPermutationReader {
                 )
                 .await
                 .infer_error()?;
-            Ok((PyArrowType(windows.rows), PyArrowType(windows.windows)))
+            Python::attach(|py| {
+                let rows = batch_to_pyarrow(windows.rows, py)?.unbind();
+                Ok((rows, PyArrowType(windows.windows)))
+            })
         })
     }
 
@@ -633,12 +639,12 @@ impl PyPermutationReader {
         py: Python<'_>,
         rows: PyArrowType<RecordBatch>,
         windows: PyArrowType<RecordBatch>,
-    ) -> PyResult<PyArrowType<RecordBatch>> {
+    ) -> PyResult<Bound<'_, PyAny>> {
         let windows = WindowRows {
             rows: rows.0,
             windows: windows.0,
         };
         let batch = py.detach(|| windows.to_windows()).infer_error()?;
-        Ok(PyArrowType(batch))
+        batch_to_pyarrow(batch, py)
     }
 }

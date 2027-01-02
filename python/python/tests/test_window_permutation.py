@@ -5,6 +5,9 @@
 
 import contextlib
 import pickle
+import subprocess
+import sys
+import textwrap
 
 import lancedb
 import numpy as np
@@ -225,6 +228,58 @@ def test_binary_blob_and_bfloat16_columns(tmp_path):
     tensor = halves.__getitems__([2, 0])["half"]
     assert tensor.dtype == torch.bfloat16
     assert tensor.tolist() == [[3.0, 4.0], [1.0, 2.0]]
+
+
+def test_registered_extension_without_serialized_metadata(tmp_path):
+    """PyArrow 16 crashes on these fields, so read them in another process."""
+    script = textwrap.dedent(
+        """\
+        import sys
+
+        import lancedb
+        import pyarrow as pa
+        from lancedb.permutation import Permutation, WindowBatch, permutation_builder
+
+        class Tag(pa.ExtensionType):
+            def __init__(self):
+                super().__init__(pa.binary(2), "example.tag")
+
+            def __arrow_ext_serialize__(self):
+                return b""
+
+            @classmethod
+            def __arrow_ext_deserialize__(cls, storage_type, serialized):
+                return cls()
+
+        pa.register_extension_type(Tag())
+        tag = pa.field(
+            "tag", pa.binary(2), metadata={"ARROW:extension:name": "example.tag"}
+        )
+        schema = pa.schema([tag, pa.field("info", pa.struct([tag]))])
+        data = [{"tag": v, "info": {"tag": v}} for v in (b"ab", b"cd")]
+        rows = pa.RecordBatch.from_pylist(data, schema=schema)
+        table = lancedb.connect(sys.argv[1]).create_table("tags", rows)
+        plan = permutation_builder(table).windows(2).execute()
+        windows = Permutation.from_tables(table, plan).with_format("arrow")
+        shared = windows.with_shared_rows().take_offsets([0])
+        assert shared.rows.schema.field("tag").type == Tag()
+        for batch in (
+            windows.take_offsets([0]), WindowBatch(rows, shared.indices).assemble()
+        ):
+            assert batch.num_rows == 1
+            assert batch["tag"].type.value_type == Tag()
+        rows = Permutation.identity(table).with_format("arrow").take_range(0, 2)
+        assert rows.schema.field("tag").type == Tag()
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_skip_and_take_count_windows(frames):

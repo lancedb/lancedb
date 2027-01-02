@@ -4,11 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::runtime::future_into_py;
-use arrow::{
-    datatypes::Schema,
-    pyarrow::{IntoPyArrow, Table as PyArrowTable},
-};
+use crate::{arrow::table_to_pyarrow, runtime::future_into_py};
+use arrow::{datatypes::Schema, pyarrow::Table as PyArrowTable};
 use lancedb::job::{
     FunctionProfile, FunctionProfileKind, FunctionProfileOptions, FunctionProfileWaitOptions,
     JobEventsRequest,
@@ -321,7 +318,7 @@ impl Job {
                     .unwrap_or_else(|| Arc::new(Schema::empty()));
                 let table = PyArrowTable::try_new(batches, schema)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                table.into_pyarrow(py).map(|table| table.unbind())
+                table_to_pyarrow(table, py).map(Bound::unbind)
             })
         })
     }

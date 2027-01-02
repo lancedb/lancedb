@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::{
+    arrow::schema_to_pyarrow,
     error::PythonErrorExt,
     namespace::{create_namespace_storage_options_provider, extract_namespace_arc},
     runtime::future_into_py,
@@ -17,7 +18,7 @@ use arrow::{
     array::RecordBatch,
     datatypes::Schema,
     ffi_stream::ArrowArrayStreamReader,
-    pyarrow::{FromPyArrow, PyArrowType, ToPyArrow},
+    pyarrow::{FromPyArrow, PyArrowType},
 };
 use lancedb::{
     BasePath,
@@ -356,7 +357,7 @@ type PyViewDescription = (String, Vec<String>, String, String, Vec<String>, Py<P
 /// have to be kept in step with the Rust struct.
 fn view_description_to_py(view: lancedb::view::ViewDescription) -> PyResult<PyViewDescription> {
     Python::attach(|py| {
-        let schema = view.schema.to_pyarrow(py)?.unbind();
+        let schema = schema_to_pyarrow(&view.schema, py)?.unbind();
         Ok((
             view.name,
             view.namespace_path,

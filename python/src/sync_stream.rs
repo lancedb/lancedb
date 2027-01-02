@@ -17,12 +17,12 @@
 use std::sync::Mutex;
 
 use arrow::datatypes::SchemaRef;
-use arrow::pyarrow::{IntoPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use lancedb::arrow::SendableRecordBatchStream;
-use pyo3::{Py, PyAny, PyRef, PyResult, Python, pyclass, pymethods};
+use pyo3::{Bound, Py, PyAny, PyRef, PyResult, Python, pyclass, pymethods};
 
+use crate::arrow::{batch_to_pyarrow, schema_to_pyarrow};
 use crate::error::PythonErrorExt;
 use crate::runtime::block_on_interruptible;
 
@@ -115,10 +115,7 @@ impl SyncRecordBatchStream {
 impl SyncRecordBatchStream {
     #[getter]
     pub fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        (*self.schema)
-            .clone()
-            .into_pyarrow(py)
-            .map(|obj| obj.unbind())
+        schema_to_pyarrow(&self.schema, py).map(Bound::unbind)
     }
 
     fn __iter__(self_: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -130,7 +127,7 @@ impl SyncRecordBatchStream {
         let Some(batch) = batch else {
             return Ok(None);
         };
-        let batch = match batch.to_pyarrow(py) {
+        let batch = match batch_to_pyarrow(batch, py) {
             Ok(batch) => batch,
             Err(error) => {
                 self.release();
