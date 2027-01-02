@@ -126,7 +126,7 @@ pub fn validate_table_name(name: &str) -> Result<()> {
     {
         return Err(Error::InvalidTableName {
             name: sanitize(name),
-            reason: "Only alphanumeric characters, dashes, underscores, and \
+            reason: "Only ASCII alphanumeric characters, dashes, underscores, and \
                 periods are allowed in table names."
                 .to_string(),
         });
@@ -134,7 +134,7 @@ pub fn validate_table_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate that an input string contains alphanumerics, or dashes, underscores, and periods.
+/// Validate that an input string contains ASCII alphanumerics, or dashes, underscores, and periods.
 fn validate_view_or_namespace_or_secret(input: &str, kind: &str, max_len: usize) -> Result<()> {
     if input.is_empty() || input == "." || input == ".." {
         return Err(Error::InvalidInput {
@@ -157,7 +157,7 @@ fn validate_view_or_namespace_or_secret(input: &str, kind: &str, max_len: usize)
     {
         return Err(Error::InvalidInput {
             message: format!(
-                "Invalid {} '{}': only alphanumeric characters, \
+                "Invalid {} '{}': only ASCII alphanumeric characters, \
                          dashes, underscores, and periods are allowed.",
                 kind,
                 sanitize(input)
@@ -246,7 +246,7 @@ pub fn validate_function_name(name: &str) -> Result<()> {
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(Error::InvalidInput {
             message: format!(
-                "Invalid function name '{}': only alphanumeric \
+                "Invalid function name '{}': only ASCII alphanumeric \
                               characters and underscores are allowed.",
                 sanitize(name)
             ),
@@ -272,7 +272,7 @@ pub fn validate_database_name(name: &str) -> Result<()> {
     {
         return Err(Error::InvalidInput {
             message: format!(
-                "Invalid database name '{}': only alphanumeric characters, dashes, \
+                "Invalid database name '{}': only ASCII alphanumeric characters, dashes, \
                               underscores, periods, and slashes are allowed.",
                 sanitize(name)
             ),
@@ -1238,6 +1238,23 @@ mod tests {
             err.contains("underscores, and periods are allowed"),
             "unexpected message: {err}"
         );
+    }
+
+    #[test]
+    fn test_validate_name_messages_mention_ascii() {
+        // "öğrenci" has only letters, so the message has to say that they must be ASCII.
+        for result in [
+            validate_table_name("öğrenci"),
+            validate_namespace_component("öğrenci"),
+            validate_function_name("öğrenci"),
+            validate_database_name("öğrenci"),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("nly ASCII alphanumeric characters"),
+                "unexpected message: {err}"
+            );
+        }
     }
 
     #[test]
