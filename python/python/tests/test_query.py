@@ -1966,7 +1966,7 @@ def test_query_builder_with_filter(table):
 
 
 @pytest.mark.parametrize("query_type", ["vector", "hybrid"])
-@pytest.mark.parametrize("nprobes", [0, -1])
+@pytest.mark.parametrize("nprobes", [0, -1, float("nan"), True, False])
 def test_nprobes_nonpositive_sync(table, query_type, nprobes):
     if query_type == "hybrid":
         query = table.search(query_type="hybrid").vector([0, 0]).text("a")
@@ -2021,14 +2021,15 @@ def test_multiple_nprobes_calls_works_sync(table):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hybrid", [False, True])
-async def test_nprobes_zero_async(table_async: AsyncTable, hybrid):
+@pytest.mark.parametrize("nprobes", [0, float("nan"), True, False])
+async def test_nprobes_zero_async(table_async: AsyncTable, hybrid, nprobes):
     query = table_async.query().nearest_to([0, 0])
     if hybrid:
         query = query.nearest_to_text("dog")
     with pytest.raises(
         ValueError, match="^Invalid input, nprobes must be greater than 0$"
     ):
-        query.nprobes(0)
+        query.nprobes(nprobes)
 
 
 @pytest.mark.asyncio
