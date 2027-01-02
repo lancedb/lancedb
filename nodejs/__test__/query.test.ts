@@ -20,12 +20,14 @@ import {
   Float32,
   Int32,
   Int64,
+  type IntoVector,
   List,
   Schema,
   Struct,
   Utf8,
   makeArrowTable,
   tableToIPC,
+  vectorFromArray,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, getRegistry } from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
@@ -557,7 +559,7 @@ describe("vectorSearch with promised additional vectors", () => {
     },
   );
 
-  it("ignores edits to a vector added to a text search", async () => {
+  it("captures typed and Arrow vectors added to a deferred text search", async () => {
     class FirstRowEmbedding extends EmbeddingFunction<string> {
       ndims = () => 2;
       embeddingDataType = () => new Float32();
@@ -582,14 +584,30 @@ describe("vectorSearch with promised additional vectors", () => {
           },
         },
       );
+      const search = (vector: IntoVector) =>
+        (embedded.search("a", "vector") as VectorQuery)
+          .addQueryVector(vector)
+          .limit(1);
       const vector = new Float32Array([3, 4]);
-      const query = (embedded.search("a", "vector") as VectorQuery)
-        .addQueryVector(vector)
-        .limit(1);
+      const arrow = vectorFromArray([3, 4], new Float32());
+      const query = search(vector);
+      const arrowQuery = search(arrow as unknown as IntoVector);
       vector.set([1, 2]);
+      arrow.set(0, 1);
+      arrow.set(1, 2);
 
-      const hits = await query.toArray();
-      expect(hits.find((r) => r.query_index === 1).id).toBe(2);
+      for (const captured of [query, arrowQuery]) {
+        const hits = await captured.toArray();
+        expect(hits.find((r) => r.query_index === 1).id).toBe(2);
+      }
+
+      const nullable = vectorFromArray([3, null], new Float32());
+      const invalid = search(nullable as unknown as IntoVector);
+      nullable.set(1, 4);
+      expect(nullable.get(1)).toBe(4);
+      await expect(invalid.toArray()).rejects.toThrow(
+        new TypeError("Query vector component at index 1 must be a number"),
+      );
     } finally {
       getRegistry().reset();
     }
@@ -633,6 +651,51 @@ describe("vectorSearch with vectors read back from a query", () => {
       ]),
     });
   });
+
+  it.each([
+    ["vectorSearch", (vector: IntoVector) => single.vectorSearch(vector)],
+    ["search", (vector: IntoVector) => single.search(vector)],
+    ["nearestTo", (vector: IntoVector) => single.query().nearestTo(vector)],
+    [
+      "nearestTo with a promised vector",
+      (vector: IntoVector) => single.query().nearestTo(Promise.resolve(vector)),
+    ],
+  ])("%s rejects null components in flat Arrow vectors", async (_, query) => {
+    const search = async (component: number | null) => {
+      const vector = vectorFromArray([1, component], new Float32());
+      return query(vector as unknown as IntoVector)
+        .limit(1)
+        .toArray();
+    };
+
+    await expect(search(0)).resolves.toMatchObject([{ id: 1, _distance: 0 }]);
+    await expect(search(null)).rejects.toThrow(
+      new TypeError("Query vector component at index 1 must be a number"),
+    );
+  });
+
+  it.each([false, true])(
+    "rejects null components in an additional flat Arrow vector (promised: %s)",
+    async (promised) => {
+      const search = async (component: number | null) => {
+        const vector = vectorFromArray([1, component], new Float32());
+        const additional = vector as unknown as IntoVector;
+        const rows = await single
+          .vectorSearch([
+            [0, 1],
+            promised ? Promise.resolve(additional) : additional,
+          ])
+          .limit(1)
+          .toArray();
+        return rows.filter((row) => row.query_index === 1);
+      };
+
+      await expect(search(0)).resolves.toMatchObject([{ id: 1, _distance: 0 }]);
+      await expect(search(null)).rejects.toThrow(
+        new TypeError("Query vector component at index 1 must be a number"),
+      );
+    },
+  );
 
   // biome-ignore lint/suspicious/noExplicitAny: rows of `toArray` are untyped
   const readVectors = async (table: Table): Promise<any[]> => {
