@@ -415,3 +415,26 @@ async fn browser_process_helper() {
         .error_for_status()
         .unwrap();
 }
+
+#[tokio::test]
+async fn managed_oidc_rejects_blank_issuer_url_and_scopes() {
+    let fixture = Provider::start(OidcFlow::ClientCredentials, 3600).await;
+    let cache = fixture.dir.path().join("cache");
+
+    for blank in ["", "   "] {
+        let mut config = fixture.config.clone();
+        config.issuer_url = blank.into();
+        let err = ManagedOidc::new(config, cache.clone()).unwrap_err();
+        assert!(err.to_string().contains("issuer_url"));
+
+        let mut config = fixture.config.clone();
+        config.scopes = vec![blank.into()];
+        let err = ManagedOidc::new(config, cache.clone()).unwrap_err();
+        assert!(err.to_string().contains("OIDC scopes"));
+
+        let mut config = fixture.config.clone();
+        config.scopes = vec!["openid".into(), blank.into()];
+        let err = ManagedOidc::new(config, cache.clone()).unwrap_err();
+        assert!(err.to_string().contains("OIDC scopes"));
+    }
+}

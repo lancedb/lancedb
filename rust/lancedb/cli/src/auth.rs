@@ -195,12 +195,20 @@ impl ManagedOidc {
 
     fn new(config: OidcConfig, cache_dir: PathBuf) -> Result<Self> {
         ensure!(
+            !config.issuer_url.trim().is_empty(),
+            "OIDC issuer_url cannot be empty"
+        );
+        ensure!(
             !config.client_id.trim().is_empty(),
             "OIDC client_id cannot be empty"
         );
         ensure!(
             !config.scopes.is_empty(),
             "OIDC scopes must contain at least one scope"
+        );
+        ensure!(
+            config.scopes.iter().all(|scope| !scope.trim().is_empty()),
+            "OIDC scopes cannot contain empty values"
         );
         ensure!(
             config.flow == OidcFlow::AuthorizationCode
