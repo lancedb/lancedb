@@ -85,8 +85,10 @@ def is_video_path(path: Path) -> bool:
 
 def _encode_pil_image(image: "PIL.Image.Image") -> dict[str, str]:
     """Encode a PIL image as a base64 RGB JPEG payload without closing the input."""
+    ImageOps = attempt_import_or_raise("PIL.ImageOps", "pillow")
     converted = image.convert("RGB")
     try:
+        ImageOps.exif_transpose(converted, in_place=True)
         with BytesIO() as buffered:
             converted.save(buffered, format="JPEG")
             img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
