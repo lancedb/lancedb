@@ -34,13 +34,51 @@ use lance_datafusion::{
 
 pub use datafusion_expr::lit;
 
+/// Returns the dotted path of a bare column or chained struct field reference
+/// (as built by [`col`]), or `None` for any other expression.
+pub fn column_path(expr: &DfExpr) -> Option<String> {
+    match expr {
+        DfExpr::Column(column) if column.relation.is_none() => Some(column.name.clone()),
+        DfExpr::ScalarFunction(call) if call.func.name() == "get_field" && call.args.len() == 2 => {
+            let parent = column_path(&call.args[0])?;
+            match &call.args[1] {
+                DfExpr::Literal(datafusion_common::ScalarValue::Utf8(Some(field)), _) => {
+                    if field.contains('.') || field.contains('`') {
+                        Some(format!("{parent}.`{}`", field.replace('`', "``")))
+                    } else {
+                        Some(format!("{parent}.{field}"))
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Create a column reference expression, preserving the name exactly as given.
 ///
 /// Unlike DataFusion's built-in [`col`][datafusion_expr::col], this function
 /// does **not** normalise the identifier to lower-case, so
 /// `col("firstName")` correctly references a field named `firstName`.
+///
+/// A name containing `.` is read as a path into nested struct fields, as in
+/// `col("metadata.page")`. Use backticks for a field whose name contains a
+/// dot, as in ``col("parent.`leaf.name`")``.
 pub fn col(name: impl Into<String>) -> DfExpr {
     use datafusion_common::Column;
+    let name = name.into();
+    if name.contains('.')
+        && let Ok(segments) = lance_core::datatypes::parse_field_path(&name)
+        && segments.len() > 1
+    {
+        let mut segments = segments.into_iter();
+        let mut expr = DfExpr::Column(Column::new_unqualified(segments.next().unwrap()));
+        for segment in segments {
+            expr = datafusion_functions::core::expr_fn::get_field(expr, segment);
+        }
+        return expr;
+    }
     DfExpr::Column(Column::new_unqualified(name))
 }
 
@@ -788,5 +826,56 @@ mod tests {
         let expr = lhs.and(rhs);
         let sql = expr_to_sql_string(&expr).unwrap();
         assert_eq!(sql, "((a = X'01') AND (b = X'0203'))");
+    }
+
+    #[test]
+    fn test_col_dotted_field_path_sql() {
+        use datafusion_common::{Column, ScalarValue};
+
+        assert_eq!(
+            expr_to_sql_string(&col("metadata.page").gt(lit(5))).unwrap(),
+            "(get_field(`metadata`, 'page') > 5)"
+        );
+        assert_eq!(
+            expr_to_sql_string(&col("metadata.In.k").eq(lit(2))).unwrap(),
+            "(get_field(get_field(`metadata`, 'In'), 'k') = 2)"
+        );
+        assert_eq!(
+            expr_to_sql_string(&col("MetaData.userId")).unwrap(),
+            "get_field(`MetaData`, 'userId')"
+        );
+        assert_eq!(
+            expr_to_sql_string(&col("parent.`leaf.name`")).unwrap(),
+            "get_field(parent, 'leaf.name')"
+        );
+        assert_eq!(
+            expr_to_sql_string(
+                &col("parent.`a``b'c`").eq(lit(ScalarValue::Binary(Some(vec![0x01]))))
+            )
+            .unwrap(),
+            "(get_field(parent, 'a`b''c') = X'01')"
+        );
+        assert_eq!(
+            expr_to_sql_string(&col("metadata.page").eq(lit("page"))).unwrap(),
+            "(get_field(`metadata`, 'page') = 'page')"
+        );
+
+        // Single-segment and malformed paths stay plain column references without panicking.
+        for name in ["odd`'name", "\\``", "a..b", "", ".", "firstName"] {
+            assert_eq!(col(name), DfExpr::Column(Column::new_unqualified(name)));
+        }
+    }
+
+    #[test]
+    fn test_column_path_round_trips_col() {
+        for name in [
+            "firstName",
+            "metadata.page",
+            "metadata.In.k",
+            "parent.`leaf.name`",
+        ] {
+            assert_eq!(column_path(&col(name)).as_deref(), Some(name));
+        }
+        assert_eq!(column_path(&col("a").gt(lit(1))), None);
     }
 }

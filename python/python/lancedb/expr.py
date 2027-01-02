@@ -390,13 +390,22 @@ def col(name: str) -> Expr:
     Parameters
     ----------
     name:
-        The column name.
+        The column name. A name containing ``.`` is read as a path into nested
+        struct fields, so ``col("metadata.page")`` refers to the ``page`` field
+        of the ``metadata`` struct. Wrap a segment in backticks when the field
+        name itself contains a dot, as in ``col("parent.`leaf.name`")``.
 
     Examples
     --------
     >>> from lancedb.expr import col, lit
     >>> col("age") > lit(18)
     Expr((age > 18))
+
+    Nested struct fields use a dotted path, with backticks around any segment
+    whose name contains a dot:
+
+    >>> nested = col("metadata.page") > lit(3)
+    >>> dotted_leaf = col("parent.`leaf.name`") == lit("x")
     """
     return Expr(expr_col(name), column_path=name)
 

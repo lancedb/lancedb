@@ -165,10 +165,7 @@ impl PyExpr {
 
     /// Return the referenced column name for a bare column expression.
     fn column_name(&self) -> Option<String> {
-        match &self.0 {
-            DfExpr::Column(column) if column.relation.is_none() => Some(column.name.clone()),
-            _ => None,
-        }
+        lancedb::expr::column_path(&self.0)
     }
 
     /// Render the expression as a SQL string (useful for debugging).

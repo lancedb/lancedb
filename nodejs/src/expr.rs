@@ -182,10 +182,7 @@ impl Expr {
     /// The column name when this is a bare column reference, otherwise null.
     #[napi]
     pub fn column_name(&self) -> Option<String> {
-        match &self.inner {
-            DfExpr::Column(column) if column.relation.is_none() => Some(column.name.clone()),
-            _ => None,
-        }
+        lancedb::expr::column_path(&self.inner)
     }
 
     #[napi]
