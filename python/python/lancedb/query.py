@@ -107,6 +107,7 @@ if TYPE_CHECKING:
 
     import PIL
     import polars as pl
+    from pydantic.fields import FieldInfo
 
     from ._lancedb import FTSQuery as LanceFTSQuery
     from ._lancedb import HybridQuery as LanceHybridQuery
@@ -228,7 +229,11 @@ def _top_level_alias_key(alias: Any) -> str | None:
     return None
 
 
-def _alias_choices(alias: Any) -> tuple[Any, ...]:
+def _alias_choices(field: FieldInfo) -> tuple[Any, ...]:
+    # An empty string is a valid input key and takes precedence over alias.
+    alias = field.validation_alias
+    if alias is None:
+        alias = field.alias
     return (
         tuple(alias.choices) if isinstance(alias, pydantic.AliasChoices) else (alias,)
     )
@@ -327,7 +332,7 @@ def _unread_generated_columns(model: type[T], columns: List[str]) -> set[str]:
         read.update(
             _top_level_alias_key(alias)
             for field in model.model_fields.values()
-            for alias in _alias_choices(field.validation_alias or field.alias)
+            for alias in _alias_choices(field)
         )
     return (_GENERATED_COLUMNS & set(columns)) - read
 
@@ -348,8 +353,7 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
         return [model(**row) for row in rows]
 
     aliases = {
-        name: _alias_choices(field.validation_alias or field.alias)
-        for name, field in model.model_fields.items()
+        name: _alias_choices(field) for name, field in model.model_fields.items()
     }
     # Every top-level key some field reads, including the first step of an
     # AliasPath and each choice of an AliasChoices.
