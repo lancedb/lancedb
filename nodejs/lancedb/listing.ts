@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDate, isMap, isRegExp, isSet } from "node:util/types";
+import {
+  isAnyArrayBuffer,
+  isBoxedPrimitive,
+  isDate,
+  isMap,
+  isNativeError,
+  isPromise,
+  isRegExp,
+  isSet,
+} from "node:util/types";
 import { bindErrorTranslator } from "./errors";
 
 /** Pagination controls for lazy resource listings. */
@@ -17,8 +26,13 @@ function isListingOptionsObject(value: unknown): value is ListingOptions {
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value) &&
+    !ArrayBuffer.isView(value) &&
+    !isAnyArrayBuffer(value) &&
+    !isBoxedPrimitive(value) &&
     !isDate(value) &&
     !isMap(value) &&
+    !isNativeError(value) &&
+    !isPromise(value) &&
     !isSet(value) &&
     !isRegExp(value)
   );
@@ -41,6 +55,9 @@ export function validateListingOptions(
     );
   }
   const pageToken = options?.pageToken;
+  if (pageToken !== undefined && typeof pageToken !== "string") {
+    throw new Error("Listing page token must be a string");
+  }
   const normalized: ListingOptions = {};
   if (pageToken !== undefined) {
     normalized.pageToken = pageToken;
