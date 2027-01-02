@@ -1652,6 +1652,9 @@ class Permutation:
 
         The permutation pins that version at construction and keeps it across
         table writes and worker restarts.
+
+        For an RTE-enabled table, it reads the published base rows of that
+        version. Pending WAL writes are not included.
         """
         return Permutation.from_tables(table, None, None)
 
