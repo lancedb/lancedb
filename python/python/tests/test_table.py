@@ -39,7 +39,7 @@ from lancedb.embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistr
 from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
-from lancedb.table import LanceTable
+from lancedb.table import LanceTable, _iterator_to_reader
 from pydantic import BaseModel, field_serializer
 
 
@@ -1130,6 +1130,109 @@ def _write_rows(db: DBConnection, operation: str, schema: pa.Schema, rows):
     else:
         table.add(iter([rows[1:], rows[:1]]))
     return table
+
+
+@pytest.mark.parametrize("operation", ["create", "add", "bad_vectors", "merge"])
+@pytest.mark.parametrize(
+    ("data_type", "first", "second"),
+    [
+        (pa.float64(), 1, 1.5),
+        (pa.uint64(), 1, 2**64 - 1),
+        (pa.int64(), True, 5),
+        (pa.decimal128(20, 6), Decimal("1.5"), Decimal("1.123456")),
+        (pa.decimal128(20, 6), 1, Decimal("1.5")),
+        (pa.timestamp("us"), date(2020, 1, 1), datetime(2020, 1, 2, 3, 4)),
+        (pa.list_(pa.float32(), 2), [1, 0], [0.5, 0.25]),
+        (pa.struct([("a", pa.float64())]), {"a": 1}, {"a": 1.5}),
+        (pa.map_(pa.string(), pa.float64()), [("k", 1)], [("k", 1.5)]),
+    ],
+    ids=str,
+)
+def test_iterator_with_narrower_type_in_first_batch(
+    mem_db: DBConnection, operation, data_type, first, second
+):
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+
+    table = _write_rows(
+        mem_db,
+        operation,
+        schema,
+        iter([[{"id": 0, "value": first}], [{"id": 1, "value": second}]]),
+    )
+
+    if type(first) is date:
+        first = datetime(first.year, first.month, first.day)
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == [first, second]
+
+
+@pytest.mark.parametrize(
+    ("data_type", "first", "second", "stored"),
+    [
+        (pa.float64(), 1, 2**53 + 1, 2.0**53),
+        (pa.float32(), 1, 2**24 + 1, 2.0**24),
+        (pa.list_(pa.float64()), [1], [2**53 + 1], [2.0**53]),
+        (pa.list_(pa.float32(), 2), [1, 0], [2**24 + 1, 0], [2.0**24, 0]),
+        (pa.struct([("a", pa.float64())]), {"a": 1}, {"a": 2**53 + 1}, {"a": 2.0**53}),
+    ],
+    ids=str,
+)
+def test_iterator_with_integers_that_floats_round(
+    mem_db: DBConnection, data_type, first, second, stored
+):
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+
+    def batches():
+        return iter([[{"id": 0, "value": first}], [{"id": 1, "value": second}]])
+
+    table = mem_db.create_table("added", schema=schema)
+    table.add(batches())
+
+    assert table.to_arrow()["value"].to_pylist() == [first, stored]
+    # Only add rounds them, with or without an iterator.
+    with pytest.raises((RuntimeError, ValueError), match="not in range"):
+        mem_db.create_table("created", batches(), schema=schema)
+
+
+def test_add_iterator_keeps_dates_at_local_midnight(mem_db: DBConnection):
+    schema = pa.schema([("time", pa.timestamp("us", "Asia/Kolkata"))])
+    days = [date(2025, 1, 1), date(2025, 1, 2)]
+    expected = mem_db.create_table("rows", schema=schema)
+    expected.add([{"time": day} for day in days])
+    table = mem_db.create_table("batches", schema=schema)
+
+    table.add(iter([[{"time": day}] for day in days]))
+
+    assert table.to_arrow() == expected.to_arrow()
+
+
+def test_iterator_reads_wider_types_from_nested_reader_lazily():
+    source = pa.schema([("x", pa.int32())])
+    read = []
+
+    def batches():
+        for i in range(5):
+            read.append(i)
+            yield pa.record_batch([pa.array([i], pa.int32())], schema=source)
+
+    nested = pa.RecordBatchReader.from_batches(source, batches())
+    schema = pa.schema([("x", pa.int64())])
+    reader = _iterator_to_reader(iter([nested]), schema=schema)
+
+    assert reader.schema == schema
+    assert len(read) <= 1
+    assert reader.read_all()["x"].to_pylist() == [0, 1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("operation", ["create", "add"])
+def test_iterator_with_wider_type_rejects_added_struct_child(
+    mem_db: DBConnection, operation
+):
+    data_type = pa.struct([("a", pa.float64()), ("b", pa.string())])
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    batches = [[{"id": 0, "value": {"a": 1}}], [{"id": 1, "value": {"a": 2, "b": "x"}}]]
+
+    with pytest.raises((RuntimeError, ValueError), match="not in the first batch"):
+        _write_rows(mem_db, operation, schema, iter(batches))
 
 
 @pytest.mark.parametrize(
