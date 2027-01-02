@@ -3231,15 +3231,25 @@ class StreamingDataset(IterableDataset):
                     plan_version = self._perm_table.version
                     plan_branch = self._perm_table.current_branch()
                 # _rank_splits assumes split ids are exactly 0..num_splits-1.
-                split_value_counts = (
-                    self._perm_table.to_arrow().column("split_id").value_counts()
+                counts_by_split: dict[int, int] = {}
+                batches = (
+                    self._perm_table.search()
+                    .select(["split_id"])
+                    .limit(None)
+                    .to_batches()
                 )
-                counts_by_split = dict(
-                    zip(
-                        split_value_counts.field("values").to_pylist(),
-                        split_value_counts.field("counts").to_pylist(),
+                for batch in batches:
+                    split_value_counts = pc.value_counts(batch.column("split_id"))
+                    split_ids = cast(
+                        list[int], split_value_counts.field("values").to_pylist()
                     )
-                )
+                    counts = cast(
+                        list[int], split_value_counts.field("counts").to_pylist()
+                    )
+                    for split_id, count in zip(split_ids, counts):
+                        counts_by_split[split_id] = (
+                            counts_by_split.get(split_id, 0) + count
+                        )
                 expected_splits = set(range(num_splits))
                 if set(counts_by_split) != expected_splits:
                     raise ValueError(
