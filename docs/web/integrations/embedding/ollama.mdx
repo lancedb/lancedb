@@ -27,3 +27,53 @@ one-dimensional NumPy string array. Both inputs are sent to Ollama in one batch.
     {PyEmbeddingOllamaUsage}
   </CodeBlock>
 </CodeGroup>
+
+{/*
+Draft for the Node.js Ollama embedding provider release.
+
+## TypeScript {#typescript}
+
+The Python and TypeScript SDKs include a built-in Ollama provider. The Rust SDK
+doesn't have one.
+
+Pull the model on the Ollama server before running the example:
+`ollama pull nomic-embed-text`.
+
+```typescript
+import { connect, embedding } from "@lancedb/lancedb";
+import { Utf8 } from "apache-arrow";
+
+const ollama = embedding.getRegistry().get("ollama")!.create({
+  model: "nomic-embed-text",
+});
+const schema = embedding.LanceSchema({
+  text: ollama.sourceField(new Utf8()),
+  vector: ollama.vectorField(),
+});
+
+const db = await connect("./ollama-demo");
+const table = await db.createTable(
+  "docs",
+  [{ text: "Cats sleep most of the day." }, { text: "Rust is a language." }],
+  { schema, mode: "overwrite" },
+);
+const results = await table.search("pets").limit(1).toArray();
+```
+
+| Option       | Type                 | Default                  | Description |
+|--------------|----------------------|--------------------------|-------------|
+| `model`      | `string`             | `nomic-embed-text`       | The name of the model. |
+| `host`       | `string`             | `OLLAMA_HOST`, or `http://localhost:11434` | The Ollama host to connect to. When unset, the `OLLAMA_HOST` environment variable is used, or `http://localhost:11434` if it is not set. |
+| `dimensions` | `number`             | The model's size         | Shortens embeddings to this size. It can't be larger than the model's own size. |
+| `options`    | `object`             | None                     | Model parameters, such as `{ num_ctx: 4096 }`. |
+| `keepAlive`  | `string` or `number` | The server's setting     | How long the model stays loaded after a request, such as `"10m"` or a number of seconds. |
+
+LanceDB knows the vector size of `nomic-embed-text`, `mxbai-embed-large`, `bge-m3`
+and `all-minilm`. For another model, pass its size to the vector field, such as
+`ollama.vectorField({ dims: 1024 })`.
+
+LanceDB stores a null vector for rows whose text is null or empty.
+
+Node.js rejects Python Ollama table metadata with options such as `name` or
+`keep_alive`. Use the Python SDK for automatic embeddings on those tables.
+*/}

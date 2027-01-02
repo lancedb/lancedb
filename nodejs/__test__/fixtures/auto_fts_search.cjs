@@ -10,7 +10,7 @@ async function main() {
   assert.equal(typeof embedding.getRegistry, "function");
   assert.equal(getRegistry().length(), 0);
   assert.equal(embedding.getRegistry(), getRegistry());
-  assert.equal(getRegistry().length(), 3);
+  assert.equal(getRegistry().length(), 4);
 
   const dir = tmp.dirSync({ unsafeCleanup: true });
   let db;

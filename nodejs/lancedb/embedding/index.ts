@@ -11,6 +11,7 @@ import {
   registerBuiltIn,
 } from "./registry";
 
+type OllamaModule = typeof import("./ollama");
 type OpenAIModule = typeof import("./openai");
 type TransformersModule = typeof import("./transformers");
 type VoyageAIModule = typeof import("./voyageai");
@@ -55,6 +56,10 @@ function initializeBuiltInProviders() {
     const { VoyageAIEmbeddingFunction } =
       require("./voyageai") as VoyageAIModule;
     registerBuiltIn("voyageai", VoyageAIEmbeddingFunction);
+  }
+  if (!registry.get("ollama")) {
+    const { OllamaEmbeddingFunction } = require("./ollama") as OllamaModule;
+    registerBuiltIn("ollama", OllamaEmbeddingFunction);
   }
 }
 
