@@ -517,6 +517,7 @@ impl Index {
         m: Option<u32>,
         ef_construction: Option<u32>,
         target_partition_size: Option<u32>,
+        num_bits: Option<u32>,
     ) -> napi::Result<Self> {
         let mut hnsw_pq_builder = IvfHnswPqIndexBuilder::default();
         if let Some(distance_type) = distance_type {
@@ -531,6 +532,9 @@ impl Index {
         }
         if let Some(num_sub_vectors) = num_sub_vectors {
             hnsw_pq_builder = hnsw_pq_builder.num_sub_vectors(num_sub_vectors);
+        }
+        if let Some(num_bits) = num_bits {
+            hnsw_pq_builder = hnsw_pq_builder.num_bits(num_bits);
         }
         if let Some(max_iterations) = max_iterations {
             hnsw_pq_builder = hnsw_pq_builder.max_iterations(max_iterations);
