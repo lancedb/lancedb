@@ -484,6 +484,10 @@ those bounds apply to the combined document distance returned in `_distance`.
 Choose cutoffs from unbounded query results so the cutoffs reflect the document
 scores for your embeddings and index.
 
+Direct Enterprise queries require finite distance bounds. To leave either side
+unbounded, replace positive or negative infinity with `None` in Rust and Python
+or `undefined` in TypeScript.
+
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
 {SearchDistanceRange}
