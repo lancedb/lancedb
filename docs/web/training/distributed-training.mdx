@@ -164,6 +164,46 @@ trainer.train()
 ```
 </CodeGroup>
 
+## Reading a packed plan {#packed-plans}
+
+A packed plan fixes every batch ahead of time: which rows each data-parallel copy of the model, or *slot*, trains on
+at each step. It is a table with one row for each slot and step, with the columns `slot`, `step` and `row_id` (the
+batch's row ids, in training order), and `split_id` when the plan has several splits. Its schema metadata gives
+`num_slots`, and `num_steps`, or `split_steps` for a plan with splits, and it can record the `base_version` of the
+table the row ids refer to.
+
+`PackedPlanDataset` reads the batches of one rank in step order. Rank `r` of `world_size` W owns the slots from
+`r * num_slots / W` to `(r + 1) * num_slots / W - 1`, so W must divide the number of slots, and at each step it gets
+one batch for each of its slots. The batches are the same at every world size. The plan is read a block of steps at a
+time, in one query for all of the rank's slots, and each batch's rows are fetched by row id. For a large plan, create
+scalar indexes on its `step` and `slot` columns so that these queries do not scan the whole plan. Both tables can be
+Embedded or Enterprise tables, and both are pinned to one version when the dataset is created, so later writes to
+either table do not change the batches.
+
+<CodeGroup>
+```py Python icon=Python
+from lancedb.packed_plan import PackedPlanDataset
+
+dataset = PackedPlanDataset(
+    table, plan, rank=rank, world_size=world_size, columns=["image", "label"]
+)
+if "data" in checkpoint:
+    dataset.load_state_dict(checkpoint["data"])
+for batch in dataset:
+    loss = train_step(batch.rows)
+    if batch.last_in_step:
+        optimizer.step()
+        checkpoint["data"] = dataset.state_dict()
+```
+</CodeGroup>
+
+`state_dict` records the next slot and step, so a run resumes exactly where it stopped. A position saved after a
+batch with `last_in_step` can be loaded at any world size; one saved in the middle of a step needs the same rank and
+world size. With DataLoader workers, pass `batch_size=None`, since each item is already a batch, and pass the last
+batch the training loop finished to `state_dict(after=batch)`, because the position then advances in the workers.
+Each worker reads only the plan rows of its own batches, so no plan row is read twice, whatever the number of
+workers. Use a DataLoader `collate_fn` to turn each batch's rows into tensors.
+
 ## Next steps {#next}
 
 <CardGroup cols={2}>

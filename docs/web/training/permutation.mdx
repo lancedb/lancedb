@@ -315,6 +315,11 @@ with access to the same storage can open it and use `Permutation.from_tables` to
 Only the plan destination must be embedded. The base table can be Embedded or Enterprise; an Enterprise base is
 pinned through the plan's recorded base branch and version.
 
+A plan that is already stored in an Enterprise table can be read as well: pass it to `Permutation.from_tables` or to
+`StreamingDataset` as `permutation_table`. It is pinned to its current version when opened, read in stored order, and
+reopened by reference in DataLoader workers, which read only the plan rows of their own splits. To read an earlier
+version, pass a handle checked out to it.
+
 <CodeGroup>
 ```py Python icon=Python
 from lancedb.permutation import Permutation, permutation_builder

@@ -28,6 +28,7 @@ from utils import (
     TableServer,
     assert_server_safe_row_id_requests,
     mock_remote_table,
+    mock_remote_tables,
 )
 
 
@@ -287,6 +288,132 @@ def test_persist_embedded_plan_for_remote_base(tmp_path):
         assert None in describe_versions
         assert 1 in describe_versions
         assert all(body.get("branch") is None for body in server.describe_bodies)
+
+
+def test_enterprise_plan_is_pinned_and_pickled_by_reference(tmp_path):
+    """A plan in an Enterprise table reads in stored order at its pinned version,
+    and a pickle reopens it by reference instead of copying its rows."""
+    import pickle
+
+    db = connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": range(20)}))
+    plan = (
+        permutation_builder(base)
+        .split_random(ratios=[0.5, 0.5], seed=3, split_names=["train", "test"])
+        .shuffle(seed=5)
+        .persist(db, "plan")
+        .execute()
+    )
+
+    def ids(permutation):
+        return [
+            row["id"]
+            for batch in permutation.iter(3, skip_last_batch=False)
+            for row in batch
+        ]
+
+    expected = ids(Permutation.from_tables(base, plan, "train"))
+    assert len(expected) == 10
+    pinned = plan.version
+
+    # The stand-in server answers scans in reverse storage order.
+    plan_server = TableServer(plan)
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+        permutation = Permutation.from_tables(remote_base, remote_plan, "train")
+        assert permutation._plan_version == pinned
+        assert ids(permutation) == expected
+        assert [row["id"] for row in permutation.__getitems__([3, 0, 3])] == [
+            expected[i] for i in [3, 0, 3]
+        ]
+
+        payload = pickle.dumps(permutation)
+        assert len(payload) < 16 * 1024, len(payload)
+        # A later version of the plan does not reach the pickled copy.
+        plan.delete("split_id = 0")
+        restored = pickle.loads(payload)
+        assert restored._plan_version == pinned
+        assert ids(restored) == expected
+
+    assert plan_server.query_bodies
+    for body in plan_server.query_bodies:
+        assert body.get("version") == pinned, body
+
+
+def test_enterprise_plan_keeps_memory_base_order(tmp_path):
+    """An Enterprise plan whose base is in memory travels with its rows when
+    pickled; they are read through the query API in stored order."""
+    import pickle
+
+    import lancedb
+
+    base = lancedb.connect("memory://").create_table("base", pa.table({"id": range(6)}))
+    plan = (
+        permutation_builder(base)
+        .shuffle(seed=7)
+        .persist(lancedb.connect(tmp_path), "plan")
+        .execute()
+    )
+
+    def ids(view):
+        return [
+            row["id"] for batch in view.iter(2, skip_last_batch=False) for row in batch
+        ]
+
+    # The stand-in server answers scans in reverse storage order.
+    with mock_remote_tables(TableServer(plan)) as (enterprise_plan,):
+        p = Permutation.from_tables(base, enterprise_plan)
+        assert ids(pickle.loads(pickle.dumps(p))) == ids(p)
+        splits = Permutations(base, enterprise_plan)
+        restored = pickle.loads(pickle.dumps(splits))
+        assert ids(restored[0]) == ids(splits[0])
+
+
+def test_enterprise_plan_at_an_earlier_rte_version_reads_the_base_table(tmp_path):
+    """A plan checked out to an earlier version of an Enterprise table with RTE
+    enabled is counted and read at that version from the base table only, which
+    is all Enterprise allows at a historical version."""
+    db = connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": range(20)}))
+    plan = (
+        permutation_builder(base)
+        .split_random(ratios=[0.5, 0.5], seed=3)
+        .shuffle(seed=5)
+        .persist(db, "plan")
+        .execute()
+    )
+    earlier = plan.version
+
+    def ids(permutation):
+        return [
+            row["id"]
+            for batch in permutation.iter(3, skip_last_batch=False)
+            for row in batch
+        ]
+
+    expected = ids(Permutation.from_tables(base, plan, 0))
+    # A later version the reader must not see.
+    plan.delete("split_id = 0")
+
+    plan_server = TableServer(plan)
+    plan_server.historical_rte = True
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+        remote_plan.checkout(earlier)
+        permutation = Permutation.from_tables(remote_base, remote_plan, 0)
+        assert permutation._plan_version == earlier
+        assert ids(permutation) == expected
+        assert ids(permutation.with_skip(2).with_take(4)) == expected[2:6]
+
+    bodies = plan_server.count_bodies + plan_server.query_bodies
+    assert plan_server.count_bodies and plan_server.query_bodies
+    for body in bodies:
+        assert body.get("version") == earlier, body
+        assert body.get("use_rte") is False, body
 
 
 def test_permutations_keep_split_names_and_rows_together(tmp_path):

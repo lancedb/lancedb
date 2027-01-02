@@ -6596,11 +6596,6 @@ def test_persisted_plan_validates_type_schema_splits_and_metadata(tmp_path):
     with pytest.raises(TypeError, match="LanceDB Table"):
         StreamingDataset(base, permutation_table=123, num_splits=2)
 
-    server = MockPermutationServer(num_rows=8)
-    with mock_remote_table(server) as remote:
-        with pytest.raises(NotImplementedError, match="Enterprise"):
-            StreamingDataset(base, permutation_table=remote, num_splits=2)
-
     # Unnamed 4-split plan (no split_names metadata) must reject num_splits=2.
     plan4 = (
         permutation_builder(base)
@@ -6808,6 +6803,137 @@ def test_persisted_plan_snapshot_pinned_against_overwrite_and_branch_checkout(tm
         base, permutation_table=db.open_table("splits"), num_splits=2
     )
     assert sorted(row["id"] for row in fresh) == list(range(16, 32))
+
+
+def test_persisted_plan_in_enterprise_table(tmp_path):
+    """A plan in an Enterprise table is pinned, reads in stored order, keeps one
+    identity however the server orders a scan, and reaches workers by reference."""
+    from lancedb.permutation import permutation_builder
+    from utils import TableServer, mock_remote_tables
+
+    db = lancedb.connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": list(range(24))}))
+    plan = (
+        permutation_builder(base)
+        .split_random(fixed=2, seed=SHUFFLE_SEED)
+        .persist(db, "plan")
+        .execute()
+    )
+    expected = [
+        [
+            row["id"]
+            for row in StreamingDataset(
+                base, permutation_table=plan, rank=rank, world_size=2
+            )
+        ]
+        for rank in range(2)
+    ]
+
+    # The stand-in server answers scans in reverse storage order.
+    plan_server = TableServer(plan)
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+
+        def dataset(rank):
+            return StreamingDataset(
+                remote_base, permutation_table=remote_plan, rank=rank, world_size=2
+            )
+
+        state = dataset(0).__getstate__()
+        assert "_perm_table" not in state
+        assert state["_perm_table_state"]["kind"] == "remote"
+        assert state["_perm_table_state"]["checkout_version"] == plan.version
+        for key in ("_worker_stats", "_untracked_worker_iteration", "_filled_count"):
+            del state[key]
+        restored = StreamingDataset.__new__(StreamingDataset)
+        restored.__setstate__(pickle.loads(pickle.dumps(state)))
+        assert restored._plan_version == plan.version
+        assert restored._perm_table._checkout_version == plan.version
+        # Spawned workers reopen the plan by reference and read their splits.
+        spawned = _drain_spawned_loader(dataset(0), batch_size=2, num_workers=1)
+        assert spawned == expected[0]
+
+        assert [[row["id"] for row in dataset(rank)] for rank in range(2)] == expected
+        first = dataset(0)
+        plan_server.scan_order = "ascending"
+        assert dataset(0)._perm_fingerprint == first._perm_fingerprint
+
+    assert plan_server.query_bodies
+    for body in plan_server.query_bodies:
+        assert body.get("version") == plan.version, body
+
+
+def test_enterprise_plan_with_memory_base_reaches_spawned_workers(tmp_path):
+    """An Enterprise plan whose base is in memory is sent to workers with its
+    rows, read through the query API in stored order, not with to_arrow()."""
+    from lancedb.permutation import permutation_builder
+    from utils import TableServer, mock_remote_tables
+
+    base = lancedb.connect("memory://").create_table(
+        "base", pa.table({"id": list(range(12))})
+    )
+    plan = (
+        permutation_builder(base)
+        .split_random(fixed=2, seed=SHUFFLE_SEED)
+        .persist(lancedb.connect(tmp_path), "plan")
+        .execute()
+    )
+    # The stand-in server answers scans in reverse storage order.
+    with mock_remote_tables(TableServer(plan)) as (enterprise_plan,):
+        dataset = StreamingDataset(
+            base, permutation_table=enterprise_plan, rank=0, world_size=2
+        )
+        expected = [row["id"] for row in dataset]
+        assert expected
+        spawned = _drain_spawned_loader(
+            StreamingDataset(
+                base, permutation_table=enterprise_plan, rank=0, world_size=2
+            ),
+            batch_size=2,
+            num_workers=1,
+        )
+        assert spawned == expected
+
+
+def test_persisted_plan_at_an_earlier_rte_version_reads_the_base_table(tmp_path):
+    """StreamingDataset reads a plan checked out to an earlier version of an
+    Enterprise table with RTE enabled from the base table only."""
+    from lancedb.permutation import permutation_builder
+    from utils import TableServer, mock_remote_tables
+
+    db = lancedb.connect(tmp_path)
+    base = db.create_table("base", pa.table({"id": list(range(24))}))
+    plan = (
+        permutation_builder(base)
+        .split_random(fixed=2, seed=SHUFFLE_SEED)
+        .persist(db, "plan")
+        .execute()
+    )
+    earlier = plan.version
+    expected = [
+        row["id"]
+        for row in StreamingDataset(base, permutation_table=plan, rank=0, world_size=2)
+    ]
+    plan.delete("split_id = 0")
+
+    plan_server = TableServer(plan)
+    plan_server.historical_rte = True
+    with mock_remote_tables(TableServer(base), plan_server) as (
+        remote_base,
+        remote_plan,
+    ):
+        remote_plan.checkout(earlier)
+        dataset = StreamingDataset(
+            remote_base, permutation_table=remote_plan, rank=0, world_size=2
+        )
+        assert [row["id"] for row in dataset] == expected
+
+    assert plan_server.query_bodies
+    for body in plan_server.count_bodies + plan_server.query_bodies:
+        assert body.get("version") == earlier, body
+        assert body.get("use_rte") is False, body
 
 
 def test_persisted_plan_pickle_reopens_by_reference_without_arrow_copy(tmp_path):
