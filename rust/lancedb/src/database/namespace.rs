@@ -1210,6 +1210,7 @@ mod tests {
     use super::*;
     use crate::connect_namespace;
     use crate::query::ExecutableQuery;
+    use crate::table::merge::MergeInsertWriteMode;
     use arrow_array::{Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
@@ -1240,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_merge_pushdown_rejects_runtime_env_before_any_request() {
+    async fn test_merge_pushdown_rejects_unsupported_options_before_any_request() {
         let dir = tempdir().unwrap();
         let namespace = Arc::new(
             lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
@@ -1282,7 +1283,17 @@ mod tests {
         );
         assert_eq!(namespace.retrieve_ops_metrics(), HashMap::new());
 
+        let mut unsupported = merge.clone();
+        unsupported.write_mode(MergeInsertWriteMode::RewriteColumns);
+        let err = unsupported.execute(data.clone()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { ref message } if message.contains("write_mode")),
+            "{err}"
+        );
+        assert_eq!(namespace.retrieve_ops_metrics(), HashMap::new());
+
         // Strong consistency requires a version lookup before a supported merge.
+        merge.write_mode(MergeInsertWriteMode::Auto);
         let result = merge.execute(data).await.unwrap();
         assert_eq!(result.num_inserted_rows, 4);
         let requests = namespace.retrieve_ops_metrics();

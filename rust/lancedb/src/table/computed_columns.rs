@@ -721,6 +721,150 @@ pub(crate) fn ensure_supported_function_metadata(schema: &ArrowSchema) -> Result
     ensure_computed_inputs_acyclic(schema, &bindings)
 }
 
+/// Strict Function-metadata validation for enabling RTE/WAL on a table.
+///
+/// [`ensure_supported_function_metadata`] intentionally skips physical
+/// assignment columns and strips the assignment entry from persisted
+/// `output_schema` so read/describe paths stay compatible with server responses
+/// that hide internal bookkeeping columns. Enabling RTE requires every
+/// binding's physical assignment column AND persisted `output_schema` to match
+/// the exact server write-path contract so `enable_rte` never admits a table
+/// whose subsequent WAL writes fail binding validation.
+pub(crate) fn ensure_rte_function_metadata(schema: &ArrowSchema) -> Result<()> {
+    ensure_supported_function_metadata(schema)?;
+    let bindings = function_bindings(schema)?;
+    let bindings_by_id = bindings
+        .iter()
+        .map(|binding| (binding.binding_id(), binding))
+        .collect::<HashMap<_, _>>();
+
+    for binding in &bindings {
+        let bid = binding.binding_id();
+        let in_paths = binding.input_columns();
+        let out_names = binding
+            .outputs()
+            .iter()
+            .map(|output| output.output_name.as_str())
+            .collect::<HashSet<_>>();
+        let all_null = binding.outputs().iter().all(|output| output.nullable);
+        let expanded = binding
+            .outputs()
+            .iter()
+            .all(|output| output.result_field != WHOLE_RESULT_FIELD);
+        let whole =
+            binding.outputs().len() == 1 && binding.outputs()[0].result_field == WHOLE_RESULT_FIELD;
+        if binding.assignment().is_none() && all_null && (expanded || whole) {
+            return Err(Error::InvalidInput {
+                message: format!("nullable Function binding '{bid}' has no assignment column"),
+            });
+        }
+
+        let mut expected_output_fields = Vec::with_capacity(
+            binding.outputs().len() + usize::from(binding.assignment().is_some()),
+        );
+        for output in binding.outputs() {
+            expected_output_fields.push(function_output_field(
+                &output.output_name,
+                true,
+                &output.arrow_type,
+            )?);
+        }
+
+        if let Some(assignment) = binding.assignment() {
+            let col = assignment.output_name.as_str();
+            if out_names.contains(col) {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Function binding '{bid}' assignment column '{col}' duplicates an output"
+                    ),
+                });
+            }
+            let field = schema
+                .field_with_name(col)
+                .map_err(|_| Error::InvalidInput {
+                    message: format!(
+                        "Function binding '{bid}' assignment column '{col}' is missing from table schema"
+                    ),
+                })?;
+            if !field.is_nullable() || field.data_type() != &DataType::Boolean {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Function binding '{bid}' assignment column '{col}' must be a nullable Boolean column"
+                    ),
+                });
+            }
+            if field
+                .metadata()
+                .get(COMPUTED_COLUMN_META_KEY)
+                .map(String::as_str)
+                != Some("true")
+            {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Function binding '{bid}' assignment column '{col}' is not managed"
+                    ),
+                });
+            }
+            let decl = computed_column_from_field(field).ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "Function binding '{bid}' assignment column '{col}' has incomplete declaration metadata"
+                ),
+            })?;
+            if decl.inputs != in_paths
+                || decl.kind
+                    != (ComputedColumnKind::Function {
+                        binding_id: bid.to_string(),
+                        output_ordinal: FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                    })
+            {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Function assignment column '{col}' no longer matches binding '{bid}'"
+                    ),
+                });
+            }
+            expected_output_fields.push(function_output_field(col, true, "bool")?);
+        }
+
+        if !json_output_schema_matches(binding.output_schema(), &expected_output_fields)? {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Function binding '{bid}' output schema does not match its physical outputs and assignment column"
+                ),
+            });
+        }
+    }
+
+    for field in schema.fields() {
+        if let Some(ComputedColumn {
+            kind:
+                ComputedColumnKind::Function {
+                    binding_id,
+                    output_ordinal,
+                },
+            ..
+        }) = computed_column_from_field(field)
+            && output_ordinal == FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL
+        {
+            let expected = bindings_by_id
+                .get(binding_id.as_str())
+                .and_then(|binding| binding.assignment())
+                .map(|assignment| assignment.output_name.as_str());
+            if expected != Some(field.name().as_str()) {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Function assignment column '{}' does not match binding '{}'",
+                        field.name(),
+                        binding_id
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Refuse `operation` only when a path in `touched` names a column a Function
 /// binding depends on: an input's root, an output, or the assignment column.
 /// A binding stores those columns' exact Arrow fields, so editing one strands it.
@@ -1308,6 +1452,83 @@ fn canonical_input_arrow_type(field: &JsonArrowField) -> Result<String> {
     }
 }
 
+/// Whether `actual_json_field` / `actual_field` matches a binding's declared
+/// `input.arrow_type`.
+///
+/// Sophon persists exact temporal and parameterized scalar types such as
+/// `{"type":"timestamp:ns:UTC"}` or `{"type":"duration:s"}` as JSON-encoded
+/// `JsonArrowDataType` objects, whereas `canonical_input_arrow_type` emits
+/// bare `"timestamp:ns:UTC"` / `"duration:s"` when `fields` and `length` are
+/// absent. Accept equivalent exact Arrow type encodings while keeping Blob v2
+/// and precision/timezone distinctions strict.
+fn input_arrow_type_matches(
+    actual_json_field: &JsonArrowField,
+    actual_field: &ArrowField,
+    expected_raw: &str,
+) -> Result<bool> {
+    let actual_canonical = canonical_input_arrow_type(actual_json_field)?;
+    if actual_canonical == expected_raw {
+        return Ok(true);
+    }
+    if actual_canonical == FUNCTION_BLOB_V2_TYPE || expected_raw == FUNCTION_BLOB_V2_TYPE {
+        return Ok(false);
+    }
+    let Ok(expected_json) = parse_output_arrow_type(expected_raw) else {
+        return Ok(false);
+    };
+    let Ok(expected_dt) = lance_namespace::schema::convert_json_arrow_type(&expected_json) else {
+        return Ok(false);
+    };
+    Ok(function_output_type_matches(
+        &expected_dt,
+        actual_field.data_type(),
+    ))
+}
+
+/// Compare a persisted `output_schema` JSON value against the expected
+/// `JsonArrowField` list, accepting exact Arrow-type encoding equivalents
+/// (e.g. `timestamp` vs `timestamp:us` or `{"type":"timestamp:ns:UTC"}`)
+/// while preserving strict field count, order, names, nullability, metadata,
+/// and exact Arrow type precision.
+fn json_output_schema_matches(
+    actual: Option<&Value>,
+    expected_fields: &[JsonArrowField],
+) -> Result<bool> {
+    let Some(actual) = actual else {
+        return Ok(false);
+    };
+    let expected_value = serde_json::to_value(JsonArrowSchema::new(expected_fields.to_vec()))
+        .map_err(|e| {
+            invalid_function(format!(
+                "could not encode exact Function output schema: {e}"
+            ))
+        })?;
+    if actual == &expected_value {
+        return Ok(true);
+    }
+    let Ok(actual_schema) = serde_json::from_value::<JsonArrowSchema>(actual.clone()) else {
+        return Ok(false);
+    };
+    if actual_schema.fields.len() != expected_fields.len() {
+        return Ok(false);
+    }
+    for (expected_jf, actual_jf) in expected_fields.iter().zip(&actual_schema.fields) {
+        if expected_jf.metadata != actual_jf.metadata {
+            return Ok(false);
+        }
+        let Ok(expected_af) = lance_namespace::schema::convert_json_arrow_field(expected_jf) else {
+            return Ok(false);
+        };
+        let Ok(actual_af) = lance_namespace::schema::convert_json_arrow_field(actual_jf) else {
+            return Ok(false);
+        };
+        if !function_output_field_matches(&expected_af, &actual_af, true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn has_supported_blob_v2_layout(field: &ArrowField) -> bool {
     field.is_blob_v2()
         && matches!(
@@ -1560,7 +1781,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
         ]))
         .map_err(|e| invalid_function(format!("invalid Function input schema: {e}")))?;
         let json_field = json.fields.into_iter().next().unwrap();
-        if canonical_input_arrow_type(&json_field)? != input.arrow_type {
+        if !input_arrow_type_matches(&json_field, field, &input.arrow_type)? {
             return Err(invalid_function(format!(
                 "Function input '{}' type no longer matches binding '{}'",
                 input.field_path,
@@ -1730,13 +1951,7 @@ fn ensure_binding_matches_schema(schema: &ArrowSchema, binding: &FunctionBinding
             });
         }
     }
-    let output_schema = JsonArrowSchema::new(output_fields);
-    let output_schema = serde_json::to_value(output_schema).map_err(|e| {
-        invalid_function(format!(
-            "could not encode exact Function output schema: {e}"
-        ))
-    })?;
-    if declared_output_schema.as_ref() != Some(&output_schema) {
+    if !json_output_schema_matches(declared_output_schema.as_ref(), &output_fields)? {
         return Err(invalid_function(format!(
             "Function binding '{}' output schema does not match physical siblings",
             binding.binding_id()
@@ -6684,6 +6899,535 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(&err, Error::InvalidInput { message } if message.contains("assignment")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_ensure_rte_function_metadata_validates_assignment_and_output_schema() {
+        let assignment_name = "__function_assignment_fb_01K3TEXT";
+        let make_nullable_binding_raw = || -> Value {
+            let mut raw: Value = serde_json::from_str(include_str!(
+                "../../tests/fixtures/first_class_functions/v1/remote_function_binding.json"
+            ))
+            .unwrap();
+            raw["outputs"][0]["nullable"] = Value::Bool(true);
+            raw["outputs"][1]["nullable"] = Value::Bool(true);
+            raw["assignment"] = serde_json::json!({
+                "output_name": assignment_name,
+                "output_field_id": -1,
+            });
+            raw["output_schema"]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "name": assignment_name,
+                    "nullable": true,
+                    "type": {"type": "bool"},
+                }));
+            raw
+        };
+        let schema_with_binding = |fields: Vec<Arc<ArrowField>>, binding: &FunctionBinding| {
+            ArrowSchema::new_with_metadata(
+                fields,
+                HashMap::from([(
+                    FUNCTION_BINDINGS_META_KEY.to_string(),
+                    function_bindings_metadata(std::slice::from_ref(binding)).unwrap(),
+                )]),
+            )
+        };
+
+        // 1. Valid nullable OCI binding with physical assignment & matching output_schema.
+        let valid_raw = make_nullable_binding_raw();
+        let valid_binding: FunctionBinding = serde_json::from_value(valid_raw.clone()).unwrap();
+        let valid_fields = valid_function_binding_schema(true, true, &valid_binding)
+            .fields()
+            .to_vec();
+        let valid_schema = schema_with_binding(valid_fields.clone(), &valid_binding);
+        ensure_rte_function_metadata(&valid_schema).unwrap();
+
+        // 2. Valid non-nullable SQL-backed Function binding without assignment.
+        let sql_binding = FunctionBinding::from_json(include_str!(
+            "../../tests/fixtures/first_class_functions/v1/remote_function_binding.json"
+        ))
+        .unwrap();
+        let sql_schema = schema_with_binding(
+            valid_function_binding_schema(true, true, &sql_binding)
+                .fields()
+                .to_vec(),
+            &sql_binding,
+        );
+        ensure_rte_function_metadata(&sql_schema).unwrap();
+
+        // 3. Missing physical assignment column: lenient describe check passes, RTE rejects.
+        let hidden_fields = valid_fields
+            .iter()
+            .filter(|f| f.name() != assignment_name)
+            .cloned()
+            .collect::<Vec<_>>();
+        let hidden_schema = schema_with_binding(hidden_fields.clone(), &valid_binding);
+        ensure_supported_function_metadata(&hidden_schema).unwrap();
+        let err = ensure_rte_function_metadata(&hidden_schema).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("missing from table schema")),
+            "{err:?}"
+        );
+
+        // 4. Non-Boolean physical assignment column -> refused.
+        let mut wrong_type_fields = hidden_fields.clone();
+        wrong_type_fields.push(Arc::new(
+            ArrowField::new(assignment_name, DataType::Int32, true).with_metadata(
+                function_computed_column_metadata(
+                    valid_binding.binding_id(),
+                    FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                    &["title".into(), "body".into()],
+                ),
+            ),
+        ));
+        let err =
+            ensure_rte_function_metadata(&schema_with_binding(wrong_type_fields, &valid_binding))
+                .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("nullable Boolean")),
+            "{err:?}"
+        );
+
+        // 5. Non-nullable physical assignment column -> refused.
+        let mut non_null_fields = hidden_fields.clone();
+        non_null_fields.push(Arc::new(
+            ArrowField::new(assignment_name, DataType::Boolean, false).with_metadata(
+                function_computed_column_metadata(
+                    valid_binding.binding_id(),
+                    FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                    &["title".into(), "body".into()],
+                ),
+            ),
+        ));
+        let err =
+            ensure_rte_function_metadata(&schema_with_binding(non_null_fields, &valid_binding))
+                .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("nullable Boolean")),
+            "{err:?}"
+        );
+
+        // 6. Unmanaged assignment column (missing COMPUTED_COLUMN_META_KEY) -> refused.
+        let mut unmanaged_fields = hidden_fields.clone();
+        unmanaged_fields.push(Arc::new(ArrowField::new(
+            assignment_name,
+            DataType::Boolean,
+            true,
+        )));
+        let err =
+            ensure_rte_function_metadata(&schema_with_binding(unmanaged_fields, &valid_binding))
+                .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("not managed")),
+            "{err:?}"
+        );
+
+        // 7. Wrong binding_id, wrong output_ordinal, and wrong inputs on assignment -> refused.
+        for (bad_bid, bad_ord, bad_inputs) in [
+            (
+                "fb_other",
+                FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                vec!["title".into(), "body".into()],
+            ),
+            (
+                valid_binding.binding_id(),
+                99,
+                vec!["title".into(), "body".into()],
+            ),
+            (
+                valid_binding.binding_id(),
+                FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                vec!["title".into()],
+            ),
+        ] {
+            let mut bad_fields = hidden_fields.clone();
+            bad_fields.push(Arc::new(
+                ArrowField::new(assignment_name, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(bad_bid, bad_ord, &bad_inputs),
+                ),
+            ));
+            let err =
+                ensure_rte_function_metadata(&schema_with_binding(bad_fields, &valid_binding))
+                    .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        }
+
+        // 8. Orphaned FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL field -> refused.
+        let mut orphan_fields = sql_schema.fields().to_vec();
+        orphan_fields.push(Arc::new(
+            ArrowField::new("__function_assignment_orphan", DataType::Boolean, true).with_metadata(
+                function_computed_column_metadata(
+                    sql_binding.binding_id(),
+                    FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                    &["title".into(), "body".into()],
+                ),
+            ),
+        ));
+        let err = ensure_rte_function_metadata(&schema_with_binding(orphan_fields, &sql_binding))
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("does not match binding") || message.contains("invalid ordinal")),
+            "{err:?}"
+        );
+
+        // 9. Nullable-result binding missing assignment (expanded AND whole-result) -> refused.
+        let mut no_assign_expanded_raw = valid_raw.clone();
+        no_assign_expanded_raw
+            .as_object_mut()
+            .unwrap()
+            .remove("assignment");
+        no_assign_expanded_raw["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let no_assign_expanded: FunctionBinding =
+            serde_json::from_value(no_assign_expanded_raw).unwrap();
+        let err = ensure_rte_function_metadata(&schema_with_binding(
+            hidden_fields.clone(),
+            &no_assign_expanded,
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("has no assignment column")),
+            "{err:?}"
+        );
+
+        let input_field = ArrowField::new("value", DataType::Int64, false);
+        let plan = plan_function_application(
+            &ArrowSchema::new(vec![input_field.clone()]),
+            &nullable_scalar_application(),
+            Some("maybe"),
+        )
+        .unwrap();
+        let mut whole_raw = serde_json::to_value(binding_from_plan(&plan)).unwrap();
+        whole_raw["outputs"][0]["nullable"] = Value::Bool(true);
+        let whole_no_assign: FunctionBinding = serde_json::from_value(whole_raw).unwrap();
+        let whole_schema = schema_with_binding(
+            vec![
+                Arc::new(input_field),
+                Arc::new(
+                    ArrowField::new("maybe", DataType::Int64, true).with_metadata(
+                        function_computed_column_metadata(
+                            whole_no_assign.binding_id(),
+                            0,
+                            &["value".into()],
+                        ),
+                    ),
+                ),
+            ],
+            &whole_no_assign,
+        );
+        let err = ensure_rte_function_metadata(&whole_schema).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("has no assignment column")),
+            "{err:?}"
+        );
+
+        // 10. Persisted `output_schema` mutations (missing, duplicated, mistyped, non-nullable,
+        //     misordered assignment entry) must ALL be rejected by `ensure_rte_function_metadata`.
+        let mut missing_os = valid_raw.clone();
+        missing_os["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let missing_os_binding: FunctionBinding = serde_json::from_value(missing_os).unwrap();
+        let missing_os_schema = schema_with_binding(valid_fields.clone(), &missing_os_binding);
+        // Confirm describe/read compatibility remains intact.
+        ensure_supported_function_metadata(&missing_os_schema).unwrap();
+        let err = ensure_rte_function_metadata(&missing_os_schema).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("output schema")),
+            "{err:?}"
+        );
+
+        let mut dup_os = valid_raw.clone();
+        let assign_entry = dup_os["output_schema"]["fields"][2].clone();
+        dup_os["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(assign_entry);
+        let dup_os_binding: FunctionBinding = serde_json::from_value(dup_os).unwrap();
+        assert!(
+            ensure_rte_function_metadata(&schema_with_binding(
+                valid_fields.clone(),
+                &dup_os_binding
+            ))
+            .is_err()
+        );
+
+        let mut mistyped_os = valid_raw.clone();
+        mistyped_os["output_schema"]["fields"][2]["type"] = serde_json::json!({"type": "int32"});
+        let mistyped_os_binding: FunctionBinding = serde_json::from_value(mistyped_os).unwrap();
+        assert!(
+            ensure_rte_function_metadata(&schema_with_binding(
+                valid_fields.clone(),
+                &mistyped_os_binding
+            ))
+            .is_err()
+        );
+
+        let mut non_null_os = valid_raw.clone();
+        non_null_os["output_schema"]["fields"][2]["nullable"] = Value::Bool(false);
+        let non_null_os_binding: FunctionBinding = serde_json::from_value(non_null_os).unwrap();
+        assert!(
+            ensure_rte_function_metadata(&schema_with_binding(
+                valid_fields.clone(),
+                &non_null_os_binding
+            ))
+            .is_err()
+        );
+
+        let mut misordered_os = valid_raw;
+        let fields_arr = misordered_os["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap();
+        let assign_entry = fields_arr.pop().unwrap();
+        fields_arr.insert(0, assign_entry);
+        let misordered_os_binding: FunctionBinding = serde_json::from_value(misordered_os).unwrap();
+        assert!(
+            ensure_rte_function_metadata(&schema_with_binding(
+                valid_fields,
+                &misordered_os_binding
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_ensure_rte_function_metadata_accepts_server_temporal_encodings() {
+        use arrow_schema::TimeUnit;
+
+        let ts_ns_utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let assign_col = "__function_assignment_fb_ts";
+
+        // Server-produced nullable timestamp binding: Sophon persists
+        // `{"type":"timestamp:ns:UTC"}` for both input and output arrow_type
+        // and uses `arrow_schema_to_json` for `input_schema`/`output_schema`.
+        let input_schema_json =
+            lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+                ArrowField::new("t", ts_ns_utc.clone(), true),
+                ArrowField::new("label", DataType::Utf8, true),
+            ]))
+            .unwrap();
+        let output_schema_json =
+            lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+                ArrowField::new("observed", ts_ns_utc.clone(), true),
+                ArrowField::new(assign_col, DataType::Boolean, true),
+            ]))
+            .unwrap();
+        let ts_binding: FunctionBinding = serde_json::from_value(serde_json::json!({
+            "binding_id": "fb_ts",
+            "function": {
+                "name": "nullable_timestamp_value",
+                "version": "1",
+                "object_id": "fixture",
+                "location": "memory:///fixture",
+                "manifest_digest": "sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"
+            },
+            "inputs": [
+                {
+                    "parameter": "t",
+                    "field_id": 1,
+                    "field_path": "t",
+                    "arrow_type": r#"{"type":"timestamp:ns:UTC"}"#,
+                    "nullable": true
+                },
+                {
+                    "parameter": "label",
+                    "field_id": 2,
+                    "field_path": "label",
+                    "arrow_type": "utf8",
+                    "nullable": true
+                }
+            ],
+            "outputs": [
+                {
+                    "result_field": "$value",
+                    "output_name": "observed",
+                    "output_field_id": 10,
+                    "output_ordinal": 0,
+                    "arrow_type": r#"{"type":"timestamp:ns:UTC"}"#,
+                    "nullable": true
+                }
+            ],
+            "assignment": {
+                "output_name": assign_col,
+                "output_field_id": -1
+            },
+            "input_schema": input_schema_json,
+            "output_schema": output_schema_json
+        }))
+        .unwrap();
+
+        let ts_schema = ArrowSchema::new_with_metadata(
+            vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("t", ts_ns_utc.clone(), true),
+                ArrowField::new("label", DataType::Utf8, true),
+                ArrowField::new("observed", ts_ns_utc.clone(), true).with_metadata(
+                    function_computed_column_metadata("fb_ts", 0, &["t".into(), "label".into()]),
+                ),
+                ArrowField::new(assign_col, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(
+                        "fb_ts",
+                        FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                        &["t".into(), "label".into()],
+                    ),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&ts_binding)).unwrap(),
+            )]),
+        );
+        ensure_rte_function_metadata(&ts_schema).unwrap();
+
+        // Bare `"timestamp"` (`timestamp:us` naive) and `"duration"` (`duration:us`)
+        // plus JSON `{"type":"duration:s"}` also match their exact Arrow types.
+        let dur_s = DataType::Duration(TimeUnit::Second);
+        let dur_in_json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+            ArrowField::new("d", dur_s.clone(), true),
+        ]))
+        .unwrap();
+        let dur_out_json = lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![
+            ArrowField::new("d_out", dur_s.clone(), true),
+        ]))
+        .unwrap();
+        let dur_binding: FunctionBinding = serde_json::from_value(serde_json::json!({
+            "binding_id": "fb_dur",
+            "function": {
+                "name": "duration_fn",
+                "version": "1",
+                "object_id": "fixture",
+                "location": "memory:///fixture",
+                "manifest_digest": "sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"
+            },
+            "inputs": [{
+                "parameter": "d",
+                "field_id": 1,
+                "field_path": "d",
+                "arrow_type": r#"{"type":"duration:s"}"#,
+                "nullable": true
+            }],
+            "outputs": [{
+                "result_field": "$value",
+                "output_name": "d_out",
+                "output_field_id": 10,
+                "output_ordinal": 0,
+                "arrow_type": r#"{"type":"duration:s"}"#,
+                "nullable": false
+            }],
+            "input_schema": dur_in_json,
+            "output_schema": dur_out_json
+        }))
+        .unwrap();
+        let dur_schema = ArrowSchema::new_with_metadata(
+            vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("d", dur_s.clone(), true),
+                ArrowField::new("d_out", dur_s, true).with_metadata(
+                    function_computed_column_metadata("fb_dur", 0, &["d".into()]),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[dur_binding]).unwrap(),
+            )]),
+        );
+        ensure_rte_function_metadata(&dur_schema).unwrap();
+
+        // Mismatched temporal unit/timezone MUST still be rejected.
+        let wrong_ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let mismatched_schema = ArrowSchema::new_with_metadata(
+            vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("t", wrong_ts, true),
+                ArrowField::new("label", DataType::Utf8, true),
+                ArrowField::new("observed", ts_ns_utc, true).with_metadata(
+                    function_computed_column_metadata("fb_ts", 0, &["t".into(), "label".into()]),
+                ),
+                ArrowField::new(assign_col, DataType::Boolean, true).with_metadata(
+                    function_computed_column_metadata(
+                        "fb_ts",
+                        FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                        &["t".into(), "label".into()],
+                    ),
+                ),
+            ],
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[ts_binding]).unwrap(),
+            )]),
+        );
+        assert!(ensure_rte_function_metadata(&mismatched_schema).is_err());
+    }
+
+    #[test]
+    fn test_ensure_rte_function_metadata_accepts_v3_expression_inputs_with_assignment() {
+        let assignment_name = "__function_assignment_fb_01K3TEXT";
+        let mut raw = expression_input_binding("body");
+        raw["outputs"][0]["nullable"] = Value::Bool(true);
+        raw["outputs"][1]["nullable"] = Value::Bool(true);
+        raw["assignment"] = serde_json::json!({
+            "output_name": assignment_name,
+            "output_field_id": -1,
+        });
+        raw["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": assignment_name,
+                "nullable": true,
+                "type": {"type": "bool"},
+            }));
+        let binding: FunctionBinding = serde_json::from_value(raw).unwrap();
+        assert_eq!(binding.input_columns(), ["title", "body"]);
+
+        let valid_fields = valid_function_binding_schema(true, true, &binding)
+            .fields()
+            .to_vec();
+        let valid_schema = ArrowSchema::new_with_metadata(
+            valid_fields.clone(),
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&binding)).unwrap(),
+            )]),
+        );
+        ensure_rte_function_metadata(&valid_schema).unwrap();
+
+        // Assignment column omitting the expression-input column `body` must be rejected.
+        let truncated_fields = valid_fields
+            .into_iter()
+            .map(|f| {
+                if f.name() == assignment_name {
+                    Arc::new(
+                        ArrowField::new(assignment_name, DataType::Boolean, true).with_metadata(
+                            function_computed_column_metadata(
+                                binding.binding_id(),
+                                FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL,
+                                &["title".to_string()],
+                            ),
+                        ),
+                    )
+                } else {
+                    f
+                }
+            })
+            .collect::<Vec<_>>();
+        let truncated_schema = ArrowSchema::new_with_metadata(
+            truncated_fields,
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(std::slice::from_ref(&binding)).unwrap(),
+            )]),
+        );
+        let err = ensure_rte_function_metadata(&truncated_schema).unwrap_err();
+        assert!(
+            err.to_string().contains("no longer matches binding"),
             "{err:?}"
         );
     }

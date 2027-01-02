@@ -54,6 +54,7 @@ use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam};
 
 use super::add_data::{AddDataBuilder, AddDataMode, AddResult};
 use super::base::BaseTable;
+use super::count::CountRowsOptions;
 use super::dataset::DatasetConsistencyWrapper;
 use super::definition::{COLUMN_DEFINITIONS_META_KEY, TableDefinition};
 use super::delete::DeleteResult;
@@ -1499,6 +1500,31 @@ pub fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Res
     Ok(())
 }
 
+/// Count the rows of `dataset` that match `filter`, a canonical SQL predicate,
+/// planning the filter with `options`.
+pub async fn count_dataset_rows(
+    dataset: &lance::Dataset,
+    filter: Option<&str>,
+    options: &CountRowsOptions,
+) -> Result<usize> {
+    query::validate_ignored_scalar_indices(dataset, &options.ignored_scalar_indices).await?;
+    let Some(filter) = filter else {
+        return Ok(dataset.count_rows(None).await?);
+    };
+    let mut scanner = dataset.scan();
+    scanner
+        .filter(filter)?
+        .project::<String>(&[])?
+        .with_row_id();
+    if let Some(enabled) = options.use_scalar_index {
+        scanner.use_scalar_index(enabled);
+    }
+    if !options.ignored_scalar_indices.is_empty() {
+        scanner.with_ignored_scalar_indices(options.ignored_scalar_indices.iter().cloned());
+    }
+    Ok(scanner.count_rows().await? as usize)
+}
+
 #[async_trait::async_trait]
 impl BaseTable for NativeTable {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1740,6 +1766,41 @@ impl BaseTable for NativeTable {
                 message: "Datafusion filters are not yet supported".to_string(),
             }),
         }
+    }
+
+    async fn count_rows_with_options(
+        &self,
+        filter: Option<Filter>,
+        options: CountRowsOptions,
+    ) -> Result<usize> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        if options.is_default() {
+            return self.count_rows(filter).await;
+        }
+        // A namespace server cannot carry the options, so this count runs on
+        // the dataset, as a query with them does.
+        let sql = match &filter {
+            None => None,
+            Some(Filter::Sql(sql)) => Some(crate::expr::canonicalize_sql_predicate(sql)?),
+            Some(Filter::Datafusion(_)) => {
+                return Err(Error::NotSupported {
+                    message: "Datafusion filters are not yet supported".to_string(),
+                });
+            }
+        };
+        let dataset = self.dataset.get().await?;
+        // The RTE count ignores the options, as an RTE query does.
+        if self.dataset.time_travel_version().is_none()
+            && let Some(details) = dataset.mem_wal_index_details().await?
+        {
+            query::validate_ignored_scalar_indices(&dataset, &options.ignored_scalar_indices)
+                .await?;
+            let filter = sql.map(crate::query::QueryFilter::Sql);
+            let count = query::lsm::count_lsm_rows(self, &dataset, &details, filter).await?;
+            return Ok(count as usize);
+        }
+        count_dataset_rows(&dataset, sql.as_deref(), &options).await
     }
 
     async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {

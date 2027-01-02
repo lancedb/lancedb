@@ -496,6 +496,7 @@ pub struct PyQueryRequest {
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
     pub use_scalar_index: Option<bool>,
+    pub ignored_scalar_indices: Option<Vec<String>>,
     pub ordered_results: bool,
     pub page_size: Option<usize>,
     pub page_token: Option<String>,
@@ -563,6 +564,8 @@ impl From<AnyQuery> for PyQueryRequest {
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: query_request.scan_in_order,
                     use_scalar_index: query_request.use_scalar_index,
+                    ignored_scalar_indices: (!query_request.ignored_scalar_indices.is_empty())
+                        .then_some(query_request.ignored_scalar_indices),
                     ordered_results: query_request.ordered_results,
                     page_size,
                     page_token,
@@ -620,6 +623,8 @@ impl From<AnyQuery> for PyQueryRequest {
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: vector_query.base.scan_in_order,
                     use_scalar_index: vector_query.base.use_scalar_index,
+                    ignored_scalar_indices: (!vector_query.base.ignored_scalar_indices.is_empty())
+                        .then_some(vector_query.base.ignored_scalar_indices),
                     ordered_results: vector_query.base.ordered_results,
                     page_size,
                     page_token,
@@ -920,6 +925,10 @@ impl Query {
 
     pub fn use_scalar_index(&mut self, enabled: bool) {
         self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    pub fn ignored_scalar_indices(&mut self, names: Vec<String>) {
+        self.inner = self.inner.clone().ignored_scalar_indices(names);
     }
 
     pub fn with_row_id(&mut self) {
@@ -1511,6 +1520,10 @@ impl FTSQuery {
         self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
+    pub fn ignored_scalar_indices(&mut self, names: Vec<String>) {
+        self.inner = self.inner.clone().ignored_scalar_indices(names);
+    }
+
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
     }
@@ -1890,6 +1903,10 @@ impl VectorQuery {
         self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
+    pub fn ignored_scalar_indices(&mut self, names: Vec<String>) {
+        self.inner = self.inner.clone().ignored_scalar_indices(names);
+    }
+
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
     }
@@ -2243,6 +2260,11 @@ impl HybridQuery {
     pub fn use_scalar_index(&mut self, enabled: bool) {
         self.inner_vec.use_scalar_index(enabled);
         self.inner_fts.use_scalar_index(enabled);
+    }
+
+    pub fn ignored_scalar_indices(&mut self, names: Vec<String>) {
+        self.inner_vec.ignored_scalar_indices(names.clone());
+        self.inner_fts.ignored_scalar_indices(names);
     }
 
     pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {

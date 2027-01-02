@@ -64,6 +64,41 @@ builder.filter("age > 18 AND status = 'active'");
 
 ***
 
+### ignoredScalarIndices()
+
+```ts
+ignoredScalarIndices(names): PermutationBuilder
+```
+
+Evaluate the filter without the named scalar indexes, both in the scan
+that loads row ids and in the row count.
+
+Other scalar indexes are still used, and the permutation contains the
+same rows either way. Each call replaces the names given before. A name
+that is not an index of the table fails [PermutationBuilder#execute](PermutationBuilder.md#execute).
+See `Query.ignoredScalarIndices` for the limits of this option.
+
+#### Parameters
+
+* **names**: `string`[]
+    Names of the scalar indexes to skip
+
+#### Returns
+
+[`PermutationBuilder`](PermutationBuilder.md)
+
+A new PermutationBuilder instance
+
+#### Example
+
+```ts
+builder.filter("task = 't42' AND ts < 1700000000").ignoredScalarIndices([
+  "ts_idx",
+]);
+```
+
+***
+
 ### persist()
 
 ```ts
@@ -248,3 +283,31 @@ builder.splitSequential({ counts: [800, 200] });
 // Split with fixed size
 builder.splitSequential({ fixed: 1000 });
 ```
+
+***
+
+### useScalarIndex()
+
+```ts
+useScalarIndex(enabled): PermutationBuilder
+```
+
+Control whether the filter may be evaluated with scalar indexes, both in
+the scan that loads row ids and in the row count.
+
+By default, a scalar index on a filtered column is used when one is
+available. `useScalarIndex(false)` evaluates the filter by scanning the
+column data instead, which can be faster for filters that select a large
+share of the table. The permutation contains the same rows either way.
+See `Query.useScalarIndex` for the limits of this option.
+
+#### Parameters
+
+* **enabled**: `boolean` = `true`
+    `false` evaluates the filter without scalar indexes.
+
+#### Returns
+
+[`PermutationBuilder`](PermutationBuilder.md)
+
+A new PermutationBuilder instance

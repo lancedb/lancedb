@@ -13,6 +13,7 @@ import {
   PaginationError,
   QueryPage,
   type Table,
+  UnsupportedMetadataError,
   connect,
 } from "../lancedb";
 
@@ -909,6 +910,332 @@ describe("Cursor pagination", () => {
     }
 
     void PagedEmbedding;
+  });
+
+  it("delegates cursor-kind inspection to Rust SSOT, preserves pre-inspection guards, and hides internal napi exports", async () => {
+    const arrow = await import("apache-arrow");
+    const publicExports = await import("../lancedb");
+    const { LanceSchema, getRegistry, register, TextEmbeddingFunction } =
+      await import("../lancedb/embedding");
+    const { createAutoQuery, createEmbeddingQuery } = await import(
+      "../lancedb/query"
+    );
+
+    // Internal napi cursor-inspection plumbing must never leak into the public API.
+    expect("inspectPageTokenCursorKind" in publicExports).toBe(false);
+    expect("PageTokenCursorInspection" in publicExports).toBe(false);
+
+    const dir = tmp.dirSync({ unsafeCleanup: true }).name;
+    const db = await connect(dir);
+    const fnName = `ssot_cursor_${Date.now()}`;
+    @register(fnName)
+    class SsotCursorEmbedding extends TextEmbeddingFunction {
+      ndims(): number {
+        return 2;
+      }
+      async generateEmbeddings(texts: string[]): Promise<number[][]> {
+        return texts.map((_, i) => [1.0, i * 0.1]);
+      }
+      override async computeQueryEmbeddings(_data: string): Promise<number[]> {
+        return [1.0, 0.0];
+      }
+    }
+
+    const fn = getRegistry().get(fnName)!.create();
+    const embSchema = LanceSchema({
+      id: new arrow.Int32(),
+      text: fn.sourceField(new arrow.Utf8()),
+      vector: fn.vectorField(),
+    });
+    const embTable = await db.createTable(
+      "ssot_cursor_table",
+      [
+        { id: 1, text: "alpha one" },
+        { id: 2, text: "alpha two" },
+        { id: 3, text: "alpha three" },
+      ],
+      { schema: embSchema },
+    );
+    await embTable.createIndex("text", { config: Index.fts() });
+
+    const vectorPage = await embTable
+      .search("alpha", "vector")
+      .paginate(1)
+      .toPage();
+    const ftsPage = await embTable
+      .query()
+      .fullTextSearch("alpha", { columns: "text" })
+      .paginate(1)
+      .toPage();
+    const scanPage = await embTable.query().paginate(1).toPage();
+
+    const vectorToken = vectorPage.nextPageToken!;
+    const ftsToken = ftsPage.nextPageToken!;
+    const scanToken = scanPage.nextPageToken!;
+    expect(vectorToken).toBeDefined();
+    expect(ftsToken).toBeDefined();
+    expect(scanToken).toBeDefined();
+
+    // 1. Enterprise AutoQuery continuation: valid fts_search_after dispatches FTS
+    //    directly via table.query().fullTextSearch(...) without snapshot/schema calls,
+    //    while valid vector_frontier fails closed as unsupported with 0 embedding calls.
+    const enterpriseSchemaIpc = Buffer.from(
+      arrow.tableToIPC(
+        new arrow.Table(
+          new arrow.Schema([new arrow.Field("id", new arrow.Int32())]),
+        ),
+        "stream",
+      ),
+    );
+    let enterpriseQueryCalls = 0;
+    let enterpriseSnapshotCalls = 0;
+    let enterpriseSchemaForTokenCalls = 0;
+    const ftsDispatches: Array<{ query: string; columns: string[] | null }> =
+      [];
+    const dispatchedPageSizes: number[] = [];
+    const dispatchedTokens: string[] = [];
+    const enterpriseMock = {
+      isNative: () => false,
+      querySnapshot: async () => {
+        enterpriseSnapshotCalls += 1;
+        throw new Error("querySnapshot must not be called on continuation");
+      },
+      schema: async () => enterpriseSchemaIpc,
+      schemaForPageToken: async () => {
+        enterpriseSchemaForTokenCalls += 1;
+        throw new Error("schemaForPageToken must not be called on Enterprise");
+      },
+      query: () => {
+        enterpriseQueryCalls += 1;
+        return {
+          fullTextSearch: (fts: {
+            query: string;
+            columns: string[] | null;
+          }) => {
+            ftsDispatches.push(fts);
+          },
+          paginate: (size: number) => {
+            dispatchedPageSizes.push(size);
+          },
+          pageToken: (tok: string) => {
+            dispatchedTokens.push(tok);
+          },
+          executePageWithMetadata: async () => ({
+            nextBatch: async () => null,
+            totalHits: () => null,
+            nextPageToken: () => null,
+            schema: () => enterpriseSchemaIpc,
+            close: async () => {
+              // Mock stream has no native resources to release.
+            },
+          }),
+        };
+      },
+    };
+
+    let enterpriseEmbedCalls = 0;
+    const entFtsPage = await createAutoQuery(
+      enterpriseMock as never,
+      "alpha",
+      ["text"],
+      async () => {
+        enterpriseEmbedCalls += 1;
+        return { column: "vector", vector: [1, 0] };
+      },
+    )
+      .paginate(1, { pageToken: ftsToken })
+      .toPage();
+    expect(entFtsPage.toArray()).toEqual([]);
+    expect(enterpriseQueryCalls).toBe(1);
+    expect(ftsDispatches).toEqual([{ query: "alpha", columns: ["text"] }]);
+    expect(dispatchedPageSizes).toEqual([1]);
+    expect(dispatchedTokens).toEqual([ftsToken]);
+    expect(enterpriseSnapshotCalls).toBe(0);
+    expect(enterpriseSchemaForTokenCalls).toBe(0);
+    expect(enterpriseEmbedCalls).toBe(0);
+
+    try {
+      await createAutoQuery(
+        enterpriseMock as never,
+        "alpha",
+        null,
+        async () => {
+          enterpriseEmbedCalls += 1;
+          return { column: "vector", vector: [1, 0] };
+        },
+      )
+        .paginate(1, { pageToken: vectorToken })
+        .toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("unsupported");
+    }
+    expect(enterpriseQueryCalls).toBe(1);
+    expect(enterpriseEmbedCalls).toBe(0);
+
+    // 2. Valid-token error precedence:
+    //    - Embedded auto + valid vector_frontier + trackTotalHits -> UnsupportedMetadataError
+    //      before calling schemaForPageToken.
+    //    - Embedded vector + valid fts_search_after -> query_mismatch (0 embedding calls).
+    //    - Embedded auto + valid scan_keyset -> query_mismatch.
+    type InspectableNative = {
+      isNative: () => boolean;
+      schemaForPageToken: (tok: string) => Promise<Buffer>;
+      query: () => unknown;
+    };
+    const embNative = (embTable as unknown as { inner: InspectableNative })
+      .inner;
+    const origSchemaForPageToken = embNative.schemaForPageToken.bind(embNative);
+    let schemaForTokenCalls = 0;
+    embNative.schemaForPageToken = async (tok: string) => {
+      schemaForTokenCalls += 1;
+      return await origSchemaForPageToken(tok);
+    };
+    try {
+      await expect(
+        embTable
+          .search("alpha", "auto")
+          .paginate(1, { pageToken: vectorToken })
+          .toPage({ trackTotalHits: true }),
+      ).rejects.toThrow(UnsupportedMetadataError);
+      expect(schemaForTokenCalls).toBe(0);
+
+      let vecEmbedCalls = 0;
+      try {
+        await createEmbeddingQuery(embNative as never, async () => {
+          vecEmbedCalls += 1;
+          return { column: "vector", vector: [1, 0] };
+        })
+          .paginate(1, { pageToken: ftsToken })
+          .toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("query_mismatch");
+      }
+      expect(vecEmbedCalls).toBe(0);
+
+      try {
+        await embTable
+          .search("alpha", "auto")
+          .paginate(1, { pageToken: scanToken })
+          .toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("query_mismatch");
+      }
+
+      // 3. Malformed lpt1. tokens retaining v=1 and cursor.kind:
+      //    - Routes reaching cursor inspection fail closed with invalid_token and
+      //      Rust's detailed "Invalid page token: ..." message (0 embedding calls).
+      //    - Pre-inspection-guarded routes (Enterprise vector, Enterprise auto +
+      //      trackTotalHits, Embedded hybrid vector) preserve their existing guards.
+      const malformedTokens = [
+        `lpt1.${Buffer.from(
+          JSON.stringify({ v: 1, cursor: { kind: "vector_frontier" } }),
+        ).toString("base64url")}`,
+        `lpt1.${Buffer.from(
+          JSON.stringify({ v: 1, cursor: { kind: "fts_search_after" } }),
+        ).toString("base64url")}`,
+        `lpt1.${Buffer.from(
+          `{"v":1,"snapshot_version":1,"snapshot_id":"v1:${"a".repeat(64)}","query_fp":"${"b".repeat(64)}","emitted":1,"extra":true,"cursor":{"kind":"scan_keyset","frag_ord":0,"frag_id":0,"row_off":1}}`,
+        ).toString("base64url")}`,
+        `lpt1.${"a".repeat(4096)}`,
+      ];
+
+      for (const badToken of malformedTokens) {
+        let embedCalls = 0;
+        const onEmbed = async () => {
+          embedCalls += 1;
+          return { column: "vector", vector: [1, 0] };
+        };
+
+        // Embedded auto (reaches inspection)
+        try {
+          await createAutoQuery(embNative as never, "alpha", null, onEmbed)
+            .paginate(1, { pageToken: badToken })
+            .toPage();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("invalid_token");
+          expect((error as PaginationError).message).toMatch(
+            /^Invalid page token: /,
+          );
+        }
+
+        // Enterprise auto without trackTotalHits (reaches inspection)
+        const prevEntQueries = enterpriseQueryCalls;
+        try {
+          await createAutoQuery(enterpriseMock as never, "alpha", null, onEmbed)
+            .paginate(1, { pageToken: badToken })
+            .toPage();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("invalid_token");
+          expect((error as PaginationError).message).toMatch(
+            /^Invalid page token: /,
+          );
+        }
+        expect(enterpriseQueryCalls).toBe(prevEntQueries);
+
+        // Embedded non-hybrid vector (reaches inspection)
+        try {
+          await createEmbeddingQuery(embNative as never, onEmbed)
+            .paginate(1, { pageToken: badToken })
+            .toPage();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("invalid_token");
+          expect((error as PaginationError).message).toMatch(
+            /^Invalid page token: /,
+          );
+        }
+
+        // Enterprise vector (pre-inspection guard -> unsupported)
+        try {
+          await createEmbeddingQuery(enterpriseMock as never, onEmbed)
+            .paginate(1, { pageToken: badToken })
+            .toPage();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("unsupported");
+        }
+
+        // Enterprise auto + trackTotalHits (pre-inspection guard -> UnsupportedMetadataError)
+        await expect(
+          createAutoQuery(enterpriseMock as never, "alpha", null, onEmbed)
+            .paginate(1, { pageToken: badToken })
+            .toPage({ trackTotalHits: true }),
+        ).rejects.toThrow(UnsupportedMetadataError);
+
+        // Embedded hybrid vector (pre-inspection guard -> unsupported)
+        try {
+          await createEmbeddingQuery(embNative as never, onEmbed, {
+            query: "alpha",
+            columns: null,
+          })
+            .paginate(1, { pageToken: badToken })
+            .toPage();
+          throw new Error("expected PaginationError");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PaginationError);
+          expect((error as PaginationError).code).toBe("unsupported");
+        }
+
+        expect(embedCalls).toBe(0);
+        expect(schemaForTokenCalls).toBe(0);
+      }
+    } finally {
+      embNative.schemaForPageToken = origSchemaForPageToken;
+    }
+
+    void SsotCursorEmbedding;
   });
 });
 

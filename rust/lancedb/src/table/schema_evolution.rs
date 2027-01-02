@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use super::add_columns::{MixedColumns, SchemaMetadataUpdate};
 use super::computed_columns;
-use super::{BaseTable, ColumnKind, NativeTable, TableDefinition};
+use super::{ColumnKind, NativeTable, TableDefinition};
 use crate::{Error, Result};
 
 /// The result of an add columns operation.
@@ -183,6 +183,18 @@ pub(crate) async fn execute_add_columns(
     .await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook fired after `plan_declare` validates RTE absence on its pinned
+    /// snapshot and before `commit_add_columns_on` executes `Operation::Merge`.
+    /// First barrier signals validation completed; second releases the commit.
+    pub(crate) static BEFORE_DECLARE_COMMIT_HOOK: (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
+
+    /// Test hook fired inside `plan_declare` right before `reload()` +
+    /// `writable_dataset_on_branch(...)` to inject concurrent checkout races.
+    pub(crate) static BEFORE_DECLARE_RELOAD_HOOK: (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
+}
+
 /// Declare validated computed columns, as one output group when `group` is
 /// set.
 pub(crate) async fn execute_declare(
@@ -193,11 +205,15 @@ pub(crate) async fn execute_declare(
 ) -> Result<AddColumnsResult> {
     let initial = table.dataset.writable_dataset().await?;
     let expected_branch = initial.manifest().branch.clone();
-    let schema = plan_declare(table, columns, options, group).await?;
-    let dataset = table
-        .dataset
-        .writable_dataset_on_branch(expected_branch.as_deref())
-        .await?;
+    let (dataset, schema) =
+        plan_declare(table, expected_branch.as_deref(), columns, options, group).await?;
+    #[cfg(test)]
+    if let Ok((entered, proceed)) =
+        BEFORE_DECLARE_COMMIT_HOOK.try_with(|(e, p)| (Arc::clone(e), Arc::clone(p)))
+    {
+        entered.wait().await;
+        proceed.wait().await;
+    }
     commit_add_columns_on(
         table,
         (*dataset).clone(),
@@ -208,47 +224,61 @@ pub(crate) async fn execute_declare(
     .await
 }
 
-/// Validate computed declarations and return their all-null fields. The only
-/// admission path for declaration metadata. Checks out the latest version.
+/// Validate computed declarations against a single latest writable snapshot
+/// and return that exact snapshot alongside the all-null fields.
+///
+/// Committing on the returned snapshot ensures a concurrent `enable_rte`
+/// cannot sneak in between validation and commit without triggering Lance's
+/// `Operation::Merge` vs `CreateIndex(__lance_mem_wal)` conflict check.
 async fn plan_declare(
     table: &NativeTable,
+    expected_branch: Option<&str>,
     columns: &[(String, String)],
     options: computed_columns::ComputedColumnOptions,
     group: Option<&str>,
-) -> Result<ArrowSchema> {
+) -> Result<(Arc<lance::Dataset>, ArrowSchema)> {
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
     crate::require_experimental_functions()?;
-    table.dataset.ensure_mutable()?;
+    table.dataset.ensure_mutable_on_branch(expected_branch)?;
+
+    #[cfg(test)]
+    if let Ok((entered, proceed)) =
+        BEFORE_DECLARE_RELOAD_HOOK.try_with(|(e, p)| (Arc::clone(e), Arc::clone(p)))
+    {
+        entered.wait().await;
+        proceed.wait().await;
+    }
 
     // An RTE write spec keeps visible rows in tiers refresh cannot reach;
-    // checked against latest committed state, not this handle's snapshot.
-    table.checkout_latest().await?;
+    // checked against one latest committed snapshot that the caller also
+    // commits against.
+    table.bump_freshness();
+    table.dataset.reload().await?;
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch)
+        .await?;
+    let table_schema = Arc::new(ArrowSchema::from(dataset.schema()));
     computed_columns::ensure_not_function_bound(
-        table.schema().await?.as_ref(),
+        table_schema.as_ref(),
         "schema evolution",
         columns.iter().map(|(name, _)| name),
     )?;
     // Unset drops the MemWAL index, so the spec alone stops describing a table
     // whose SSTables still hold rows. The shard directories outlive it and are
     // the durable evidence.
-    let retained_sstables = !table
-        .dataset
-        .get()
-        .await?
-        .list_mem_wal_latest_shard_ids()
-        .await?
-        .is_empty();
-    if retained_sstables || table.get_rte_spec().await?.is_some() {
+    let retained_sstables = !dataset.list_mem_wal_latest_shard_ids().await?.is_empty();
+    let has_rte = dataset.mem_wal_index_details().await?.is_some();
+    if retained_sstables || has_rte {
         return Err(Error::NotSupported {
             message: "computed columns are not supported on a table with an LSM write \
                       spec: rows in un-compacted tiers are invisible to refresh"
                 .into(),
         });
     }
-    let session = table.dataset.get().await?.session();
-    let transform =
-        computed_columns::declare(table.schema().await?, columns, session.datafusion_session())?;
+    let session = dataset.session();
+    let transform = computed_columns::declare(table_schema, columns, session.datafusion_session())?;
     let NewColumnTransform::AllNulls(schema) = transform else {
         unreachable!("declarations are all-null")
     };
@@ -256,7 +286,7 @@ async fn plan_declare(
     if let Some(group) = group {
         schema = computed_columns::with_output_group(&schema, group)?;
     }
-    Ok(schema)
+    Ok((dataset, schema))
 }
 
 /// Add several kinds of columns in one commit: at most one transform that
@@ -288,12 +318,15 @@ pub(crate) async fn execute_add_mixed(
 
     let mut nulls = Vec::<Arc<ArrowField>>::new();
     if !computed.is_empty() {
-        let declared = plan_declare(table, &computed, options, None).await?;
+        let (declared_dataset, declared) =
+            plan_declare(table, expected_branch.as_deref(), &computed, options, None).await?;
         nulls.extend(declared.fields().iter().cloned());
-        dataset = table
-            .dataset
-            .writable_dataset_on_branch(expected_branch.as_deref())
-            .await?;
+        dataset = declared_dataset;
+        crate::materialized_view::ensure_not_a_view(
+            &table.name,
+            &dataset.schema().metadata,
+            "add columns to",
+        )?;
     }
     let mut evaluated = None;
     for transform in transforms {
@@ -2211,6 +2244,122 @@ mod tests {
         assert_eq!(table.version().await.unwrap(), v2);
         assert!(
             table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn concurrent_checkout_before_declare_reload_is_preserved_and_blocks_declare() {
+        use super::BEFORE_DECLARE_RELOAD_HOOK;
+        use arrow_array::{Int32Array, Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("x", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let table = db
+            .create_table("declare_reload_race", batch)
+            .execute()
+            .await
+            .unwrap();
+        let v1 = table.version().await.unwrap();
+        let feature = table.create_branch("feature", v1).await.unwrap();
+        let feature_v = feature.version().await.unwrap();
+        feature
+            .tags()
+            .await
+            .unwrap()
+            .create("feature-tag", feature_v)
+            .await
+            .unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let declare_table = table.clone();
+        let declare_task = tokio::spawn({
+            let entered = Arc::clone(&entered);
+            let proceed = Arc::clone(&proceed);
+            async move {
+                BEFORE_DECLARE_RELOAD_HOOK
+                    .scope((entered, proceed), async move {
+                        declare_table
+                            .add_columns()
+                            .computed("doubled", "x * 2")
+                            .execute()
+                            .await
+                    })
+                    .await
+            }
+        });
+
+        // Pin the shared handle to `feature-tag` between `ensure_mutable_on_branch`
+        // and `reload()`.
+        entered.wait().await;
+        table.checkout_tag("feature-tag").await.unwrap();
+        proceed.wait().await;
+
+        let err = declare_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("specific version is checked out") || message.contains("switched from branch")),
+            "concurrent checkout_tag must block declare instead of being unpinned, got {err:?}"
+        );
+
+        // Shared handle must remain pinned to `feature-tag` (read-only).
+        let still_pinned = table
+            .add_columns()
+            .computed("doubled", "x * 2")
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&still_pinned, Error::InvalidInput { message } if message.contains("specific version is checked out")),
+            "plan_declare must not unpin checkout_tag, got {still_pinned:?}"
+        );
+
+        // Neither main nor feature should have received the declared column.
+        let main_reopened = db
+            .open_table("declare_reload_race")
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            main_reopened
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
+        let feature_reopened = main_reopened
+            .checkout_branch("feature", None)
+            .await
+            .unwrap();
+        assert!(
+            feature_reopened
                 .schema()
                 .await
                 .unwrap()

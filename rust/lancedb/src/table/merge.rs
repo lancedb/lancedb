@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::collections::HashSet;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,9 +16,11 @@ use datafusion_expr::Expr;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
-    MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
+    MergeInsertBuilder as LanceMergeInsertBuilder,
+    MergeInsertWriteMode as LanceMergeInsertWriteMode, WhenMatched, WhenNotMatchedBySource,
+    WriteParams,
 };
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{NullabilityComparison, Schema as LanceSchema, SchemaCompareOptions};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
 use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::StreamingWriteSource;
@@ -227,6 +230,47 @@ pub enum MergeFilter {
     Expr(datafusion_expr::Expr),
 }
 
+/// Controls how a merge insert writes matched rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeInsertWriteMode {
+    /// Let the engine choose the write strategy.
+    #[default]
+    Auto,
+    /// Write complete rows into new fragments.
+    RewriteRows,
+    /// Patch columns in place for a supported matched partial update, preserving
+    /// existing scalar-index coverage on the join keys.
+    RewriteColumns,
+}
+
+impl FromStr for MergeInsertWriteMode {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "rewrite_rows" => Ok(Self::RewriteRows),
+            "rewrite_columns" => Ok(Self::RewriteColumns),
+            _ => Err(Error::InvalidInput {
+                message: format!(
+                    "Invalid merge write mode '{value}'. Expected auto, rewrite_rows, or rewrite_columns"
+                ),
+            }),
+        }
+    }
+}
+
+impl From<MergeInsertWriteMode> for LanceMergeInsertWriteMode {
+    fn from(mode: MergeInsertWriteMode) -> Self {
+        match mode {
+            MergeInsertWriteMode::Auto => Self::Auto,
+            MergeInsertWriteMode::RewriteRows => Self::RewriteRows,
+            MergeInsertWriteMode::RewriteColumns => Self::RewriteColumns,
+        }
+    }
+}
+
 /// A builder used to create and run a merge insert operation
 ///
 /// See [`super::Table::merge_insert`] for more context
@@ -242,6 +286,7 @@ pub struct MergeInsertBuilder {
     pub(crate) timeout: Option<Duration>,
     pub(crate) retries: Option<u8>,
     pub(crate) use_index: bool,
+    pub(crate) write_mode: Option<MergeInsertWriteMode>,
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
     pub(crate) source_collect_threshold_bytes: usize,
@@ -264,6 +309,7 @@ impl MergeInsertBuilder {
             timeout: None,
             retries: None,
             use_index: true,
+            write_mode: None,
             use_rte: None,
             validate_single_shard: true,
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -368,32 +414,45 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Controls the join and write strategy for the merge operation.
-    ///
-    /// When `true` (the default), the operation can use scalar indexes on the join
-    /// keys when the operation supports the indexed path and all join keys have
-    /// usable indexes. When a partial-column update actually takes this path, it
-    /// patches the supplied non-key columns, rewriting those columns for every row
-    /// in each fragment containing a match.
-    ///
-    /// An indexed partial update preserves index coverage on the join keys, but
-    /// indexes on the rewritten non-key columns, including vector indexes, lose
-    /// coverage in the patched fragments. Newly written rows, including inserted
-    /// rows and full-row replacements, are not covered by existing indexes until the
-    /// indexes are optimized.
-    ///
-    /// When `false`, the operation performs a full-scan join and rewrites matched rows
-    /// by deleting and appending them. This can also happen with `true`, for example
-    /// when a join key lacks a usable index or a partial-column update includes a
-    /// blob column. Any full-scan plan can materialize the entire target table on the
-    /// hash-join build side and exhaust the server on large tables. The default flag
-    /// alone is not a memory safeguard. Do not treat `false` as a general-purpose
-    /// row-rewrite switch.
-    ///
-    /// See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
-    /// for the tradeoffs between rewriting rows and rewriting columns.
+    /// Allow the join to use scalar indexes on its keys when the operation and
+    /// available indexes support it. Defaults to `true`. With `false`, the join
+    /// can require scanning the entire target. See [`Self::write_mode`] to
+    /// control how the affected rows are written.
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.use_index = use_index;
+        self
+    }
+
+    /// Choose how affected rows are written. Defaults to [`MergeInsertWriteMode::Auto`].
+    ///
+    /// [`MergeInsertWriteMode::RewriteColumns`] requires a matched partial update
+    /// with a source that supplies a non-key column and omits a target column
+    /// or, in LanceDB Embedded, fields within a struct. It rejects insert and
+    /// delete arms and sources containing blob columns.
+    /// It preserves existing scalar-index coverage on the join keys. Indexes on
+    /// modified payload columns can lose coverage and require maintenance.
+    ///
+    /// Explicit row and column rewrites require a server that supports write modes
+    /// in LanceDB Enterprise and are unavailable through RTE or Lance Namespace
+    /// merge pushdown.
+    /// For partial updates with `RewriteRows`, supplied columns must match
+    /// the target types, including nested field nullability.
+    ///
+    /// ```no_run
+    /// use arrow_array::RecordBatch;
+    /// use lancedb::{Result, Table, table::merge::MergeInsertWriteMode};
+    ///
+    /// async fn patch(table: &Table, updates: RecordBatch) -> Result<()> {
+    ///     let mut merge = table.merge_insert(&["id"]);
+    ///     merge
+    ///         .when_matched_update_all(None)
+    ///         .write_mode(MergeInsertWriteMode::RewriteColumns);
+    ///     merge.execute(vec![updates]).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn write_mode(&mut self, mode: MergeInsertWriteMode) -> &mut Self {
+        self.write_mode = Some(mode);
         self
     }
 
@@ -657,6 +716,36 @@ fn validate_merge_source_type(
     }
 }
 
+fn validate_row_rewrite_source(source: &arrow_schema::Schema, target: &LanceSchema) -> Result<()> {
+    let source = LanceSchema::try_from(source)?;
+    let full_schema_options = SchemaCompareOptions {
+        compare_metadata: false,
+        compare_nullability: NullabilityComparison::Ignore,
+        ignore_field_order: true,
+        ..Default::default()
+    };
+    if source.compare_with_options(target, &full_schema_options) {
+        return Ok(());
+    }
+    // The row-rewrite planner requires exact data types for a subset of columns.
+    for field in &source.fields {
+        if target
+            .fields
+            .iter()
+            .find(|target| target.name == field.name)
+            .is_none_or(|target| field.data_type() != target.data_type())
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "rewrite_rows requires the target data type for column '{}' in a partial source",
+                    field.name
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolve and optimize a delete condition, as `WhenNotMatchedBySource::delete_if`
 /// does for SQL. Merge insert itself only runs DataFusion's simplifier, which
 /// cuts a timestamp literal to the column's unit.
@@ -695,6 +784,11 @@ pub(crate) async fn execute_merge_insert(
     )?;
     match lsm::lsm_dispatch_decision(&dataset, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
+            if params.write_mode.unwrap_or_default() != MergeInsertWriteMode::Auto {
+                return Err(Error::InvalidInput {
+                    message: "Explicit merge write modes require the base-table write path".into(),
+                });
+            }
             validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
             // Preserve the existing LSM source preprocessing and execution path.
             let source = if crate::blob::has_blob_columns(&schema)
@@ -735,6 +829,11 @@ pub(crate) async fn execute_merge_insert(
     }
 
     let source_schema = new_data.schema();
+    if params.write_mode == Some(MergeInsertWriteMode::RewriteRows)
+        && (params.when_matched_update_all || params.when_not_matched_insert_all)
+    {
+        validate_row_rewrite_source(&source_schema, dataset.schema())?;
+    }
     let needs_cast = crate::blob::has_blob_columns(&schema)
         || schema
             .fields()
@@ -797,6 +896,9 @@ pub(crate) async fn execute_merge_insert(
         builder.when_not_matched_by_source(WhenNotMatchedBySource::Keep);
     }
     builder.use_index(params.use_index);
+    if let Some(mode) = params.write_mode {
+        builder.write_mode(mode.into());
+    }
     builder.with_params(&WriteParams {
         allow_external_blob_outside_bases: params.allow_external_blob_outside_bases,
         ..Default::default()
@@ -856,17 +958,78 @@ pub(crate) async fn execute_merge_insert(
 mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
-        FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, TimestampSecondArray, UInt32Array, UInt64Array,
-        record_batch,
+        Array, ArrayRef, FixedSizeListArray, Int32Array, Int64Array, ListArray, NullArray,
+        RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray, StructArray,
+        TimestampSecondArray, UInt32Array, UInt64Array, record_batch,
     };
+    use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::MemoryConsumer;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use lance::dataset::transaction::Operation;
     use std::sync::Arc;
 
     use crate::connect;
+    use crate::index::Index;
     use crate::query::ExecutableQuery;
+    use crate::table::merge::MergeInsertWriteMode;
+
+    #[tokio::test]
+    async fn rewrite_rows_rejects_partial_sources_with_different_nested_nullability() {
+        let row = |nullable, value| {
+            let values = StructArray::from(vec![(
+                Arc::new(Field::new("value", DataType::Int64, nullable)),
+                Arc::new(Int64Array::from(vec![value])) as ArrayRef,
+            )]);
+            let items = ListArray::new(
+                Arc::new(Field::new("item", values.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 1].into()),
+                Arc::new(values),
+                None,
+            );
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+                ("items", Arc::new(items)),
+                ("label", Arc::new(StringArray::from(vec!["keep"]))),
+            ])
+            .unwrap()
+        };
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("items", row(true, 1))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let version = table.version().await.unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .write_mode(MergeInsertWriteMode::RewriteRows);
+
+        let source = row(false, 2).project(&[0, 1]).unwrap();
+        let error = merge.clone().execute(vec![source]).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::InvalidInput { message } if message.contains("column 'items'")),
+            "{error}"
+        );
+        assert_eq!(table.version().await.unwrap(), version);
+
+        let source = row(true, 2).project(&[0, 1]).unwrap();
+        assert_eq!(
+            merge.execute(vec![source]).await.unwrap().num_updated_rows,
+            1
+        );
+        let dataset = table.dataset().unwrap().get().await.unwrap();
+        let transaction = dataset.read_transaction().await.unwrap().unwrap();
+        assert!(
+            matches!(transaction.operation, Operation::Update { fields_modified, .. } if fields_modified.is_empty())
+        );
+    }
 
     #[rstest::rstest]
     #[case(None)]
