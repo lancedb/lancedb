@@ -2178,6 +2178,41 @@ def test_hybrid_rerankers_preserve_float16_dictionary_values(
     assert ranked["discount"].to_pylist() == [0.25, 0.75, 0.5, 0.125]
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda d: pa.StructArray.from_arrays([d], ["discount"]),
+        lambda d: pa.ListArray.from_arrays([0, 1, 2], d),
+        lambda d: pa.FixedSizeListArray.from_arrays(d, 1),
+        lambda d: pa.MapArray.from_arrays([0, 1, 2], ["a", "b"], d),
+    ],
+    ids=["struct", "list", "fixed-size-list", "map"],
+)
+def test_hybrid_reranking_preserves_nested_float16_dictionaries(wrap):
+    def payload(values):
+        discounts = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1], type=pa.int32()),
+            pa.array(np.array(values, dtype=np.float16)),
+        )
+        return wrap(discounts)
+
+    a = payload([0.25, 0.5])
+    b = payload([0.75, 0.125])
+    vector = pa.table({"_rowid": [1, 2], "payload": a, "_distance": [0.1, 0.9]})
+    fts = pa.table({"_rowid": [3, 4], "payload": b, "_score": [0.8, 0.1]})
+
+    ranked = RRFReranker().rerank_hybrid("q", vector, fts)
+
+    assert ranked["_rowid"].to_pylist() == [1, 3, 2, 4]
+    assert ranked["payload"].type == a.type
+    assert ranked["payload"].to_pylist() == [
+        a[0].as_py(),
+        b[0].as_py(),
+        a[1].as_py(),
+        b[1].as_py(),
+    ]
+
+
 def test_cohere_reranker_filters_nulls_from_oversized_dictionary(mocker):
     values = [None, *[f"document {i}" for i in range(130)]]
     dtype = pa.dictionary(pa.int8(), pa.string())

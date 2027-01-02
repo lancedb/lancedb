@@ -21,6 +21,16 @@ from .util import vector_results_to_tables
 ARROW_VERSION = Version(pa.__version__)
 
 
+def _has_float16_dictionary(dtype: pa.DataType) -> bool:
+    if pa.types.is_dictionary(dtype):
+        return pa.types.is_float16(dtype.value_type)
+    if dtype.num_fields == 0:
+        return False
+    return any(
+        _has_float16_dictionary(dtype.field(i).type) for i in range(dtype.num_fields)
+    )
+
+
 class Reranker(ABC):
     @classmethod
     def _cached_property_names(cls) -> tuple[str, ...]:
@@ -144,12 +154,10 @@ class Reranker(ABC):
 
     @staticmethod
     def _take_rows(table: pa.Table, indices) -> pa.Table:
-        # Arrow 26 and 27 can silently convert float16 bit patterns to
+        # Arrow can silently convert float16 bit patterns to
         # numeric values when take() unifies different dictionaries.
         if any(
-            pa.types.is_dictionary(field.type)
-            and pa.types.is_float16(field.type.value_type)
-            and table.column(i).num_chunks > 1
+            _has_float16_dictionary(field.type) and table.column(i).num_chunks > 1
             for i, field in enumerate(table.schema)
         ):
             return Reranker._take_rows_by_batch(table, indices)
