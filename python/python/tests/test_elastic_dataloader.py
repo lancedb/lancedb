@@ -9388,20 +9388,24 @@ def test_use_scalar_index_reaches_filtered_reads(tmp_path, block_size):
     assert ids() == list(range(60))
     assert ids(use_scalar_index=False) == list(range(60))
 
-    # Enterprise tables reject use_scalar_index(False) before sending the
-    # query, so the error proves the filtered read carries the option.
+    # Enterprise tables send the option with the read that evaluates the
+    # filter.
     server = MockPermutationServer(num_rows=8)
     with mock_remote_table(server) as remote_table:
-        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
-            ds = StreamingDataset(
-                remote_table,
-                num_splits=2,
-                shuffle_seed=SHUFFLE_SEED,
-                block_size=block_size,
-                filter="id < 4",
-                use_scalar_index=False,
-            )
-            list(ds)
+        ds = StreamingDataset(
+            remote_table,
+            num_splits=2,
+            shuffle_seed=SHUFFLE_SEED,
+            block_size=block_size,
+            filter="id < 4",
+            use_scalar_index=False,
+        )
+        list(ds)
+    filtered = [
+        body for body in server.query_bodies if "id < 4" in (body.get("filter") or "")
+    ]
+    assert filtered
+    assert all(body["use_scalar_index"] is False for body in filtered)
 
 
 # ---------------------------------------------------------------------------

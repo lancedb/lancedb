@@ -59,6 +59,8 @@ mod stats;
 pub use optimize::CompactionResult;
 mod cleanup;
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
+mod count;
+pub use count::CountRowsOptions;
 mod prewarm;
 pub use prewarm::{PrewarmDataOptions, PrewarmDataPlan, PrewarmDataResult, PrewarmPruningSummary};
 pub(crate) mod primary_key;
@@ -396,14 +398,55 @@ impl Table {
         self.inner.count_rows(filter).await
     }
 
+    /// Count rows like [`Self::count_rows`], planning the filter with `options`.
+    ///
+    /// The options control whether the filter uses scalar indexes, as
+    /// [`crate::query::QueryBase::use_scalar_index`] and
+    /// [`crate::query::QueryBase::ignored_scalar_indices`] do for a query. The
+    /// count is the same either way. A name in
+    /// [`CountRowsOptions::ignored_scalar_indices`] that is not an index of the
+    /// table is an error. An Embedded count with `use_scalar_index(false)` or
+    /// a non-empty [`CountRowsOptions::ignored_scalar_indices`] runs locally
+    /// rather than on a namespace server, and the RTE count of an Embedded RTE
+    /// table ignores the options, as an RTE query does.
+    ///
+    /// Enterprise tables send the options with the request. A LanceDB
+    /// Enterprise server that does not support them ignores them, uses every
+    /// eligible scalar index and does not check the names.
+    ///
+    /// ```
+    /// use lancedb::table::CountRowsOptions;
+    ///
+    /// # use lancedb::Table;
+    /// # async fn count(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let count = table
+    ///     .count_rows_with_options(
+    ///         Some("ts < 1700000000".to_string()),
+    ///         CountRowsOptions::new().use_scalar_index(false),
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn count_rows_with_options(
+        &self,
+        filter: Option<String>,
+        options: CountRowsOptions,
+    ) -> Result<usize> {
+        let filter = filter
+            .map(|predicate| crate::expr::canonicalize_sql_predicate(&predicate).map(Filter::Sql))
+            .transpose()?;
+        self.inner.count_rows_with_options(filter, options).await
+    }
+
     /// Count published base rows for a reader that works against one snapshot.
     ///
-    /// `use_scalar_index` applies to the filter of an Embedded count the same
-    /// way [`crate::query::QueryBase::use_scalar_index`] applies to a scan.
+    /// `options` apply to the filter the same way they apply to
+    /// [`Self::count_rows_with_options`].
     pub(crate) async fn count_base_rows(
         &self,
         filter: Option<String>,
-        use_scalar_index: Option<bool>,
+        options: CountRowsOptions,
     ) -> Result<usize> {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
@@ -415,7 +458,7 @@ impl Table {
 
             if let Some(table) = self.inner.as_any().downcast_ref::<RemoteTable>() {
                 return table
-                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
+                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false), &options)
                     .await;
             }
             #[cfg(test)]
@@ -425,22 +468,18 @@ impl Table {
                 .downcast_ref::<RemoteTable<crate::remote::client::test_utils::MockSender>>()
             {
                 return table
-                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
+                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false), &options)
                     .await;
             }
         }
-        if let (Some(filter), Some(enabled), Some(native)) =
-            (&filter, use_scalar_index, self.as_native())
+        if let Some(native) = self.as_native()
+            && !options.is_default()
         {
-            let filter = crate::expr::canonicalize_sql_predicate(filter)?;
             let dataset = native.dataset.get().await?;
-            let mut scanner = dataset.scan();
-            scanner
-                .filter(&filter)?
-                .use_scalar_index(enabled)
-                .project::<String>(&[])?
-                .with_row_id();
-            return Ok(scanner.count_rows().await? as usize);
+            let filter = filter
+                .map(|predicate| crate::expr::canonicalize_sql_predicate(&predicate))
+                .transpose()?;
+            return native::count_dataset_rows(&dataset, filter.as_deref(), &options).await;
         }
         // `count_rows` on an RTE table includes the rows that are not in the
         // base table yet, so count the base dataset itself.

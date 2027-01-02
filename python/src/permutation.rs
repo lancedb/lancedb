@@ -303,6 +303,10 @@ impl PyAsyncPermutationBuilder {
         slf.modify(|builder| builder.with_use_scalar_index(enabled))
     }
 
+    pub fn ignored_scalar_indices(slf: PyRefMut<'_, Self>, names: Vec<String>) -> PyResult<Self> {
+        slf.modify(|builder| builder.with_ignored_scalar_indices(names))
+    }
+
     /// Store the permutation table in a database.
     ///
     /// This is only supported for embedded databases. The destination table is

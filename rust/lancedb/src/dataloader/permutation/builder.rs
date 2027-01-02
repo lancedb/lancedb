@@ -20,6 +20,7 @@ use crate::{
         window::{FixedWindows, ScanOptions, WindowSpec},
     },
     query::{ExecutableQuery, QueryBase, QueryExecutionOptions, Select},
+    table::CountRowsOptions,
 };
 
 pub const SRC_ROW_ID_COL: &str = "row_id";
@@ -89,6 +90,8 @@ pub struct PermutationConfig {
     filter: Option<String>,
     /// Whether the filtered scan may use scalar indexes; `None` keeps the default
     use_scalar_index: Option<bool>,
+    /// Scalar indexes the filtered scan and count are evaluated without
+    ignored_scalar_indices: Vec<String>,
     /// Directory to use for temporary files
     temp_dir: TemporaryDirectory,
     /// Destination
@@ -226,6 +229,22 @@ impl PermutationBuilder {
         self
     }
 
+    /// Evaluates the filter without the named scalar indexes, both in the scan
+    /// that loads row ids and in the row count, replacing any names given
+    /// before.
+    ///
+    /// Other scalar indexes are still used. The permutation contains the same
+    /// rows either way. See [`QueryBase::ignored_scalar_indices`] for the
+    /// limits of this option.
+    pub fn with_ignored_scalar_indices<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.config.ignored_scalar_indices = names.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Configures the directory to use for temporary files.
     ///
     /// The default is to use the operating system's default temporary directory.
@@ -356,6 +375,7 @@ impl PermutationBuilder {
         let scan = ScanOptions {
             filter: self.config.filter.clone(),
             use_scalar_index: self.config.use_scalar_index,
+            ignored_scalar_indices: self.config.ignored_scalar_indices.clone(),
             temp_dir: self.config.temp_dir.clone(),
             memory_limit,
         };
@@ -374,8 +394,11 @@ impl PermutationBuilder {
         let num_rows = match &windows {
             Some(windows) => windows.num_windows,
             None => {
+                let mut options = CountRowsOptions::new()
+                    .ignored_scalar_indices(self.config.ignored_scalar_indices.clone());
+                options.use_scalar_index = self.config.use_scalar_index;
                 self.base_table
-                    .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
+                    .count_base_rows(self.config.filter.clone(), options)
                     .await? as u64
             }
         };
@@ -718,14 +741,16 @@ mod tests {
             .await
             .unwrap();
 
-        let row_ids = |use_scalar_index: Option<bool>| {
-            let table = table.clone();
-            async move {
-                let mut builder =
-                    PermutationBuilder::new(table).with_filter("col_a >= 250".to_string());
-                if let Some(enabled) = use_scalar_index {
-                    builder = builder.with_use_scalar_index(enabled);
-                }
+        let builder = |use_scalar_index: Option<bool>| {
+            let mut builder =
+                PermutationBuilder::new(table.clone()).with_filter("col_a >= 250".to_string());
+            if let Some(enabled) = use_scalar_index {
+                builder = builder.with_use_scalar_index(enabled);
+            }
+            builder
+        };
+        let row_ids = |builder: PermutationBuilder| async move {
+            {
                 let permutation = builder.build().await.unwrap();
                 let mut ids = permutation
                     .query()
@@ -750,10 +775,22 @@ mod tests {
             }
         };
 
-        let indexed = row_ids(None).await;
+        let indexed = row_ids(builder(None)).await;
         assert_eq!(indexed.len(), 750);
-        assert_eq!(row_ids(Some(false)).await, indexed);
-        assert_eq!(row_ids(Some(true)).await, indexed);
+        assert_eq!(row_ids(builder(Some(false))).await, indexed);
+        assert_eq!(row_ids(builder(Some(true))).await, indexed);
+        let ignored = builder(None).with_ignored_scalar_indices(["col_a_idx"]);
+        assert_eq!(row_ids(ignored).await, indexed);
+
+        // An unknown index name fails the build.
+        let unknown = builder(None).with_ignored_scalar_indices(["missing_idx"]);
+        let Err(err) = unknown.build().await else {
+            panic!("an unknown index name must fail the build");
+        };
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("missing_idx")),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
@@ -779,8 +816,10 @@ mod tests {
             let session = session.clone();
             async move {
                 let before = session.index_cache_stats().await;
+                let mut options = CountRowsOptions::new();
+                options.use_scalar_index = use_scalar_index;
                 let rows = table
-                    .count_base_rows(Some("col_a >= 250".to_string()), use_scalar_index)
+                    .count_base_rows(Some("col_a >= 250".to_string()), options)
                     .await
                     .unwrap();
                 let after = session.index_cache_stats().await;
@@ -802,34 +841,58 @@ mod tests {
 
     #[cfg(feature = "remote")]
     #[tokio::test]
-    async fn test_remote_permutation_builder_forwards_use_scalar_index() {
-        // Enterprise tables reject use_scalar_index(false) before sending the
-        // query, so the error proves the builder's filtered scan carries it.
-        let table = Table::new_with_handler("remote_base", |request| match request.url().path() {
-            "/v1/table/remote_base/describe/" => http::Response::builder()
-                .status(200)
-                .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
-                .unwrap(),
-            "/v1/table/remote_base/count_rows/" => http::Response::builder()
-                .status(200)
-                .body(b"1".to_vec())
-                .unwrap(),
-            path => panic!("the filtered scan must not be sent: {path}"),
+    async fn test_remote_permutation_builder_forwards_scalar_index_controls() {
+        // The count and the filtered scan both send the controls, so the
+        // server plans the filter the same way for each.
+        let bodies = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("remote_base", move |request| {
+            let path = request.url().path().to_string();
+            if let Some(body) = request.body().and_then(|body| body.as_bytes()) {
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                recorded.lock().unwrap().insert(path.clone(), body);
+            }
+            match path.as_str() {
+                "/v1/table/remote_base/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
+                    .unwrap(),
+                "/v1/table/remote_base/count_rows/" => http::Response::builder()
+                    .status(200)
+                    .body(b"1".to_vec())
+                    .unwrap(),
+                // Stop the build once the scan is sent; its body is what matters.
+                "/v1/table/remote_base/query/" => http::Response::builder()
+                    .status(400)
+                    .body(b"stop after the scan request".to_vec())
+                    .unwrap(),
+                path => panic!("unexpected request: {path}"),
+            }
         });
 
-        let Err(err) = PermutationBuilder::new(table)
+        PermutationBuilder::new(table)
             .with_filter("value > 0".to_string())
             .with_use_scalar_index(false)
+            .with_ignored_scalar_indices(["value_idx"])
             .build()
             .await
-        else {
-            panic!("the builder's scan must carry use_scalar_index(false)");
-        };
-        assert!(
-            matches!(&err, Error::NotSupported { message }
-                if message.contains("use_scalar_index(false)")),
-            "unexpected error: {err}"
-        );
+            .expect_err("the stubbed scan fails the build");
+
+        let bodies = bodies.lock().unwrap();
+        for path in [
+            "/v1/table/remote_base/count_rows/",
+            "/v1/table/remote_base/query/",
+        ] {
+            let body = bodies
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} was not sent"));
+            assert_eq!(body["use_scalar_index"], false, "{path}: {body}");
+            assert_eq!(
+                body["ignored_scalar_indices"],
+                serde_json::json!(["value_idx"]),
+                "{path}: {body}"
+            );
+        }
     }
 
     #[tokio::test]

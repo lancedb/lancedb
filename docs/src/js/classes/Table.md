@@ -498,7 +498,7 @@ Returns once the passes are *dispatched*, not once they finish — watch
 ### countRows()
 
 ```ts
-abstract countRows(filter?): Promise<number>
+abstract countRows(filter?, options?): Promise<number>
 ```
 
 Count the total number of rows in the dataset.
@@ -516,13 +516,30 @@ fixed 8-byte width is independent of user column types, so the
 count still succeeds without transferring payloads.
 Authorization failures never fall back: they propagate.
 
+`options` control whether the filter uses scalar indexes, as
+`Query.useScalarIndex` and `Query.ignoredScalarIndices` do for a query. A count
+with `useScalarIndex: false` or a non-empty `ignoredScalarIndices` runs
+locally rather than on a namespace server. Enterprise
+tables send them with the request; a LanceDB Enterprise server that does
+not support them ignores them and uses every eligible scalar index.
+
 #### Parameters
 
 * **filter?**: `string`
 
+* **options?**: [`CountRowsOptions`](../interfaces/CountRowsOptions.md)
+
 #### Returns
 
 `Promise`&lt;`number`&gt;
+
+#### Example
+
+```ts
+const count = await table.countRows("ts < 1700000000", {
+  useScalarIndex: false,
+});
+```
 
 ***
 

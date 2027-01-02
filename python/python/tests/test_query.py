@@ -7906,6 +7906,109 @@ def test_use_scalar_index_reaches_pylance_scanner_kwargs():
     assert kwargs["use_scalar_index"] is False
 
 
+def _ignored_index_table(db):
+    table = db.create_table(
+        "ignored_scalar_indices",
+        pa.table({"a": list(range(1000)), "b": [i % 100 for i in range(1000)]}),
+    )
+    table.create_index("a", config=BTree(), name="a_idx")
+    table.create_index("b", config=BTree(), name="b_idx")
+    return table
+
+
+IGNORED_INDEX_FILTER = "a < 500 AND b < 50"
+IGNORED_INDEX_EXPECTED = [a for a in range(500) if a % 100 < 50]
+
+
+def test_ignored_scalar_indices_skips_named_index(tmp_db):
+    table = _ignored_index_table(tmp_db)
+
+    default_plan = table.search().where(IGNORED_INDEX_FILTER).explain_plan(True)
+    assert "@a_idx" in default_plan and "@b_idx" in default_plan, default_plan
+    plan = (
+        table.search()
+        .where(IGNORED_INDEX_FILTER)
+        .ignored_scalar_indices(["b_idx"])
+        .explain_plan(verbose=True)
+    )
+    # The skipped index is not searched, and its condition is checked on the
+    # rows the other index selects.
+    assert "@a_idx" in plan and "@b_idx" not in plan, plan
+    refine_filter = plan.split("refine_filter=")[1].splitlines()[0]
+    assert "b <" in refine_filter, plan
+
+    def ids(query):
+        return sorted(query.select(["a"]).to_arrow()["a"].to_pylist())
+
+    assert ids(table.search().where(IGNORED_INDEX_FILTER)) == IGNORED_INDEX_EXPECTED
+    for ignored in (["b_idx"], ["a_idx"], ["a_idx", "b_idx"]):
+        query = table.search().where(IGNORED_INDEX_FILTER)
+        assert ids(query.ignored_scalar_indices(ignored)) == IGNORED_INDEX_EXPECTED
+
+    query = table.search().where(IGNORED_INDEX_FILTER).ignored_scalar_indices(["b_idx"])
+    assert query.to_query_object().ignored_scalar_indices == ["b_idx"]
+    assert table.search().to_query_object().ignored_scalar_indices is None
+
+    # A filtered count with the same options counts the same rows.
+    assert table.count_rows(IGNORED_INDEX_FILTER) == len(IGNORED_INDEX_EXPECTED)
+    assert table.count_rows(IGNORED_INDEX_FILTER, use_scalar_index=False) == len(
+        IGNORED_INDEX_EXPECTED
+    )
+    assert table.count_rows(
+        IGNORED_INDEX_FILTER, ignored_scalar_indices=["b_idx"]
+    ) == len(IGNORED_INDEX_EXPECTED)
+
+    # A name that is not an index of the table is an error.
+    with pytest.raises(ValueError, match=r"\[missing_idx\]"):
+        table.search().where(IGNORED_INDEX_FILTER).ignored_scalar_indices(
+            ["missing_idx"]
+        ).to_arrow()
+    with pytest.raises(ValueError, match=r"\[missing_idx\]"):
+        table.count_rows(IGNORED_INDEX_FILTER, ignored_scalar_indices=["missing_idx"])
+
+
+def test_ignored_scalar_indices_forces_local_namespace_execution():
+    from lancedb.query import Query
+    from lancedb.table import _requires_local_namespace_execution
+
+    assert _requires_local_namespace_execution(Query(ignored_scalar_indices=["a_idx"]))
+    assert not _requires_local_namespace_execution(Query(ignored_scalar_indices=[]))
+
+
+@pytest.mark.asyncio
+async def test_ignored_scalar_indices_async(tmp_path):
+    table = _ignored_index_table(lancedb.connect(tmp_path))
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.open_table(table.name)
+
+    plan = (
+        await table.query()
+        .where(IGNORED_INDEX_FILTER)
+        .ignored_scalar_indices(["b_idx"])
+        .explain_plan(True)
+    )
+    assert "@a_idx" in plan and "@b_idx" not in plan, plan
+    rows = (
+        await table.query()
+        .where(IGNORED_INDEX_FILTER)
+        .ignored_scalar_indices(["b_idx"])
+        .select(["a"])
+        .to_arrow()
+    )
+    assert sorted(rows["a"].to_pylist()) == IGNORED_INDEX_EXPECTED
+    count = await table.count_rows(
+        IGNORED_INDEX_FILTER, ignored_scalar_indices=["b_idx"]
+    )
+    assert count == len(IGNORED_INDEX_EXPECTED)
+    with pytest.raises(ValueError, match=r"\[missing_idx\]"):
+        await (
+            table.query()
+            .where(IGNORED_INDEX_FILTER)
+            .ignored_scalar_indices(["missing_idx"])
+            .to_arrow()
+        )
+
+
 @pytest.mark.asyncio
 async def test_use_scalar_index_false_scans_filter_async(tmp_path):
     db = await lancedb.connect_async(tmp_path)

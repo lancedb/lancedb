@@ -1326,11 +1326,17 @@ mod tests {
             );
             // The data loader plans on the base table, which still has 3 rows.
             assert_eq!(
-                table.count_base_rows(None, None).await.unwrap(),
+                table
+                    .count_base_rows(None, crate::table::CountRowsOptions::default())
+                    .await
+                    .unwrap(),
                 3,
                 "{stage}"
             );
-            let base = table.count_base_rows(filter(), None).await.unwrap();
+            let base = table
+                .count_base_rows(filter(), crate::table::CountRowsOptions::default())
+                .await
+                .unwrap();
             assert_eq!(base, 3, "{stage}");
         }
 

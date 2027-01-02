@@ -29,6 +29,7 @@ use crate::query::QueryExecutionOptions;
 use super::add_data::{AddDataBuilder, AddDataMode, AddResult};
 use super::cherry_pick::{BranchDiff, CherryPickResult};
 use super::cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
+use super::count::CountRowsOptions;
 use super::definition::TableDefinition;
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
@@ -124,6 +125,21 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>>;
     /// Count the number of rows in this table.
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize>;
+    /// Count the number of rows in this table, planning the filter with `options`.
+    ///
+    /// The default implementation supports only default options.
+    async fn count_rows_with_options(
+        &self,
+        filter: Option<Filter>,
+        options: CountRowsOptions,
+    ) -> Result<usize> {
+        if options.is_default() {
+            return self.count_rows(filter).await;
+        }
+        Err(Error::NotSupported {
+            message: "this table does not support count_rows options".into(),
+        })
+    }
     /// Create a physical plan for the query.
     async fn create_plan(
         &self,

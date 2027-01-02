@@ -585,10 +585,29 @@ class PermutationBuilder:
         available.  ``use_scalar_index(False)`` evaluates the filter by scanning
         the column data instead, which can be faster for filters that select a
         large share of the table.  The permutation contains the same rows
-        either way.  LanceDB Enterprise tables do not support
-        ``use_scalar_index(False)`` yet and raise an error.
+        either way.  The option applies to both the scan that loads row ids and
+        the row count.  Enterprise tables send it with the request; a LanceDB
+        Enterprise server that does not support it ignores it and uses every
+        eligible scalar index.
         """
         self._async.use_scalar_index(enabled)
+        return self
+
+    def ignored_scalar_indices(self, names: list[str]) -> "PermutationBuilder":
+        """
+        Evaluate the filter without the named scalar indexes.
+
+        Other scalar indexes are still used, and the conditions the named
+        indexes would answer are checked on the rows the rest of the plan
+        selects.  The option applies to both the scan that loads row ids and
+        the row count, and the permutation contains the same rows either way.
+        Each call replaces the names given before.  A name that is not an index
+        of the table raises an error when the permutation is built.  Enterprise
+        tables send the names with the request; a LanceDB Enterprise server
+        that does not support the option ignores it, uses every eligible scalar
+        index and does not check the names.
+        """
+        self._async.ignored_scalar_indices(list(names))
         return self
 
     def persist(

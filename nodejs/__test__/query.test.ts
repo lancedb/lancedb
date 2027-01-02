@@ -1408,6 +1408,72 @@ describe("useScalarIndex", () => {
   });
 });
 
+describe("ignoredScalarIndices", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("skips the named index without changing results", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "items",
+      Array.from({ length: 1000 }, (_, a) => ({ a, b: a % 100 })),
+    );
+    await table.createIndex("a", { config: Index.btree(), name: "a_idx" });
+    await table.createIndex("b", { config: Index.btree(), name: "b_idx" });
+    const filter = "a < 500 AND b < 50";
+    const ids = (rows: Array<{ a: number }>) =>
+      rows.map((row) => row.a).sort((x, y) => x - y);
+    const expected = Array.from({ length: 500 }, (_, a) => a).filter(
+      (a) => a % 100 < 50,
+    );
+
+    const plan = await table
+      .query()
+      .where(filter)
+      .ignoredScalarIndices(["b_idx"])
+      .explainPlan(true);
+    expect(plan).toContain("@a_idx");
+    expect(plan).not.toContain("@b_idx");
+    expect(plan.split("refine_filter=")[1].split("\n")[0]).toContain("b <");
+
+    expect(ids(await table.query().where(filter).toArray())).toEqual(expected);
+    expect(
+      ids(
+        await table
+          .query()
+          .where(filter)
+          .ignoredScalarIndices(["a_idx", "b_idx"])
+          .toArray(),
+      ),
+    ).toEqual(expected);
+
+    await expect(
+      table.countRows(filter, { ignoredScalarIndices: ["b_idx"] }),
+    ).resolves.toBe(expected.length);
+    await expect(
+      table.countRows(filter, { useScalarIndex: false }),
+    ).resolves.toBe(expected.length);
+
+    await expect(
+      table
+        .query()
+        .where(filter)
+        .ignoredScalarIndices(["missing_idx"])
+        .toArray(),
+    ).rejects.toThrow("missing_idx");
+    await expect(
+      table.countRows(filter, { ignoredScalarIndices: ["missing_idx"] }),
+    ).rejects.toThrow("missing_idx");
+  });
+});
+
 describe("Query parseJson with wide schemas", () => {
   const rowCount = 30;
   const columnPairs = 20;

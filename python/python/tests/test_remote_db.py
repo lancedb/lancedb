@@ -4925,6 +4925,37 @@ async def test_remote_count_rows_expr_filter(use_async):
     ]
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_remote_count_rows_sends_scalar_index_controls(use_async):
+    bodies = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            send_json(request, {"version": 1, "schema": {"fields": []}})
+        else:
+            assert request.path == "/v1/table/test/count_rows/"
+            body = request.rfile.read(int(request.headers["Content-Length"]))
+            bodies.append(json.loads(body))
+            send_json(request, 3)
+
+    options = {"use_scalar_index": False, "ignored_scalar_indices": ["id_idx"]}
+    if use_async:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            assert await table.count_rows("id > 1", **options) == 3
+            assert await table.count_rows("id > 1") == 3
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            assert table.count_rows("id > 1", **options) == 3
+            assert table.count_rows("id > 1") == 3
+    assert bodies[0]["use_scalar_index"] is False
+    assert bodies[0]["ignored_scalar_indices"] == ["id_idx"]
+    assert "use_scalar_index" not in bodies[1]
+    assert "ignored_scalar_indices" not in bodies[1]
+
+
 @contextlib.contextmanager
 def query_test_table(query_handler, **options):
     with mock_lancedb_connection(query_test_handler(query_handler, **options)) as db:
@@ -4949,19 +4980,28 @@ def test_remote_fragment_constraints_fail_before_query():
     assert query_calls == 0
 
 
-def test_remote_use_scalar_index_false_fails_before_query():
-    query_calls = 0
+def test_remote_query_sends_scalar_index_controls():
+    bodies = []
 
     def query_handler(body):
-        nonlocal query_calls
-        query_calls += 1
+        bodies.append(body)
         return pa.table({"id": [1]})
 
     with query_test_table(query_handler) as table:
-        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
-            table.search().where("id > 1").use_scalar_index(False).to_arrow()
+        table.search().where("id > 1").use_scalar_index(False).ignored_scalar_indices(
+            ["id_idx"]
+        ).to_arrow()
+        # use_scalar_index is sent only when False, and an empty list of
+        # ignored indexes is not sent, so servers without the controls receive
+        # the same body as before.
+        table.search().where("id > 1").use_scalar_index(True).ignored_scalar_indices(
+            []
+        ).to_arrow()
 
-    assert query_calls == 0
+    assert bodies[0]["use_scalar_index"] is False
+    assert bodies[0]["ignored_scalar_indices"] == ["id_idx"]
+    assert "use_scalar_index" not in bodies[1]
+    assert "ignored_scalar_indices" not in bodies[1]
 
 
 def test_remote_sync_query_limit_offset_fail_before_query():

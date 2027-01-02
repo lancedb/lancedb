@@ -3282,21 +3282,33 @@ def test_permutation_builder_use_scalar_index(mem_db):
     assert len(expected) == 750
     assert row_ids(permutation_builder(tbl).use_scalar_index(False)) == expected
     assert row_ids(permutation_builder(tbl).use_scalar_index(True)) == expected
+    ignored = permutation_builder(tbl).ignored_scalar_indices(["x_idx"])
+    assert row_ids(ignored) == expected
+
+    # An unknown index name fails the build instead of leaving the index in use.
+    with pytest.raises(ValueError, match="missing_idx"):
+        row_ids(permutation_builder(tbl).ignored_scalar_indices(["missing_idx"]))
 
 
-def test_permutation_builder_forwards_use_scalar_index_to_scan():
-    # Enterprise tables reject use_scalar_index(False) before sending the
-    # query, so the error proves the builder's filtered scan carries it.
+def test_permutation_builder_forwards_scalar_index_controls():
+    # The count and the filtered scan both send the controls, so the server
+    # plans the filter the same way for each.
     server = MockPermutationServer(num_rows=8)
     with mock_remote_table(server) as table:
-        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
-            permutation_builder(table).filter("id >= 2").use_scalar_index(
-                False
-            ).execute()
-        assert server.scans == []
-
-        permutation_builder(table).filter("id >= 2").execute()
+        permutation_builder(table).filter("id >= 2").use_scalar_index(
+            False
+        ).ignored_scalar_indices(["id_idx"]).execute()
         assert len(server.scans) == 1
+        for body in [server.scans[0], server.count_bodies[-1]]:
+            assert body["use_scalar_index"] is False
+            assert body["ignored_scalar_indices"] == ["id_idx"]
+
+        # Without the controls the bodies are the same as before.
+        permutation_builder(table).filter("id >= 2").execute()
+        assert len(server.scans) == 2
+        for body in [server.scans[1], server.count_bodies[-1]]:
+            assert "use_scalar_index" not in body
+            assert "ignored_scalar_indices" not in body
 
 
 def test_with_format_polars_is_picklable(tmp_path):
