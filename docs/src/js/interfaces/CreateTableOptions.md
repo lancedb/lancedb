@@ -120,8 +120,8 @@ also if this schema declares others.  Build the Arrow columns with the types
 you want to store.  The exception is a vector column whose missing vectors an
 embedding function fills in: it can be converted to a `FixedSizeList`.  Arrays
 of records are converted to this schema: a field that no record sets is null,
-and a struct that a record leaves out gets null children.  Pass `null` for an
-optional struct whose children are not nullable.
+and a struct that a record leaves out gets null children, or is null itself if
+it has a required field.
 
 ***
 

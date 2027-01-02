@@ -2377,17 +2377,10 @@ function transposeData(
   if (field.type instanceof Struct) {
     const childFields = field.type.children;
     // A left-out struct is null if its required fields would otherwise hold 0,
-    // "" or false.  Not so below a required struct that is itself left out:
-    // that would hide the missing values from the check that rejects them.
-    const leftOutIsNull = field.nullable && hasRequiredLeaf(field);
+    // "" or false.  If the struct is required itself, the write is rejected.
+    const leftOutIsNull = hasRequiredLeaf(field);
     const valid = values.map(
-      (value, row) =>
-        value !== null &&
-        !(
-          value === undefined &&
-          leftOutIsNull &&
-          (hidden?.[row] || valueAtPath(data[row], path) !== undefined)
-        ),
+      (value) => value !== null && !(value === undefined && leftOutIsNull),
     );
     const hiddenRows = valid.map((isValid, row) => !isValid || !!hidden?.[row]);
     const childVectors = childFields.map((child) => {
