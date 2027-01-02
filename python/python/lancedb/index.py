@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 import json
+import sys
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from ._lancedb import (
@@ -188,6 +189,9 @@ class RTree:
 
     page_size: Optional[int] = None
 
+    def __post_init__(self) -> None:
+        _reject_bool_fields(self, int_fields=("page_size",))
+
 
 @dataclass
 class ScalarPlugin:
@@ -299,6 +303,27 @@ def _validate_plugin_params(params: Dict[str, Any]) -> None:
     _validate_plugin_param_keys(params)
 
 
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, np.bool_)
+
+
+def _reject_bool_fields(
+    instance: Any,
+    *,
+    int_fields: tuple[str, ...] = (),
+    float_fields: tuple[str, ...] = (),
+) -> None:
+    for field_name in int_fields:
+        if _is_bool_like(getattr(instance, field_name)):
+            raise ValueError(f"{field_name} must be an integer, not bool")
+    for field_name in float_fields:
+        if _is_bool_like(getattr(instance, field_name)):
+            raise ValueError(f"{field_name} must be a number, not bool")
+
+
 def _validate_plugin_param_keys(value: Any) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
@@ -340,6 +365,13 @@ class BloomFilter:
 
     number_of_items: Optional[int] = None
     probability: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=("number_of_items",),
+            float_fields=("probability",),
+        )
 
 
 @dataclass
@@ -514,6 +546,19 @@ class FTS:
     preserve_original: Optional[bool] = None
     index_operators: Optional[bool] = None
 
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "max_token_length",
+                "ngram_min_length",
+                "ngram_max_length",
+                "block_size",
+                "memory_limit",
+                "num_workers",
+            ),
+        )
+
 
 @dataclass
 class HnswPq:
@@ -646,6 +691,21 @@ class HnswPq:
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "num_sub_vectors",
+                "num_bits",
+                "max_iterations",
+                "sample_rate",
+                "m",
+                "ef_construction",
+                "target_partition_size",
+            ),
+        )
+
 
 @dataclass
 class HnswSq:
@@ -754,6 +814,19 @@ class HnswSq:
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "max_iterations",
+                "sample_rate",
+                "m",
+                "ef_construction",
+                "target_partition_size",
+            ),
+        )
+
 
 @dataclass
 class HnswFlat:
@@ -844,6 +917,19 @@ class HnswFlat:
     m: int = 20
     ef_construction: int = 300
     target_partition_size: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "max_iterations",
+                "sample_rate",
+                "m",
+                "ef_construction",
+                "target_partition_size",
+            ),
+        )
 
 
 # Backwards-compatible aliases
@@ -954,6 +1040,17 @@ class IvfFlat:
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "max_iterations",
+                "sample_rate",
+                "target_partition_size",
+            ),
+        )
+
 
 @dataclass
 class IvfSq:
@@ -988,6 +1085,17 @@ class IvfSq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "max_iterations",
+                "sample_rate",
+                "target_partition_size",
+            ),
+        )
 
 
 @dataclass
@@ -1123,6 +1231,19 @@ class IvfPq:
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "num_sub_vectors",
+                "num_bits",
+                "max_iterations",
+                "sample_rate",
+                "target_partition_size",
+            ),
+        )
+
 
 @dataclass
 class IvfRq:
@@ -1182,6 +1303,18 @@ class IvfRq:
     # Name of the accelerator (e.g. "cuda") to use for IVF training. When set,
     # create_index() dispatches to pylance to build the index on the accelerator.
     accelerator: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        _reject_bool_fields(
+            self,
+            int_fields=(
+                "num_partitions",
+                "num_bits",
+                "max_iterations",
+                "sample_rate",
+                "target_partition_size",
+            ),
+        )
 
 
 # The API reference renders this module with a single mkdocstrings directive,

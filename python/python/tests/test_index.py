@@ -1377,3 +1377,64 @@ async def test_custom_index_names_preserve_exist_ok(some_table, name, background
     assert (await some_table.index_stats(name)).num_indexed_rows == NROWS
     await some_table.drop_index(name)
     assert await some_table.list_indices() == []
+
+
+@pytest.mark.parametrize(
+    "config_cls,field_name",
+    [
+        (RTree, "page_size"),
+        (BloomFilter, "number_of_items"),
+        (BloomFilter, "probability"),
+        (FTS, "max_token_length"),
+        (FTS, "ngram_min_length"),
+        (FTS, "ngram_max_length"),
+        (FTS, "block_size"),
+        (FTS, "memory_limit"),
+        (FTS, "num_workers"),
+        (HnswPq, "num_partitions"),
+        (HnswPq, "num_sub_vectors"),
+        (HnswPq, "num_bits"),
+        (HnswPq, "max_iterations"),
+        (HnswPq, "sample_rate"),
+        (HnswPq, "m"),
+        (HnswPq, "ef_construction"),
+        (HnswPq, "target_partition_size"),
+        (HnswSq, "num_partitions"),
+        (HnswSq, "max_iterations"),
+        (HnswSq, "sample_rate"),
+        (HnswSq, "m"),
+        (HnswSq, "ef_construction"),
+        (HnswSq, "target_partition_size"),
+        (HnswFlat, "num_partitions"),
+        (HnswFlat, "max_iterations"),
+        (HnswFlat, "sample_rate"),
+        (HnswFlat, "m"),
+        (HnswFlat, "ef_construction"),
+        (HnswFlat, "target_partition_size"),
+        (IvfFlat, "num_partitions"),
+        (IvfFlat, "max_iterations"),
+        (IvfFlat, "sample_rate"),
+        (IvfFlat, "target_partition_size"),
+        (IvfSq, "num_partitions"),
+        (IvfSq, "max_iterations"),
+        (IvfSq, "sample_rate"),
+        (IvfSq, "target_partition_size"),
+        (IvfPq, "num_partitions"),
+        (IvfPq, "num_sub_vectors"),
+        (IvfPq, "num_bits"),
+        (IvfPq, "max_iterations"),
+        (IvfPq, "sample_rate"),
+        (IvfPq, "target_partition_size"),
+        (IvfRq, "num_partitions"),
+        (IvfRq, "num_bits"),
+        (IvfRq, "max_iterations"),
+        (IvfRq, "sample_rate"),
+        (IvfRq, "target_partition_size"),
+    ],
+)
+def test_index_configs_reject_bool_numeric_fields(config_cls, field_name):
+    import numpy as np
+
+    for bad_bool in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError, match=rf"{field_name} must be an? .*, not bool"):
+            config_cls(**{field_name: bad_bool})
