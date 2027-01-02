@@ -12,21 +12,25 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as AbcIterable, Sequence as AbcSequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from copy import copy
 from datetime import timedelta
 from enum import Enum
+from functools import partial
 from itertools import islice
 from operator import index as _as_index
 from time import monotonic
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Iterable,
     List,
     Literal,
     Mapping,
     Optional,
+    ParamSpec,
     Protocol,
     Tuple,
     Type,
@@ -50,7 +54,7 @@ from lancedb._lancedb import (
     _uses_sql_subquery_filter,
     fts_query_to_json,
 )
-from lancedb.background_loop import LOOP
+from lancedb.background_loop import LOOP, embedding_executor
 from . import __version__
 from .arrow import AsyncRecordBatchReader, _empty_table_for_schema
 from .dependencies import pandas as pd
@@ -9431,6 +9435,23 @@ class AsyncQuery(AsyncStandardQuery):
         )
 
 
+_RerankArgs = ParamSpec("_RerankArgs")
+
+
+async def _run_reranker(
+    rerank: Callable[_RerankArgs, pa.Table],
+    /,
+    *args: _RerankArgs.args,
+    **kwargs: _RerankArgs.kwargs,
+) -> pa.Table:
+    # Like embedding functions, rerankers can run a model or wait on an HTTP
+    # request. Keep both the event loop and its default executor free for I/O.
+    call = partial(rerank, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(
+        embedding_executor(), copy_context().run, call
+    )
+
+
 class _AsyncRankedResultOrder(_RankedResultOrder):
     _inner: Union[LanceVectorQuery, LanceFTSQuery]
     _reranker: Optional[Reranker]
@@ -9669,11 +9690,14 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             _add_fts_position_error_note(error)
             raise
         if self._reranker is not None:
+            page = self._rerank_page()
             source = results
-            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+            results = await _run_reranker(
+                self._reranker.rerank_fts, self._reranker_query_text(), results
+            )
             check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
-            results = _reranked_page(results, self._rerank_page())
+            results = _reranked_page(results, page)
         return results
 
     def _execute_eager_sync(
@@ -9719,11 +9743,14 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
+        page = self._rerank_page()
         source = results
-        results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+        results = await _run_reranker(
+            self._reranker.rerank_fts, self._reranker_query_text(), results
+        )
         check_reranker_result(results, "rerank_fts")
         results = _merge_query_snapshot(results, source)
-        results = _reranked_page(results, self._rerank_page())
+        results = _reranked_page(results, page)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
@@ -10247,8 +10274,11 @@ class AsyncVectorQuery(
         if self._reranker is not None:
             page = self._scan_page(schema)
             results, page = _page_before_rerank(results, page, per_query)
+            assert self._query_string is not None
             source = results
-            results = self._reranker.rerank_vector(self._query_string, results)
+            results = await _run_reranker(
+                self._reranker.rerank_vector, self._query_string, results
+            )
             check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
@@ -10300,8 +10330,11 @@ class AsyncVectorQuery(
         results = pa.Table.from_batches(await reader.read_all(), reader.schema)
         page = self._scan_page(schema)
         results, page = _page_before_rerank(results, page, per_query)
+        assert self._query_string is not None
         source = results
-        results = self._reranker.rerank_vector(self._query_string, results)
+        results = await _run_reranker(
+            self._reranker.rerank_vector, self._query_string, results
+        )
         check_reranker_result(results, "rerank_vector")
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, page)
@@ -10804,7 +10837,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 else len(vec_query._inner.to_query_request().query_vector) > 1
             )
         )
-        result = LanceHybridQueryBuilder._combine_hybrid_results(
+        result = await _run_reranker(
+            LanceHybridQueryBuilder._combine_hybrid_results,
             fts_results=fts_results,
             vector_results=vector_results,
             norm=self._norm,

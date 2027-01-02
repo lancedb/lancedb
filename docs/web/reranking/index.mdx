@@ -510,6 +510,13 @@ Implement the hooks your query paths call. The base class raises
 `NotImplementedError` for vector-only or FTS-only reranking unless you
 implement those methods.
 
+Asynchronous Python queries run these methods on a worker thread with a copy
+of the caller's [context variables](https://docs.python.org/3/library/contextvars.html).
+If you share a reranker across concurrent queries, protect its mutable state.
+To schedule work on the caller's event loop, capture the loop before starting
+the query and use `loop.call_soon_threadsafe()` in the reranker. Cancelling
+the query stops the wait, but a model call already in progress can continue.
+
 The Python base class exposes hybrid, vector-only, and FTS-only rerank hooks. TypeScript and Rust
 currently expose the custom reranker interface for hybrid reranking. In Rust, a custom reranker must
 also satisfy the trait bounds `Debug + Send + Sync`.

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import asyncio
 import sys
+import threading
 import types
+from contextvars import ContextVar
 from enum import IntEnum
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,6 +13,7 @@ from unittest.mock import Mock
 import pyarrow as pa
 import pytest
 
+from lancedb.index import FTS
 from lancedb.rerankers import CohereReranker
 
 
@@ -34,6 +38,52 @@ def mock_cohere(monkeypatch):
     setattr(module, "Client", make_client)
     monkeypatch.setitem(sys.modules, "cohere", module)
     return SimpleNamespace(client=client, created_keys=created_keys)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["vector", "fts", "hybrid"])
+@pytest.mark.parametrize("batches", [False, True])
+async def test_async_reranking_keeps_event_loop_responsive(
+    mem_db_async, mock_cohere, kind, batches
+):
+    table = await mem_db_async.create_table(
+        "docs", [{"text": "apple", "vector": [1.0, 0.0]}]
+    )
+    if kind != "vector":
+        await table.create_index("text", config=FTS())
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    request_id = ContextVar("request_id")
+    request_id.set("request")
+
+    def rerank(**kwargs):
+        assert threading.get_ident() != loop_thread
+        assert request_id.get() == "request"
+        # The caller's loop must still run while the provider waits for I/O.
+        tick = threading.Event()
+        loop.call_soon_threadsafe(tick.set)
+        assert tick.wait(timeout=5)
+        return SimpleNamespace(results=[SimpleNamespace(index=0, relevance_score=0.75)])
+
+    mock_cohere.client.rerank.side_effect = rerank
+    reranker = CohereReranker(api_key="test-key")
+    if kind == "fts":
+        query = table.query().nearest_to_text("apple").rerank(reranker)
+    elif kind == "vector":
+        query = table.vector_search([1.0, 0.0]).rerank(reranker, query_string="apple")
+    else:
+        query = (
+            table.vector_search([1.0, 0.0]).nearest_to_text("apple").rerank(reranker)
+        )
+    if batches:
+        reader = await query.to_batches()
+        result = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+    else:
+        result = await query.to_arrow()
+    mock_cohere.client.rerank.assert_called_once()
+    assert result["text"].to_pylist() == ["apple"]
+    assert result["_relevance_score"].to_pylist() == [0.75]
 
 
 @pytest.mark.parametrize(

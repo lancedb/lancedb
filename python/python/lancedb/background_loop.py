@@ -200,17 +200,15 @@ def _new_embedding_executor() -> concurrent.futures.ThreadPoolExecutor:
     )
 
 
-# Embedding functions can block for a long time -- a heavy local model or an
-# HTTP request to a remote embeddings API. Running them on asyncio's default
-# executor lets them starve the unrelated blocking I/O that shares that pool,
-# so they get a dedicated one. See
-# https://github.com/lancedb/lancedb/issues/3310.
+# Embedding functions and rerankers can block on model inference or HTTP.
+# Keep them off asyncio's default executor so they can't starve unrelated I/O.
+# See https://github.com/lancedb/lancedb/issues/3310.
 _EXECUTOR_LOCK = threading.Lock()
 _EMBEDDING_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
 
 
 def embedding_executor() -> concurrent.futures.ThreadPoolExecutor:
-    """Return the executor dedicated to running blocking embedding calls."""
+    """Return the worker pool for synchronous embedding and reranking calls."""
     global _EMBEDDING_EXECUTOR
     executor = _EMBEDDING_EXECUTOR
     if executor is not None:
@@ -248,7 +246,7 @@ def _join_embedding_executor(
         warnings.warn(
             "LanceDB embedding executor worker thread(s) did not exit within the "
             "reset timeout; remaining workers will exit once their in-flight "
-            "embedding call finishes.",
+            "call finishes.",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -258,15 +256,15 @@ def reset_background_loop(timeout: float = 5.0) -> None:
     """Release LanceDB background, embedding, and Tokio runtime threads.
 
     Stops the shared background event loop thread used by synchronous APIs,
-    shuts down the dedicated embedding thread pool, and shuts down the shared
-    Rust Tokio runtime. Subsequent LanceDB calls lazily create fresh threads as
-    needed.
+    shuts down the worker pool for embedding and reranking, and shuts down
+    the shared Rust Tokio runtime. Subsequent LanceDB calls lazily create
+    fresh threads as needed.
 
     Works with both LanceDB Embedded and LanceDB Enterprise connections. Close
     open connections and active operations before calling this function, and do
     not call it from inside the background event loop thread, a Tokio runtime
     worker thread, or an embedding executor worker thread. If a cancelled async
-    operation left a synchronous embedding call running past ``timeout``, the
+    operation left an embedding or reranking call running past ``timeout``, the
     embedding executor is detached and signalled to shut down, the Tokio
     runtime still shuts down within the timeout budget, and a ``RuntimeWarning``
     is emitted while the remaining worker exits once its call finishes. Calling
