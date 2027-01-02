@@ -42,6 +42,19 @@ def test_default_wrapper_batch():
     assert calls == [["a", "b"], ["c"], ["d", "e"], ["f", "g"], ["h"]]
 
 
+@pytest.mark.parametrize("counts", [(1, 3), (3, 1)])
+def test_wrapper_rejects_misaligned_batches(counts):
+    from lancedb.embeddings.utils import FunctionWrapper
+
+    # The overall count would match, but vectors would belong to the wrong rows.
+    sizes = iter(counts)
+    wrapper = FunctionWrapper(lambda batch: ([i] for i in range(next(sizes))))
+    with pytest.raises(
+        ValueError, match=f"returned {counts[0]} embeddings for 2 inputs"
+    ):
+        wrapper.batch_size(2)(["a", "b", "c", "d"])
+
+
 class FakeClock:
     def __init__(self, initial: float = 1000.0, oversleep: float = 0.0):
         self.now = initial

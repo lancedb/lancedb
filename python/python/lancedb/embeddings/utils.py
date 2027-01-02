@@ -205,8 +205,15 @@ class FunctionWrapper:
             embed_func = self._limiter(embed_func)
         if self.retry_kwargs:
             embed_func = retry(**self.retry_kwargs)(embed_func)
-        batches = self.to_batches(text)
-        embeds = [emb for c in batches for emb in embed_func(c)]
+        embeds = []
+        for batch in self.to_batches(text):
+            start = len(embeds)
+            embeds.extend(embed_func(batch))
+            count = len(embeds) - start
+            if count != len(batch):
+                raise ValueError(
+                    f"Batch returned {count} embeddings for {len(batch)} inputs"
+                )
         return embeds
 
     def __repr__(self):
