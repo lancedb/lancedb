@@ -1283,9 +1283,133 @@ def test_numpy_scalar_literal(simple_table, target, value, ids):
 def test_numpy_isin_and_unsupported_values(simple_table):
     result = simple_table.search().where(col("id").isin(np.array([1, 3]))).to_arrow()
     assert result["id"].to_pylist() == [1, 3]
-    for value in (np.timedelta64(3, "ns"), np.datetime64("2024-01-01"), np.array(3)):
-        with pytest.raises(TypeError, match="Unsupported literal type"):
-            lit(value)
+    with pytest.raises(TypeError, match="Unsupported literal type"):
+        lit(np.array(3))
+
+
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("dtype", ["h", "m", "25s", "s", "ms", "us", "ns"])
+def test_numpy_datetime_literal(mem_db, unit, tz, dtype):
+    # Ten hours before, at, and ten hours after the literal.
+    hours = pa.array(np.array([-10, 0, 10]) * 3600 + 1_704_070_800, pa.int64())
+    ts = hours.cast(pa.timestamp("s")).cast(pa.timestamp(unit))
+    ts = ts.cast(pa.int64()).cast(pa.timestamp(unit, tz))
+    table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+    value = np.datetime64("2024-01-01T01:00:00").astype(f"datetime64[{dtype}]")
+
+    for filt, ids in (
+        (col("ts") == value, [2]),
+        (col("ts") > value, [3]),
+        (value <= col("ts"), [2, 3]),
+        (col("ts").isin(np.array([value])), [2]),
+    ):
+        for where in (filt, filt.to_sql()):
+            rows = table.search().where(where).select(["id"]).to_list()
+            assert [row["id"] for row in rows] == ids
+
+
+def test_numpy_datetime_keeps_nanoseconds(mem_db):
+    ts = pa.array([1001, 1002, None], pa.timestamp("ns"))
+    table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+    values = np.array([1002, "NaT"], dtype="datetime64[ns]")
+
+    rows = table.search().where(col("ts").isin(values)).select(["id"]).to_list()
+
+    assert rows == [{"id": 2}]
+    assert table.count_rows(values[0] <= col("ts")) == 1
+    assert lit(values[1]).to_sql() == lit(None).to_sql()
+
+
+@pytest.mark.parametrize("dtype", ["D", "W", "M", "Y"])
+def test_numpy_date_literal(mem_db, dtype):
+    days = pa.array([date(1959, 12, 31), date(1960, 1, 1), date(1960, 1, 7)])
+    data = pa.table({"id": [1, 2, 3], "day": days, "ts": days.cast(pa.timestamp("s"))})
+    table = mem_db.create_table("t", data)
+    # 1960-01-07 is a Thursday, the day on which NumPy starts its weeks.
+    value = np.datetime64("1960-01-07").astype(f"datetime64[{dtype}]")
+    first = date(1960, 1, 7) if dtype in ("D", "W") else date(1960, 1, 1)
+
+    assert lit(value).to_sql() == col("x").cast("date32").to_sql().replace(
+        "x", str((first - date(1970, 1, 1)).days)
+    )
+    for name in ("day", "ts"):
+        rows = table.search().where(col(name) == value).select(["day"]).to_list()
+        assert rows == [{"day": first}]
+
+
+@pytest.mark.parametrize("dtype", ["m", "2s", "s", "ms", "us", "ns"])
+def test_numpy_timedelta_literal(mem_db, dtype):
+    data = pa.table(
+        {
+            "id": [1, 2, 3],
+            "d": pa.array([-60, 60, None], pa.duration("s")),
+            "ts": pa.array([0, 120, None], pa.timestamp("us")),
+        }
+    )
+    table = mem_db.create_table("t", data)
+    minute = np.timedelta64(1, "m").astype(f"timedelta64[{dtype}]")
+
+    for filt, id in (
+        (col("d") == minute, 2),
+        (minute <= col("d"), 2),
+        (col("d") == -lit(minute), 1),
+        (col("d") == abs(lit(-minute)), 2),
+        (col("ts") + minute == np.datetime64(60, "s"), 1),
+    ):
+        rows = table.search().where(filt).select(["id"]).to_list()
+        assert rows == [{"id": id}]
+    assert lit(np.timedelta64("NaT")).to_sql() == lit(None).to_sql()
+
+
+@pytest.mark.parametrize(
+    "value", [np.int64(2), np.float32(1.5), np.bool_(True), np.timedelta64(1, "ns")]
+)
+def test_numpy_value_on_the_left(value):
+    x = col("x")
+    for filt, expected in (
+        (value == x, x == value),
+        (value != x, x != value),
+        (value < x, x > value),
+        (value <= x, x >= value),
+        (value > x, x < value),
+        (value >= x, x <= value),
+        (value + x, lit(value) + x),
+        (value - x, lit(value) - x),
+    ):
+        assert filt.to_sql() == expected.to_sql()
+
+
+def test_numpy_functions_of_expressions():
+    x, hour = col("x"), np.timedelta64(1, "h")
+    for expr, expected in (
+        (np.add(1, x), 1 + x),
+        (np.subtract(x, hour), x - hour),
+        (np.less(hour, x), x > hour),
+        (np.bitwise_and(x > 1, x < 5), (x > 1) & (x < 5)),
+        (np.array([1, 2])[0] * x, 1 * x),
+        ((np.array([1, 2]) + x)[1], 2 + x),
+    ):
+        assert expr.to_sql() == expected.to_sql()
+    with pytest.raises(TypeError, match="ambiguous"):
+        np.array([1, 2]) < x
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        (np.datetime64(1, "ps"), "sub-nanosecond"),
+        (np.datetime64(2**62, "h"), "out of range"),
+        (np.datetime64(2**31, "D"), "out of range"),
+        (np.datetime64(2**62, "Y"), "out of range"),
+        (np.timedelta64(2**62, "m"), "out of range"),
+        (np.timedelta64(1, "Y"), "Cannot represent"),
+        (np.timedelta64(1, "ps"), "Cannot represent"),
+    ],
+)
+def test_numpy_time_literal_out_of_range(value, message):
+    with pytest.raises(ValueError, match=message):
+        lit(value)
 
 
 class TestExprBytesIntegration:

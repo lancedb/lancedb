@@ -1106,10 +1106,36 @@ def _numpy_datetime_array_to_sql(
     return render(value[()] if value.ndim == 0 else value)
 
 
-@value_to_sql.register(np.timedelta64)
-def _(value: np.timedelta64):
+def numpy_datetime_to_arrow(value: np.datetime64) -> Optional[pa.Scalar]:
+    """Convert a NumPy datetime to an Arrow scalar, or ``None`` for ``NaT``.
+
+    Calendar units become a date. Others become a UTC timestamp, as in
+    :func:`value_to_sql`.
+    """
     if np.isnat(value):
-        return value_to_sql(None)
+        return None
+    unit, step = np.datetime_data(value.dtype)
+    if unit in ("ps", "fs", "as"):
+        raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
+    if unit in ("Y", "M", "W", "D"):
+        days = value.astype("datetime64[D]")
+        count = int(days.view(np.int64))
+        if days.astype(value.dtype) != value or not -(2**31) <= count < 2**31:
+            raise ValueError("datetime64 value is out of range for a SQL date")
+        return pa.scalar(count, type=pa.date32())
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    if not -(2**63) <= count < 2**63:
+        raise ValueError("datetime64 value is out of range for a SQL timestamp")
+    return pa.scalar(count, type=pa.timestamp(unit, tz="UTC"))
+
+
+def numpy_timedelta_to_arrow(value: np.timedelta64) -> Optional[pa.DurationScalar]:
+    """Convert a NumPy duration to an Arrow scalar, or ``None`` for ``NaT``."""
+    if np.isnat(value):
+        return None
     unit, step = np.datetime_data(value.dtype)
     # A dtype such as timedelta64[2ms] counts pairs of milliseconds.
     count = int(value.view(np.int64)) * step
@@ -1120,7 +1146,12 @@ def _(value: np.timedelta64):
         raise ValueError(f"Cannot represent NumPy timedelta64 unit {unit!r} in Arrow")
     if not -(2**63) <= count < 2**63:
         raise ValueError("timedelta64 value is out of range for a SQL duration")
-    return value_to_sql(pa.scalar(count, type=pa.duration(unit)))
+    return pa.scalar(count, type=pa.duration(unit))
+
+
+@value_to_sql.register(np.timedelta64)
+def _(value: np.timedelta64):
+    return value_to_sql(numpy_timedelta_to_arrow(value))
 
 
 def deprecated(func):
