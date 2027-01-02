@@ -743,7 +743,9 @@ async fn map_blob_take_error(
         || (message.contains("Unknown fragment id ")
             && message.contains("in fragment filter; not part of the current dataset version"))
         || (message.contains("Invalid read params ") && message.contains("addressable rows"))
-        || message.contains("Could not resolve all requested row IDs");
+        // Lance reworded this error, so accept both forms.
+        || message.contains("Could not resolve all requested row IDs")
+        || message.contains("requested row IDs are deleted or unknown");
 
     if missing_row_id {
         let missing = find_missing_blob_row_ids(dataset, row_ids)
@@ -1120,5 +1122,45 @@ mod tests {
         ensure_blob_storage_version(&schema, &mut params);
         assert!(params.data_storage_version.is_none());
         assert!(!params.enable_stable_row_ids);
+    }
+
+    /// The messages come from Lance, so test each wording directly rather than
+    /// only the one the pinned version produces.
+    #[rstest::rstest]
+    #[case::unresolved(
+        "Could not resolve all requested row IDs: requested 2, resolved 1; \
+         first missing row ID 7 was deleted or not found"
+    )]
+    #[case::deleted_or_unknown(
+        "1 of 2 requested row IDs are deleted or unknown; first missing: [7]"
+    )]
+    #[tokio::test]
+    async fn missing_stable_row_id_errors_are_normalized(#[case] lance_message: &str) {
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+        let schema = batch.schema();
+        let dataset = Dataset::write(
+            arrow_array::RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err = map_blob_take_error(
+            &dataset,
+            "image",
+            &[0, 7],
+            lance::Error::invalid_input(lance_message),
+        )
+        .await;
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("first missing row ids: [7]"),
+            "{err}"
+        );
     }
 }
