@@ -13,6 +13,7 @@ import re
 import sys
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -754,7 +755,24 @@ def _sql_arrow_type(element: str) -> Optional[str]:
     return None
 
 
+@dataclass
+class _WrappedTime:
+    """A wrapper dispatches its time or typed time list without array casts."""
+
+    value: Union[time, pa.Scalar]
+
+
+def _is_arrow_time_list(value) -> bool:
+    return (
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
+        and value.is_valid
+        and _list_of_times(value.type)
+    )
+
+
 def _array_element_to_sql(value) -> str:
+    if isinstance(value, _WrappedTime):
+        return _nested_value_to_sql(value.value)
     if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
         return _array_element_to_sql(value.value if value.is_valid else None)
     # make_array cannot coerce different time units, even across nested lists.
@@ -763,39 +781,117 @@ def _array_element_to_sql(value) -> str:
     if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
         if value.type.unit != "ns":
             value = value.cast(pa.time64("ns"))
-    if (
-        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
-        and value.is_valid
-        and _list_of_times(value.type)
-    ):
+    if _is_arrow_time_list(value):
         value = value.cast(_with_nanosecond_times(value.type))
-    if isinstance(value, pa.StructScalar) and value.is_valid:
-        # Give the fields the types a Python dict next to it gets.
-        value = value.cast(_as_python_field_types(value.type))
     return _nested_value_to_sql(value)
 
 
-def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
-    if pa.types.is_dictionary(data_type):
-        value_type = _as_python_field_types(data_type.value_type)
-        if value_type != data_type.value_type:
-            return value_type
-    if pa.types.is_time32(data_type):
-        # A Python time is written as Time64(Microsecond).
-        return pa.time64("us")
-    if not pa.types.is_time(data_type) and _list_of_times(data_type):
-        return _with_nanosecond_times(data_type)
-    if pa.types.is_struct(data_type):
-        return pa.struct(
-            [field.with_type(_as_python_field_types(field.type)) for field in data_type]
+def _prepare_wrapped_element(value, units, path, in_list):
+    prepared = _prepare_struct_element(value, units, path)
+    if in_list and (
+        isinstance(prepared, (time, pa.Time32Scalar, pa.Time64Scalar))
+        or _is_arrow_time_list(prepared)
+    ):
+        return _WrappedTime(prepared)
+    return prepared
+
+
+def _prepare_struct_element(value, units, path=(), in_list=False):
+    """Expand wrappers once and record the time units that survive SQL rendering."""
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    if isinstance(value, pa.Scalar) and not value.is_valid:
+        return None
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _prepare_struct_element(value.value, units, path, in_list)
+    if isinstance(value, (Enum, _WrappedTime)):
+        return _prepare_wrapped_element(value.value, units, path, in_list)
+    if isinstance(value, pydantic.BaseModel):
+        from .pydantic import model_to_dict
+
+        return _prepare_wrapped_element(model_to_dict(value), units, path, in_list)
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return _prepare_wrapped_element(value.tolist(), units, path, in_list)
+    if isinstance(value, (set, frozenset)):
+        value = _set_to_list(value)
+    if isinstance(value, (time, pa.Time32Scalar, pa.Time64Scalar)):
+        unit = "us" if isinstance(value, time) else value.type.unit
+        units.setdefault(path, set()).add("ns" if in_list else unit)
+    elif isinstance(value, (dict, pa.StructScalar)):
+        return {
+            key: _prepare_struct_element(value[key], units, (*path, key))
+            for key in value.keys()
+        }
+    elif isinstance(value, (list, tuple)):
+        return [_prepare_struct_element(item, units, path, True) for item in value]
+    elif _is_struct_list(value):
+        for item in value.values:
+            _prepare_struct_element(item, units, path)
+    elif _is_arrow_time_list(value) and len(value.values) > 0:
+        child_type = value.type.value_type
+        if pa.types.is_time(child_type):
+            # Even a null child of a non-empty time list gets a typed SQL cast.
+            units.setdefault(path, set()).add("ns" if in_list else child_type.unit)
+        else:
+            for item in value.values:
+                _prepare_struct_element(item, units, path, in_list)
+    return value
+
+
+def _unwrap_times(value):
+    if isinstance(value, _WrappedTime):
+        return value.value
+    if isinstance(value, list):
+        return [_unwrap_times(item) for item in value]
+    return value
+
+
+def _struct_element_to_sql(value, mixed_fields, path=()) -> str:
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _struct_element_to_sql(
+            value.value if value.is_valid else None, mixed_fields, path
         )
-    return data_type
+    if path in mixed_fields:
+        value = _unwrap_times(value)
+        if mixed_fields[path] == "us":
+            if isinstance(value, pa.Time32Scalar):
+                value = value.cast(pa.time64("us"))
+            if isinstance(value, (time, pa.Time64Scalar)):
+                return _nested_value_to_sql(value)
+        return _array_element_to_sql(value)
+    if isinstance(value, pa.StructScalar) and value.is_valid:
+        value = {key: value[key] for key in value.keys()}
+    if isinstance(value, dict):
+        return _struct_to_sql(
+            value, lambda k, v: _struct_element_to_sql(v, mixed_fields, (*path, k))
+        )
+    if _is_struct_list(value) or isinstance(value, (list, tuple)):
+        if any(field[: len(path)] == path for field in mixed_fields):
+            items = value.values if _is_struct_list(value) else value
+            return _array_to_sql(
+                [_struct_element_to_sql(item, mixed_fields, path) for item in items]
+            )
+    return _nested_value_to_sql(value)
 
 
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [_array_element_to_sql(v) for v in value]
+    # make_array requires matching time units at each field path. Filters
+    # also require the original unit wherever the values already agree.
+    units = {}
+    value = _prepare_struct_element(value, units)
+    mixed_fields = {
+        path: "ns" if "ns" in seen else "us"
+        for path, seen in units.items()
+        if len(seen) > 1
+    }
+    if mixed_fields:
+        return _array_to_sql([_struct_element_to_sql(v, mixed_fields) for v in value])
+    return _array_to_sql([_array_element_to_sql(v) for v in value])
+
+
+def _array_to_sql(elements) -> str:
     numbers = [e for e in elements if e != "NULL"]
     if (
         numbers
@@ -824,20 +920,27 @@ def _(value: Union[list, tuple]):
     return "make_array(" + ", ".join(elements) + ")"
 
 
-@value_to_sql.register(set)
-@value_to_sql.register(frozenset)
-def _(value: Union[set, frozenset]):
+def _set_to_list(value: Union[set, frozenset]):
     # Written as a list, sorted when the elements allow, as model_to_dict does
     # for a LanceModel set field.
     try:
-        elements = sorted(value)
+        return sorted(value)
     except TypeError:
-        elements = list(value)
-    return value_to_sql(elements)
+        return list(value)
+
+
+@value_to_sql.register(set)
+@value_to_sql.register(frozenset)
+def _(value: Union[set, frozenset]):
+    return value_to_sql(_set_to_list(value))
 
 
 @value_to_sql.register(dict)
 def _(value: dict):
+    return _struct_to_sql(value, lambda k, v: _nested_value_to_sql(v))
+
+
+def _struct_to_sql(value: dict, render: Callable) -> str:
     # https://datafusion.apache.org/user-guide/sql/scalar_functions.html#named-struct
     # Render the field name through value_to_sql(str(...)) as well so that keys
     # containing characters meaningful in SQL (e.g. a single quote) are escaped
@@ -845,10 +948,7 @@ def _(value: dict):
     # a key like "it's".
     return (
         "named_struct("
-        + ", ".join(
-            f"{value_to_sql(str(k))}, {_nested_value_to_sql(v)}"
-            for k, v in value.items()
-        )
+        + ", ".join(f"{value_to_sql(str(k))}, {render(k, v)}" for k, v in value.items())
         + ")"
     )
 
@@ -913,10 +1013,9 @@ def _(value: pa.ListScalar):
     if not value.is_valid:
         return value_to_sql(None)
     child_type = value.type.value_type
-    if _list_of_times(value.type) and len(value.values) > 0:
-        # The children share one declared unit, so keep it: elements of a Python
-        # list are widened to nanoseconds, and a list of another unit cannot be
-        # compared with the column.
+    if (_is_struct_list(value) or _list_of_times(value.type)) and len(value.values) > 0:
+        # Arrow children already share a type. Preserve time units, including
+        # inside structs, so a filter can compare the list with its column.
         if pa.types.is_time(child_type):
             null = f"arrow_cast(NULL, '{_arrow_time_type_to_sql(child_type)}')"
         else:
@@ -926,14 +1025,26 @@ def _(value: pa.ListScalar):
     return value_to_sql(list(value.values))
 
 
+def _is_struct_list(value) -> bool:
+    return (
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
+        and value.is_valid
+        and pa.types.is_struct(_list_leaf_type(value.type))
+    )
+
+
 def _list_of_times(data_type: pa.DataType) -> bool:
+    return pa.types.is_time(_list_leaf_type(data_type))
+
+
+def _list_leaf_type(data_type: pa.DataType) -> pa.DataType:
     while (
         pa.types.is_list(data_type)
         or pa.types.is_large_list(data_type)
         or pa.types.is_fixed_size_list(data_type)
     ):
         data_type = data_type.value_type
-    return pa.types.is_time(data_type)
+    return data_type
 
 
 def _with_nanosecond_times(data_type: pa.DataType) -> pa.DataType:
