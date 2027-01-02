@@ -47,5 +47,11 @@ test("full text search", async () => {
       .toArray();
     expect(result.length).toBe(10);
     // --8<-- [end:full_text_search]
+
+    const generator = await tbl.snippetGenerator("doc_idx", "apple", {
+      maxChars: 80,
+    });
+    const excerpt = await generator.snippet(result[0].doc as string);
+    expect(excerpt).toBe("<mark>apple</mark>");
   });
 }, 10_000);

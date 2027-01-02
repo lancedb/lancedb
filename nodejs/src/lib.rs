@@ -31,6 +31,7 @@ pub mod remote;
 mod rerankers;
 mod scannable;
 mod session;
+mod snippet;
 mod table;
 mod util;
 
