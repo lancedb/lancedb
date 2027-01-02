@@ -34,6 +34,7 @@ use crate::embeddings::EmbeddingDefinition;
 use crate::function::FunctionBinding;
 use crate::job::Job;
 use crate::listing::{Listing, ListingOptions};
+use crate::query::end_line_comment;
 use crate::table::Table;
 use crate::table::computed_columns::{
     FUNCTION_BINDINGS_META_KEY, computed_column_from_field, computed_columns,
@@ -1804,7 +1805,9 @@ impl CreateMaterializedViewBuilder {
             if let Some(projections) = self.projections.as_ref().filter(|p| !p.is_empty()) {
                 projections
                     .iter()
-                    .map(|(output, expression)| format!("{expression} AS {}", quote(output)))
+                    .map(|(output, expression)| {
+                        format!("{} AS {}", end_line_comment(expression), quote(output))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             } else {
@@ -1818,7 +1821,7 @@ impl CreateMaterializedViewBuilder {
         let mut query = format!("SELECT {projection} FROM {source}");
         if let Some(filter) = &self.filter {
             query.push_str(" WHERE ");
-            query.push_str(filter);
+            query.push_str(&end_line_comment(filter));
         }
         if let Some(limit) = self.limit {
             query.push_str(&format!(" LIMIT {limit}"));
@@ -2445,6 +2448,24 @@ mod tests {
             source_sql_identifier(&namespace, "source", false),
             "\"analytics\".\"daily\".\"source\""
         );
+    }
+
+    #[tokio::test]
+    async fn query_builder_keeps_the_sql_after_a_line_comment() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let definition = |expression: &str, filter: &str| {
+            let builder = conn
+                .create_materialized_view("mv", "src")
+                .select([("twice", expression), ("id", "id")])
+                .only_if(filter)
+                .limit(5);
+            query::parse(&builder.query().unwrap()).unwrap()
+        };
+        let expected = definition("id * 2", "id > 1");
+        assert_eq!(expected.limit, Some(5));
+        assert_eq!(definition("id * 2", "id > 1 -- no tests"), expected);
+        assert_eq!(definition("id * 2 -- doubled", "id > 1"), expected);
+        assert_eq!(definition("id * 2", "id > 1 -- no tests\n"), expected);
     }
 
     #[tokio::test]

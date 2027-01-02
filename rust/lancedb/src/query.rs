@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
@@ -1286,14 +1287,20 @@ pub enum QueryFilter {
 }
 
 fn wrap_sql_operand(sql: &str) -> String {
+    format!("({})", end_line_comment(sql))
+}
+
+/// Add a line break if `sql` can end in a `--` comment, so that the comment
+/// doesn't hide the SQL written after it.
+pub(crate) fn end_line_comment(sql: &str) -> Cow<'_, str> {
     if sql
         .rsplit('\n')
         .next()
         .is_some_and(|line| line.contains("--"))
     {
-        format!("({sql}\n)")
+        Cow::Owned(format!("{sql}\n"))
     } else {
-        format!("({sql})")
+        Cow::Borrowed(sql)
     }
 }
 
