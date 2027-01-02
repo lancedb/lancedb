@@ -22,6 +22,9 @@ Accepted formats:
 
 - `/path/to/database` - database on the local file system
 - `s3://bucket/path/to/database` or `gs://bucket/path/to/database` - database on cloud storage
+- `az://container/path/to/database` - database on Azure Blob Storage. Set the storage account
+  with the `azure_storage_account_name` storage option or the `AZURE_STORAGE_ACCOUNT_NAME`
+  environment variable.
 - `db://host:port` - LanceDB Enterprise or LanceDB Cloud (legacy) database
 
 ### Parameters
@@ -103,6 +106,9 @@ Accepted formats:
 
 - `/path/to/database` - database on the local file system
 - `s3://bucket/path/to/database` or `gs://bucket/path/to/database` - database on cloud storage
+- `az://container/path/to/database` - database on Azure Blob Storage. Set the storage account
+  with the `azure_storage_account_name` storage option or the `AZURE_STORAGE_ACCOUNT_NAME`
+  environment variable.
 - `db://host:port` - LanceDB Enterprise or LanceDB Cloud (legacy) database
 
 ### Parameters

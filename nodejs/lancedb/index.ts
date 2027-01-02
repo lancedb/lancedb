@@ -431,6 +431,9 @@ export async function tokenize(
  *
  * - `/path/to/database` - database on the local file system
  * - `s3://bucket/path/to/database` or `gs://bucket/path/to/database` - database on cloud storage
+ * - `az://container/path/to/database` - database on Azure Blob Storage. Set the storage account
+ *   with the `azure_storage_account_name` storage option or the `AZURE_STORAGE_ACCOUNT_NAME`
+ *   environment variable.
  * - `db://host:port` - LanceDB Enterprise or LanceDB Cloud (legacy) database
  * @param {string} uri - The uri of the database. If the database uri starts
  * with `db://` then it connects to LanceDB Enterprise or LanceDB Cloud (legacy).
@@ -484,6 +487,9 @@ export async function connect(
  *
  * - `/path/to/database` - database on the local file system
  * - `s3://bucket/path/to/database` or `gs://bucket/path/to/database` - database on cloud storage
+ * - `az://container/path/to/database` - database on Azure Blob Storage. Set the storage account
+ *   with the `azure_storage_account_name` storage option or the `AZURE_STORAGE_ACCOUNT_NAME`
+ *   environment variable.
  * - `db://host:port` - LanceDB Enterprise or LanceDB Cloud (legacy) database
  * @param  options - The options to use when connecting to the database
  * @see {@link ConnectionOptions} for more details on the URI format.
