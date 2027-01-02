@@ -12,6 +12,12 @@ function LanceSchema(fields): Schema
 
 Create a schema with embedding functions.
 
+When a source field has no matching `vectorField()`, `createTable` adds the
+missing `vector` field if there are rows and the embedding function or a
+supplied vector provides its width. Empty tables have only the declared
+fields. Declare the vector field with `vectorField()` or add the column before
+writing rows that need embeddings.
+
 ## Parameters
 
 * **fields**: `Record`&lt;`string`, `object` \| [`object`, `Map`&lt;`string`, [`EmbeddingFunction`](../classes/EmbeddingFunction.md)&lt;`any`, [`FunctionOptions`](../interfaces/FunctionOptions.md)&gt;&gt;]&gt;
