@@ -582,6 +582,8 @@ class DBConnection(EnforceOverrides):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            Masked elements of one-dimensional NumPy vectors in rows count
+            as null elements.
         fill_value: float
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
             NaN or null elements and missing trailing elements are replaced with this
@@ -3692,6 +3694,8 @@ class AsyncConnection(object):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            Masked elements of one-dimensional NumPy vectors in rows count
+            as null elements.
         fill_value: float
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
             NaN or null elements and missing trailing elements are replaced with this

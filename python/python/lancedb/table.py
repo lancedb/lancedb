@@ -86,6 +86,7 @@ from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
     _empty_table_for_schema,
+    _restore_vector_masks,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
     to_arrow,
@@ -1848,7 +1849,7 @@ def _rows_to_reader(
             k: v for k, v in (table.schema.metadata or {}).items() if k != b"pandas"
         }
         table = table.replace_schema_metadata(metadata)
-    reader = table.to_reader()
+    reader = _restore_vector_masks(table, data).to_reader()
     if overwrite_schema is not None:
         # Finish typing Python batches before the iterator locks in a schema.
         target = _preserve_overwrite_fields(
@@ -2442,6 +2443,8 @@ def _typed_batches(
             )
         else:
             table = _rows_to_arrow(batch, schema, in_iterator=True)
+            if table is not None:
+                table = _restore_vector_masks(table, batch)
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
@@ -2573,7 +2576,7 @@ async def _prepare_add_data(
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
-            data = typed_table
+            data = await asyncio.to_thread(_restore_vector_masks, typed_table, data)
         elif _is_batch_iterable(data):
             data = _typed_batches(data, schema, serialize_models=needs_sanitizing)
         if not needs_sanitizing and _is_model_list(data):
@@ -5653,6 +5656,8 @@ class Table(ABC):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            Masked elements of one-dimensional NumPy vectors in rows count
+            as null elements.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional
@@ -9895,6 +9900,8 @@ class LanceTable(Table):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            Masked elements of one-dimensional NumPy vectors in rows count
+            as null elements.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional
@@ -10086,6 +10093,8 @@ class LanceTable(Table):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            Masked elements of one-dimensional NumPy vectors in rows count
+            as null elements.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         embedding_functions: list of EmbeddingFunctionModel, default None
@@ -13218,6 +13227,8 @@ class AsyncTable:
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            Masked elements of one-dimensional NumPy vectors in rows count
+            as null elements.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: callable or tqdm-like, optional

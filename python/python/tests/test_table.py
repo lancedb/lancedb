@@ -775,6 +775,48 @@ def test_add_dictionary(mem_db: DBConnection):
     )
 
 
+@pytest.mark.parametrize("container", ["rows", "frame", "objects", "iterator"])
+def test_masked_vector_rows(mem_db, container):
+    vector = np.ma.array([99, 2, 1], mask=[True, False, False], dtype=np.float32)[::-1]
+
+    def data():
+        rows = [{"vector": vector}]
+        if container == "frame":
+            return pytest.importorskip("pandas").DataFrame(rows)
+        if container == "objects":
+            values = np.empty(1, dtype=object)
+            values[0] = vector
+            return {"vector": values}
+        if container == "iterator":
+            return iter([rows])
+        return rows
+
+    table = mem_db.create_table("masked", data(), on_bad_vectors="fill", fill_value=-1)
+    assert table.to_arrow()["vector"].to_pylist() == [[1, 2, -1]]
+    with pytest.raises((ValueError, RuntimeError), match="NaN|null"):
+        table.add(data())
+    table.add(data(), on_bad_vectors="drop")
+    assert table.count_rows() == 1
+    table.add(data(), on_bad_vectors="null")
+    assert table.to_arrow()["vector"].null_count == 1
+    assert vector.data.tolist() == [1, 2, 99]
+    assert vector.mask.tolist() == [False, False, True]
+
+
+def test_fully_masked_vector_rows(mem_db):
+    vector = np.ma.array([99, 99], mask=True, dtype=np.float32)
+    table = mem_db.create_table(
+        "masked", [{"id": 1, "vector": vector}], on_bad_vectors="fill", fill_value=-1
+    )
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert table.to_arrow()["vector"].to_pylist() == [[-1, -1]]
+    with pytest.raises((ValueError, RuntimeError), match="NaN|null"):
+        table.merge_insert("id").when_matched_update_all().execute(
+            [{"id": 1, "vector": vector}]
+        )
+    assert table.to_arrow()["vector"].to_pylist() == [[-1, -1]]
+
+
 def test_add(mem_db: DBConnection):
     schema = pa.schema(
         [
