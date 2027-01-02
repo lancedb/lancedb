@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pyarrow as pa
 import pytest
+from pydantic import ValidationError
 
 import lancedb
 from lancedb.embeddings import get_registry
@@ -436,3 +437,10 @@ def test_gemini_masked_sdk_vector(fake_genai, monkeypatch):
         func.compute_source_embeddings([None, "hello"])
     vector.mask = False
     np.testing.assert_array_equal(func.compute_query_embeddings("hello")[0], [1, 2])
+
+
+@pytest.mark.parametrize("field_name", ["name", "query_task_type", "source_task_type"])
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_gemini_text_rejects_blank_string_fields(field_name, blank):
+    with pytest.raises(ValidationError, match=field_name):
+        get_registry().get("gemini-text").create(**{field_name: blank})

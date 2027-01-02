@@ -10,7 +10,7 @@ from typing import List, Optional, Union
 
 import numpy as np
 import pyarrow as pa
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
@@ -86,6 +86,13 @@ def _validate_finite_numeric_vector(
             f"Gemini returned non-finite embedding values at index {index}"
         )
     return vector
+
+
+def _require_non_blank_str(value: str, field_name: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return stripped
 
 
 @register("gemini-text", safe_to_restore=True)
@@ -171,6 +178,11 @@ class GeminiText(TextEmbeddingFunction):
         if isinstance(value, bool):
             raise ValueError("dim must be an integer, not bool")
         return value
+
+    @field_validator("name", "query_task_type", "source_task_type")
+    @classmethod
+    def _validate_non_blank_strings(cls, value: str, info: ValidationInfo) -> str:
+        return _require_non_blank_str(value, info.field_name)
 
     def ndims(self):
         if self.dim is not None:
@@ -363,6 +375,18 @@ class GeminiMultimodal(EmbeddingFunction):
 
     dim: int = Field(default=FULL_EMBEDDING_DIMS, ge=128, le=FULL_EMBEDDING_DIMS)
     mime_type: str = "image/png"
+
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dim(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
+
+    @field_validator("mime_type")
+    @classmethod
+    def _validate_mime_type(cls, value: str) -> str:
+        return _require_non_blank_str(value, "mime_type")
 
     @cached_property
     def client(self):

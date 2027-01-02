@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import pyarrow as pa
 import pytest
+from pydantic import ValidationError
 
 from lancedb.embeddings import get_registry
 from lancedb.embeddings import gemini_text
@@ -335,3 +336,15 @@ def test_multimodal_response_payload(gemini, inputs, response, message):
     embed_content.return_value = response
     with pytest.raises(ValueError, match=message):
         model.compute_source_embeddings(inputs)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_gemini_multimodal_rejects_blank_mime_type(blank):
+    with pytest.raises(ValidationError, match="mime_type"):
+        get_registry().get("gemini-multimodal").create(mime_type=blank)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_gemini_multimodal_rejects_bool_dim(value):
+    with pytest.raises(ValidationError, match="not bool"):
+        get_registry().get("gemini-multimodal").create(dim=value)
