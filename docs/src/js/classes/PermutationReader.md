@@ -6,8 +6,14 @@
 
 # Class: PermutationReader
 
-Reads rows from a pinned permutation plan in training order as Apache Arrow
-record batches.
+Reads rows or fixed-length windows from a pinned permutation plan in
+training order as Apache Arrow record batches.
+
+For a fixed-length plan, each output row is one window. Each projected
+column is an Arrow fixed-size list containing the base rows' values in
+order. Ordinary string and binary columns become lists of `LargeUtf8`
+and `LargeBinary` values. Use Python or Rust to read plans with per-column
+window offsets.
 
 The plan table must be Embedded. The base table can be Embedded or
 Enterprise. Opening a reader pins the plan's current visible snapshot
@@ -18,9 +24,10 @@ handle as-is.
 
 Callers must pass the matching base table; plan metadata does not prove
 base identity. Retained versions must remain available on the base table.
-Streaming does not cache window row IDs. The first non-empty
-[takeOffsets](PermutationReader.md#takeoffsets) call caches the window's row IDs (roughly 8 bytes per
-position before allocation overhead) and later calls reuse that cache.
+For single-row plans, the first non-empty [takeOffsets](PermutationReader.md#takeoffsets) call caches
+the row IDs (roughly 8 bytes per position before allocation overhead).
+For fixed-length plans, `read()` and `takeOffsets()` share a cache of
+window starts for the configured split, offset, and limit.
 
 ## Example
 
@@ -56,7 +63,7 @@ console.log(sample.getChild("id")?.toArray());
 countRows(): bigint
 ```
 
-Exact number of rows in the configured split and window.
+Exact number of output rows after applying the split, offset, and limit.
 
 #### Returns
 
@@ -70,11 +77,11 @@ Exact number of rows in the configured split and window.
 read(): AsyncGenerator<RecordBatch<any>, void, unknown>
 ```
 
-Stream the configured window as Apache Arrow record batches.
+Stream the selected output rows as Apache Arrow record batches.
 
-Each call starts a new scan on first pull. Breaking early or throwing in
+Each call starts reading on first pull. Breaking early or throwing in
 the consumer releases the underlying native stream and leaves this reader
-reusable. Zero-row windows yield no batches.
+reusable. A reader with zero output rows yields no batches.
 
 #### Returns
 
@@ -102,8 +109,9 @@ Projected Arrow output schema resolved when the reader was opened.
 takeOffsets(offsets): Promise<RecordBatch<any>>
 ```
 
-Gather rows at the given zero-based window offsets, preserving input order
-and duplicates.
+Gather output rows at the given zero-based positions, preserving input
+order and duplicates. For a fixed-length plan, each position selects a
+whole window.
 
 Passing `[]` returns a zero-row batch with the projected schema. Any offset
 outside `[0, countRows())` rejects the entire request with
@@ -112,7 +120,7 @@ outside `[0, countRows())` rejects the entire request with
 #### Parameters
 
 * **offsets**: readonly `number`[]
-    Non-negative safe integer positions within this window.
+    Non-negative safe integer positions after applying the reader's offset and limit.
 
 #### Returns
 

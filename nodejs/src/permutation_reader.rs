@@ -35,7 +35,7 @@ pub struct NativePermutationOptions {
     pub batch_size: Option<f64>,
 }
 
-/// Native handle for reading rows from a pinned permutation plan.
+/// Native handle for reading rows or fixed-length windows from a pinned permutation plan.
 #[napi]
 pub struct NativePermutationReader {
     inner: CoreReader,
@@ -197,16 +197,17 @@ async fn open(
     // Pin the plan snapshot before reading metadata or constructing the core reader.
     let plan = plan.checkout_current().await?;
     let plan_schema = plan.schema().await?;
-    let has_column = |name| plan_schema.column_with_name(name).is_some();
-    if has_column(WINDOW_START_COL) || has_column(WINDOW_ANCHOR_COL) {
+    if plan_schema.column_with_name(WINDOW_ANCHOR_COL).is_some() {
         return Err(lancedb::Error::InvalidInput {
-            message: "This permutation plan is made of windows of rows, which Node.js cannot \
-                      read yet. Read it from Python or Rust."
+            message: "Node.js cannot read permutation plans with per-column window offsets. \
+                      Read this plan from Python or Rust."
                 .to_owned(),
         });
     }
     let split = resolve_split(plan_schema.as_ref(), options.split)?;
-    validate_plan_row_ids(&plan, plan_schema.as_ref(), split).await?;
+    if plan_schema.column_with_name(WINDOW_START_COL).is_none() {
+        validate_plan_row_ids(&plan, plan_schema.as_ref(), split).await?;
+    }
 
     let mut inner = CoreReader::try_from_tables(base, plan, split).await?;
     if let Some(offset) = offset {
