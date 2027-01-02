@@ -281,6 +281,7 @@ Input and routing limits:
 - Invalid shapes (non-arrays, holes, or non-string entries) and unknown names throw `InvalidInputError` before connecting. Validation rejects the whole list without trimming or coercing values.
 - The namespace must support each selected operation. Opening a table and reading its schema still require storage access.
 - Writes target the branch bound to the table handle. Version-pinned handles are read-only and reject pushed writes with `InvalidInputError` without sending a mutation request.
+- `UpdateTable` throws `InvalidInputError` while the Realtime Engine (RTE) holds rows that have not been merged into the base table.
 - `MergeInsertIntoTable` does not support tables with the Realtime Engine (RTE) enabled. `CreateTableIndex` supports a single column and cannot replace an existing index.
 - Unsupported operation options (for example `retries` on `add`, `timeoutMs` on `mergeInsert`, or `waitTimeoutSeconds` on `createIndex`) throw `NotSupportedError` before sending a mutation request.
 - `InsertIntoTable` and `MergeInsertIntoTable` each buffer the complete Arrow IPC input in client memory for one request. Keep inputs within client memory and server request limits. For larger inputs, omit that operation on a connection with direct write access. Separate appends commit independently, and splitting a merge can change which rows it deletes.
