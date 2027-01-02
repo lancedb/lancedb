@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use arrow::compute::concat_batches;
 use arrow_array::{
@@ -14,7 +17,7 @@ use arrow_array::{
     make_array,
     types::{Float32Type, Int64Type, UInt64Type},
 };
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result as DataFusionResult};
 use datafusion_execution::TaskContext;
 use datafusion_expr::{Expr, col, lit};
@@ -47,8 +50,8 @@ use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
 use crate::rerankers::{
-    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, fts_query_reranker_text,
-    relevance_score_field,
+    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, extract_row_ids,
+    fts_query_reranker_text, relevance_score_field,
 };
 use crate::table::{BaseTable, NativeTableExt};
 use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
@@ -2322,6 +2325,16 @@ impl VectorQueryRequest {
     }
 }
 
+/// The two searches of a hybrid query, see [`VectorQuery::prepare_hybrid_legs`].
+struct HybridLegs {
+    fts_query: Query,
+    vector_query: VectorQuery,
+    /// The name that a caller's own `_rowid` column has in the legs, if any.
+    row_id_alias: Option<String>,
+    /// The legs return row IDs and scores only.
+    ranks_first: bool,
+}
+
 /// A builder for vector searches
 ///
 /// This builder contains methods specific to vector searches.
@@ -2710,7 +2723,8 @@ impl VectorQuery {
     /// a fresh snapshot the same way.
     #[doc(hidden)]
     pub async fn pin_hybrid_snapshot_with(&mut self, fts_query: &mut Query) -> Result<()> {
-        self.pin_hybrid_base_snapshot(fts_query).await
+        self.pin_hybrid_base_snapshot(fts_query).await?;
+        Ok(())
     }
 
     /// Pin this query's namespace requests to `version` on the handle's
@@ -2745,7 +2759,9 @@ impl VectorQuery {
         Ok(())
     }
 
-    async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<()> {
+    /// Bind both legs to one snapshot of the table, and return whether there is one:
+    /// reads of an RTE table and Enterprise tables keep the caller's handle.
+    async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<bool> {
         if let Some(table) = self.parent.as_native()
             && let Some(snapshot) = crate::table::query::hybrid_base_snapshot(
                 table,
@@ -2756,8 +2772,9 @@ impl VectorQuery {
         {
             fts_query.parent = snapshot.clone();
             self.parent = snapshot;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Share one eligibility plan when a binding executes its hybrid legs separately.
@@ -2896,11 +2913,14 @@ impl VectorQuery {
 
     /// Build the legs as [`Self::run_hybrid`] executes them: on one snapshot
     /// and with one shared subquery filter.
+    ///
+    /// When `ranks_first` is set in the result, the legs return row IDs and scores
+    /// only, and the selected columns still have to be fetched for the final page.
     async fn prepare_hybrid_legs(
         &self,
         pk_fusion: Option<&wal_fusion::PkFusion>,
         options: &QueryExecutionOptions,
-    ) -> Result<(Query, Self, Option<String>)> {
+    ) -> Result<HybridLegs> {
         let (mut fts_query, mut vector_query, row_id_alias) = self.hybrid_legs(pk_fusion)?;
         // Keep both hybrid legs on the same local snapshot whenever either leg
         // requires local execution instead of mixing server-latest pushdown
@@ -2911,13 +2931,91 @@ impl VectorQuery {
             fts_query = fts_query.disable_namespace_pushdown();
             vector_query = vector_query.disable_namespace_pushdown();
         }
-        vector_query
+        let is_pinned = vector_query
             .pin_hybrid_base_snapshot(&mut fts_query)
             .await?;
         vector_query
             .share_subquery_filter_with_options(&mut fts_query, options)
             .await?;
-        Ok((fts_query, vector_query, row_id_alias))
+        let ranks_first = is_pinned
+            && pk_fusion.is_none()
+            && self.can_rank_hybrid_first(&vector_query.parent).await?;
+        if ranks_first {
+            fts_query.request.select = Select::columns(&[SCORE_COL]);
+            vector_query.request.base.select = Select::columns(&[DIST_COL]);
+        }
+        Ok(HybridLegs {
+            fts_query,
+            vector_query,
+            row_id_alias,
+            ranks_first,
+        })
+    }
+
+    /// Whether the legs of this hybrid query, which read `snapshot`, can leave the
+    /// selected columns to one fetch after fusion, see [`Self::fetch_hybrid_page`].
+    ///
+    /// This takes legs that run in this process, a reranker that ignores the columns,
+    /// and a plain selection of the table's own columns.
+    async fn can_rank_hybrid_first(&self, snapshot: &Arc<dyn BaseTable>) -> Result<bool> {
+        let request = &self.request.base;
+        let runs_locally = snapshot.as_native().is_some_and(|table| {
+            !table
+                .pushdown_operations
+                .contains(&NamespaceClientPushdownOperation::QueryTable)
+        });
+        if !runs_locally
+            || self.request.query_vector.len() > 1
+            || request
+                .reranker
+                .as_ref()
+                .is_some_and(|reranker| !reranker.ranks_without_columns())
+        {
+            return Ok(false);
+        }
+        let schema = snapshot.schema().await?;
+        let selected = match &request.select {
+            Select::All => schema.fields().iter().map(|field| field.name()).collect(),
+            Select::Columns(names) => names.iter().collect::<Vec<_>>(),
+            Select::Dynamic(_) | Select::Expr(_) => return Ok(false),
+        };
+        // The fetched columns and those of the ranking end up in one batch.
+        let mut taken = HashSet::from([ROW_ID, DIST_COL, SCORE_COL, RELEVANCE_SCORE]);
+        Ok(selected
+            .into_iter()
+            .all(|name| taken.insert(name) && schema.field_with_name(name).is_ok()))
+    }
+
+    /// Fetch the selected columns for `page`, the ranked rows of a hybrid query
+    /// whose legs read `snapshot`, and put them in front of its columns.
+    async fn fetch_hybrid_page(
+        &self,
+        snapshot: Arc<dyn BaseTable>,
+        page: RecordBatch,
+        options: QueryExecutionOptions,
+    ) -> Result<RecordBatch> {
+        let row_ids = extract_row_ids(&page, "hybrid results")?.values().to_vec();
+        let mut take = TakeQuery::from_row_ids(snapshot, row_ids);
+        take.request.select = self.request.base.select.clone();
+        take.request.use_rte = self.request.base.use_rte;
+        let stream = take.execute_with_options(options).await?;
+        let schema = stream.schema();
+        let rows = concat_batches(&schema, &stream.try_collect::<Vec<_>>().await?)?;
+        if rows.num_rows() != page.num_rows() {
+            return Err(Error::Runtime {
+                message: format!(
+                    "hybrid search ranked {} rows but could fetch only {} of them",
+                    page.num_rows(),
+                    rows.num_rows()
+                ),
+            });
+        }
+        let mut fields = schema.fields().to_vec();
+        fields.extend(page.schema().fields().iter().cloned());
+        let mut columns = rows.columns().to_vec();
+        columns.extend(page.columns().iter().cloned());
+        let schema = Schema::new_with_metadata(fields, page.schema().metadata().clone());
+        Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
     }
 
     async fn run_hybrid(
@@ -2929,11 +3027,17 @@ impl VectorQuery {
         let internal_options = options.without_output_batch_length_limit();
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         let offset = self.request.base.offset.unwrap_or(0);
-        let (fts_query, vector_query, row_id_alias) = self
+        let started = Instant::now();
+        let HybridLegs {
+            fts_query,
+            vector_query,
+            row_id_alias,
+            ranks_first,
+        } = self
             .prepare_hybrid_legs(pk_fusion.as_ref(), &internal_options)
             .await?;
         let fts_read = fts_query.inner_execute_with_options(internal_options.clone());
-        let vector_read = vector_query.inner_execute_with_options(internal_options);
+        let vector_read = vector_query.inner_execute_with_options(internal_options.clone());
         #[cfg(test)]
         let (fts_results, vec_results) =
             if let Some(between_legs) = tests::take_hybrid_between_legs() {
@@ -3056,6 +3160,16 @@ impl VectorQuery {
             )
             .await?
         };
+
+        if ranks_first {
+            let mut options = internal_options;
+            options.timeout = options
+                .timeout
+                .map(|timeout| timeout.saturating_sub(started.elapsed()));
+            results = self
+                .fetch_hybrid_page(vector_query.parent.clone(), results, options)
+                .await?;
+        }
 
         if self.parent.as_native().is_none() {
             let metadata = results.schema_metadata_mut();
@@ -3205,7 +3319,12 @@ impl VectorQuery {
         options: QueryExecutionOptions,
     ) -> Result<String> {
         let options = options.without_output_batch_length_limit();
-        let (fts_query, vector_query, _) = self
+        let HybridLegs {
+            fts_query,
+            vector_query,
+            ranks_first,
+            ..
+        } = self
             .prepare_hybrid_legs(pk_fusion.as_ref(), &options)
             .await?;
         let describe = |parent: Arc<dyn BaseTable>, query: AnyQuery| {
@@ -3228,11 +3347,18 @@ impl VectorQuery {
             ),
             describe(fts_query.parent, AnyQuery::Query(fts_query.request)),
         )?;
-        Ok(format!(
+        let mut plan = format!(
             "Vector Search Plan:\n{}\nFTS Search Plan:\n{}",
             vector_plan.trim_end(),
             fts_plan.trim_end()
-        ))
+        );
+        if ranks_first {
+            plan.push_str("\nFinal ordered take after fusion, offset and limit");
+            if explain_verbose.is_none() {
+                plan.push_str(" (unprofiled)");
+            }
+        }
+        Ok(plan)
     }
 
     async fn hybrid_output_schema(&self, options: QueryExecutionOptions) -> Result<SchemaRef> {
@@ -4791,6 +4917,9 @@ mod tests {
     use rand::seq::IndexedRandom;
     use tempfile::tempdir;
 
+    use crate::rerankers::{
+        ReturnScore, linear_combination::LinearCombinationReranker, mrr::MRRReranker,
+    };
     use crate::{Table, connect, database::CreateTableMode, index::Index, table::WriteOptions};
 
     #[test]
@@ -7563,6 +7692,261 @@ mod tests {
         concat_batches(&batches[0].schema(), &batches).unwrap()
     }
 
+    /// Ranks like the reranker inside, but asks for the selected columns of every
+    /// candidate, as a custom reranker does.
+    #[derive(Debug)]
+    struct RanksWithColumns(Arc<dyn Reranker>);
+
+    #[async_trait::async_trait]
+    impl Reranker for RanksWithColumns {
+        async fn rerank_hybrid(
+            &self,
+            query: &str,
+            vector_results: RecordBatch,
+            fts_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            self.0
+                .rerank_hybrid(query, vector_results, fts_results)
+                .await
+        }
+
+        fn restore_original_scores(&self) -> bool {
+            self.0.restore_original_scores()
+        }
+
+        fn use_default_hybrid_rank_window(&self) -> bool {
+            self.0.use_default_hybrid_rank_window()
+        }
+    }
+
+    const HYBRID_TAKE: &str = "Final ordered take";
+
+    #[rstest::rstest]
+    #[case::every_column(|query: VectorQuery| query)]
+    #[case::selected_columns(|query: VectorQuery| query.select(Select::columns(&["text", "id"])))]
+    #[case::no_column(|query: VectorQuery| query.select(Select::columns(&[] as &[&str])))]
+    #[case::row_ids(|query: VectorQuery| query.select(Select::columns(&["id"])).with_row_id())]
+    #[case::second_page(|query: VectorQuery| query.limit(3).offset(4))]
+    #[case::past_the_last_row(|query: VectorQuery| query.offset(1000))]
+    #[case::filter(|query: VectorQuery| query.only_if("id > 20 AND id < 45"))]
+    #[case::rank_normalization(|query: VectorQuery| query.norm(NormalizeMethod::Rank))]
+    #[tokio::test]
+    async fn test_hybrid_search_fetches_the_same_rows_after_fusion(
+        #[case] adapt: fn(VectorQuery) -> VectorQuery,
+    ) {
+        let texts = (1..=7).map(|n| "apple ".repeat(n)).collect::<Vec<_>>();
+        let rows = |ids: std::ops::Range<i32>| {
+            ids.map(|id| {
+                let position = (id * 37 % 101) as f32;
+                (id, texts[(id * 5 % 7) as usize].as_str(), [position, 1.0])
+            })
+            .collect::<Vec<_>>()
+        };
+        let table = rank_window_table(&rows(0..40)).await;
+        // Rows of another fragment that the text index does not cover, and deleted rows.
+        let more = rank_window_table(&rows(40..80)).await;
+        let more = more.query().execute().await.unwrap();
+        let more = more.try_collect::<Vec<_>>().await.unwrap();
+        table.add(more).execute().await.unwrap();
+        table.delete("id % 9 = 4").await.unwrap();
+
+        let query = adapt(rank_window_query(&table));
+        let all = ReturnScore::All;
+        let rerankers: [Arc<dyn Reranker>; 3] = [
+            Arc::new(RRFReranker::default()),
+            Arc::new(MRRReranker::try_new(0.5, 0.5, all).unwrap()),
+            Arc::new(LinearCombinationReranker::try_new(0.7, 1.0, all).unwrap()),
+        ];
+        for reranker in rerankers {
+            let with_columns = query
+                .clone()
+                .rerank(Arc::new(RanksWithColumns(reranker.clone())));
+            let query = query.clone().rerank(reranker);
+            let plan = query.explain_plan(false).await.unwrap();
+            assert!(plan.contains(HYBRID_TAKE), "{plan}");
+            let plan = with_columns.explain_plan(false).await.unwrap();
+            assert!(!plan.contains(HYBRID_TAKE), "{plan}");
+
+            let results = collect_hybrid(query.clone()).await;
+            assert_eq!(results, collect_hybrid(with_columns).await);
+            assert_eq!(results.schema(), query.output_schema().await.unwrap());
+
+            let bounds = QueryExecutionOptions {
+                batch_size_bytes: Some(4096),
+                ..Default::default()
+            };
+            let bounded = query.execute_with_options(bounds).await.unwrap();
+            let bounded = bounded.try_collect::<Vec<_>>().await.unwrap();
+            let bounded = concat_batches(&bounded[0].schema(), &bounded).unwrap();
+            assert_eq!(results, bounded);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unknown(&["id", "missing"])]
+    #[case::computed_by_one_search(&["id", "_distance"])]
+    #[case::repeated(&["id", "id"])]
+    #[tokio::test]
+    async fn test_hybrid_search_still_rejects_columns(#[case] columns: &[&str]) {
+        let table = rank_window_table(&[(0, "apple", [0.0, 0.0])]).await;
+        let query = rank_window_query(&table).select(Select::columns(columns));
+        assert!(query.explain_plan(false).await.is_err());
+        assert!(query.execute().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_fetches_columns_after_fusion_from_the_base_table_only() {
+        use crate::index::vector::IvfFlatIndexBuilder;
+
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, 0.0]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+        // A search of an RTE table needs an index on both columns.
+        let index = IvfFlatIndexBuilder::default().num_partitions(1);
+        table
+            .create_index(&["vector"], Index::IvfFlat(index))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .set_unenforced_primary_key(vec!["id".to_string()])
+            .await
+            .unwrap();
+        let spec = crate::table::RTEWriteSpec::unsharded();
+        table.enable_rte(spec).await.unwrap();
+
+        let text = FullTextSearchQuery::new("apple".to_string());
+        let text = text.with_column("text".to_string()).unwrap();
+        let query = rank_window_query(&table).full_text_search(text);
+        let plan = query.explain_plan(false).await.unwrap();
+        assert!(!plan.contains(HYBRID_TAKE), "{plan}");
+        assert_eq!(collect_hybrid(query.clone()).await.num_rows(), 10);
+
+        let query = query.use_rte(false);
+        let plan = query.explain_plan(false).await.unwrap();
+        assert!(plan.contains(HYBRID_TAKE), "{plan}");
+        let reranker = RanksWithColumns(Arc::new(RRFReranker::default()));
+        let with_columns = query.clone().rerank(Arc::new(reranker));
+        assert_eq!(
+            collect_hybrid(query).await,
+            collect_hybrid(with_columns).await
+        );
+    }
+
+    /// These queries need the selected columns of every candidate.
+    #[rstest::rstest]
+    #[case::expression(|query: VectorQuery| query.select(Select::dynamic(&[("twice", "id * 2")])))]
+    #[case::several_vectors(|query: VectorQuery| query.add_query_vector(&[1.0_f32, 0.0]).unwrap())]
+    #[tokio::test]
+    async fn test_hybrid_search_keeps_columns_in_both_searches(
+        #[case] adapt: fn(VectorQuery) -> VectorQuery,
+    ) {
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, 0.0]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+        let query = adapt(rank_window_query(&table));
+        let plan = query.explain_plan(false).await.unwrap();
+        assert!(!plan.contains(HYBRID_TAKE), "{plan}");
+        assert!(collect_hybrid(query).await.num_rows() > 0);
+    }
+
+    /// 60 rows that match both searches, with `column` added.
+    async fn rank_window_table_with(
+        field: ArrowField,
+        column: ArrayRef,
+        params: WriteParams,
+    ) -> Table {
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, 0.0]))
+            .collect::<Vec<_>>();
+        let rows = rank_window_table(&rows).await;
+        let rows = rows.query().execute().await.unwrap();
+        let rows = rows.try_collect::<Vec<_>>().await.unwrap();
+        let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("t", rows.try_with_column(field, column).unwrap())
+            .write_options(WriteOptions {
+                lance_write_params: Some(params),
+            })
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+    }
+
+    /// Blob columns come back as descriptions, as from both searches.
+    #[tokio::test]
+    async fn test_hybrid_search_fetches_blob_descriptions_after_fusion() {
+        let mut payload = lance::blob::BlobArrayBuilder::new(60);
+        for id in 0..60 {
+            payload.push_bytes(id.to_string()).unwrap();
+        }
+        let table = rank_window_table_with(
+            lance::blob::blob_field("payload", true),
+            payload.finish().unwrap(),
+            WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                ..Default::default()
+            },
+        )
+        .await;
+        let query = rank_window_query(&table).limit(3).offset(1);
+        let plan = query.explain_plan(false).await.unwrap();
+        assert!(plan.contains(HYBRID_TAKE), "{plan}");
+        let reranker = RanksWithColumns(Arc::new(RRFReranker::default()));
+        let with_columns = query.clone().rerank(Arc::new(reranker));
+        let results = collect_hybrid(query.clone()).await;
+        assert_eq!(results, collect_hybrid(with_columns).await);
+        assert_eq!(results.schema(), query.output_schema().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_reads_columns_of_returned_rows_only() {
+        const DOCUMENT_BYTES: usize = 20_000;
+        // Random bytes, which the file format cannot compress.
+        let documents = (0..60).map(|_| {
+            rand::random_iter::<u8>()
+                .take(DOCUMENT_BYTES)
+                .collect::<Vec<_>>()
+        });
+        let io_stats = IOTracker::default();
+        let table = rank_window_table_with(
+            ArrowField::new("document", DataType::Binary, false),
+            Arc::new(arrow_array::BinaryArray::from_iter_values(documents)),
+            WriteParams {
+                // One row per file, so that no read covers several documents.
+                max_rows_per_file: 1,
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![Arc::new(io_stats.clone())],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        let query = rank_window_query(&table).limit(2);
+        let reranker = RanksWithColumns(Arc::new(RRFReranker::default()));
+        let with_columns = query.clone().rerank(Arc::new(reranker));
+
+        let mut documents_read = Vec::new();
+        for query in [query, with_columns] {
+            io_stats.incremental_stats();
+            assert_eq!(collect_hybrid(query).await.num_rows(), 2);
+            documents_read.push(io_stats.incremental_stats().read_bytes as usize / DOCUMENT_BYTES);
+        }
+        // Both searches return at least 50 candidates.
+        assert!((2..5).contains(&documents_read[0]), "{documents_read:?}");
+        assert!(documents_read[1] >= 50, "{documents_read:?}");
+    }
+
     /// The default RRF fusion must see more candidates than the page it
     /// returns, or a smaller `limit` changes the top result (#4758).
     #[tokio::test]
@@ -7722,6 +8106,8 @@ mod tests {
             // Explaining does not execute the query.
             let plan = query.explain_plan(false).await.unwrap();
             assert!(plan.contains("FTS Search Plan:"), "{plan}");
+            // The server returns the selected columns with the rows it authorizes.
+            assert!(!plan.contains(HYBRID_TAKE), "{plan}");
 
             let analyzed = query.analyze_plan().await;
             match selector {

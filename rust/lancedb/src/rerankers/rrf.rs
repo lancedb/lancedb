@@ -171,6 +171,10 @@ impl Reranker for RRFReranker {
         true
     }
 
+    fn ranks_without_columns(&self) -> bool {
+        true
+    }
+
     async fn rerank_hybrid(
         &self,
         _query: &str,
